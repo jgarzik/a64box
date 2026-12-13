@@ -81,10 +81,20 @@ armemu -m 4096 -kernel target/ubuntu/Image -initrd target/ubuntu/initrd \
 
 ## Console
 
-Guest serial output goes to stdout and stdin feeds the guest. The terminal
-stays in its normal line mode, so input reaches the guest a line at a time.
-Diagnostics go to stderr. Exit with a guest `poweroff -f`, or interrupt the
-process.
+Guest serial output goes to stdout and stdin feeds the guest. Diagnostics
+go to stderr.
+
+When stdin is a terminal, armemu puts it in raw mode: every key reaches the
+guest, Ctrl-C included, and the guest echoes and edits the line. Ctrl-A is
+the escape key, as in QEMU.
+
+| Keys | Effect |
+|---|---|
+| Ctrl-A x | Exit armemu. |
+| Ctrl-A Ctrl-A | Send Ctrl-A to the guest. |
+
+armemu restores the terminal when it exits. Piped input passes through
+unchanged. A guest `poweroff -f` also ends the process.
 
 ## Limitations
 

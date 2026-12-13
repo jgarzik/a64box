@@ -6,6 +6,7 @@ version = 4
 name = "armemu"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "memmap2",
  "vm-fdt",
 ]

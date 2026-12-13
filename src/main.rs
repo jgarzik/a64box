@@ -1,6 +1,7 @@
 //! armemu: a full-system AArch64 emulator for x86-64 Linux.
 
 mod board;
+mod console;
 mod cpu;
 mod dev;
 mod fdt;
@@ -11,7 +12,6 @@ use board::{Board, RAM_BASE};
 use cpu::{Cpu, Stop};
 use std::error::Error;
 use std::ffi::OsString;
-use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -128,21 +128,6 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, Str
     }))
 }
 
-/// Forwards stdin to the board and wakes the CPU thread for each byte.
-fn console() -> std::sync::mpsc::Receiver<u8> {
-    let (tx, rx) = std::sync::mpsc::sync_channel(256);
-    let cpu_thread = std::thread::current();
-    std::thread::spawn(move || {
-        for byte in std::io::stdin().lock().bytes().map_while(Result::ok) {
-            if tx.send(byte).is_err() {
-                break;
-            }
-            cpu_thread.unpark();
-        }
-    });
-    rx
-}
-
 fn open_drive(drive: &Drive) -> Result<dev::virtio::VirtioBlock, Box<dyn Error>> {
     let file = std::fs::File::options()
         .read(true)
@@ -165,7 +150,7 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
         &config.cmdline,
         disk.is_some(),
     )?;
-    let mut board = Board::new(ram, Some(console()))?;
+    let mut board = Board::new(ram, Some(console::start()))?;
     board.disk = disk;
     let mut cpu = Cpu::new(entry, tree);
     cpu.lenient = config.lenient;
