@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Error;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 
@@ -50,6 +50,18 @@ pub const STATUS_EXCL_FAIL: u64 = 3;
 /// ABI: SysV AMD64 (`rdi = *mut Cpu`, `rsi = *const Board`), returning one of
 /// `EXIT_CONTINUE`, `EXIT_FALLBACK`, `EXIT_FAULT`, or `EXIT_SP_ALIGN`.
 pub type JitFn = unsafe extern "C" fn(*mut Cpu, *const Board) -> u64;
+
+/// Converts a verified executable code address inside [`WxArena::rx`] into a
+/// [`JitFn`] function pointer.
+///
+/// # Safety
+/// `addr` must point to a valid published x86-64 function in `WxArena::rx`
+/// obeying the [`JitFn`] SysV AMD64 ABI.
+#[inline]
+unsafe fn code_addr_to_fn(addr: usize) -> JitFn {
+    // SAFETY: caller guarantees `addr` is a published `JitFn` entry point.
+    unsafe { std::mem::transmute::<usize, JitFn>(addr) }
+}
 
 /// Dual-mapped W^X anonymous memory arena backed by one Linux `memfd`.
 struct WxArena {
@@ -239,7 +251,7 @@ impl JitInner {
         std::sync::atomic::fence(Ordering::Release);
         // SAFETY: `rx + offset` aliases the just-written x86-64 function in the
         // `PROT_READ | PROT_EXEC` mapping and matches the `JitFn` SysV ABI.
-        let func: JitFn = unsafe { std::mem::transmute(self.arena.rx.as_ptr().add(offset)) };
+        let func = unsafe { code_addr_to_fn(self.arena.rx.as_ptr().add(offset) as usize) };
         let key = block_key(phys_addr, flags);
         let mut shard = self.shards[shard_index(key)].write().unwrap();
         shard.insert(
@@ -289,7 +301,7 @@ impl JitInner {
                             job.pfn,
                             job.page_epoch,
                             job.ic_all_epoch,
-                            &code,
+                            code,
                         );
                     }
                 }
@@ -304,6 +316,7 @@ impl JitInner {
 /// lazily spawned background Cranelift compiler pool.
 pub struct JitCache {
     inner: Arc<JitInner>,
+    workers_started: AtomicBool,
     workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -329,10 +342,12 @@ impl JitCache {
                 ram,
                 arena: WxArena::new(CODE_CACHE_BYTES)?,
                 cursor: Mutex::new(0),
-                shards: std::array::from_fn(|_| RwLock::new(FastMap::default())),
+                shards: std::array::from_fn(|_| {
+                    RwLock::new(FastMap::with_capacity_and_hasher(64, Default::default()))
+                }),
                 queue: Mutex::new(CompileQueue {
-                    jobs: VecDeque::new(),
-                    in_flight: FastSet::default(),
+                    jobs: VecDeque::with_capacity(64),
+                    in_flight: FastSet::with_capacity_and_hasher(64, Default::default()),
                     shutdown: false,
                 }),
                 cvar: Condvar::new(),
@@ -340,6 +355,7 @@ impl JitCache {
                 compile_ns: AtomicU64::new(0),
                 used_bytes: AtomicUsize::new(0),
             }),
+            workers_started: AtomicBool::new(false),
             workers: Mutex::new(Vec::new()),
         })
     }
@@ -399,23 +415,34 @@ impl JitCache {
             true
         };
         if spawn {
-            let mut workers = self.workers.lock().unwrap();
-            if workers.is_empty() {
-                let n = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(2)
-                    .clamp(1, 8);
-                for i in 0..n {
-                    let inner = Arc::clone(&self.inner);
-                    if let Ok(h) = std::thread::Builder::new()
-                        .name(format!("armemu-jit-{i}"))
-                        .spawn(move || inner.worker_loop())
-                    {
-                        workers.push(h);
-                    }
-                }
+            if !self.workers_started.load(Ordering::Acquire) {
+                self.start_workers();
             }
             self.inner.cvar.notify_one();
+        }
+    }
+
+    #[cold]
+    fn start_workers(&self) {
+        let mut workers = self.workers.lock().unwrap();
+        if workers.is_empty() {
+            let n = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                .clamp(1, 8);
+            workers.reserve_exact(n);
+            for i in 0..n {
+                let inner = Arc::clone(&self.inner);
+                if let Ok(h) = std::thread::Builder::new()
+                    .name(format!("armemu-jit-{i}"))
+                    .spawn(move || inner.worker_loop())
+                {
+                    workers.push(h);
+                }
+            }
+            if !workers.is_empty() {
+                self.workers_started.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -446,24 +473,41 @@ impl JitCache {
 /// Laid out `#[repr(C)]` so JIT epilogues probe it inline for tail-call chaining.
 /// Each 16-byte slot packs `(va: u64, meta: u32, rx_off: u32)` where `rx_off` is
 /// the byte offset from `WxArena::rx`, fitting 4 slots per 64-byte cache line.
-pub const L1_SLOTS: usize = 8192;
+pub const L1_SLOTS: usize = 16384;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct L1Slot {
     pub va: u64,
-    /// Packed `(epoch << 8) | (flags as u32)` (24-bit epoch, 8-bit context flags).
+    /// Packed `(epoch << 16) | (asid_slot << 8) | (flags as u32)`
+    /// (16-bit invalidation epoch, 8-bit TLB ASID set index, 8-bit context flags).
     pub meta: u32,
     /// Byte offset from `JitL1::rx_base` (or `u32::MAX` when empty).
     pub rx_off: u32,
 }
 
 const _: () = {
+    assert!(L1_SLOTS.is_power_of_two());
+    assert!(((L1_SLOTS - 1) << 4) <= i32::MAX as usize);
     assert!(std::mem::size_of::<L1Slot>() == 16);
     assert!(std::mem::offset_of!(L1Slot, va) == 0);
     assert!(std::mem::offset_of!(L1Slot, meta) == 8);
     assert!(std::mem::offset_of!(L1Slot, rx_off) == 12);
 };
+
+#[inline]
+fn l1_slot_index(va: u64) -> usize {
+    ((va >> 2) as usize) & (L1_SLOTS - 1)
+}
+
+#[inline]
+fn page_bloom_hashes(va: u64) -> (usize, usize) {
+    // Mask off top-byte TBI tag so tagged VAs hash identically to TLBI VAE1.
+    let vpn = (va & 0x00ff_ffff_ffff_f000) >> 12;
+    let h1 = (vpn as usize) & 4095;
+    let h2 = ((vpn.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize) & 4095;
+    (h1, h2)
+}
 
 #[repr(C)]
 pub struct JitL1 {
@@ -471,12 +515,12 @@ pub struct JitL1 {
     pub ptr: *const L1Slot,
     /// Base address of `WxArena::rx` so 32-bit slot offsets resolve in 1 add.
     pub rx_base: u64,
-    /// Current 24-bit epoch shifted left by 8 (`1..0x0100_0000` in bits 31..8).
+    /// Current `(epoch << 16) | (asid_slot << 8)` (`epoch` in `1..=65535`).
     pub epoch_shifted: u32,
     slots: Box<[L1Slot]>,
-    /// 1024-bit Bloom filter of `(va >> 12)` pages inserted since the last flush,
+    /// 2-hash 4096-bit Bloom filter of pages inserted since the last flush,
     /// letting single-page `TLBI VAE1` skip wiping `JitL1` for data pages.
-    pages: [u64; 16],
+    pages: [u64; 64],
 }
 
 const _: () = {
@@ -500,9 +544,9 @@ impl Default for JitL1 {
         Self {
             ptr,
             rx_base: 0,
-            epoch_shifted: 1 << 8,
+            epoch_shifted: 1 << 16,
             slots,
-            pages: [0; 16],
+            pages: [0; 64],
         }
     }
 }
@@ -510,35 +554,47 @@ impl Default for JitL1 {
 impl JitL1 {
     #[inline]
     pub fn epoch(&self) -> u32 {
-        self.epoch_shifted
+        self.epoch_shifted >> 16
+    }
+
+    /// Switches the active TLB ASID slot tag in O(1) without invalidating other
+    /// slots' cached translations (preserves both kernel and user entries across
+    /// KPTI and context switches).
+    #[inline]
+    pub fn set_asid_slot(&mut self, slot: u8) {
+        self.epoch_shifted = (self.epoch_shifted & 0xffff_0000) | ((slot as u32) << 8);
     }
 
     #[inline]
     pub fn may_contain_page(&self, va: u64) -> bool {
-        let p = ((va >> 12) as usize) & 1023;
-        (self.pages[p >> 6] & (1u64 << (p & 63))) != 0
+        let (h1, h2) = page_bloom_hashes(va);
+        (self.pages[h1 >> 6] & (1u64 << (h1 & 63))) != 0
+            && (self.pages[h2 >> 6] & (1u64 << (h2 & 63))) != 0
     }
 
     #[inline]
     pub fn invalidate(&mut self) {
-        self.epoch_shifted = self.epoch_shifted.wrapping_add(1 << 8);
-        if self.epoch_shifted == 0 {
+        let asid_bits = self.epoch_shifted & 0x0000_ff00;
+        let next_epoch = self.epoch_shifted.wrapping_add(1 << 16) & 0xffff_0000;
+        if next_epoch == 0 {
             for slot in &mut self.slots {
                 slot.meta = 0;
             }
-            self.epoch_shifted = 1 << 8;
+            self.epoch_shifted = (1 << 16) | asid_bits;
+        } else {
+            self.epoch_shifted = next_epoch | asid_bits;
         }
-        self.pages = [0; 16];
+        self.pages = [0; 64];
     }
 
     #[inline]
     pub fn lookup(&self, va: u64, flags: u8) -> Option<JitFn> {
-        let slot = &self.slots[((va >> 2) as usize) & (L1_SLOTS - 1)];
+        let slot = &self.slots[l1_slot_index(va)];
         let want = self.epoch_shifted | (flags as u32);
         if slot.va == va && slot.meta == want {
             let addr = (self.rx_base as usize) + (slot.rx_off as usize);
             // SAFETY: `rx_base + rx_off` was stored from a valid `JitFn` in `Self::insert`.
-            Some(unsafe { std::mem::transmute::<usize, JitFn>(addr) })
+            Some(unsafe { code_addr_to_fn(addr) })
         } else {
             None
         }
@@ -552,12 +608,13 @@ impl JitL1 {
         debug_assert_eq!(self.rx_base, rx_base as u64);
         let off = (func as usize) - rx_base;
         debug_assert!(off < CODE_CACHE_BYTES);
-        let slot = &mut self.slots[((va >> 2) as usize) & (L1_SLOTS - 1)];
+        let slot = &mut self.slots[l1_slot_index(va)];
         slot.va = va;
         slot.meta = self.epoch_shifted | (flags as u32);
         slot.rx_off = off as u32;
-        let p = ((va >> 12) as usize) & 1023;
-        self.pages[p >> 6] |= 1u64 << (p & 63);
+        let (h1, h2) = page_bloom_hashes(va);
+        self.pages[h1 >> 6] |= 1u64 << (h1 & 63);
+        self.pages[h2 >> 6] |= 1u64 << (h2 & 63);
     }
 }
 
@@ -1315,14 +1372,35 @@ mod tests {
             .unwrap();
         assert_eq!(cache.compiled_count(), 1);
 
-        // Exercise L1 cache lookup & O(1) epoch invalidation.
+        // Exercise L1 cache lookup, ASID-slot isolation, 2-hash page Bloom filter, and O(1) epoch invalidation.
         let mut l1 = JitL1::default();
         assert!(l1.lookup(pa, 0).is_none());
+        assert!(!l1.may_contain_page(pa));
         l1.insert(pa, 0, cache.rx_base(), f);
         assert!(l1.lookup(pa, 0).is_some());
+        assert!(l1.may_contain_page(pa));
+        // Tagged alias in the top byte must match the same page Bloom entry.
+        assert!(l1.may_contain_page(pa | (0xab << 56)));
         assert!(l1.lookup(pa, 1).is_none());
-        l1.invalidate();
+        // Switching to another ASID slot hides slot 0's entry without wiping it.
+        let other_va = pa + 0x100;
+        let ep_before = l1.epoch();
+        l1.set_asid_slot(3);
+        assert_eq!(l1.epoch(), ep_before);
         assert!(l1.lookup(pa, 0).is_none());
+        l1.insert(other_va, 0, cache.rx_base(), f);
+        assert!(l1.lookup(other_va, 0).is_some());
+        // Switching back to slot 0 restores `pa` still warm while isolating `other_va`.
+        l1.set_asid_slot(0);
+        assert!(l1.lookup(pa, 0).is_some());
+        assert!(l1.lookup(other_va, 0).is_none());
+        // Full invalidation drops all ASID slots and clears the page Bloom filter.
+        l1.invalidate();
+        assert_ne!(l1.epoch(), ep_before);
+        assert!(l1.lookup(pa, 0).is_none());
+        l1.set_asid_slot(3);
+        assert!(l1.lookup(other_va, 0).is_none());
+        assert!(!l1.may_contain_page(pa));
 
         // Execute through the RX mapping and verify ArchState mutation.
         cpu.x[0] = 1;

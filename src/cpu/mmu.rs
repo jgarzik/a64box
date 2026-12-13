@@ -82,12 +82,13 @@ pub struct Tlb {
     /// Exact per-PFN bitmap (1 bit per 4 KiB guest RAM page) of host pages that
     /// currently have a cached Write-TLB entry, letting `evict_write_host_page`
     /// skip table scans in O(1) with zero hash-collision false positives.
-    write_pfns: Vec<u64>,
+    write_pfns: Box<[u64]>,
     pub counts: TlbCounts,
 }
 
 const _: () = {
     assert!(std::mem::offset_of!(Tlb, tables) == 0);
+    assert!(SETS <= 256);
 };
 
 /// How often the slow paths ran, for `ARMEMU_STATS`.
@@ -117,6 +118,18 @@ fn empty_entries() -> Box<[Entry]> {
 
 impl Default for Tlb {
     fn default() -> Self {
+        Self::new(64)
+    }
+}
+
+#[inline]
+fn slot(va: u64, access: Access, user: bool) -> usize {
+    (access as usize + 3 * user as usize) * SLOTS + ((va >> 12) as usize & (SLOTS - 1))
+}
+
+impl Tlb {
+    /// Creates a TLB sized for a guest RAM mapping of `ram_pages` 4 KiB pages.
+    pub fn new(ram_pages: usize) -> Self {
         let mut global = empty_entries();
         let mut sets: Box<[Set]> = (0..SETS)
             .map(|_| Set {
@@ -129,6 +142,7 @@ impl Default for Tlb {
         sets[0].asid = Some(0);
         sets[0].last_used = 1;
         let tables = [sets[0].entries.as_mut_ptr(), global.as_mut_ptr()];
+        let pfn_words = ram_pages.div_ceil(64).max(1);
         Self {
             tables,
             global,
@@ -140,18 +154,10 @@ impl Default for Tlb {
             tick: 1,
             medium: [0; 64],
             large: 0,
-            write_pfns: Vec::new(),
+            write_pfns: vec![0u64; pfn_words].into_boxed_slice(),
             counts: TlbCounts::default(),
         }
     }
-}
-
-#[inline]
-fn slot(va: u64, access: Access, user: bool) -> usize {
-    (access as usize + 3 * user as usize) * SLOTS + ((va >> 12) as usize & (SLOTS - 1))
-}
-
-impl Tlb {
     /// Host address for `va` when the page is cached for this access.
     #[inline]
     pub fn lookup(&self, va: u64, access: Access, user: bool) -> Option<*mut u8> {
@@ -201,12 +207,10 @@ impl Tlb {
             tag: page_va,
             addend: (page as usize).wrapping_sub(page_va as usize),
         };
-        if access == Access::Write {
-            let word = pfn >> 6;
-            if word >= self.write_pfns.len() {
-                self.write_pfns.resize(word + 1, 0);
-            }
-            self.write_pfns[word] |= 1u64 << (pfn & 63);
+        if access == Access::Write
+            && let Some(slot_word) = self.write_pfns.get_mut(pfn >> 6)
+        {
+            *slot_word |= 1u64 << (pfn & 63);
         }
         let table = self.tables[high];
         // SAFETY: `table` points to `SLOTS * KINDS` valid `Entry` elements owned by `self`.
@@ -215,14 +219,24 @@ impl Tlb {
         }
     }
 
+    /// Index (`0..SETS`) of the currently active per-ASID TLB set.
+    #[inline]
+    pub fn current_set(&self) -> u8 {
+        self.current as u8
+    }
+
     /// Selects the per-ASID table set for `asid`, recycling the least-recently-used
     /// set on a miss. Shared global (`TTBR1`) entries stay intact across switches,
     /// and per-ASID KPTI high-half tables survive switches without flushing.
-    pub fn switch(&mut self, asid: u16) {
+    ///
+    /// Returns `true` if a previously occupied set was recycled for `asid` (requiring
+    /// ASID-slot-tagged caches such as `JitL1` to invalidate stale entries for that slot).
+    pub fn switch(&mut self, asid: u16) -> bool {
         if self.sets[self.current].asid == Some(asid) {
-            return;
+            return false;
         }
         self.tick += 1;
+        let mut recycled = false;
         let target = if let Some(found) = self.sets.iter().position(|set| set.asid == Some(asid)) {
             found
         } else {
@@ -234,6 +248,7 @@ impl Tlb {
                 .unwrap();
             self.counts.recycled_sets += 1;
             let set = &mut self.sets[victim];
+            recycled = set.asid.is_some();
             set.entries.fill(Entry {
                 tag: EMPTY,
                 addend: 0,
@@ -254,6 +269,7 @@ impl Tlb {
         if self.kpti_mode {
             self.tables[1] = set.high_mut().as_mut_ptr();
         }
+        recycled
     }
 
     pub fn flush(&mut self) {
@@ -337,7 +353,7 @@ impl Tlb {
     pub fn evict_write_host_page(&mut self, host_page: *mut u8, pfn: usize) {
         let word = pfn >> 6;
         let bit = 1u64 << (pfn & 63);
-        if word >= self.write_pfns.len() || self.write_pfns[word] & bit == 0 {
+        if self.write_pfns.get(word).copied().unwrap_or(0) & bit == 0 {
             return;
         }
         self.evict_write_host_page_slow(host_page, word, bit);
@@ -895,8 +911,8 @@ impl Cpu {
                     })
                     .ok_or(Self::abort(va, EXTERNAL, Access::Write));
                 // An MMIO write (such as VirtIO notify) may DMA into RAM and
-                // invalidate code pages; refresh the fetch cursor on next step.
-                self.invalidate_fetch();
+                // invalidate code pages; wipe fetch/L1 only if `code_epoch` moved.
+                self.sync_code_epoch();
                 res
             }
         }
@@ -1365,10 +1381,18 @@ mod tests {
         assert!(tlb.lookup(0x7008, Access::Read, false).is_some());
         assert!(tlb.lookup(0x7008, Access::Write, false).is_none());
         assert!(tlb.lookup(0x7008, Access::Read, true).is_none());
-        tlb.switch(5);
+        assert!(!tlb.switch(5));
+        assert_ne!(tlb.current_set(), 0);
         assert!(tlb.lookup(0x7008, Access::Read, false).is_none());
-        tlb.switch(0);
+        assert!(!tlb.switch(0));
+        assert_eq!(tlb.current_set(), 0);
         assert!(tlb.lookup(0x7008, Access::Read, false).is_some());
+        // Filling all remaining unused ASID sets does not recycle; the next miss does.
+        for asid in 10..(10 + (SETS as u16) - 2) {
+            assert!(!tlb.switch(asid));
+        }
+        assert!(tlb.switch(100));
+        assert!(!tlb.switch(0));
         tlb.flush_page(0x7000, None);
         assert!(tlb.lookup(0x7008, Access::Read, false).is_none());
         // Pages cached from a block go together, whichever page is named,

@@ -8,6 +8,7 @@
 
 use super::TIMER_HZ;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io::Write;
 
 /// Seconds between profiles.
@@ -37,7 +38,7 @@ impl Stats {
             last: 0,
             lines: 0,
             levels: [0; 2],
-            kernel: HashMap::new(),
+            kernel: HashMap::with_capacity(256),
         }
     }
 
@@ -81,7 +82,9 @@ impl Stats {
         let share = |time: u64| 100.0 * time as f64 / total;
         let mut hot: Vec<_> = self.kernel.drain().collect();
         hot.sort_unstable_by_key(|&(pc, time)| (std::cmp::Reverse(time), pc));
-        let mut text = format!(
+        let mut text = String::with_capacity(256);
+        let _ = write!(
+            text,
             "profile el0={:.1} el1={:.1}",
             share(self.levels[0]),
             share(self.levels[1])
@@ -90,10 +93,11 @@ impl Stats {
             .iter()
             .take_while(|entry| share(entry.1) >= PROFILE_FLOOR)
         {
-            text += &format!(" {pc:x}={:.2}", share(time));
+            let _ = write!(text, " {pc:x}={:.2}", share(time));
         }
         self.levels = [0; 2];
-        text + "\n"
+        text.push('\n');
+        text
     }
 }
 

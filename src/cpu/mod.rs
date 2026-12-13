@@ -18,6 +18,7 @@ use crate::board::{Board, TlbOp};
 use crate::ram::Ram;
 use cache::DecodeCache;
 use mmu::{Access, Regime, Tlb};
+use std::fmt::Write as _;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use sysreg::Sys;
@@ -262,6 +263,7 @@ impl Cpu {
     pub fn new(ram: Arc<Ram>, pc: u64, x0: u64) -> Self {
         let mut x = [0; 31];
         x[0] = x0;
+        let ram_pages = (ram.len() as usize).div_ceil(4096);
         Self {
             arch: ArchState {
                 x,
@@ -285,7 +287,7 @@ impl Cpu {
                 ..Regime::default()
             },
             sys: Sys::default(),
-            tlb: Tlb::default(),
+            tlb: Tlb::new(ram_pages),
             decode_cache: DecodeCache::default(),
             jit: jit::JitState::default(),
             ram,
@@ -307,6 +309,21 @@ impl Cpu {
     pub(super) fn invalidate_fetch(&mut self) {
         self.fetch_page.va = EMPTY_FETCH;
         self.jit.l1.invalidate();
+    }
+
+    /// Synchronizes `fetch_page` and `JitL1` with `ram.code_epoch()`, wiping
+    /// cached translations only when a tracked code page was actually modified.
+    #[inline]
+    pub(super) fn sync_code_epoch(&mut self) {
+        let epoch = self.ram.code_epoch();
+        if self.jit.code_epoch != epoch {
+            self.invalidate_fetch();
+            self.jit.code_epoch = epoch;
+            self.fetch_page.code_epoch = epoch;
+        } else if self.fetch_page.va != EMPTY_FETCH && self.fetch_page.code_epoch != epoch {
+            self.fetch_page.va = EMPTY_FETCH;
+            self.fetch_page.code_epoch = epoch;
+        }
     }
 
     /// Invalidates fetch/JIT L1 entries affected by a page-scoped `TLBI VAE1`.
@@ -585,25 +602,19 @@ impl Cpu {
         }
         board.poll();
         self.irq = board.irq_pending(vcpu);
-        let epoch = self.ram.code_epoch();
-        if self.fetch_page.code_epoch != epoch || self.jit.code_epoch != epoch {
-            self.invalidate_fetch();
-            self.jit.code_epoch = epoch;
-        }
+        self.sync_code_epoch();
     }
 
     /// Writes the counters to the statistics log: instructions, waits,
     /// interrupts, TLB slow paths, then exceptions by class.
     #[cold]
     fn report(&mut self, board: &Board, now: u64) {
-        let classes: Vec<String> = (0..64)
-            .filter(|&class| self.diag.taken[class] != 0)
-            .map(|class| format!("ec{class:02x}={}", self.diag.taken[class]))
-            .collect();
         let (jit_n, jit_ms, jit_kb) = board.jit.stats();
         let fb = &self.diag.fb_kinds;
-        let counters = format!(
-            "insns={} waits={} irqs={} jit={jit_n}({jit_ms}ms,{jit_kb}KiB) jex={} jl1m={} jfb={} t0={} fb=[vld={},fp={},simd={},excl={},lse={},bar={},sys={},msr={},exc={},wfi={},hnt={},oth={}] {:?} {}",
+        let mut counters = String::with_capacity(384);
+        let _ = write!(
+            counters,
+            "insns={} waits={} irqs={} jit={jit_n}({jit_ms}ms,{jit_kb}KiB) jex={} jl1m={} jfb={} t0={} fb=[vld={},fp={},simd={},excl={},lse={},bar={},sys={},msr={},exc={},wfi={},hnt={},oth={}] {:?}",
             self.instructions,
             self.diag.waits,
             self.diag.taken[64],
@@ -624,8 +635,12 @@ impl Cpu {
             fb[10],
             fb[11],
             self.tlb.counts,
-            classes.join(" ")
         );
+        for (class, &count) in self.diag.taken[..64].iter().enumerate() {
+            if count != 0 {
+                let _ = write!(counters, " ec{class:02x}={count}");
+            }
+        }
         if let Some(stats) = &mut self.diag.stats {
             stats.write(now, &counters);
         }
@@ -672,12 +687,14 @@ impl Cpu {
     /// One trace record: PC, encoding, level, flags, SP and X0 to X30.
     #[cold]
     fn trace_line(&self, word: u32) -> String {
-        let mut line = format!(
+        let mut line = String::with_capacity(512);
+        let _ = write!(
+            line,
             "{:016x} {word:08x} el{} nzcv={:x} sp={:x}",
             self.pc, self.el, self.nzcv, self.sp
         );
         for (i, value) in self.x.iter().enumerate() {
-            line.push_str(&format!(" x{i}={value:x}"));
+            let _ = write!(line, " x{i}={value:x}");
         }
         line
     }
@@ -851,7 +868,7 @@ impl Cpu {
         {
             return JitLookup::Cold;
         }
-        let Some(func) = board.jit.publish(pa, flags, pfn, page_epoch, ic_all, &code) else {
+        let Some(func) = board.jit.publish(pa, flags, pfn, page_epoch, ic_all, code) else {
             return JitLookup::Cold;
         };
         if self.jit.code_epoch != code_epoch {
@@ -941,6 +958,16 @@ impl Cpu {
         }
     }
 
+    #[cold]
+    fn finish_stop(board: &Board, stop: Stop) -> Stop {
+        if stop != Stop::CpuOff {
+            board.request_stop(stop);
+            Stop::PowerOff
+        } else {
+            Stop::CpuOff
+        }
+    }
+
     fn run_loop(&mut self, board: &Board) -> Stop {
         loop {
             self.poll(board);
@@ -959,11 +986,7 @@ impl Cpu {
                     self.countdown -= 1;
                     self.instructions += 1;
                     if let Err(stop) = self.step(board) {
-                        if stop != Stop::CpuOff {
-                            board.request_stop(stop);
-                            return Stop::PowerOff;
-                        }
-                        return Stop::CpuOff;
+                        return Self::finish_stop(board, stop);
                     }
                 }
                 continue;
@@ -1000,11 +1023,7 @@ impl Cpu {
                                                 .expect("JIT fault exit without pending fault")
                                         };
                                         if let Err(stop) = self.handle_fault(board, fault) {
-                                            if stop != Stop::CpuOff {
-                                                board.request_stop(stop);
-                                                return Stop::PowerOff;
-                                            }
-                                            return Stop::CpuOff;
+                                            return Self::finish_stop(board, stop);
                                         }
                                         if board.is_stopped() {
                                             return Stop::PowerOff;
@@ -1028,11 +1047,7 @@ impl Cpu {
                                 loop {
                                     let prev_pc = self.arch.pc;
                                     if let Err(stop) = self.step_t0(board) {
-                                        if stop != Stop::CpuOff {
-                                            board.request_stop(stop);
-                                            return Stop::PowerOff;
-                                        }
-                                        return Stop::CpuOff;
+                                        return Self::finish_stop(board, stop);
                                     }
                                     let next_pc = self.arch.pc;
                                     if self.countdown == 0
@@ -1048,11 +1063,7 @@ impl Cpu {
                         }
                     }
                     if let Err(stop) = self.step_t0(board) {
-                        if stop != Stop::CpuOff {
-                            board.request_stop(stop);
-                            return Stop::PowerOff;
-                        }
-                        return Stop::CpuOff;
+                        return Self::finish_stop(board, stop);
                     }
                 }
                 continue;
@@ -1060,11 +1071,7 @@ impl Cpu {
             // T0-only fallback loop (`ARMEMU_JIT=0`).
             while self.countdown > 0 {
                 if let Err(stop) = self.step_t0(board) {
-                    if stop != Stop::CpuOff {
-                        board.request_stop(stop);
-                        return Stop::PowerOff;
-                    }
-                    return Stop::CpuOff;
+                    return Self::finish_stop(board, stop);
                 }
             }
         }
@@ -1158,6 +1165,62 @@ pub mod tests {
         for _ in words {
             cpu.step(board).unwrap();
         }
+    }
+
+    #[test]
+    fn poll_and_non_code_mmio_preserve_jit_l1() {
+        let (mut cpu, board) = machine();
+        let pa = 0x4000_0000u64;
+        // Compile a tiny lifted function (`add x0, x0, #1; ret`) and insert it into JitL1.
+        board
+            .ram
+            .write_bytes(pa, &0x9100_0400u32.to_le_bytes())
+            .unwrap();
+        board
+            .ram
+            .write_bytes(pa + 4, &0xd65f_03c0u32.to_le_bytes())
+            .unwrap();
+        let mut compiler = jit::Compiler::default();
+        let mut insns = [decode::decode(0xd503_201f); 1024];
+        insns[0] = decode::decode(0x9100_0400); // add x0, x0, #1
+        insns[1] = decode::decode(0xd65f_03c0); // ret
+        let code = compiler.compile_region(&insns, 0, 0).unwrap();
+        let pfn = board.ram.pfn(pa).unwrap();
+        let f = board
+            .jit
+            .publish(
+                pa,
+                0,
+                pfn,
+                board.ram.page_epoch(pfn),
+                board.ram.ic_all_epoch(),
+                code,
+            )
+            .unwrap();
+        cpu.sync_code_epoch();
+        cpu.jit.l1.insert(pa, 0, board.jit.rx_base(), f);
+        // Simulate an empty `fetch_page` with a stale `code_epoch` (e.g. after TLBI/TTBR0).
+        cpu.fetch_page.va = EMPTY_FETCH;
+        cpu.fetch_page.code_epoch = 0;
+
+        // `poll()` must not wipe `JitL1` when `ram.code_epoch()` has not advanced.
+        let epoch_before = cpu.jit.l1.epoch();
+        cpu.poll(&board);
+        assert_eq!(cpu.jit.l1.epoch(), epoch_before);
+        assert!(cpu.jit.l1.lookup(pa, 0).is_some());
+
+        // A non-code MMIO write (PL011 UART DR) must also leave `JitL1` intact.
+        cpu.store(&board, 0x0900_0000, 4, b'A' as u128, false)
+            .unwrap();
+        assert_eq!(cpu.jit.l1.epoch(), epoch_before);
+        assert!(cpu.jit.l1.lookup(pa, 0).is_some());
+
+        // Invalidating a tracked code page (as VirtIO DMA does) must wipe `JitL1`.
+        board.ram.mark_code_page(pfn);
+        board.ram.invalidate_code_range(pa, 4);
+        cpu.poll(&board);
+        assert_ne!(cpu.jit.l1.epoch(), epoch_before);
+        assert!(cpu.jit.l1.lookup(pa, 0).is_none());
     }
 
     #[test]

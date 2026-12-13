@@ -10,7 +10,6 @@ const RT: u32 = 1 << 6;
 /// Peripheral and PrimeCell identification bytes.
 const ID: [u8; 8] = [0x11, 0x10, 0x14, 0x00, 0x0d, 0xf0, 0x05, 0xb1];
 
-#[derive(Default)]
 pub struct Pl011 {
     input: VecDeque<u8>,
     output: Vec<u8>,
@@ -21,6 +20,21 @@ pub struct Pl011 {
     line_control: u32,
     baud: [u32; 2],
     fifo_level: u32,
+}
+
+impl Default for Pl011 {
+    fn default() -> Self {
+        Self {
+            input: VecDeque::with_capacity(FIFO),
+            output: Vec::with_capacity(64),
+            raw: 0,
+            mask: 0,
+            control: 0,
+            line_control: 0,
+            baud: [0; 2],
+            fifo_level: 0,
+        }
+    }
 }
 
 impl Pl011 {

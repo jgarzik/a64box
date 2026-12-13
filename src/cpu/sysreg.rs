@@ -400,14 +400,19 @@ impl Cpu {
             CPACR_EL1 => self.sys.cpacr = value & 3 << 20,
             TTBR0_EL1 | TTBR1_EL1 => {
                 self.regime.ttbr[(k & 1) as usize] = value;
-                self.tlb.switch(self.regime.asid());
-                self.invalidate_fetch();
+                let recycled = self.tlb.switch(self.regime.asid());
+                self.fetch_page.va = super::EMPTY_FETCH;
+                if recycled {
+                    self.jit.l1.invalidate();
+                }
+                self.jit.l1.set_asid_slot(self.tlb.current_set());
             }
             TCR_EL1 => {
                 self.regime.tcr = value;
                 self.tlb.flush();
-                self.tlb.switch(self.regime.asid());
+                let _ = self.tlb.switch(self.regime.asid());
                 self.invalidate_fetch();
+                self.jit.l1.set_asid_slot(self.tlb.current_set());
             }
             SPSR_EL1 => self.sys.spsr = value,
             ELR_EL1 => self.sys.elr = value,

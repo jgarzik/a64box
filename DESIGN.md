@@ -53,7 +53,7 @@ execution environment inside KVM is planned; it runs the same core.
 ## Boot
 
 The loader owns one private, anonymous mapping for guest RAM at
-`0x4000_0000`. It validates the Image header and places the kernel,
+`0x4000_0000` (advised `MADV_HUGEPAGE` for mappings `>= 2 MiB`). It validates the Image header and places the kernel,
 initramfs and device tree in disjoint ranges: the kernel at its requested
 offset, the initramfs at the next 2 MiB boundary and the tree in the last
 2 MiB. Range arithmetic is checked, so oversized or wrapping inputs fail
@@ -244,17 +244,18 @@ Current T2 architecture:
   decoded page to a lazily-spawned background worker pool (1–8 threads,
   bounded 512-job queue) and keeps executing without stalling.
 - **Multi-block intra-page regions & tail-call chaining (`lift.rs`).**
-  Regions lift up to 3 basic blocks / 48 instructions within one 4 KiB
+  Regions lift up to 4 basic blocks / 64 instructions within one 4 KiB
   page using Cranelift `opt_level = "none"` (measured faster end-to-end
   than `"speed"` due to ~2× lower compile cost and less host spilling) and
   `CallConv::Tail` (with frame pointers enabled). Each vCPU keeps a compact
-  128 KiB `JitL1` (8192 × 16-byte slots, 4 per cache line, keyed by VA,
-  24-bit epoch and 8-bit context flags) so the single shared epilogue per
-  region probes `JitL1` inline and chains directly via
-  `return_call_indirect` without returning to the Rust dispatch loop.
-  `JitL1` survives EL0/EL1 switches because context flags are part of the
-  slot tag, and a 1024-bit page Bloom filter skips `TLBI VAE1` scans when
-  an address has no cached blocks.
+  256 KiB `JitL1` (16,384 × 16-byte slots, 4 per cache line, keyed by VA,
+  16-bit invalidation epoch, 8-bit TLB ASID set index and 8-bit context
+  flags) so the single shared epilogue per region probes `JitL1` inline
+  and chains directly via `return_call_indirect` without returning to the
+  Rust dispatch loop. `JitL1` survives EL0/EL1 and KPTI/context switches
+  because both the active TLB ASID slot and context flags are part of the
+  slot tag, and a 2-hash 4096-bit TBI-aware page Bloom filter skips
+  `TLBI VAE1` wipes when an address has no cached blocks.
 - **Inline software TLB & precise fault recovery.** Scalar and vector
   loads/stores probe `Cpu.tlb` inline with a single branch checking page
   match and end-of-access page-boundary containment, falling back to C-ABI
