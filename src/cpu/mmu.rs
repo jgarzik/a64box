@@ -82,7 +82,7 @@ pub struct Tlb {
     /// Exact per-PFN bitmap (1 bit per 4 KiB guest RAM page) of host pages that
     /// currently have a cached Write-TLB entry, letting `evict_write_host_page`
     /// skip table scans in O(1) with zero hash-collision false positives.
-    write_pfns: Vec<u64>,
+    write_pfns: Box<[u64]>,
     pub counts: TlbCounts,
 }
 
@@ -117,6 +117,18 @@ fn empty_entries() -> Box<[Entry]> {
 
 impl Default for Tlb {
     fn default() -> Self {
+        Self::new(64)
+    }
+}
+
+#[inline]
+fn slot(va: u64, access: Access, user: bool) -> usize {
+    (access as usize + 3 * user as usize) * SLOTS + ((va >> 12) as usize & (SLOTS - 1))
+}
+
+impl Tlb {
+    /// Creates a TLB sized for a guest RAM mapping of `ram_pages` 4 KiB pages.
+    pub fn new(ram_pages: usize) -> Self {
         let mut global = empty_entries();
         let mut sets: Box<[Set]> = (0..SETS)
             .map(|_| Set {
@@ -129,6 +141,7 @@ impl Default for Tlb {
         sets[0].asid = Some(0);
         sets[0].last_used = 1;
         let tables = [sets[0].entries.as_mut_ptr(), global.as_mut_ptr()];
+        let pfn_words = ram_pages.div_ceil(64).max(1);
         Self {
             tables,
             global,
@@ -140,18 +153,10 @@ impl Default for Tlb {
             tick: 1,
             medium: [0; 64],
             large: 0,
-            write_pfns: Vec::new(),
+            write_pfns: vec![0u64; pfn_words].into_boxed_slice(),
             counts: TlbCounts::default(),
         }
     }
-}
-
-#[inline]
-fn slot(va: u64, access: Access, user: bool) -> usize {
-    (access as usize + 3 * user as usize) * SLOTS + ((va >> 12) as usize & (SLOTS - 1))
-}
-
-impl Tlb {
     /// Host address for `va` when the page is cached for this access.
     #[inline]
     pub fn lookup(&self, va: u64, access: Access, user: bool) -> Option<*mut u8> {
@@ -201,12 +206,10 @@ impl Tlb {
             tag: page_va,
             addend: (page as usize).wrapping_sub(page_va as usize),
         };
-        if access == Access::Write {
-            let word = pfn >> 6;
-            if word >= self.write_pfns.len() {
-                self.write_pfns.resize(word + 1, 0);
-            }
-            self.write_pfns[word] |= 1u64 << (pfn & 63);
+        if access == Access::Write
+            && let Some(slot_word) = self.write_pfns.get_mut(pfn >> 6)
+        {
+            *slot_word |= 1u64 << (pfn & 63);
         }
         let table = self.tables[high];
         // SAFETY: `table` points to `SLOTS * KINDS` valid `Entry` elements owned by `self`.
@@ -337,7 +340,7 @@ impl Tlb {
     pub fn evict_write_host_page(&mut self, host_page: *mut u8, pfn: usize) {
         let word = pfn >> 6;
         let bit = 1u64 << (pfn & 63);
-        if word >= self.write_pfns.len() || self.write_pfns[word] & bit == 0 {
+        if self.write_pfns.get(word).copied().unwrap_or(0) & bit == 0 {
             return;
         }
         self.evict_write_host_page_slow(host_page, word, bit);

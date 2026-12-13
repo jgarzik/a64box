@@ -87,7 +87,7 @@ impl VirtioBlock {
             interrupts: 0,
             queue_select: 0,
             queue: Queue::default(),
-            segments: Vec::new(),
+            segments: Vec::with_capacity(16),
         })
     }
 

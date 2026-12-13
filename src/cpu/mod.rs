@@ -18,6 +18,7 @@ use crate::board::{Board, TlbOp};
 use crate::ram::Ram;
 use cache::DecodeCache;
 use mmu::{Access, Regime, Tlb};
+use std::fmt::Write as _;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use sysreg::Sys;
@@ -262,6 +263,7 @@ impl Cpu {
     pub fn new(ram: Arc<Ram>, pc: u64, x0: u64) -> Self {
         let mut x = [0; 31];
         x[0] = x0;
+        let ram_pages = (ram.len() as usize).div_ceil(4096);
         Self {
             arch: ArchState {
                 x,
@@ -285,7 +287,7 @@ impl Cpu {
                 ..Regime::default()
             },
             sys: Sys::default(),
-            tlb: Tlb::default(),
+            tlb: Tlb::new(ram_pages),
             decode_cache: DecodeCache::default(),
             jit: jit::JitState::default(),
             ram,
@@ -596,14 +598,12 @@ impl Cpu {
     /// interrupts, TLB slow paths, then exceptions by class.
     #[cold]
     fn report(&mut self, board: &Board, now: u64) {
-        let classes: Vec<String> = (0..64)
-            .filter(|&class| self.diag.taken[class] != 0)
-            .map(|class| format!("ec{class:02x}={}", self.diag.taken[class]))
-            .collect();
         let (jit_n, jit_ms, jit_kb) = board.jit.stats();
         let fb = &self.diag.fb_kinds;
-        let counters = format!(
-            "insns={} waits={} irqs={} jit={jit_n}({jit_ms}ms,{jit_kb}KiB) jex={} jl1m={} jfb={} t0={} fb=[vld={},fp={},simd={},excl={},lse={},bar={},sys={},msr={},exc={},wfi={},hnt={},oth={}] {:?} {}",
+        let mut counters = String::with_capacity(384);
+        let _ = write!(
+            counters,
+            "insns={} waits={} irqs={} jit={jit_n}({jit_ms}ms,{jit_kb}KiB) jex={} jl1m={} jfb={} t0={} fb=[vld={},fp={},simd={},excl={},lse={},bar={},sys={},msr={},exc={},wfi={},hnt={},oth={}] {:?}",
             self.instructions,
             self.diag.waits,
             self.diag.taken[64],
@@ -624,8 +624,12 @@ impl Cpu {
             fb[10],
             fb[11],
             self.tlb.counts,
-            classes.join(" ")
         );
+        for (class, &count) in self.diag.taken[..64].iter().enumerate() {
+            if count != 0 {
+                let _ = write!(counters, " ec{class:02x}={count}");
+            }
+        }
         if let Some(stats) = &mut self.diag.stats {
             stats.write(now, &counters);
         }
@@ -672,12 +676,14 @@ impl Cpu {
     /// One trace record: PC, encoding, level, flags, SP and X0 to X30.
     #[cold]
     fn trace_line(&self, word: u32) -> String {
-        let mut line = format!(
+        let mut line = String::with_capacity(512);
+        let _ = write!(
+            line,
             "{:016x} {word:08x} el{} nzcv={:x} sp={:x}",
             self.pc, self.el, self.nzcv, self.sp
         );
         for (i, value) in self.x.iter().enumerate() {
-            line.push_str(&format!(" x{i}={value:x}"));
+            let _ = write!(line, " x{i}={value:x}");
         }
         line
     }

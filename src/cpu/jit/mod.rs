@@ -342,10 +342,12 @@ impl JitCache {
                 ram,
                 arena: WxArena::new(CODE_CACHE_BYTES)?,
                 cursor: Mutex::new(0),
-                shards: std::array::from_fn(|_| RwLock::new(FastMap::default())),
+                shards: std::array::from_fn(|_| {
+                    RwLock::new(FastMap::with_capacity_and_hasher(64, Default::default()))
+                }),
                 queue: Mutex::new(CompileQueue {
-                    jobs: VecDeque::new(),
-                    in_flight: FastSet::default(),
+                    jobs: VecDeque::with_capacity(64),
+                    in_flight: FastSet::with_capacity_and_hasher(64, Default::default()),
                     shutdown: false,
                 }),
                 cvar: Condvar::new(),
