@@ -1,3 +1,4 @@
+mod a64;
 mod tree;
 
 use std::error::Error;
