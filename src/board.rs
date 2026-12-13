@@ -137,7 +137,7 @@ impl Board {
             self.gic.set_shared(RTC_SPI, self.rtc.interrupt());
         } else if pa.wrapping_sub(VIRTIO_BASE) < VIRTIO_SIZE {
             let disk = self.disk.as_mut()?;
-            disk.write(pa - VIRTIO_BASE, value, &mut self.ram);
+            disk.write(pa - VIRTIO_BASE, value, &self.ram);
             self.gic.set_shared(VIRTIO_SPI, disk.interrupt());
         } else {
             return None;

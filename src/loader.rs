@@ -5,6 +5,7 @@ use crate::ram::Ram;
 use std::error::Error;
 use std::fs::File;
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 
 const ALIGN: u64 = 2 << 20;
@@ -84,14 +85,14 @@ fn fill_random(buf: &mut [u8]) -> std::io::Result<()> {
 
 /// Loads the boot files and returns the entry point and tree address.
 pub fn load(
-    ram: &mut Ram,
+    ram: &Ram,
     kernel: &Path,
     initrd: Option<&Path>,
     cmdline: &str,
     disk: bool,
 ) -> Result<(u64, u64), Box<dyn Error>> {
     let (mut kernel, kernel_len) = open(kernel)?;
-    let mut initrd = initrd.map(open).transpose()?;
+    let initrd = initrd.map(open).transpose()?;
     let initrd_len = initrd.as_ref().map_or(0, |(_, len)| *len);
     let mut header = [0; 64];
     kernel.read_exact(&mut header)?;
@@ -107,19 +108,22 @@ pub fn load(
     }
 
     let missing = "boot files exceed guest RAM";
-    let image = ram
-        .slice_mut(RAM_BASE + layout.kernel, kernel_len as usize)
-        .ok_or(missing)?;
-    image[..64].copy_from_slice(&header);
-    kernel.read_exact(&mut image[64..])?;
-    if let Some((file, len)) = &mut initrd {
-        file.read_exact(ram.slice_mut(start, *len as usize).ok_or(missing)?)?;
+    let kernel_pa = RAM_BASE + layout.kernel;
+    ram.write_bytes(kernel_pa, &header).ok_or(missing)?;
+    ram.read_from_fd(
+        kernel_pa + 64,
+        kernel.as_raw_fd(),
+        64,
+        (kernel_len - 64) as usize,
+    )
+    .ok_or(missing)??;
+    if let Some((file, len)) = &initrd {
+        ram.read_from_fd(start, file.as_raw_fd(), 0, *len as usize)
+            .ok_or(missing)??;
     }
     let tree_address = RAM_BASE + layout.tree;
-    ram.slice_mut(tree_address, tree.len())
-        .ok_or(missing)?
-        .copy_from_slice(&tree);
-    Ok((RAM_BASE + layout.kernel, tree_address))
+    ram.write_bytes(tree_address, &tree).ok_or(missing)?;
+    Ok((kernel_pa, tree_address))
 }
 
 #[cfg(test)]
@@ -182,15 +186,20 @@ mod tests {
         image.resize(4096, 0xaa);
         std::fs::write(&kernel, &image).unwrap();
         std::fs::write(&initrd, b"ramdisk").unwrap();
-        let mut ram = Ram::new(RAM_BASE, 8 << 20).unwrap();
-        let (entry, tree) =
-            load(&mut ram, &kernel, Some(&initrd), "console=ttyAMA0", true).unwrap();
+        let ram = Ram::new(RAM_BASE, 8 << 20).unwrap();
+        let (entry, tree) = load(&ram, &kernel, Some(&initrd), "console=ttyAMA0", true).unwrap();
         assert_eq!((entry, tree), (RAM_BASE + 0x80000, RAM_BASE + (6 << 20)));
-        assert_eq!(ram.slice(entry + 4095, 1), Some(&[0xaa][..]));
-        assert_eq!(ram.slice(RAM_BASE + ALIGN, 7), Some(&b"ramdisk"[..]));
+        let mut byte = [0u8; 1];
+        ram.read_bytes(entry + 4095, &mut byte).unwrap();
+        assert_eq!(byte, [0xaa]);
+        let mut rd = [0u8; 7];
+        ram.read_bytes(RAM_BASE + ALIGN, &mut rd).unwrap();
+        assert_eq!(&rd, b"ramdisk");
         // The flattened tree starts with its big-endian magic.
-        assert_eq!(ram.slice(tree, 4), Some(&[0xd0, 0x0d, 0xfe, 0xed][..]));
-        assert!(load(&mut ram, &dir.join("missing"), None, "", false).is_err());
+        let mut magic = [0u8; 4];
+        ram.read_bytes(tree, &mut magic).unwrap();
+        assert_eq!(magic, [0xd0, 0x0d, 0xfe, 0xed]);
+        assert!(load(&ram, &dir.join("missing"), None, "", false).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -141,10 +141,10 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
     if !cpu::host_supported() {
         return Err("this host lacks FMA, which armemu requires".into());
     }
-    let mut ram = ram::Ram::new(RAM_BASE, (config.mib << 20) as usize)?;
+    let ram = ram::Ram::new(RAM_BASE, (config.mib << 20) as usize)?;
     let disk = config.drive.as_ref().map(open_drive).transpose()?;
     let (entry, tree) = loader::load(
-        &mut ram,
+        &ram,
         &config.kernel,
         config.initrd.as_deref(),
         &config.cmdline,

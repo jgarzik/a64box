@@ -479,9 +479,15 @@ impl Cpu {
                         .map_err(map_abort)?;
                 }
             }
-            // Instruction and data cache maintenance needs no action: the
-            // interpreter reads guest memory directly.
-            (0, 7, 1 | 5, 0) | (3, 7, 5, 1) => (),
+            // Instruction cache maintenance bumps the code-page epoch so
+            // cached decoded or translated pages refresh.
+            (0, 7, 1 | 5, 0) => board.ram.bump_code_epoch(),
+            (3, 7, 5, 1) => {
+                if let Ok(pa) = self.walk(board, value, Access::Read, self.el == 0) {
+                    board.ram.invalidate_code_range(pa & !4095, 4096);
+                }
+            }
+            // Data cache maintenance needs no action on coherent host RAM.
             (0, 7, 6 | 10 | 14, 1 | 2) | (3, 7, 10 | 11 | 14, 1) => (),
             (0, 7, 8, 0..=3) => {
                 let access = if op2 & 1 != 0 {
@@ -659,10 +665,11 @@ mod tests {
     #[test]
     fn zero_block_and_address_translation() {
         let (mut cpu, mut board) = machine();
-        board.ram.slice_mut(0x4000_1000, 128).unwrap().fill(0xff);
+        board.ram.fill_bytes(0x4000_1000, 128, 0xff).unwrap();
         cpu.x[0] = 0x4000_1047;
         cpu.system_write(&mut board, DC_ZVA, 0).unwrap();
-        let bytes = board.ram.slice(0x4000_1000, 128).unwrap();
+        let mut bytes = [0u8; 128];
+        board.ram.read_bytes(0x4000_1000, &mut bytes).unwrap();
         assert!(bytes[..64].iter().all(|&b| b == 0xff) && bytes[64..].iter().all(|&b| b == 0));
         cpu.x[0] = 0x9000_0047;
         assert!(matches!(
@@ -696,13 +703,9 @@ mod tests {
 
     /// Maps VA 0x4000_0000 with one 2 MiB block and turns the MMU on.
     fn block_mapped() -> (Cpu, Board) {
-        let (mut cpu, mut board) = machine();
-        let mut entry = |pa: u64, value: u64| {
-            board
-                .ram
-                .slice_mut(pa, 8)
-                .unwrap()
-                .copy_from_slice(&value.to_le_bytes())
+        let (mut cpu, board) = machine();
+        let entry = |pa: u64, value: u64| {
+            board.ram.write_bytes(pa, &value.to_le_bytes()).unwrap();
         };
         entry(0x4000_1008, 0x4000_2000 | 3);
         entry(0x4000_2000, 0x4000_0000 | 1 << 10 | 1);

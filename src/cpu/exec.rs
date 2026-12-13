@@ -1034,9 +1034,8 @@ mod tests {
         let data = 0x4000_2000;
         board
             .ram
-            .slice_mut(data, 8)
-            .unwrap()
-            .copy_from_slice(&0x8000_0000_ffff_8080u64.to_le_bytes());
+            .write_bytes(data, &0x8000_0000_ffff_8080u64.to_le_bytes())
+            .unwrap();
         cpu.x[1] = data;
         // ldrsb w0, [x1]; ldrsh x2, [x1]; ldrsw x3, [x1, #4]; ldr x4, [x1], #8.
         run(
@@ -1124,7 +1123,9 @@ mod tests {
         run(&mut cpu, &mut board, &[0xf900_0022]);
         assert_eq!(cpu.sys.esr >> 26, 0x25);
         assert_eq!(cpu.sys.far, end);
-        assert_eq!(board.ram.slice(end - 4, 4).unwrap(), [0, 0, 0, 0]);
+        let mut tail = [0u8; 4];
+        board.ram.read_bytes(end - 4, &mut tail).unwrap();
+        assert_eq!(tail, [0, 0, 0, 0]);
 
         // 2) Cross-page 32-byte STP Q0, Q1 straddling RAM end: RAM bytes stay zero,
         //    and FAR reports the second page (end).
@@ -1136,14 +1137,9 @@ mod tests {
         run(&mut cpu, &mut board, &[0xad00_0420]);
         assert_eq!(cpu.sys.esr >> 26, 0x25);
         assert_eq!(cpu.sys.far, end);
-        assert!(
-            board
-                .ram
-                .slice(end - 16, 16)
-                .unwrap()
-                .iter()
-                .all(|&b| b == 0)
-        );
+        let mut tail16 = [0u8; 16];
+        board.ram.read_bytes(end - 16, &mut tail16).unwrap();
+        assert!(tail16.iter().all(|&b| b == 0));
 
         // 3) 32-byte STP Q0, Q1 where BOTH pages are unmapped: FAR must report
         //    the first faulting address (va), not va + 31.

@@ -362,7 +362,7 @@ impl Cpu {
             .walk_mapping(|pa| board.ram.read_u64(pa), va, access, user)
             .map_err(|code| Self::abort(va, code, access))?;
         self.tlb.counts.misses += 1;
-        Ok(match board.ram.page(pa) {
+        Ok(match board.ram.page_ptr(pa) {
             Some(page) => {
                 self.tlb.insert(va, access, user, page, shift);
                 Ok(page.wrapping_add((va & 4095) as usize))

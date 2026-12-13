@@ -429,11 +429,7 @@ pub mod tests {
     pub fn run(cpu: &mut Cpu, board: &mut Board, words: &[u32]) {
         for (i, word) in words.iter().enumerate() {
             let pa = cpu.pc + 4 * i as u64;
-            board
-                .ram
-                .slice_mut(pa, 4)
-                .unwrap()
-                .copy_from_slice(&word.to_le_bytes());
+            board.ram.write_bytes(pa, &word.to_le_bytes()).unwrap();
         }
         for _ in words {
             cpu.step(board).unwrap();
@@ -518,11 +514,7 @@ pub mod tests {
         cpu.sys.vbar = 0x4000_8000;
         // mrs x0, s3_0_c15_c0_0: a register armemu does not model.
         let word = 0xd538f000u32;
-        board
-            .ram
-            .slice_mut(cpu.pc, 4)
-            .unwrap()
-            .copy_from_slice(&word.to_le_bytes());
+        board.ram.write_bytes(cpu.pc, &word.to_le_bytes()).unwrap();
         assert_eq!(
             cpu.step(&mut board),
             Err(Stop::Unimplemented {
