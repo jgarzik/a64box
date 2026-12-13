@@ -62,7 +62,8 @@ pub fn run(ram: MmapMut, pc: u64, tree: u64) -> Result<(), Box<dyn Error>> {
         if m.cpu.integer(decode(i, pc)) {
             continue;
         }
-        match m.step(i){
+        let outcome = m.step(i);
+        match outcome{
             Ok(true)=>(),
             Err(f)=>m.abort(f,false),
             Ok(false)=>return Err(format!("unimplemented {i:08x} at {pc:x} pa {pa:x} after {count} instructions, pstate {:x}, x {:x?}",m.ps,m.cpu.x).into())
