@@ -1171,10 +1171,14 @@ pub mod tests {
     fn poll_and_non_code_mmio_preserve_jit_l1() {
         let (mut cpu, board) = machine();
         let pa = 0x4000_0000u64;
-        // Write a tiny lifted function (`nop; ret`) and insert it into JitL1.
+        // Compile a tiny lifted function (`add x0, x0, #1; ret`) and insert it into JitL1.
         board
             .ram
-            .write_bytes(pa, &0xd503_201fu32.to_le_bytes())
+            .write_bytes(pa, &0x9100_0400u32.to_le_bytes())
+            .unwrap();
+        board
+            .ram
+            .write_bytes(pa + 4, &0xd65f_03c0u32.to_le_bytes())
             .unwrap();
         let mut compiler = jit::Compiler::default();
         let mut insns = [decode::decode(0xd503_201f); 1024];

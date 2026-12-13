@@ -88,6 +88,7 @@ pub struct Tlb {
 
 const _: () = {
     assert!(std::mem::offset_of!(Tlb, tables) == 0);
+    assert!(SETS <= 256);
 };
 
 /// How often the slow paths ran, for `ARMEMU_STATS`.

@@ -487,6 +487,8 @@ pub struct L1Slot {
 }
 
 const _: () = {
+    assert!(L1_SLOTS.is_power_of_two());
+    assert!(((L1_SLOTS - 1) << 4) <= i32::MAX as usize);
     assert!(std::mem::size_of::<L1Slot>() == 16);
     assert!(std::mem::offset_of!(L1Slot, va) == 0);
     assert!(std::mem::offset_of!(L1Slot, meta) == 8);
