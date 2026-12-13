@@ -151,8 +151,9 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
         &config.cmdline,
         disk.is_some(),
     )?;
-    let mut board = Board::new(Arc::clone(&ram), Some(console::start()))?;
-    board.disk = disk;
+    let board = Arc::new(Board::new(Arc::clone(&ram), 1, disk));
+    let wake = Arc::clone(&board);
+    board.attach_console(console::start(move || wake.notify_console()));
     let mut cpu = Cpu::new(ram, entry, tree);
     cpu.lenient = config.lenient;
     cpu.trace = std::env::var_os("ARMEMU_TRACE").is_some_and(|value| value == "1");
@@ -161,7 +162,7 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
             .map_err(|error| format!("{}: {error}", std::path::Path::new(&path).display()))?;
         cpu.set_stats(cpu::Stats::new(Box::new(log)));
     }
-    let stop = cpu.run(&mut board);
+    let stop = cpu.run(&board);
     board.poll();
     match stop {
         Stop::PowerOff | Stop::Reset => Ok(()),

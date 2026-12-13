@@ -276,7 +276,7 @@ impl Cpu {
 
     /// Executes one decoded instruction.
     #[inline]
-    pub fn execute(&mut self, board: &mut Board, insn: Insn) -> Result<(), Fault> {
+    pub fn execute(&mut self, board: &Board, insn: Insn) -> Result<(), Fault> {
         let pc = self.pc;
         let next = pc.wrapping_add(4);
         let target = |offset: i32| pc.wrapping_add(offset as i64 as u64);
@@ -1042,11 +1042,11 @@ mod tests {
 
     #[test]
     fn stack_pointer_and_zero_register() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         // add sp, sp, #32; mov x0, sp; cmp x0, x0; cset x1, eq; adds xzr.
         run(
             &mut cpu,
-            &mut board,
+            &board,
             &[0x910083ff, 0x910003e0, 0xeb00001f, 0x9a9f17e1],
         );
         assert_eq!((cpu.sp, cpu.x[0], cpu.x[1], cpu.reg(31)), (32, 32, 1, 0));
@@ -1054,13 +1054,13 @@ mod tests {
 
     #[test]
     fn arithmetic() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.x[1] = 7;
         cpu.x[2] = (-3i64) as u64;
         // sdiv x0, x1, x2; udiv w3, w1, wzr; smulh x4, x2, x2; madd x5, x1, x1, x1.
         run(
             &mut cpu,
-            &mut board,
+            &board,
             &[0x9ac20c20, 0x1adf0823, 0x9b427c44, 0x9b010425],
         );
         assert_eq!(
@@ -1070,13 +1070,13 @@ mod tests {
         cpu.x[1] = 1 << 63;
         cpu.x[2] = u64::MAX;
         // sdiv x0, x1, x2 overflows to the dividend; clz and cls.
-        run(&mut cpu, &mut board, &[0x9ac20c20, 0xdac01043, 0xdac01424]);
+        run(&mut cpu, &board, &[0x9ac20c20, 0xdac01043, 0xdac01424]);
         assert_eq!((cpu.x[0], cpu.x[3], cpu.x[4]), (1 << 63, 0, 0));
         cpu.x[1] = 0x0123_4567_89ab_cdef;
         // rev x0, x1; rev16 w2, w1; rbit w3, w1; extr x4, x1, x1, #8.
         run(
             &mut cpu,
-            &mut board,
+            &board,
             &[0xdac00c20, 0x5ac00422, 0x5ac00023, 0x93c12024],
         );
         assert_eq!(cpu.x[0], 0xefcd_ab89_6745_2301);
@@ -1086,24 +1086,24 @@ mod tests {
 
     #[test]
     fn branches_link_and_test() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         let start = cpu.pc;
-        run(&mut cpu, &mut board, &[0x94000004]);
+        run(&mut cpu, &board, &[0x94000004]);
         assert_eq!((cpu.pc, cpu.x[30]), (start + 16, start + 4));
         cpu.x[3] = 1 << 40;
         // tbnz x3, #40, +8 taken; then cbz w3, +8 taken because W3 is zero.
-        run(&mut cpu, &mut board, &[0xb7400043]);
+        run(&mut cpu, &board, &[0xb7400043]);
         assert_eq!(cpu.pc, start + 24);
-        run(&mut cpu, &mut board, &[0x34000043]);
+        run(&mut cpu, &board, &[0x34000043]);
         assert_eq!(cpu.pc, start + 32);
         cpu.x[5] = start;
-        run(&mut cpu, &mut board, &[0xd63f00a0]);
+        run(&mut cpu, &board, &[0xd63f00a0]);
         assert_eq!((cpu.pc, cpu.x[30]), (start, start + 36));
     }
 
     #[test]
     fn loads_extend_and_write_back() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         let data = 0x4000_2000;
         board
             .ram
@@ -1113,7 +1113,7 @@ mod tests {
         // ldrsb w0, [x1]; ldrsh x2, [x1]; ldrsw x3, [x1, #4]; ldr x4, [x1], #8.
         run(
             &mut cpu,
-            &mut board,
+            &board,
             &[0x39c00020, 0x79800022, 0xb9800423, 0xf8408424],
         );
         assert_eq!((cpu.x[0], cpu.x[2]), (0xffff_ff80, 0xffff_ffff_ffff_8080));
@@ -1126,20 +1126,20 @@ mod tests {
         cpu.x[29] = 1;
         cpu.x[30] = 2;
         // stp x29, x30, [sp, #-16]!; ldp x5, x6, [sp], #16.
-        run(&mut cpu, &mut board, &[0xa9bf7bfd, 0xa8c11be5]);
+        run(&mut cpu, &board, &[0xa9bf7bfd, 0xa8c11be5]);
         assert_eq!((cpu.x[5], cpu.x[6], cpu.sp), (1, 2, data + 0x100));
     }
 
     #[test]
     fn exclusive_pairs() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.x[1] = 0x4000_3000;
         cpu.x[2] = 0x1234;
         // stxr w3, x2, [x1] fails with no reservation.
-        run(&mut cpu, &mut board, &[0xc8037c22]);
+        run(&mut cpu, &board, &[0xc8037c22]);
         assert_eq!((cpu.x[3], board.ram.read_u64(0x4000_3000)), (1, Some(0)));
         // ldxr x4, [x1]; stxr w3, x2, [x1] succeeds once.
-        run(&mut cpu, &mut board, &[0xc85f7c24, 0xc8037c22, 0xc8037c22]);
+        run(&mut cpu, &board, &[0xc85f7c24, 0xc8037c22, 0xc8037c22]);
         assert_eq!(
             (cpu.x[3], board.ram.read_u64(0x4000_3000)),
             (1, Some(0x1234))
@@ -1147,38 +1147,38 @@ mod tests {
         // An unaligned exclusive access takes an alignment fault.
         cpu.sys.vbar = 0x4000_8000;
         cpu.x[1] = 0x4000_3001;
-        run(&mut cpu, &mut board, &[0xc85f7c24]);
+        run(&mut cpu, &board, &[0xc85f7c24]);
         assert_eq!(cpu.sys.esr & 0x3f, ALIGNMENT as u64);
     }
 
     #[test]
     fn stack_alignment_check() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.sys.vbar = 0x4000_8000;
         cpu.regime.sctlr |= 1 << 3;
         cpu.sp = 0x4000_4008;
-        run(&mut cpu, &mut board, &[0xf94003e0]);
+        run(&mut cpu, &board, &[0xf94003e0]);
         assert_eq!(cpu.sys.esr >> 26, 0x26);
     }
 
     #[test]
     fn firmware_interface() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.x[0] = PSCI_VERSION as u64;
-        run(&mut cpu, &mut board, &[0xd4000002]);
+        run(&mut cpu, &board, &[0xd4000002]);
         assert_eq!(cpu.x[0], 2);
         cpu.x[0] = 0x1234;
-        run(&mut cpu, &mut board, &[0xd4000002]);
+        run(&mut cpu, &board, &[0xd4000002]);
         assert_eq!(cpu.x[0], u64::MAX);
         cpu.x[0] = PSCI_SYSTEM_OFF as u64;
-        assert_eq!(cpu.execute(&mut board, Insn::Hvc(0)), Err(Fault::PowerOff));
+        assert_eq!(cpu.execute(&board, Insn::Hvc(0)), Err(Fault::PowerOff));
         cpu.el = 0;
-        assert_eq!(cpu.execute(&mut board, Insn::Hvc(0)), Err(Fault::Undefined));
+        assert_eq!(cpu.execute(&board, Insn::Hvc(0)), Err(Fault::Undefined));
     }
 
     #[test]
     fn cross_page_stores_abort_precisely() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.sys.cpacr = 3 << 20;
         cpu.sys.vbar = 0x4000_8000;
         // Last page of the 1 MiB RAM ends at 0x4010_0000; 0x4010_0000 is unmapped.
@@ -1187,7 +1187,7 @@ mod tests {
         cpu.x[1] = end - 4;
         cpu.x[2] = 0xdead_beef_cafe_babe;
         // str x2, [x1]
-        run(&mut cpu, &mut board, &[0xf900_0022]);
+        run(&mut cpu, &board, &[0xf900_0022]);
         assert_eq!(cpu.sys.esr >> 26, 0x25);
         assert_eq!(cpu.sys.far, end);
         let mut tail = [0u8; 4];
@@ -1201,7 +1201,7 @@ mod tests {
         cpu.v[1] = u128::MAX;
         cpu.x[1] = end - 16;
         // stp q0, q1, [x1]
-        run(&mut cpu, &mut board, &[0xad00_0420]);
+        run(&mut cpu, &board, &[0xad00_0420]);
         assert_eq!(cpu.sys.esr >> 26, 0x25);
         assert_eq!(cpu.sys.far, end);
         let mut tail16 = [0u8; 16];
@@ -1212,7 +1212,7 @@ mod tests {
         //    the first faulting address (va), not va + 31.
         cpu.pc = 0x4000_0000;
         cpu.x[1] = 0x9000_0ff0;
-        run(&mut cpu, &mut board, &[0xad00_0420]);
+        run(&mut cpu, &board, &[0xad00_0420]);
         assert_eq!(cpu.sys.esr >> 26, 0x25);
         assert_eq!(cpu.sys.far, 0x9000_0ff0);
     }

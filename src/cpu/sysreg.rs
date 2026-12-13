@@ -269,19 +269,19 @@ impl Cpu {
         }
     }
 
-    pub fn system_read(&mut self, board: &mut Board, k: u16, rt: u8) -> Result<u64, Fault> {
+    pub fn system_read(&mut self, board: &Board, k: u16, rt: u8) -> Result<u64, Fault> {
         let user = self.el == 0;
         self.read_register(board, k, rt)
             .map_err(|fault| Self::gap(user, fault))
     }
 
-    pub fn system_write(&mut self, board: &mut Board, k: u16, rt: u8) -> Result<(), Fault> {
+    pub fn system_write(&mut self, board: &Board, k: u16, rt: u8) -> Result<(), Fault> {
         let user = self.el == 0;
         self.write_register(board, k, rt)
             .map_err(|fault| Self::gap(user, fault))
     }
 
-    fn read_register(&mut self, board: &mut Board, k: u16, rt: u8) -> Result<u64, Fault> {
+    fn read_register(&mut self, board: &Board, k: u16, rt: u8) -> Result<u64, Fault> {
         self.check_level(k)?;
         if self.el == 0 {
             self.check_el0(k, rt, true)?;
@@ -326,7 +326,7 @@ impl Cpu {
             MAIR_EL1 => self.sys.mair,
             AMAIR_EL1 => self.sys.amair,
             VBAR_EL1 => self.sys.vbar,
-            ISR_EL1 => (board.gic.pending(self.vcpu_index()) as u64) << 7,
+            ISR_EL1 => (board.irq_pending(self.vcpu_index()) as u64) << 7,
             CONTEXTIDR_EL1 => self.sys.contextidr,
             TPIDR_EL1 => self.sys.tpidr_el1,
             TPIDR_EL0 => self.sys.tpidr_el0,
@@ -370,7 +370,7 @@ impl Cpu {
         })
     }
 
-    fn write_register(&mut self, board: &mut Board, k: u16, rt: u8) -> Result<(), Fault> {
+    fn write_register(&mut self, board: &Board, k: u16, rt: u8) -> Result<(), Fault> {
         self.check_level(k)?;
         if self.el == 0 {
             self.check_el0(k, rt, false)?;
@@ -487,7 +487,7 @@ impl Cpu {
     }
 
     /// Address translation, cache maintenance and TLB invalidation.
-    fn system_op(&mut self, board: &mut Board, k: u16, value: u64) -> Result<(), Fault> {
+    fn system_op(&mut self, board: &Board, k: u16, value: u64) -> Result<(), Fault> {
         let (_, op1, crn, crm, op2) = fields(k);
         let page = ((value << 20) as i64 >> 8) as u64;
         match (op1, crn, crm, op2) {
@@ -612,60 +612,51 @@ mod tests {
 
     #[test]
     fn identification_and_unknown_registers() {
-        let (mut cpu, mut board) = machine();
-        assert_eq!(cpu.system_read(&mut board, MIDR_EL1, 0), Ok(MIDR));
-        assert_eq!(
-            cpu.system_read(&mut board, el1(0, 4, 0), 0),
-            Ok(ID_AA64PFR0)
-        );
-        assert_eq!(cpu.system_read(&mut board, el1(0, 3, 7), 0), Ok(0));
+        let (mut cpu, board) = machine();
+        assert_eq!(cpu.system_read(&board, MIDR_EL1, 0), Ok(MIDR));
+        assert_eq!(cpu.system_read(&board, el1(0, 4, 0), 0), Ok(ID_AA64PFR0));
+        assert_eq!(cpu.system_read(&board, el1(0, 3, 7), 0), Ok(0));
         // PMCR_EL0 is absent; an unmodelled register is a gap.
         assert_eq!(
-            cpu.system_read(&mut board, el0(9, 12, 0), 0),
+            cpu.system_read(&board, el0(9, 12, 0), 0),
             Err(Fault::Undefined)
         );
         assert_eq!(
-            cpu.system_read(&mut board, el1(11, 0, 0), 0),
+            cpu.system_read(&board, el1(11, 0, 0), 0),
             Err(Fault::Unimplemented)
         );
-        assert_eq!(
-            cpu.system_write(&mut board, MIDR_EL1, 0),
-            Err(Fault::Undefined)
-        );
+        assert_eq!(cpu.system_write(&board, MIDR_EL1, 0), Err(Fault::Undefined));
     }
 
     #[test]
     fn el0_sees_only_what_el1_opens() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.sys.vbar = 0x4000_8000;
         cpu.el = 0;
-        assert_eq!(
-            cpu.system_read(&mut board, SCTLR_EL1, 0),
-            Err(Fault::Undefined)
-        );
+        assert_eq!(cpu.system_read(&board, SCTLR_EL1, 0), Err(Fault::Undefined));
         assert!(matches!(
-            cpu.system_read(&mut board, CTR_EL0, 3),
+            cpu.system_read(&board, CTR_EL0, 3),
             Err(Fault::SystemTrap {
                 rt: 3,
                 read: true,
                 ..
             })
         ));
-        assert!(cpu.system_read(&mut board, CNTVCT_EL0, 0).is_err());
-        assert_eq!(cpu.system_read(&mut board, DCZID_EL0, 0), Ok(DCZID));
+        assert!(cpu.system_read(&board, CNTVCT_EL0, 0).is_err());
+        assert_eq!(cpu.system_read(&board, DCZID_EL0, 0), Ok(DCZID));
         cpu.x[1] = 0x77;
-        assert_eq!(cpu.system_write(&mut board, TPIDR_EL0, 1), Ok(()));
+        assert_eq!(cpu.system_write(&board, TPIDR_EL0, 1), Ok(()));
         assert_eq!(
-            cpu.system_write(&mut board, TPIDRRO_EL0, 1),
+            cpu.system_write(&board, TPIDRRO_EL0, 1),
             Err(Fault::Undefined)
         );
         cpu.regime.sctlr |= SCTLR_UCT;
         cpu.sys.cntkctl = 2;
-        assert_eq!(cpu.system_read(&mut board, CTR_EL0, 0), Ok(CTR));
-        assert!(cpu.system_read(&mut board, CNTVCT_EL0, 0).is_ok());
+        assert_eq!(cpu.system_read(&board, CTR_EL0, 0), Ok(CTR));
+        assert!(cpu.system_read(&board, CNTVCT_EL0, 0).is_ok());
         // The trap syndrome names the register, direction and Rt.
         cpu.regime.sctlr = SCTLR_RESET;
-        run(&mut cpu, &mut board, &[access(CTR_EL0, 3, true)]);
+        run(&mut cpu, &board, &[access(CTR_EL0, 3, true)]);
         assert_eq!(
             cpu.sys.esr,
             0x18 << 26 | 1 << 25 | 3 << 20 | 1 << 17 | 3 << 14 | 3 << 5 | 1
@@ -674,68 +665,61 @@ mod tests {
 
     #[test]
     fn floating_point_trap_control() {
-        let (mut cpu, mut board) = machine();
-        assert_eq!(cpu.system_read(&mut board, FPCR, 0), Err(Fault::FpDisabled));
+        let (mut cpu, board) = machine();
+        assert_eq!(cpu.system_read(&board, FPCR, 0), Err(Fault::FpDisabled));
         cpu.sys.cpacr = 1 << 20;
         assert!(cpu.check_fp().is_ok());
         cpu.el = 0;
         assert_eq!(cpu.check_fp(), Err(Fault::FpDisabled));
         cpu.sys.cpacr = 3 << 20;
         cpu.x[0] = u64::MAX;
-        cpu.system_write(&mut board, FPCR, 0).unwrap();
+        cpu.system_write(&board, FPCR, 0).unwrap();
         assert_eq!(cpu.fpcr as u64, FPCR_MASK);
     }
 
     #[test]
     fn stack_selection_and_flags() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.sp = 0x100;
         cpu.x[0] = 0x200;
         // msr sp_el0, x0; msr spsel, #0; mrs x1, nzcv after setting flags.
-        run(
-            &mut cpu,
-            &mut board,
-            &[access(SP_EL0, 0, false), 0xd50040bf],
-        );
+        run(&mut cpu, &board, &[access(SP_EL0, 0, false), 0xd50040bf]);
         assert_eq!((cpu.sp, cpu.sp_sel), (0x200, false));
-        assert_eq!(
-            cpu.system_read(&mut board, SP_EL0, 0),
-            Err(Fault::Undefined)
-        );
-        run(&mut cpu, &mut board, &[0xd50041bf, 0xd50343df, 0xd50342ff]);
+        assert_eq!(cpu.system_read(&board, SP_EL0, 0), Err(Fault::Undefined));
+        run(&mut cpu, &board, &[0xd50041bf, 0xd50343df, 0xd50342ff]);
         assert_eq!((cpu.sp, cpu.daif), (0x100, 0b1101));
     }
 
     #[test]
     fn timers() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.x[0] = 1;
         cpu.x[1] = 0;
-        cpu.system_write(&mut board, CNTV_CVAL_EL0, 1).unwrap();
-        cpu.system_write(&mut board, CNTV_CTL_EL0, 0).unwrap();
-        assert_eq!(cpu.system_read(&mut board, CNTV_CTL_EL0, 0), Ok(5));
+        cpu.system_write(&board, CNTV_CVAL_EL0, 1).unwrap();
+        cpu.system_write(&board, CNTV_CTL_EL0, 0).unwrap();
+        assert_eq!(cpu.system_read(&board, CNTV_CTL_EL0, 0), Ok(5));
         assert_eq!(cpu.timer_lines(board.clock.now()), [true, false]);
         cpu.x[0] = 3;
-        cpu.system_write(&mut board, CNTV_CTL_EL0, 0).unwrap();
+        cpu.system_write(&board, CNTV_CTL_EL0, 0).unwrap();
         assert_eq!(cpu.timer_lines(board.clock.now()), [false, false]);
         cpu.x[1] = 0x7fff_ffff;
-        cpu.system_write(&mut board, CNTP_TVAL_EL0, 1).unwrap();
-        let left = cpu.system_read(&mut board, CNTP_TVAL_EL0, 0).unwrap();
+        cpu.system_write(&board, CNTP_TVAL_EL0, 1).unwrap();
+        let left = cpu.system_read(&board, CNTP_TVAL_EL0, 0).unwrap();
         assert!(left > 0x7f00_0000 && left <= 0x7fff_ffff);
     }
 
     #[test]
     fn zero_block_and_address_translation() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         board.ram.fill_bytes(0x4000_1000, 128, 0xff).unwrap();
         cpu.x[0] = 0x4000_1047;
-        cpu.system_write(&mut board, DC_ZVA, 0).unwrap();
+        cpu.system_write(&board, DC_ZVA, 0).unwrap();
         let mut bytes = [0u8; 128];
         board.ram.read_bytes(0x4000_1000, &mut bytes).unwrap();
         assert!(bytes[..64].iter().all(|&b| b == 0xff) && bytes[64..].iter().all(|&b| b == 0));
         cpu.x[0] = 0x9000_0047;
         assert!(matches!(
-            cpu.system_write(&mut board, DC_ZVA, 0),
+            cpu.system_write(&board, DC_ZVA, 0),
             Err(Fault::Abort {
                 va: 0x9000_0047,
                 cache: false,
@@ -743,23 +727,23 @@ mod tests {
             })
         ));
         cpu.x[0] = 0x4000_1234;
-        cpu.system_write(&mut board, key(1, 0, 7, 8, 0), 0).unwrap();
+        cpu.system_write(&board, key(1, 0, 7, 8, 0), 0).unwrap();
         assert_eq!(cpu.sys.par, 0x4000_1000 | 1 << 11);
     }
 
     #[test]
     fn address_space_switch_keeps_translations() {
-        let (mut cpu, mut board) = machine();
-        cpu.load(&mut board, 0x4000_2000, 8, false).unwrap();
+        let (mut cpu, board) = machine();
+        cpu.load(&board, 0x4000_2000, 8, false).unwrap();
         assert!(cpu.tlb.lookup(0x4000_2000, Access::Read, false).is_some());
         cpu.x[0] = 7 << 48;
-        cpu.system_write(&mut board, TTBR0_EL1, 0).unwrap();
+        cpu.system_write(&board, TTBR0_EL1, 0).unwrap();
         assert!(cpu.tlb.lookup(0x4000_2000, Access::Read, false).is_none());
         cpu.x[0] = 0;
-        cpu.system_write(&mut board, TTBR0_EL1, 0).unwrap();
+        cpu.system_write(&board, TTBR0_EL1, 0).unwrap();
         assert!(cpu.tlb.lookup(0x4000_2000, Access::Read, false).is_some());
         // TLBI VMALLE1 drops everything.
-        cpu.system_write(&mut board, key(1, 0, 8, 7, 0), 0).unwrap();
+        cpu.system_write(&board, key(1, 0, 8, 7, 0), 0).unwrap();
         assert!(cpu.tlb.lookup(0x4000_2000, Access::Read, false).is_none());
     }
 
@@ -781,37 +765,37 @@ mod tests {
 
     #[test]
     fn invalidating_a_block_drops_every_page_of_it() {
-        let (mut cpu, mut board) = block_mapped();
-        cpu.load(&mut board, 0x4000_8000, 8, false).unwrap();
-        cpu.load(&mut board, 0x4000_9000, 8, false).unwrap();
+        let (mut cpu, board) = block_mapped();
+        cpu.load(&board, 0x4000_8000, 8, false).unwrap();
+        cpu.load(&board, 0x4000_9000, 8, false).unwrap();
         assert!(cpu.tlb.lookup(0x4000_9000, Access::Read, false).is_some());
         // Linux issues one TLBI VAE1 per block, naming its first page.
         cpu.x[0] = 0x4000_0000 >> 12;
-        cpu.system_write(&mut board, key(1, 0, 8, 7, 1), 0).unwrap();
+        cpu.system_write(&board, key(1, 0, 8, 7, 1), 0).unwrap();
         assert!(cpu.tlb.lookup(0x4000_8000, Access::Read, false).is_none());
         assert!(cpu.tlb.lookup(0x4000_9000, Access::Read, false).is_none());
     }
 
     #[test]
     fn invalidation_reaches_tagged_addresses() {
-        let (mut cpu, mut board) = block_mapped();
+        let (mut cpu, board) = block_mapped();
         let tagged = 0xab00_0000_4000_8000;
-        cpu.load(&mut board, tagged, 8, false).unwrap();
+        cpu.load(&board, tagged, 8, false).unwrap();
         assert!(cpu.tlb.lookup(tagged, Access::Read, false).is_some());
         cpu.x[0] = 0x4000_8000 >> 12;
-        cpu.system_write(&mut board, key(1, 0, 8, 7, 5), 0).unwrap();
+        cpu.system_write(&board, key(1, 0, 8, 7, 5), 0).unwrap();
         assert!(cpu.tlb.lookup(tagged, Access::Read, false).is_none());
     }
 
     #[test]
     fn writes_to_read_only_registers_are_undefined() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.regime.sctlr |= SCTLR_UCT;
         for k in [
             CTR_EL0, DCZID_EL0, CNTVCT_EL0, CNTPCT_EL0, ISR_EL1, CCSIDR_EL1, OSLSR_EL1,
         ] {
             assert_eq!(
-                cpu.system_write(&mut board, k, 0),
+                cpu.system_write(&board, k, 0),
                 Err(Fault::Undefined),
                 "{k:#x}"
             );
@@ -819,39 +803,36 @@ mod tests {
         // The same from EL0, where a process must not be able to stop the VM.
         cpu.set_mode(0, false);
         assert_eq!(
-            cpu.system_write(&mut board, DCZID_EL0, 0),
+            cpu.system_write(&board, DCZID_EL0, 0),
             Err(Fault::Undefined)
         );
-        assert_eq!(
-            cpu.system_write(&mut board, CTR_EL0, 0),
-            Err(Fault::Undefined)
-        );
+        assert_eq!(cpu.system_write(&board, CTR_EL0, 0), Err(Fault::Undefined));
     }
 
     #[test]
     fn user_code_cannot_stop_the_machine() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         // Implementation-defined and debug-channel registers, and a
         // system instruction with no model, all in the EL0 encoding space.
         let unmodelled = [key(3, 3, 15, 0, 0), key(3, 3, 11, 0, 0), key(2, 3, 0, 1, 0)];
         for k in unmodelled {
-            assert_eq!(cpu.system_read(&mut board, k, 0), Err(Fault::Unimplemented));
+            assert_eq!(cpu.system_read(&board, k, 0), Err(Fault::Unimplemented));
         }
         cpu.set_mode(0, false);
         for k in unmodelled {
             assert_eq!(
-                cpu.system_read(&mut board, k, 0),
+                cpu.system_read(&board, k, 0),
                 Err(Fault::Undefined),
                 "{k:#x}"
             );
             assert_eq!(
-                cpu.system_write(&mut board, k, 0),
+                cpu.system_write(&board, k, 0),
                 Err(Fault::Undefined),
                 "{k:#x}"
             );
         }
         assert_eq!(
-            cpu.system_write(&mut board, key(1, 3, 7, 15, 1), 0),
+            cpu.system_write(&board, key(1, 3, 7, 15, 1), 0),
             Err(Fault::Undefined)
         );
     }
@@ -880,12 +861,12 @@ mod tests {
             }
             .fired(5)
         );
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.x[0] = u64::MAX;
-        cpu.system_write(&mut board, CNTV_CVAL_EL0, 0).unwrap();
+        cpu.system_write(&board, CNTV_CVAL_EL0, 0).unwrap();
         cpu.x[0] = 1;
-        cpu.system_write(&mut board, CNTV_CTL_EL0, 0).unwrap();
-        assert_eq!(cpu.system_read(&mut board, CNTV_CTL_EL0, 0), Ok(1));
+        cpu.system_write(&board, CNTV_CTL_EL0, 0).unwrap();
+        assert_eq!(cpu.system_read(&board, CNTV_CTL_EL0, 0), Ok(1));
         assert_eq!(cpu.timer_lines(board.clock.now()), [false, false]);
     }
 }

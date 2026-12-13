@@ -167,6 +167,9 @@ pub struct Cpu {
     exclusive: Option<u64>,
     /// An interrupt was pending at the last poll.
     irq: bool,
+    /// Last virtual/physical timer output levels pushed to the GIC, so steady-state
+    /// polls skip the GIC mutex unless a timer line changes.
+    timer_state: [bool; 2],
     countdown: u32,
     /// Report armemu gaps to the guest as undefined instructions. Tests
     /// use this to collect every gap in one run.
@@ -225,6 +228,7 @@ impl Cpu {
             ram,
             exclusive: None,
             irq: false,
+            timer_state: [false; 2],
             countdown: 0,
             lenient: false,
             trace: false,
@@ -397,7 +401,7 @@ impl Cpu {
         [self.sys.cntv, self.sys.cntp].map(|t| t.fired(now))
     }
 
-    fn poll(&mut self, board: &mut Board) {
+    fn poll(&mut self, board: &Board) {
         self.countdown = POLL_INTERVAL;
         let now = board.clock.now();
         let el = self.arch.el;
@@ -411,11 +415,13 @@ impl Cpu {
             self.report(now);
         }
         let vcpu = self.vcpu_index();
-        let [virt, phys] = self.timer_lines(now);
-        board.gic.set_private(vcpu, 27, virt);
-        board.gic.set_private(vcpu, 30, phys);
+        let lines = self.timer_lines(now);
+        if lines != self.timer_state {
+            self.timer_state = lines;
+            board.set_timers(vcpu, lines[0], lines[1]);
+        }
         board.poll();
-        self.irq = board.gic.pending(vcpu);
+        self.irq = board.irq_pending(vcpu);
         if self.fetch_page.code_epoch != self.ram.code_epoch() {
             self.invalidate_fetch();
         }
@@ -443,11 +449,11 @@ impl Cpu {
     }
 
     /// Sleeps until an interrupt is pending or a timer can fire.
-    fn wait(&mut self, board: &mut Board) {
+    fn wait(&mut self, board: &Board) {
         self.diag.waits += 1;
         loop {
             self.poll(board);
-            if self.irq || board.quit_requested() {
+            if self.irq || board.is_stopped() {
                 // Deliver a waking interrupt or exit before running more instructions.
                 self.countdown = 0;
                 return;
@@ -480,7 +486,7 @@ impl Cpu {
     }
 
     #[cold]
-    fn handle_fault(&mut self, board: &mut Board, fault: Fault) -> Result<(), Stop> {
+    fn handle_fault(&mut self, board: &Board, fault: Fault) -> Result<(), Stop> {
         match fault {
             Fault::PowerOff => Err(Stop::PowerOff),
             Fault::Reset => Err(Stop::Reset),
@@ -501,7 +507,7 @@ impl Cpu {
 
     /// Executes one instruction, taking any exception it raises.
     #[inline]
-    fn step(&mut self, board: &mut Board) -> Result<(), Stop> {
+    fn step(&mut self, board: &Board) -> Result<(), Stop> {
         let result = if self.illegal {
             Err(Fault::IllegalState)
         } else if self.pc & 3 != 0 {
@@ -533,14 +539,15 @@ impl Cpu {
     }
 
     /// Runs until the guest powers off or hits an unimplemented instruction.
-    pub fn run(&mut self, board: &mut Board) -> Stop {
+    pub fn run(&mut self, board: &Board) -> Stop {
+        board.register_vcpu(self.vcpu_index());
         loop {
             self.poll(board);
-            if board.quit_requested() {
-                return Stop::PowerOff;
+            if board.is_stopped() {
+                return board.take_stop().unwrap_or(Stop::PowerOff);
             }
             if self.irq && self.daif & MASK_I == 0 {
-                if board.gic.pending(self.vcpu_index()) {
+                if board.irq_pending(self.vcpu_index()) {
                     self.diag.taken[64] += 1;
                     self.enter(0x80, self.pc);
                 }
@@ -551,7 +558,8 @@ impl Cpu {
                     self.countdown -= 1;
                     self.instructions += 1;
                     if let Err(stop) = self.step(board) {
-                        return stop;
+                        board.request_stop(stop);
+                        return board.take_stop().unwrap_or(Stop::PowerOff);
                     }
                 }
                 continue;
@@ -583,7 +591,8 @@ impl Cpu {
                 if let Err(fault) = result
                     && let Err(stop) = self.handle_fault(board, fault)
                 {
-                    return stop;
+                    board.request_stop(stop);
+                    return board.take_stop().unwrap_or(Stop::PowerOff);
                 }
             }
         }
@@ -597,12 +606,12 @@ pub mod tests {
     /// A CPU at EL1 and a board with RAM at 1 GiB.
     pub fn machine() -> (Cpu, Board) {
         let ram = Arc::new(Ram::new(0x4000_0000, 1 << 20).unwrap());
-        let board = Board::new(Arc::clone(&ram), None).unwrap();
+        let board = Board::new(Arc::clone(&ram), 1, None);
         (Cpu::new(ram, 0x4000_0000, 0), board)
     }
 
     /// Places `words` at the PC and executes them in order.
-    pub fn run(cpu: &mut Cpu, board: &mut Board, words: &[u32]) {
+    pub fn run(cpu: &mut Cpu, board: &Board, words: &[u32]) {
         for (i, word) in words.iter().enumerate() {
             let pa = cpu.pc + 4 * i as u64;
             board.ram.write_bytes(pa, &word.to_le_bytes()).unwrap();
@@ -636,13 +645,13 @@ pub mod tests {
 
     #[test]
     fn svc_from_el0_and_return() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.sys.vbar = 0x4000_8000;
         cpu.sys.spsr = 0x6000_0000;
         cpu.sys.elr = 0x4000_0100;
         cpu.exception_return();
         assert_eq!((cpu.el, cpu.nzcv, cpu.daif, cpu.pc), (0, 6, 0, 0x4000_0100));
-        run(&mut cpu, &mut board, &[0xd4000541]);
+        run(&mut cpu, &board, &[0xd4000541]);
         assert_eq!((cpu.el, cpu.daif, cpu.pc), (1, 15, 0x4000_8400));
         assert_eq!(cpu.sys.esr, 0x15 << 26 | 1 << 25 | 0x2a);
         assert_eq!((cpu.sys.elr, cpu.sys.spsr), (0x4000_0104, 0x6000_0000));
@@ -650,49 +659,49 @@ pub mod tests {
 
     #[test]
     fn illegal_return_sets_il() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.sys.vbar = 0x4000_8000;
         cpu.sys.spsr = 0x10;
         cpu.sys.elr = 0x4000_0100;
         cpu.exception_return();
         assert!(cpu.illegal && cpu.el == 1);
-        run(&mut cpu, &mut board, &[0xd503201f]);
+        run(&mut cpu, &board, &[0xd503201f]);
         assert_eq!(cpu.sys.esr >> 26, 0x0e);
         assert_eq!(cpu.pc, 0x4000_8200);
     }
 
     #[test]
     fn undefined_and_alignment() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.sys.vbar = 0x4000_8000;
-        run(&mut cpu, &mut board, &[0]);
+        run(&mut cpu, &board, &[0]);
         assert_eq!((cpu.sys.esr, cpu.sys.elr), (1 << 25, 0x4000_0000));
         cpu.pc = 0x4000_0002;
-        cpu.step(&mut board).unwrap();
+        cpu.step(&board).unwrap();
         assert_eq!((cpu.sys.esr >> 26, cpu.sys.far), (0x22, 0x4000_0002));
     }
 
     #[test]
     fn data_abort_reports_address() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.sys.vbar = 0x4000_8000;
         cpu.x[1] = 0x9000_0000;
         cpu.x[2] = 0x55;
         // str x2, [x1], #8 faults on unmapped memory and leaves x1 alone.
-        run(&mut cpu, &mut board, &[0xf8008422]);
+        run(&mut cpu, &board, &[0xf8008422]);
         assert_eq!(cpu.sys.esr, 0x25 << 26 | 1 << 25 | 1 << 6 | 0x10);
         assert_eq!((cpu.sys.far, cpu.x[1]), (0x9000_0000, 0x9000_0000));
     }
 
     #[test]
     fn unimplemented_stops_unless_lenient() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.sys.vbar = 0x4000_8000;
         // mrs x0, s3_0_c15_c0_0: a register armemu does not model.
         let word = 0xd538f000u32;
         board.ram.write_bytes(cpu.pc, &word.to_le_bytes()).unwrap();
         assert_eq!(
-            cpu.step(&mut board),
+            cpu.step(&board),
             Err(Stop::Unimplemented {
                 word,
                 pc: 0x4000_0000
@@ -700,7 +709,7 @@ pub mod tests {
         );
         // Lenient runs report the gap to the guest as undefined.
         cpu.lenient = true;
-        cpu.step(&mut board).unwrap();
+        cpu.step(&board).unwrap();
         assert_eq!(cpu.pc, 0x4000_8200);
         assert_eq!(cpu.sys.esr >> 26, 0);
         assert_eq!(cpu.sys.elr, 0x4000_0000);
@@ -708,7 +717,7 @@ pub mod tests {
 
     #[test]
     fn self_modifying_code_invalidates_decode_cache_immediately() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         // Program on one 4 KiB page:
         //   0x00: str w1, [x2]         (overwrites instruction at 0x04 with movz x0, #42)
         //   0x04: movz x0, #1          (original instruction, already decoded in page cache!)
@@ -717,7 +726,7 @@ pub mod tests {
         //   0x10: hvc #0
         // First prime the write TLB on this page BEFORE decoding it, so we also
         // test that decoding evicts pre-existing Write-TLB entries!
-        cpu.store(&mut board, 0x4000_0100, 4, 0, false).unwrap();
+        cpu.store(&board, 0x4000_0100, 4, 0, false).unwrap();
         assert!(cpu.tlb.lookup(0x4000_0100, Access::Write, false).is_some());
 
         let words = [
@@ -740,7 +749,7 @@ pub mod tests {
         // decoded it while this vCPU still holds a cached Write-TLB entry.
         let pfn = board.ram.pfn(0x4000_0000).unwrap();
         board.ram.mark_code_page(pfn);
-        assert_eq!(cpu.run(&mut board), Stop::PowerOff);
+        assert_eq!(cpu.run(&board), Stop::PowerOff);
         assert_eq!(cpu.x[3], 42);
     }
 }

@@ -610,7 +610,7 @@ impl Cpu {
     #[cold]
     fn load_slow(
         &mut self,
-        board: &mut Board,
+        board: &Board,
         va: u64,
         size: usize,
         user: bool,
@@ -648,7 +648,7 @@ impl Cpu {
     #[cold]
     fn store_slow(
         &mut self,
-        board: &mut Board,
+        board: &Board,
         va: u64,
         size: usize,
         value: u128,
@@ -691,7 +691,7 @@ impl Cpu {
     /// raising the exact abort it would take without modifying state.
     pub(super) fn probe_write_address(
         &mut self,
-        board: &mut Board,
+        board: &Board,
         va: u64,
         user: bool,
     ) -> Result<(), Fault> {
@@ -710,7 +710,7 @@ impl Cpu {
     /// faulting address and writes nothing before aborting.
     pub(super) fn probe_write_range(
         &mut self,
-        board: &mut Board,
+        board: &Board,
         va: u64,
         size: usize,
         user: bool,
@@ -726,13 +726,7 @@ impl Cpu {
 
     /// Loads `size` bytes, at most 16, little-endian.
     #[inline]
-    pub fn load(
-        &mut self,
-        board: &mut Board,
-        va: u64,
-        size: usize,
-        user: bool,
-    ) -> Result<u128, Fault> {
+    pub fn load(&mut self, board: &Board, va: u64, size: usize, user: bool) -> Result<u128, Fault> {
         debug_assert!(matches!(size, 1 | 2 | 4 | 8 | 16));
         if (va & 4095) as usize + size <= 4096
             && let Some(host) = self.tlb.lookup(va, Access::Read, user)
@@ -755,7 +749,7 @@ impl Cpu {
     #[inline]
     pub fn store(
         &mut self,
-        board: &mut Board,
+        board: &Board,
         va: u64,
         size: usize,
         value: u128,
@@ -783,7 +777,7 @@ impl Cpu {
     /// Fetches the raw 32-bit instruction word at `self.pc` (used on cold
     /// trace and unimplemented-instruction reporting paths).
     #[cold]
-    pub fn fetch_word(&mut self, board: &mut Board) -> Result<u32, Fault> {
+    pub fn fetch_word(&mut self, board: &Board) -> Result<u32, Fault> {
         let (pc, user) = (self.pc, self.el == 0);
         if let Some(host) = self.tlb.lookup(pc, Access::Fetch, user) {
             // SAFETY: the PC is 4-byte aligned, so the word lies in the page.
@@ -803,10 +797,7 @@ impl Cpu {
     /// `self.fetch_page` cursor for RAM pages or returning a directly decoded
     /// instruction for rare non-RAM fetches.
     #[cold]
-    pub(super) fn fetch_insn_slow(
-        &mut self,
-        board: &mut Board,
-    ) -> Result<super::decode::Insn, Fault> {
+    pub(super) fn fetch_insn_slow(&mut self, board: &Board) -> Result<super::decode::Insn, Fault> {
         let (pc, user) = (self.pc, self.el == 0);
         let page_va = pc & !4095;
         let host_page = if let Some(host) = self.tlb.lookup(page_va, Access::Fetch, user) {
