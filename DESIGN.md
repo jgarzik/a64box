@@ -7,8 +7,10 @@ layer what exists and what it is designed to become.
 
 ## Constraints
 
-- **One host.** x86-64 Linux is the only host, permanently. The build fails
-  elsewhere. Host-specific techniques need no portability layer.
+- **One host.** x86-64-v3 Linux (AVX, AVX2, BMI1/2, F16C, FMA, LZCNT, MOVBE,
+  POPCNT, SSE4.2, CMPXCHG16B) is the baseline host, permanently. The build
+  enables `-C target-cpu=x86-64-v3` in `.cargo/config.toml` and fails on
+  non-Linux/non-x86-64 targets; startup checks verify x86-64-v3 features.
 - **Unmodified guests.** Stock kernels, firmware and distributions run
   without patches. The board follows QEMU's `virt` machine.
 - **Correctness first.** No optimization drops a semantic obligation. A
@@ -41,10 +43,11 @@ layer what exists and what it is designed to become.
   guest memory: software TLB [exists]
                 fastmem, KVM shadow tables [planned]
                         |
-  board: GICv2, timers, PL011, PL031, VirtIO-blk, PSCI [exists]
-         GICv3, VirtIO-net/PCI, UEFI [planned]
+  board: GICv2, timers, PL011, PL031, PSCI, 8-slot VirtIO-MMIO
+         (blk raw/qcow2 via io_uring, net user/tap, rng) [exists]
+         GICv3, PCI, UEFI [planned]
                         |
-                x86-64 Linux host
+                x86-64-v3 Linux host
 ```
 
 The CPU core and device model are shared by every execution path. A second
@@ -69,7 +72,8 @@ EL1, MMU off, tree address in `x0`.
 The core implements A64 at EL0 and EL1 for 1 to 8 processing elements and
 supports two selectable virtual CPU profiles: `cortex-a57` (default,
 ARMv8.0 with FP, AdvSIMD and CRC32) and `neoverse-n1` (adds ARMv8.1 LSE
-atomics).
+atomics, `FEAT_PAN` with selective EL1 data-TLB invalidation, and ARMv8.0
+Cryptographic Extensions `AES`/`PMULL`/`SHA1`/`SHA256`).
 
 - **Precise exceptions.** An instruction commits the PC and its register
   writeback only after every faultable operation succeeds. An access that
@@ -108,9 +112,13 @@ atomics).
   NaN selection and the positive default NaN, underflow detected before
   rounding, and flush-to-zero flags. Conversions, rounding, comparisons and
   estimates use integer arithmetic. The host must support FMA.
-- **Host features.** Floating-point execution requires host FMA and
-  128-bit atomics (`LDXP`/`STXP`/`CASP`) require `CMPXCHG16B`; both are
-  checked at startup.
+- **Host features & crypto offload.** armemu targets `x86-64-v3` as its
+  baseline (verified at startup by `cpu::host_supported()`). On `neoverse-n1`,
+  all 16 ARMv8.0 Crypto instructions (`AES`, `PMULL`, `SHA1`, `SHA256`) run
+  through hand-coded `#[unsafe(naked)]` x86-64 hardware asm stubs
+  (`AES-NI`, `PCLMULQDQ`, `SHA-NI`) selected once at JIT compile time, with
+  basic-block fusion of `AESE+AESMC` (`aesenc`) and `AESD+AESIMC` (`aesdec`),
+  and bit-exact pure-Rust fallbacks when an optional crypto extension is absent.
 - **Exclusive monitor and LSE atomics.** Each vCPU tracks `(va, pa, size,
   value)` for `LDXR`/`LDXP` and validates `STXR`/`STXP` with real x86
   `LOCK CMPXCHG` / `LOCK CMPXCHG16B` (zero instrumentation on ordinary
@@ -227,17 +235,20 @@ as a compiler library, not as a JIT runtime.
 
 Current T2 architecture:
 
-- **Dual-mapped W^X code cache (`WxArena`).** A 128 MiB anonymous
-  `memfd_create` buffer is mapped twice: once `PROT_READ|PROT_WRITE` for
-  publication and once `PROT_READ|PROT_EXEC` for execution, strictly
-  enforcing W^X with no `mprotect` churn. Published code is made visible to
-  all vCPUs with a release fence before storing its entry into the shared
-  cache.
+- **Epoch-quiescent ping-pong W^X code cache (`WxArena`).** A configurable
+  anonymous `memfd_create` arena (default 128 MiB, tunable via
+  `ARMEMU_CODE_CACHE_MIB=1..=512`) is split into two equal halves, each
+  mapped twice (`PROT_READ|PROT_WRITE` for publication and
+  `PROT_READ|PROT_EXEC` for execution, strictly enforcing W^X with no
+  `mprotect` churn). When the active half fills, the arena flips to the
+  standby half and records a quiescence epoch; once all online vCPUs pass a
+  quiescent point (`Cpu::poll`), the retired half is zero-cost reset and
+  reused so multi-month runs stay strictly bounded in memory.
 - **Shared sharded cache & async compiler pool (`JitCache`).** A 64-shard
   `RwLock` map keys compiled regions by `(phys_addr, context_flags)` where
   `context_flags` captures EL (`USER`), `SCTLR.SA`/`SA0` (`SP_ALIGN`),
   `CPACR_EL1.FPEN` (`FP_ENABLED`), `SP_SEL`, `SCTLR_EL1.DZE` (`DZE`) and
-  CPU profile (`LSE`). Entries carry `(page_epoch, ic_all_epoch)` and check
+  CPU profile (`LSE`, `CRYPTO`). Entries carry `(page_epoch, ic_all_epoch)` and check
   `Ram::is_code_page` so SMC, DMA writes and `IC IALLU*` invalidate stale
   code immediately. When a block crosses the hotness threshold (default 64,
   configurable via `ARMEMU_JIT_THRESHOLD`), the vCPU hands an `Arc` to the
@@ -264,18 +275,18 @@ Current T2 architecture:
   status to the shared epilogue, which commits exact pre-instruction
   architectural state before `handle_fault` delivers the exception — never
   replaying completed stores, MMIO or atomics.
-- **Runtime knobs.** `ARMEMU_JIT=0` disables JIT (pure T0),
-  `ARMEMU_JIT_THRESHOLD=N` tunes the hotness trigger, `ARMEMU_JIT_SYNC=1`
-  forces synchronous compilation (default when `threshold == 1`), and
-  `ARMEMU_JIT_OPT=none|speed` selects Cranelift's optimization level.
+- **Runtime knobs.** `ARMEMU_JIT=0` (or `ARMEMU_NO_JIT=1`) disables JIT
+  (pure T0), `ARMEMU_JIT_THRESHOLD=N` tunes the hotness trigger,
+  `ARMEMU_JIT_SYNC=1` forces synchronous compilation (default when
+  `threshold == 1`), `ARMEMU_JIT_OPT=none|speed` selects Cranelift's
+  optimization level, and `ARMEMU_CODE_CACHE_MIB=N` (`1..=512`) sizes the
+  two-half ping-pong W^X arena.
 
 Remaining translation work:
 
 - **AdvSIMD / floating-point lifting.** Host FP does not model `FPCR`,
   `FPSR`, default NaNs or flush-to-zero; lift proven-safe vector/FP paths
   natively and keep helpers with explicit status elsewhere.
-- **Code-cache reclamation.** Add epoch-quiescent arena reclamation once
-  long-running workloads approach the 128 MiB code-cache bound.
 - **Optional direct T1 emitter / persistent cache.** Only if profiling on
   cold-heavy workloads warrants them; `experiments/` compares direct
   x86-64 emission against Cranelift on register-only blocks.

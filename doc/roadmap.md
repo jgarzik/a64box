@@ -17,28 +17,28 @@ Remaining work in this milestone:
 
 ### Architecture core
 
-- Extend the differential tests from single instructions to exception
-  entry and return, system registers, translation faults and sequences.
+ARMv8.1 LSE atomics, `FEAT_PAN`, and ARMv8.0 Cryptographic Extensions
+(`AES`, `PMULL`, `SHA1`, `SHA256` with hand-coded x86-64 hardware asm stubs
+and AES round fusion) are implemented and differentially verified under
+`-cpu neoverse-n1`, alongside RISU multi-block/fault/SMC (`tools/risu`) and
+bare-metal architectural/SMP litmus tests (`tools/archtest`). Remaining:
+
 - Model software step, hardware breakpoints and watchpoints, so `gdb` and
   `perf` breakpoints inside the guest work instead of stopping the machine.
-- Add the cryptographic extension (ARMv8.1 LSE atomics are implemented
-  under `-cpu neoverse-n1`), and advertise each feature once it passes.
-- Validate exclusive monitors and code invalidation against independent
-  oracles.
 
 ### Native translation
 
-A Cranelift JIT (`T2`) with a 128 MiB dual-mapped W^X shared code cache,
-64-shard physical-address cache, multi-block intra-page region lifting,
-inline single-branch software TLB, tail-call `JitL1` block chaining,
-deferred-fault precise recovery, per-PFN `page_epochs` SMC/DMA coherence
+A Cranelift JIT (`T2`) with an epoch-quiescent two-half ping-pong W^X shared
+code cache (`ARMEMU_CODE_CACHE_MIB`), 64-shard physical-address cache,
+multi-block intra-page region lifting, inline single-branch software TLB,
+tail-call `JitL1` block chaining, deferred-fault precise recovery, per-PFN
+`page_epochs` SMC/DMA coherence, direct x86-64 crypto asm + AES round fusion,
 and an async background compiler pool is in place and beats QEMU 8.2.2
-TCG/MTTCG across SMP 1/4/8 workloads. Remaining translation work:
+TCG/MTTCG across SMP 1/4/8 boot and compute workloads. Remaining translation
+work:
 
 - Lift hot AdvSIMD and floating-point sequences (with exact `FPCR`/`FPSR`
   and NaN semantics).
-- Add epoch-quiescent code-cache reclamation when the 128 MiB arena fills
-  on multi-month runs.
 - Evaluate whether cold-heavy workloads still benefit from a direct T1
   emitter.
 
@@ -46,17 +46,20 @@ TCG/MTTCG across SMP 1/4/8 workloads. Remaining translation work:
 
 Multi-threaded SMP (1–8 vCPUs on GICv2, PSCI `CPU_ON`/`CPU_OFF`, real
 barriers, atomic LL/SC + LSE, deadlock-free `TLBI *IS`/`IC IALLUIS`
-shootdowns, and concurrent shared JIT publication/invalidation) is in
-place. Remaining SMP work:
+shootdowns, and epoch-quiescent concurrent shared JIT reclamation) is in
+place and validated by `tools/archtest` and `tools/soak`. Remaining SMP work:
 
 - Add GICv3 (for >8 vCPUs) and the 16 KiB and 64 KiB translation granules.
-- Soak concurrent JIT code-cache reclamation under high SMC/shootdown churn.
 
 ### Usable virtual machine
 
-- Add VirtIO networking, UEFI firmware boot and QCOW2 images.
-- Move disk I/O off the CPU thread.
-- Boot an Ubuntu cloud image and reach it over SSH.
+Multi-drive `virtio-blk` (async off-CPU worker with Linux `io_uring` + R/W
+QCOW2 v2/v3 with zlib compression and backing CoW overlays), `virtio-net`
+(rootless `-netdev user` + Linux `-netdev tap`), and `virtio-rng` are in
+place. Remaining:
+
+- Add UEFI firmware boot and VirtIO-PCI transport if cloud images require it.
+- Boot a full Ubuntu cloud image over SSH and soak under sustained load.
 
 ### Hardware-assisted memory
 
