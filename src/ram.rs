@@ -229,6 +229,9 @@ impl Ram {
                 .checked_add(done as u64)
                 .and_then(|p| libc::off_t::try_from(p).ok())
             else {
+                if done > 0 {
+                    self.invalidate_code_range(pa, done);
+                }
                 return Some(Err(Error::new(
                     ErrorKind::InvalidInput,
                     "file offset overflow",

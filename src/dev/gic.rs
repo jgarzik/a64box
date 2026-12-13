@@ -55,6 +55,8 @@ pub struct Gic {
     spi_config: [u32; SPIS / 16],
     spi_priority: [u8; SPIS],
     spi_targets: [u8; SPIS],
+    /// vCPU that acknowledged an active SPI, or `u8::MAX` if not owned by one.
+    spi_owner: [u8; SPIS],
 }
 
 fn assign_u32(word: &mut u32, bit: usize, value: bool) {
@@ -76,6 +78,7 @@ impl Gic {
             // Default all SPIs to CPU 0 so single-core guests work before
             // configuring GICD_ITARGETSR.
             spi_targets: [1; SPIS],
+            spi_owner: [u8::MAX; SPIS],
         }
     }
 
@@ -109,7 +112,10 @@ impl Gic {
             let mut active = self.spi_active[word];
             while active != 0 {
                 let spi = word * 32 + active.trailing_zeros() as usize;
-                if self.spi_targets[spi] & target_bit != 0 {
+                let owner = self.spi_owner[spi];
+                if owner == cpu as u8
+                    || (owner == u8::MAX && self.spi_targets[spi] & target_bit != 0)
+                {
                     best = best.min(self.spi_priority[spi]);
                 }
                 active &= active - 1;
@@ -173,6 +179,7 @@ impl Gic {
             let spi = id - 32;
             assign_u32(&mut self.spi_latched[spi / 32], spi % 32, false);
             assign_u32(&mut self.spi_active[spi / 32], spi % 32, true);
+            self.spi_owner[spi] = cpu as u8;
         }
         id as u32
     }
@@ -279,6 +286,7 @@ impl Gic {
                     } else if id < IRQS {
                         let spi = id - 32;
                         assign_u32(&mut self.spi_active[spi / 32], spi % 32, false);
+                        self.spi_owner[spi] = u8::MAX;
                     }
                 }
                 _ => (),
@@ -338,7 +346,14 @@ impl Gic {
                     if w == 0 {
                         self.cpus[cpu].active &= !v;
                     } else {
+                        let cleared = self.spi_active[w - 1] & v;
                         self.spi_active[w - 1] &= !v;
+                        let mut bits = cleared;
+                        while bits != 0 {
+                            let spi = (w - 1) * 32 + bits.trailing_zeros() as usize;
+                            self.spi_owner[spi] = u8::MAX;
+                            bits &= bits - 1;
+                        }
                     }
                 }
             }
@@ -500,6 +515,21 @@ mod tests {
         gic.write(1, CPU + 0x10, 4, 27);
         gic.set_private(1, 27, false);
         assert_eq!(gic.read(1, CPU + 0x0c, 4), 33);
+        gic.write(1, CPU + 0x10, 4, 33);
+        gic.set_shared(1, false);
+
+        // A multi-target SPI active on CPU 0 must not raise CPU 1's running priority.
+        gic.write(0, 0x800 + 33, 1, 0b11);
+        gic.write(0, 0x400 + 33, 1, 0x20);
+        gic.set_shared(1, true);
+        assert_eq!(gic.read(0, CPU + 0x0c, 4), 33);
+        assert_eq!(gic.read(0, CPU + 0x14, 4), 0x20);
+        assert_eq!(gic.read(1, CPU + 0x14, 4), 0xff);
+        gic.write(0, 0x400 + 34, 1, 0x80);
+        gic.write(0, 0x104, 4, 4);
+        gic.write(0, 0x800 + 34, 1, 0b10);
+        gic.set_shared(2, true);
+        assert_eq!(gic.read(1, CPU + 0x0c, 4), 34);
     }
 
     #[test]

@@ -736,6 +736,10 @@ pub mod tests {
         // Patch word: movz x3, #42 (0xd280_0543) so x0 can still hold PSCI_SYSTEM_OFF.
         cpu.x[1] = 0xd280_0543;
         cpu.x[2] = 0x4000_0004;
+        // Pre-mark the code page to simulate another vCPU already having
+        // decoded it while this vCPU still holds a cached Write-TLB entry.
+        let pfn = board.ram.pfn(0x4000_0000).unwrap();
+        board.ram.mark_code_page(pfn);
         assert_eq!(cpu.run(&mut board), Stop::PowerOff);
         assert_eq!(cpu.x[3], 42);
     }

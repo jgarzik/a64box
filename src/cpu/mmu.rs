@@ -74,6 +74,10 @@ pub struct Tlb {
     /// wider scan and nothing else.
     medium: [u64; 64],
     large: u64,
+    /// Small Bloom filter of host page frames that may have cached Write-TLB
+    /// entries, letting `evict_write_host_page` skip table scans in O(1) when
+    /// no write entry exists for a newly decoded code page.
+    write_pages: [u64; 64],
     pub counts: TlbCounts,
 }
 
@@ -127,6 +131,7 @@ impl Default for Tlb {
             tick: 1,
             medium: [0; 64],
             large: 0,
+            write_pages: [0; 64],
             counts: TlbCounts::default(),
         }
     }
@@ -185,6 +190,10 @@ impl Tlb {
             tag: page_va,
             addend: (page as usize).wrapping_sub(page_va as usize),
         };
+        if access == Access::Write {
+            let hp = (page as usize) >> 12;
+            self.write_pages[(hp >> 6) & 63] |= 1u64 << (hp & 63);
+        }
         let table = self.tables[high];
         // SAFETY: `table` points to `SLOTS * KINDS` valid `Entry` elements owned by `self`.
         unsafe {
@@ -256,6 +265,7 @@ impl Tlb {
         self.tables[1] = self.global.as_mut_ptr();
         self.medium = [0; 64];
         self.large = 0;
+        self.write_pages = [0; 64];
         self.counts.full_flushes += 1;
     }
 
@@ -311,6 +321,10 @@ impl Tlb {
     /// invalidates immediately.
     pub fn evict_write_host_page(&mut self, host_page: *mut u8) {
         let target = host_page as usize;
+        let hp = target >> 12;
+        if self.write_pages[(hp >> 6) & 63] & (1u64 << (hp & 63)) == 0 {
+            return;
+        }
         if !self.kpti_mode {
             Self::evict_write_in_table(&mut self.global, target);
         }
@@ -719,6 +733,7 @@ impl Cpu {
         size: usize,
         user: bool,
     ) -> Result<u128, Fault> {
+        debug_assert!(matches!(size, 1 | 2 | 4 | 8 | 16));
         if (va & 4095) as usize + size <= 4096
             && let Some(host) = self.tlb.lookup(va, Access::Read, user)
         {
@@ -746,6 +761,7 @@ impl Cpu {
         value: u128,
         user: bool,
     ) -> Result<(), Fault> {
+        debug_assert!(matches!(size, 1 | 2 | 4 | 8 | 16));
         if (va & 4095) as usize + size <= 4096
             && let Some(host) = self.tlb.lookup(va, Access::Write, user)
         {
@@ -804,14 +820,14 @@ impl Cpu {
         match host_page {
             Ok(page) => {
                 // SAFETY: `page` is a 4 KiB page pointer inside `self.ram`.
-                let insns = unsafe {
+                let (insns, code_epoch) = unsafe {
                     self.decode_cache
                         .get_or_decode(&self.ram, &mut self.tlb, page)
                 };
                 self.fetch_page = super::FetchPage {
                     va: page_va,
                     user,
-                    code_epoch: self.ram.code_epoch(),
+                    code_epoch,
                     insns,
                 };
                 // SAFETY: `insns` holds 1024 decoded instructions for this 4 KiB page.

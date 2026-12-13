@@ -70,7 +70,8 @@ fn set_index(pfn: usize) -> usize {
 
 impl DecodeCache {
     /// Returns a pointer to the 1024 decoded instructions for the 4 KiB RAM page
-    /// at `host_page`, decoding on a miss or invalidation.
+    /// at `host_page` together with the [`Ram::code_epoch`] observed before
+    /// reading guest instructions, decoding on a miss or invalidation.
     ///
     /// # Safety
     /// `host_page` must point to a valid 4 KiB page inside `ram`.
@@ -80,7 +81,7 @@ impl DecodeCache {
         ram: &Ram,
         tlb: &mut Tlb,
         host_page: *const u8,
-    ) -> *const Insn {
+    ) -> (*const Insn, u64) {
         let pfn = ram.pfn_of_host_ptr(host_page);
         let idx = set_index(pfn);
         let cur_code = ram.code_epoch();
@@ -91,23 +92,22 @@ impl DecodeCache {
             if slot.pfn == pfn && slot.ic_all_epoch == cur_ic {
                 if slot.code_epoch == cur_code {
                     set.victim = (way ^ 1) as u8;
-                    return slot.insns.as_ref().unwrap().as_ptr();
+                    return (slot.insns.as_ref().unwrap().as_ptr(), cur_code);
                 }
                 // Another page was invalidated; if this page's code bit is
                 // still set, its decoded instructions remain valid.
                 if ram.is_code_page(pfn) {
                     slot.code_epoch = cur_code;
                     set.victim = (way ^ 1) as u8;
-                    return slot.insns.as_ref().unwrap().as_ptr();
+                    return (slot.insns.as_ref().unwrap().as_ptr(), cur_code);
                 }
             }
         }
         // SAFETY: forwarded from caller.
-        unsafe { self.refill(ram, tlb, host_page, pfn, idx, cur_code, cur_ic) }
+        unsafe { self.refill(ram, tlb, host_page, pfn, idx) }
     }
 
     #[cold]
-    #[allow(clippy::too_many_arguments)]
     unsafe fn refill(
         &mut self,
         ram: &Ram,
@@ -115,14 +115,14 @@ impl DecodeCache {
         host_page: *const u8,
         pfn: usize,
         idx: usize,
-        cur_code: u64,
-        cur_ic: u64,
-    ) -> *const Insn {
-        // Mark the page before decoding so a concurrent writer (SMP/DMA)
-        // racing with our read will clear the bit and bump `code_epoch`.
-        if !ram.mark_code_page(pfn) {
-            tlb.evict_write_host_page(host_page as *mut u8);
-        }
+    ) -> (*const Insn, u64) {
+        // Mark the page and evict any local Write-TLB entry BEFORE sampling the
+        // epochs and reading instructions so any concurrent write racing with
+        // decode clears the bit and advances `code_epoch` past `decode_code`.
+        ram.mark_code_page(pfn);
+        tlb.evict_write_host_page(host_page as *mut u8);
+        let decode_code = ram.code_epoch();
+        let decode_ic = ram.ic_all_epoch();
         let set = &mut self.sets[idx];
         // Prefer overwriting an already-matching stale way or an empty way.
         let way = if set.ways[0].pfn == pfn || set.ways[0].pfn == INVALID_PFN {
@@ -144,9 +144,9 @@ impl DecodeCache {
             *dst = decode::decode(word);
         }
         slot.pfn = pfn;
-        slot.code_epoch = cur_code;
-        slot.ic_all_epoch = cur_ic;
-        buf.as_ptr()
+        slot.code_epoch = decode_code;
+        slot.ic_all_epoch = decode_ic;
+        (buf.as_ptr(), decode_code)
     }
 
     /// Drops the cached decoded page for `pfn`, if present.
