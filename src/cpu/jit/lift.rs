@@ -22,9 +22,9 @@ use super::super::sysreg::{
 };
 use super::{
     EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_SP_ALIGN, L1_SLOTS, STATUS_EXCL_FAIL,
-    STATUS_SMC, jit_atomic_rmw, jit_cas, jit_clock_now, jit_clrex, jit_crc, jit_dc_zva_slow,
-    jit_ldp_slow, jit_ldxr, jit_load_slow, jit_store_slow, jit_stp_slow, jit_stxr, jit_sync_tlb,
-    jit_vldp_slow, jit_vload_slow, jit_vstore_slow, jit_vstp_slow,
+    STATUS_SMC, jit_atomic_rmw, jit_cas, jit_clock_now, jit_clrex, jit_crc, jit_crypto,
+    jit_dc_zva_slow, jit_ldp_slow, jit_ldxr, jit_load_slow, jit_store_slow, jit_stp_slow, jit_stxr,
+    jit_sync_tlb, jit_vldp_slow, jit_vload_slow, jit_vstore_slow, jit_vstp_slow,
 };
 use crate::board::Board;
 use crate::cpu::Cpu;
@@ -48,6 +48,7 @@ pub const FLAG_FP_ENABLED: u8 = 1 << 2;
 pub const FLAG_SP_SEL: u8 = 1 << 3;
 pub const FLAG_LSE: u8 = 1 << 4;
 pub const FLAG_DZE: u8 = 1 << 5;
+pub const FLAG_CRYPTO: u8 = 1 << 6;
 
 const MAX_BLOCKS: usize = 4;
 const MAX_INSNS: usize = 64;
@@ -122,6 +123,7 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
     let sp_sel = flags & FLAG_SP_SEL != 0;
     let lse = flags & FLAG_LSE != 0;
     let dze = flags & FLAG_DZE != 0;
+    let crypto = flags & FLAG_CRYPTO != 0;
     match insn {
         Insn::AddSubImm { .. }
         | Insn::LogicImm { .. }
@@ -149,6 +151,7 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
         | Insn::StoreExclusive { .. }
         | Insn::Prefetch => true,
         Insn::Cas { .. } | Insn::Atomic { .. } => lse,
+        Insn::Crypto { .. } => fp && crypto,
         // Pure no-op hints (excluding YIELD=1 and WFE=2 which sync TLB).
         Insn::Hint(h) => h != 1 && h != 2,
         Insn::MsrImm {
@@ -3036,6 +3039,16 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     let old = this.b.ins().stack_load(I64, I64, slot, 0);
                     this.set_reg(rt, old);
                 });
+            }
+            Insn::Crypto { op, rd, rn, rm } => {
+                let packed =
+                    (op as i64) | ((rd as i64) << 8) | ((rn as i64) << 16) | ((rm as i64) << 24);
+                let desc = self.b.ins().iconst(I64, packed);
+                self.emit_helper_void(
+                    HelperSig::V2,
+                    jit_crypto as *const () as usize,
+                    &[self.cpu_ptr, desc],
+                );
             }
             Insn::Hint(_) | Insn::Prefetch => (),
             _ => unreachable!("non-lifted instruction reached lifter"),

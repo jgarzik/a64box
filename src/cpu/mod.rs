@@ -5,6 +5,7 @@
 //! faultable work before their first register write.
 
 mod cache;
+mod crypto;
 pub mod decode;
 mod exec;
 mod fp;
@@ -66,7 +67,7 @@ pub enum Profile {
     /// ARMv8.0 Cortex-A57 r1p0 (FP, AdvSIMD, CRC32).
     #[default]
     CortexA57,
-    /// ARMv8.2 Neoverse-N1 r1p0 (adds ARMv8.1 LSE atomics and FEAT_PAN).
+    /// ARMv8.2 Neoverse-N1 r1p0 (adds LSE atomics, FEAT_PAN, and ARMv8.0 Crypto).
     NeoverseN1,
 }
 
@@ -78,6 +79,11 @@ impl Profile {
 
     #[inline]
     pub fn has_pan(self) -> bool {
+        matches!(self, Self::NeoverseN1)
+    }
+
+    #[inline]
+    pub fn has_crypto(self) -> bool {
         matches!(self, Self::NeoverseN1)
     }
 }
@@ -809,6 +815,7 @@ impl Cpu {
             | (u8::from(self.arch.sp_sel) * jit::FLAG_SP_SEL)
             | (u8::from(self.profile.has_lse()) * jit::FLAG_LSE)
             | (u8::from(dze) * jit::FLAG_DZE)
+            | (u8::from(self.profile.has_crypto()) * jit::FLAG_CRYPTO)
     }
 
     /// Resolves a JIT L1 miss against the shared `board.jit` cache or compiles

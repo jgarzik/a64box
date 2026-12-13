@@ -161,6 +161,52 @@ pub enum Round {
     Away,
 }
 
+/// ARMv8.0 Cryptographic Extension operation (`AES`, `PMULL`, `SHA1`, `SHA256`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CryptoOp {
+    Aese = 0,
+    Aesd = 1,
+    Aesmc = 2,
+    Aesimc = 3,
+    Pmull = 4,
+    Pmull2 = 5,
+    Sha1c = 6,
+    Sha1p = 7,
+    Sha1m = 8,
+    Sha1su0 = 9,
+    Sha1h = 10,
+    Sha1su1 = 11,
+    Sha256h = 12,
+    Sha256h2 = 13,
+    Sha256su0 = 14,
+    Sha256su1 = 15,
+}
+
+impl CryptoOp {
+    #[inline]
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Aese,
+            1 => Self::Aesd,
+            2 => Self::Aesmc,
+            3 => Self::Aesimc,
+            4 => Self::Pmull,
+            5 => Self::Pmull2,
+            6 => Self::Sha1c,
+            7 => Self::Sha1p,
+            8 => Self::Sha1m,
+            9 => Self::Sha1su0,
+            10 => Self::Sha1h,
+            11 => Self::Sha1su1,
+            12 => Self::Sha256h,
+            13 => Self::Sha256h2,
+            14 => Self::Sha256su0,
+            _ => Self::Sha256su1,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Insn {
     AddSubImm {
@@ -487,6 +533,14 @@ pub enum Insn {
         high: bool,
         rd: Reg,
         rn: Reg,
+    },
+
+    /// ARMv8.0 Cryptographic Extension (`AES`, `PMULL`, `SHA1`, `SHA256`).
+    Crypto {
+        op: CryptoOp,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
     },
 
     /// Advanced SIMD, decoded further by the SIMD executor.
@@ -1118,10 +1172,86 @@ fn register(word: u32) -> Insn {
     }
 }
 
+fn decode_crypto(word: u32) -> Option<Insn> {
+    let rd = reg(word, 0);
+    let rn = reg(word, 5);
+    let rm = reg(word, 16);
+    // Cryptographic AES (`0100_1110_0010_1000_0_op[2:0]_10_Rn_Rd`).
+    if word & 0xffff_fc00 == 0x4e28_4800 {
+        return Some(Insn::Crypto {
+            op: CryptoOp::Aese,
+            rd,
+            rn,
+            rm: 0,
+        });
+    }
+    if word & 0xffff_fc00 == 0x4e28_5800 {
+        return Some(Insn::Crypto {
+            op: CryptoOp::Aesd,
+            rd,
+            rn,
+            rm: 0,
+        });
+    }
+    if word & 0xffff_fc00 == 0x4e28_6800 {
+        return Some(Insn::Crypto {
+            op: CryptoOp::Aesmc,
+            rd,
+            rn,
+            rm: 0,
+        });
+    }
+    if word & 0xffff_fc00 == 0x4e28_7800 {
+        return Some(Insn::Crypto {
+            op: CryptoOp::Aesimc,
+            rd,
+            rn,
+            rm: 0,
+        });
+    }
+    // 64-bit polynomial multiply (`PMULL`/`PMULL2`, `0Q00_1110_111_Rm_1110_00_Rn_Rd`).
+    if word & 0xbfe0_fc00 == 0x0ee0_e000 {
+        let op = if bit(word, 30) {
+            CryptoOp::Pmull2
+        } else {
+            CryptoOp::Pmull
+        };
+        return Some(Insn::Crypto { op, rd, rn, rm });
+    }
+    // Cryptographic 3-register SHA (`0101_1110_000_Rm_0_op[2:0]_00_Rn_Rd`).
+    if word & 0xffe0_8c00 == 0x5e00_0000 {
+        let op = match bits(word, 12, 3) {
+            0 => CryptoOp::Sha1c,
+            1 => CryptoOp::Sha1p,
+            2 => CryptoOp::Sha1m,
+            3 => CryptoOp::Sha1su0,
+            4 => CryptoOp::Sha256h,
+            5 => CryptoOp::Sha256h2,
+            6 => CryptoOp::Sha256su1,
+            _ => return None,
+        };
+        return Some(Insn::Crypto { op, rd, rn, rm });
+    }
+    // Cryptographic 2-register SHA (`0101_1110_0010_1000_00_op[2:0]_10_Rn_Rd`).
+    if word & 0xffff_8c00 == 0x5e28_0800 {
+        let op = match bits(word, 12, 3) {
+            0 => CryptoOp::Sha1h,
+            1 => CryptoOp::Sha1su1,
+            2 => CryptoOp::Sha256su0,
+            _ => return None,
+        };
+        return Some(Insn::Crypto { op, rd, rn, rm: 0 });
+    }
+    None
+}
+
 fn float(word: u32) -> Insn {
     // Scalar floating point occupies x00_1111x with bit 30 clear.
     let scalar = bits(word, 24, 5) & 0b11110 == 0b11110 && !bit(word, 30);
     if !scalar {
+        if let Some(crypto) = decode_crypto(word) {
+            return crypto;
+        }
         return if bit(word, 31) && bits(word, 24, 5) != 0b11110 {
             Insn::Undefined
         } else {

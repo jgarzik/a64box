@@ -26,9 +26,9 @@ const MIDR_NEOVERSE_N1: u64 = 0x411f_d0c0;
 const ID_AA64PFR0: u64 = 0x1100_0000_0000_0011;
 /// Debug v8, six breakpoints, four watchpoints, no PMU.
 const ID_AA64DFR0: u64 = 0x1030_5006;
-/// CRC32 (Cortex-A57) and CRC32 + ARMv8.1 LSE atomics (Neoverse-N1).
+/// CRC32 (Cortex-A57) and AES+PMULL+SHA1+SHA256+CRC32+LSE (Neoverse-N1).
 const ID_AA64ISAR0_A57: u64 = 0x0001_0000;
-const ID_AA64ISAR0_N1: u64 = 0x0021_0000;
+const ID_AA64ISAR0_N1: u64 = 0x0021_1120;
 /// 4 KiB granule only, 16-bit ASIDs, 40-bit physical addresses.
 const ID_AA64MMFR0: u64 = 0x0f00_0022;
 /// ARMv8.1 `FEAT_PAN` (bits 23:20 = 1) on Neoverse-N1.
