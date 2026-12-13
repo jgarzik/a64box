@@ -3216,9 +3216,11 @@ impl Compiler {
             env.b.switch_to_block(probe_blk);
             let mem = MemFlagsData::trusted();
             let l1_ptr = env.b.ins().load(I64, mem, env.cpu_ptr, OFF_L1_PTR);
-            let shifted = env.b.ins().ushr_imm_u(next_pc, 2);
-            let slot_idx = env.b.ins().band_imm_u(shifted, (L1_SLOTS - 1) as i64);
-            let slot_off = env.b.ins().ishl_imm_u(slot_idx, 4);
+            let shifted = env.b.ins().ishl_imm_u(next_pc, 2);
+            let slot_off = env
+                .b
+                .ins()
+                .band_imm_u(shifted, ((L1_SLOTS - 1) << 4) as i64);
             let slot_ptr = env.b.ins().iadd(l1_ptr, slot_off);
             let slot_va = env.b.ins().load(I64, mem, slot_ptr, 0);
             let slot_meta = env.b.ins().load(I32, mem, slot_ptr, 8);
