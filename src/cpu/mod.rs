@@ -602,6 +602,12 @@ impl Cpu {
         }
         board.poll();
         self.irq = board.irq_pending(vcpu);
+        let reclaim = board.jit.reclaim_epoch();
+        if self.jit.reclaim_epoch != reclaim {
+            self.jit.l1.invalidate();
+            self.jit.reclaim_epoch = reclaim;
+            board.jit.ack_reclaim(vcpu, reclaim);
+        }
         self.sync_code_epoch();
     }
 

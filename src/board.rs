@@ -193,7 +193,8 @@ impl Board {
             devices.len() <= MAX_VIRTIO,
             "virtio device count exceeds MAX_VIRTIO ({MAX_VIRTIO})"
         );
-        let jit = JitCache::new(Arc::clone(&ram)).expect("failed to allocate W^X JIT code cache");
+        let jit =
+            JitCache::new(Arc::clone(&ram), vcpus).expect("failed to allocate W^X JIT code cache");
         let virtio = devices
             .into_iter()
             .map(|dev| Arc::new(Mutex::new(dev)))
@@ -276,6 +277,8 @@ impl Board {
             wake.tlb_seen.store(epoch, Ordering::Release);
             wake.sleeping.store(false, Ordering::Release);
             wake.online.store(true, Ordering::Release);
+            self.jit.ack_reclaim(vcpu, self.jit.reclaim_epoch());
+            self.jit.set_vcpu_active(vcpu, true);
         }
         epoch
     }
@@ -283,6 +286,7 @@ impl Board {
     /// Marks `vcpu` offline so active shootdowns do not wait on it.
     pub fn unregister_vcpu(&self, vcpu: usize) {
         if let Some(wake) = self.wakes.get(vcpu) {
+            self.jit.set_vcpu_active(vcpu, false);
             wake.online.store(false, Ordering::Release);
             *wake.thread.lock().unwrap() = None;
         }
@@ -347,11 +351,12 @@ impl Board {
         }
     }
 
-    /// Marks whether `vcpu` is parked in `WFI` (sleeping vCPUs sync TLB on wake).
+    /// Marks whether `vcpu` is parked in `WFI` (sleeping vCPUs sync TLB/JIT on wake).
     #[inline]
     pub fn set_sleeping(&self, vcpu: usize, sleeping: bool) {
         if let Some(wake) = self.wakes.get(vcpu) {
             wake.sleeping.store(sleeping, Ordering::SeqCst);
+            self.jit.set_vcpu_active(vcpu, !sleeping);
         }
     }
 

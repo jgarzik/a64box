@@ -29,8 +29,18 @@ pub use lift::{
     Compiler, FLAG_DZE, FLAG_FP_ENABLED, FLAG_LSE, FLAG_SP_ALIGN, FLAG_SP_SEL, FLAG_USER, is_lifted,
 };
 
-/// Hard cap on shared executable code cache size (lazily backed by Linux).
+/// Default W^X code cache size (128 MiB, split into two 64 MiB ping-pong halves
+/// for epoch-quiescent reclamation). Configurable via `ARMEMU_CODE_CACHE_MIB`.
 const CODE_CACHE_BYTES: usize = 128 << 20;
+
+fn configured_code_cache_bytes() -> usize {
+    let mib = std::env::var("ARMEMU_CODE_CACHE_MIB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|m| m.clamp(1, 512))
+        .unwrap_or(CODE_CACHE_BYTES >> 20);
+    mib << 20
+}
 const SHARDS: usize = 64;
 
 /// Return codes from a JIT-compiled native block back to the vCPU loop.
@@ -204,19 +214,41 @@ struct CompileQueue {
     shutdown: bool,
 }
 
+struct ArenaState {
+    cursor: usize,
+    active_half: usize,
+    reclaims: u64,
+}
+
 struct JitInner {
     ram: Arc<Ram>,
     arena: WxArena,
-    cursor: Mutex<usize>,
+    half_len: usize,
+    arena_state: Mutex<ArenaState>,
     shards: [RwLock<FastMap<u64, Entry>>; SHARDS],
     queue: Mutex<CompileQueue>,
     cvar: Condvar,
+    reclaim_epoch: AtomicU64,
+    vcpu_epochs: Box<[AtomicU64]>,
+    vcpu_active: Box<[AtomicBool]>,
     compiled: AtomicUsize,
     compile_ns: AtomicU64,
     used_bytes: AtomicUsize,
 }
 
 impl JitInner {
+    fn all_vcpus_quiesced(&self, target: u64) -> bool {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        for i in 0..self.vcpu_epochs.len() {
+            if self.vcpu_active[i].load(Ordering::Acquire)
+                && self.vcpu_epochs[i].load(Ordering::Acquire) < target
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn publish(
         &self,
         phys_addr: u64,
@@ -226,17 +258,31 @@ impl JitInner {
         ic_all_epoch: u64,
         machine_code: &[u8],
     ) -> Option<JitFn> {
-        if machine_code.is_empty() {
+        if machine_code.is_empty() || machine_code.len() > self.half_len {
             return None;
         }
         let offset = {
-            let mut cursor = self.cursor.lock().unwrap();
-            let aligned = (*cursor + 15) & !15;
-            let end = aligned.checked_add(machine_code.len())?;
-            if end > self.arena.len {
-                return None;
+            let mut st = self.arena_state.lock().unwrap();
+            let half_end = (st.active_half + 1) * self.half_len;
+            let mut aligned = (st.cursor + 15) & !15;
+            let mut end = aligned.checked_add(machine_code.len())?;
+            if end > half_end {
+                // Attempt epoch-quiescent flip to the inactive half of the W^X arena.
+                let cur_epoch = self.reclaim_epoch.load(Ordering::Acquire);
+                if !self.all_vcpus_quiesced(cur_epoch) {
+                    return None;
+                }
+                for shard in &self.shards {
+                    shard.write().unwrap().clear();
+                }
+                st.active_half ^= 1;
+                st.reclaims += 1;
+                aligned = st.active_half * self.half_len;
+                end = aligned + machine_code.len();
+                self.reclaim_epoch.fetch_add(1, Ordering::Release);
             }
-            // SAFETY: `[aligned .. end)` is exclusively reserved under `self.cursor`.
+            // SAFETY: `[aligned .. end)` lies exclusively in the quiescent active half
+            // under `self.arena_state`.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     machine_code.as_ptr(),
@@ -244,8 +290,9 @@ impl JitInner {
                     machine_code.len(),
                 );
             }
-            *cursor = end;
-            self.used_bytes.store(end, Ordering::Relaxed);
+            st.cursor = end;
+            self.used_bytes
+                .store(end - st.active_half * self.half_len, Ordering::Relaxed);
             aligned
         };
         std::sync::atomic::fence(Ordering::Release);
@@ -336,12 +383,23 @@ impl Drop for JitCache {
 }
 
 impl JitCache {
-    pub fn new(ram: Arc<Ram>) -> std::io::Result<Self> {
+    pub fn new(ram: Arc<Ram>, vcpus: usize) -> std::io::Result<Self> {
+        Self::with_capacity(ram, vcpus, configured_code_cache_bytes())
+    }
+
+    pub fn with_capacity(ram: Arc<Ram>, vcpus: usize, bytes: usize) -> std::io::Result<Self> {
+        let len = bytes.max(64 * 1024) & !8191;
+        let half_len = len / 2;
         Ok(Self {
             inner: Arc::new(JitInner {
                 ram,
-                arena: WxArena::new(CODE_CACHE_BYTES)?,
-                cursor: Mutex::new(0),
+                arena: WxArena::new(len)?,
+                half_len,
+                arena_state: Mutex::new(ArenaState {
+                    cursor: 0,
+                    active_half: 0,
+                    reclaims: 0,
+                }),
                 shards: std::array::from_fn(|_| {
                     RwLock::new(FastMap::with_capacity_and_hasher(64, Default::default()))
                 }),
@@ -351,6 +409,9 @@ impl JitCache {
                     shutdown: false,
                 }),
                 cvar: Condvar::new(),
+                reclaim_epoch: AtomicU64::new(0),
+                vcpu_epochs: (0..vcpus).map(|_| AtomicU64::new(0)).collect(),
+                vcpu_active: (0..vcpus).map(|_| AtomicBool::new(false)).collect(),
                 compiled: AtomicUsize::new(0),
                 compile_ns: AtomicU64::new(0),
                 used_bytes: AtomicUsize::new(0),
@@ -358,6 +419,30 @@ impl JitCache {
             workers_started: AtomicBool::new(false),
             workers: Mutex::new(Vec::new()),
         })
+    }
+
+    #[inline]
+    pub fn reclaim_epoch(&self) -> u64 {
+        self.inner.reclaim_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn ack_reclaim(&self, vcpu: usize, epoch: u64) {
+        if let Some(slot) = self.inner.vcpu_epochs.get(vcpu) {
+            slot.store(epoch, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub fn set_vcpu_active(&self, vcpu: usize, active: bool) {
+        if let Some(slot) = self.inner.vcpu_active.get(vcpu) {
+            slot.store(active, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn reclaim_count(&self) -> u64 {
+        self.inner.arena_state.lock().unwrap().reclaims
     }
 
     #[inline]
@@ -607,7 +692,7 @@ impl JitL1 {
         }
         debug_assert_eq!(self.rx_base, rx_base as u64);
         let off = (func as usize) - rx_base;
-        debug_assert!(off < CODE_CACHE_BYTES);
+        debug_assert!(off < (512 << 20));
         let slot = &mut self.slots[l1_slot_index(va)];
         slot.va = va;
         slot.meta = self.epoch_shifted | (flags as u32);
@@ -655,6 +740,7 @@ const HOT_SLOTS: usize = 16384;
 pub struct JitState {
     pub l1: JitL1,
     pub code_epoch: u64,
+    pub reclaim_epoch: u64,
     hot: Box<[u16]>,
     compiler: Option<Box<Compiler>>,
     pub enabled: bool,
@@ -668,6 +754,7 @@ impl Default for JitState {
         Self {
             l1: JitL1::default(),
             code_epoch: 0,
+            reclaim_epoch: 0,
             hot: vec![0u16; HOT_SLOTS].into_boxed_slice(),
             compiler: None,
             enabled: cfg.enabled,
@@ -1329,7 +1416,7 @@ mod tests {
     #[test]
     fn wx_arena_publishes_and_executes_cranelift_code_with_ram_coherency() {
         let (mut cpu, board) = machine();
-        let cache = JitCache::new(Arc::clone(&board.ram)).unwrap();
+        let cache = JitCache::new(Arc::clone(&board.ram), 1).unwrap();
 
         // Build a tiny Cranelift function matching `JitFn`:
         //   cpu.arch.x[0] = cpu.arch.x[0].wrapping_add(41); return EXIT_CONTINUE;
@@ -1586,5 +1673,64 @@ mod tests {
         assert_eq!(cpu.x[4], 10);
         assert_eq!(cpu.x[9], 25);
         assert_eq!(board.ram.read_u64(data_va + 0x80), Some(42));
+    }
+
+    #[test]
+    fn wx_arena_ping_pong_reclaims_under_churn() {
+        let (_cpu, board) = crate::cpu::tests::machine();
+        // Tiny 64 KiB arena (32 KiB per half) forces multiple ping-pong reclaims.
+        let cache = JitCache::with_capacity(Arc::clone(&board.ram), 2, 64 * 1024).unwrap();
+        cache.set_vcpu_active(0, true);
+        cache.set_vcpu_active(1, true);
+        let pfn = 0usize;
+        board.ram.mark_code_page(pfn);
+        let page_ep = board.ram.page_epoch(pfn);
+        let ic_ep = board.ram.ic_all_epoch();
+        let fake_code = vec![0xc3u8; 4096]; // x86-64 RET
+
+        // Fill half 0 (8 * 4 KiB = 32 KiB).
+        for i in 0..8u64 {
+            assert!(
+                cache
+                    .publish(0x4000_0000 + i * 4, 0, pfn, page_ep, ic_ep, &fake_code)
+                    .is_some()
+            );
+        }
+        assert_eq!(cache.reclaim_count(), 0);
+        // 9th publish flips cleanly from half 0 -> half 1 (epoch 0 -> 1).
+        assert!(
+            cache
+                .publish(0x4000_0100, 0, pfn, page_ep, ic_ep, &fake_code)
+                .is_some()
+        );
+        assert_eq!(cache.reclaim_count(), 1);
+        assert_eq!(cache.reclaim_epoch(), 1);
+
+        // Fill the rest of half 1 (7 more * 4 KiB).
+        for i in 1..8u64 {
+            assert!(
+                cache
+                    .publish(0x4000_0100 + i * 4, 0, pfn, page_ep, ic_ep, &fake_code)
+                    .is_some()
+            );
+        }
+        // Attempting to flip back to half 0 BEFORE vCPU 1 acks epoch 1 must refuse (None).
+        cache.ack_reclaim(0, 1);
+        assert!(
+            cache
+                .publish(0x4000_0200, 0, pfn, page_ep, ic_ep, &fake_code)
+                .is_none()
+        );
+        assert_eq!(cache.reclaim_count(), 1);
+
+        // Once vCPU 1 quiesces (acks epoch 1), flip 1 -> 0 succeeds cleanly.
+        cache.ack_reclaim(1, 1);
+        assert!(
+            cache
+                .publish(0x4000_0200, 0, pfn, page_ep, ic_ep, &fake_code)
+                .is_some()
+        );
+        assert_eq!(cache.reclaim_count(), 2);
+        assert_eq!(cache.reclaim_epoch(), 2);
     }
 }
