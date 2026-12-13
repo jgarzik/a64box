@@ -77,8 +77,13 @@ ISO as a disk and drop the `break=` argument. Give the guest 4096 MiB.
 ```bash
 armemu -m 4096 -kernel target/ubuntu/Image -initrd target/ubuntu/initrd \
     -drive file=ubuntu-26.04.1-live-server-arm64.iso,format=raw,media=cdrom \
-    -append "console=ttyAMA0"
+    -append "console=ttyAMA0 systemd.default_device_timeout_sec=1800"
 ```
+
+systemd starts, and the installer's first screen appears on the console
+after about 43 minutes. The interpreter is several times slower than QEMU,
+and the `systemd.` argument stops systemd giving up on the serial port
+while udev is still starting.
 
 ## Console
 

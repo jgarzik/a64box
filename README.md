@@ -36,10 +36,10 @@ under mixed load for months.
 
 armemu is an early prototype. A Rust interpreter executes one vCPU at EL0 and
 EL1 on a minimal `virt` board with a GICv2, generic timer and PL011 console.
-It boots Ubuntu Server 26.04.1 from its kernel and initramfs to an
-interactive BusyBox rescue shell. Differential tests check every implemented
-instruction class against QEMU. A VirtIO block device attaches one raw
-disk image. The guest has no network device yet, and native translation
+It boots the Ubuntu Server 26.04.1 live ISO through systemd to the
+installer on the serial console, with no failed unit, in about 43 minutes;
+QEMU takes 7. Differential tests check every implemented instruction class
+against QEMU. A VirtIO block device attaches one raw disk image. The guest has no network device yet, and native translation
 does not exist. The [roadmap](doc/roadmap.md) lists what remains.
 
 ## Quick start

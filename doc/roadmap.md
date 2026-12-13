@@ -7,10 +7,15 @@ the performance and reliability milestones as well.
 
 ## Milestones
 
-### Boot Ubuntu to a login
+### Interpreter speed
 
-- Boot the live-server ISO through systemd to the installer or a login on
-  the serial console.
+The live ISO reaches its installer in 43 minutes, against 7 on QEMU. The
+profile from `ARMEMU_STATS` names the first targets.
+
+- Cache decoded instructions per page so the hot loop stops re-decoding.
+- Stop the TLB thrashing when more than eight address spaces are runnable:
+  share global kernel entries between sets and keep more sets.
+- Run an install to completion and boot the installed system.
 
 ### Architecture core
 
