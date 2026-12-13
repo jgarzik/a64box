@@ -385,7 +385,7 @@ fn open_drive(drive: &Drive) -> Result<VirtioBlock, Box<dyn Error>> {
 
 fn run(config: Config) -> Result<(), Box<dyn Error>> {
     if !cpu::host_supported() {
-        return Err("this host lacks FMA, which armemu requires".into());
+        return Err("this host lacks x86-64-v3 CPU features required by armemu".into());
     }
     let ram = Arc::new(ram::Ram::new(RAM_BASE, (config.mib << 20) as usize)?);
     let mut devices =

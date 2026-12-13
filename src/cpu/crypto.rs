@@ -97,49 +97,44 @@ pub fn jit_stub(op: CryptoOp) -> usize {
         }
         CryptoOp::Sha1h => asm_sha1h as *const () as usize,
         CryptoOp::Sha1c => {
-            if std::is_x86_feature_detected!("sha") && std::is_x86_feature_detected!("ssse3") {
+            if std::is_x86_feature_detected!("sha") {
                 asm_sha1c as *const () as usize
             } else {
                 sw_sha1c as *const () as usize
             }
         }
         CryptoOp::Sha1p => {
-            if std::is_x86_feature_detected!("sha") && std::is_x86_feature_detected!("ssse3") {
+            if std::is_x86_feature_detected!("sha") {
                 asm_sha1p as *const () as usize
             } else {
                 sw_sha1p as *const () as usize
             }
         }
         CryptoOp::Sha1m => {
-            if std::is_x86_feature_detected!("sha") && std::is_x86_feature_detected!("ssse3") {
+            if std::is_x86_feature_detected!("sha") {
                 asm_sha1m as *const () as usize
             } else {
                 sw_sha1m as *const () as usize
             }
         }
-        CryptoOp::Sha1su0 => {
-            if std::is_x86_feature_detected!("ssse3") {
-                asm_sha1su0 as *const () as usize
-            } else {
-                sw_sha1su0 as *const () as usize
-            }
-        }
+        // SSSE3 is guaranteed by armemu's x86-64-v3 baseline.
+        CryptoOp::Sha1su0 => asm_sha1su0 as *const () as usize,
         CryptoOp::Sha1su1 => {
-            if std::is_x86_feature_detected!("sha") && std::is_x86_feature_detected!("ssse3") {
+            if std::is_x86_feature_detected!("sha") {
                 asm_sha1su1 as *const () as usize
             } else {
                 sw_sha1su1 as *const () as usize
             }
         }
         CryptoOp::Sha256h => {
-            if std::is_x86_feature_detected!("sha") && std::is_x86_feature_detected!("ssse3") {
+            if std::is_x86_feature_detected!("sha") {
                 asm_sha256h as *const () as usize
             } else {
                 sw_sha256h as *const () as usize
             }
         }
         CryptoOp::Sha256h2 => {
-            if std::is_x86_feature_detected!("sha") && std::is_x86_feature_detected!("ssse3") {
+            if std::is_x86_feature_detected!("sha") {
                 asm_sha256h2 as *const () as usize
             } else {
                 sw_sha256h2 as *const () as usize
@@ -153,7 +148,7 @@ pub fn jit_stub(op: CryptoOp) -> usize {
             }
         }
         CryptoOp::Sha256su1 => {
-            if std::is_x86_feature_detected!("sha") && std::is_x86_feature_detected!("ssse3") {
+            if std::is_x86_feature_detected!("sha") {
                 asm_sha256su1 as *const () as usize
             } else {
                 sw_sha256su1 as *const () as usize
@@ -495,9 +490,6 @@ unsafe extern "C" fn sw_sha1p(vd: *mut u128, vn: *const u128, vm: *const u128) {
 }
 unsafe extern "C" fn sw_sha1m(vd: *mut u128, vn: *const u128, vm: *const u128) {
     unsafe { *vd = sha1_sw(CryptoOp::Sha1m, *vd, *vn, *vm) };
-}
-unsafe extern "C" fn sw_sha1su0(vd: *mut u128, vn: *const u128, vm: *const u128) {
-    unsafe { *vd = sha1_sw(CryptoOp::Sha1su0, *vd, *vn, *vm) };
 }
 unsafe extern "C" fn sw_sha1su1(vd: *mut u128, vn: *const u128) {
     unsafe { *vd = sha1_sw(CryptoOp::Sha1su1, *vd, *vn, 0) };
