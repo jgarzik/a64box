@@ -13,7 +13,7 @@ use crate::board::{Board, TlbOp};
 /// RES1 bits, with the MMU, caches and alignment checks off.
 pub const SCTLR_RESET: u64 = 0x30d0_0800;
 const SCTLR_UMA: u64 = 1 << 9;
-const SCTLR_DZE: u64 = 1 << 14;
+pub(super) const SCTLR_DZE: u64 = 1 << 14;
 const SCTLR_UCT: u64 = 1 << 15;
 const SCTLR_UCI: u64 = 1 << 26;
 
@@ -55,6 +55,7 @@ impl Timer {
 }
 
 /// EL1 registers with no dedicated field elsewhere in the CPU.
+#[repr(C)]
 pub struct Sys {
     pub spsr: u64,
     pub elr: u64,
@@ -136,11 +137,11 @@ const TTBR1_EL1: u16 = el1(2, 0, 1);
 const TCR_EL1: u16 = el1(2, 0, 2);
 const SPSR_EL1: u16 = el1(4, 0, 0);
 const ELR_EL1: u16 = el1(4, 0, 1);
-const SP_EL0: u16 = el1(4, 1, 0);
+pub(super) const SP_EL0: u16 = el1(4, 1, 0);
 const SPSEL: u16 = el1(4, 2, 0);
-const CURRENT_EL: u16 = el1(4, 2, 2);
-const NZCV: u16 = el0(4, 2, 0);
-const DAIF: u16 = el0(4, 2, 1);
+pub(super) const CURRENT_EL: u16 = el1(4, 2, 2);
+pub(super) const NZCV: u16 = el0(4, 2, 0);
+pub(super) const DAIF: u16 = el0(4, 2, 1);
 const FPCR: u16 = el0(4, 4, 0);
 const FPSR: u16 = el0(4, 4, 1);
 const AFSR0_EL1: u16 = el1(5, 1, 0);
@@ -153,13 +154,13 @@ const AMAIR_EL1: u16 = el1(10, 3, 0);
 const VBAR_EL1: u16 = el1(12, 0, 0);
 const ISR_EL1: u16 = el1(12, 1, 0);
 const CONTEXTIDR_EL1: u16 = el1(13, 0, 1);
-const TPIDR_EL1: u16 = el1(13, 0, 4);
-const TPIDR_EL0: u16 = el0(13, 0, 2);
-const TPIDRRO_EL0: u16 = el0(13, 0, 3);
+pub(super) const TPIDR_EL1: u16 = el1(13, 0, 4);
+pub(super) const TPIDR_EL0: u16 = el0(13, 0, 2);
+pub(super) const TPIDRRO_EL0: u16 = el0(13, 0, 3);
 const CNTKCTL_EL1: u16 = el1(14, 1, 0);
 const CNTFRQ_EL0: u16 = el0(14, 0, 0);
-const CNTPCT_EL0: u16 = el0(14, 0, 1);
-const CNTVCT_EL0: u16 = el0(14, 0, 2);
+pub(super) const CNTPCT_EL0: u16 = el0(14, 0, 1);
+pub(super) const CNTVCT_EL0: u16 = el0(14, 0, 2);
 const MDCCINT_EL1: u16 = key(2, 0, 0, 2, 0);
 const MDSCR_EL1: u16 = key(2, 0, 0, 2, 2);
 const MDRAR_EL1: u16 = key(2, 0, 1, 0, 0);
@@ -168,11 +169,11 @@ const OSLSR_EL1: u16 = key(2, 0, 1, 1, 4);
 const OSDLR_EL1: u16 = key(2, 0, 1, 3, 4);
 const DBGPRCR_EL1: u16 = key(2, 0, 1, 4, 4);
 
-const DC_ZVA: u16 = key(1, 3, 7, 4, 1);
+pub(super) const DC_ZVA: u16 = key(1, 3, 7, 4, 1);
 const IC_IVAU: u16 = key(1, 3, 7, 5, 1);
-const DC_CVAC: u16 = key(1, 3, 7, 10, 1);
-const DC_CVAU: u16 = key(1, 3, 7, 11, 1);
-const DC_CIVAC: u16 = key(1, 3, 7, 14, 1);
+pub(super) const DC_CVAC: u16 = key(1, 3, 7, 10, 1);
+pub(super) const DC_CVAU: u16 = key(1, 3, 7, 11, 1);
+pub(super) const DC_CIVAC: u16 = key(1, 3, 7, 14, 1);
 
 fn fields(k: u16) -> (u16, u16, u16, u16, u16) {
     (k >> 14, k >> 11 & 7, k >> 7 & 15, k >> 3 & 15, k & 7)
@@ -575,8 +576,8 @@ impl Cpu {
             // VAE1/VALE1 carry an ASID in bits 63:48; VAAE1/VAALE1 match all ASIDs.
             (0, 8, 3 | 7, 1 | 5) => {
                 let asid = self.regime.mask_asid((value >> 48) as u16);
-                self.tlb.flush_page(page, Some(asid));
-                self.invalidate_fetch();
+                let wide = self.tlb.flush_page(page, Some(asid));
+                self.invalidate_fetch_page(page, wide);
                 if crm == 3 {
                     self.shootdown_tlb(
                         board,
@@ -588,8 +589,8 @@ impl Cpu {
                 }
             }
             (0, 8, 3 | 7, 3 | 7) => {
-                self.tlb.flush_page(page, None);
-                self.invalidate_fetch();
+                let wide = self.tlb.flush_page(page, None);
+                self.invalidate_fetch_page(page, wide);
                 if crm == 3 {
                     self.shootdown_tlb(
                         board,

@@ -15,6 +15,8 @@ use std::os::fd::RawFd;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+const PAGE_EPOCHS: usize = 4096;
+
 pub struct Ram {
     /// Kept solely to unmap on drop; never dereferenced after construction.
     _map: MmapMut,
@@ -23,6 +25,9 @@ pub struct Ram {
     base: u64,
     /// One bit per 4 KiB page: set while decoded or translated code exists.
     code_pages: Box<[AtomicU64]>,
+    /// Per-PFN-bucket monotonic invalidation counters so a page that is
+    /// written and immediately re-marked still invalidates older cached code.
+    page_epochs: Box<[AtomicU64]>,
     /// Incremented whenever any tracked code page is invalidated.
     code_epoch: AtomicU64,
     /// Incremented on global instruction-cache invalidation (`IC IALLU`).
@@ -43,12 +48,14 @@ impl Ram {
         let pages = len.div_ceil(4096);
         let words = pages.div_ceil(64);
         let code_pages = (0..words).map(|_| AtomicU64::new(0)).collect();
+        let page_epochs = (0..PAGE_EPOCHS).map(|_| AtomicU64::new(1)).collect();
         Ok(Self {
             _map: map,
             ptr,
             len,
             base,
             code_pages,
+            page_epochs,
             code_epoch: AtomicU64::new(1),
             ic_all_epoch: AtomicU64::new(1),
         })
@@ -114,7 +121,8 @@ impl Ram {
         word.fetch_or(mask, Ordering::AcqRel) & mask != 0
     }
 
-    /// Clears the code-page bit for `pfn`, bumping [`Self::code_epoch`] if it was set.
+    /// Clears the code-page bit for `pfn`, bumping its page epoch and
+    /// [`Self::code_epoch`] if it was set.
     pub fn clear_code_page(&self, pfn: usize) -> bool {
         let Some(word) = self.code_pages.get(pfn >> 6) else {
             return false;
@@ -124,6 +132,7 @@ impl Ram {
             return false;
         }
         if word.fetch_and(!mask, Ordering::AcqRel) & mask != 0 {
+            self.page_epochs[pfn & (PAGE_EPOCHS - 1)].fetch_add(1, Ordering::Release);
             self.code_epoch.fetch_add(1, Ordering::Release);
             true
         } else {
@@ -132,7 +141,7 @@ impl Ram {
     }
 
     /// Clears code-page bits for every 4 KiB page touched by `[pa, pa + len)`.
-    /// Bumps [`Self::code_epoch`] once if any bit was cleared.
+    /// Bumps affected page epochs and [`Self::code_epoch`] once if any bit was cleared.
     pub fn invalidate_code_range(&self, pa: u64, len: usize) -> bool {
         if len == 0 {
             return false;
@@ -149,6 +158,7 @@ impl Ram {
             if word.load(Ordering::Acquire) & mask != 0
                 && word.fetch_and(!mask, Ordering::AcqRel) & mask != 0
             {
+                self.page_epochs[pfn & (PAGE_EPOCHS - 1)].fetch_add(1, Ordering::Release);
                 invalidated = true;
             }
         }
@@ -156,6 +166,11 @@ impl Ram {
             self.code_epoch.fetch_add(1, Ordering::Release);
         }
         invalidated
+    }
+
+    #[inline]
+    pub fn page_epoch(&self, pfn: usize) -> u64 {
+        self.page_epochs[pfn & (PAGE_EPOCHS - 1)].load(Ordering::Acquire)
     }
 
     #[inline]

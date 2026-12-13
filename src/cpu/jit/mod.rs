@@ -1,0 +1,1507 @@
+//! Shared dual-mapped W^X JIT code cache and Cranelift execution backend.
+//!
+//! Native x86-64 code is allocated inside a bounded 64 MiB `memfd_create`
+//! arena mapped twice: once `PROT_READ | PROT_WRITE` for emission and once
+//! `PROT_READ | PROT_EXEC` for execution across all vCPU threads. This
+//! maintains strict W^X without `mprotect` syscalls or host TLB shootdowns.
+//!
+//! Blocks are keyed by `(guest_phys_addr, context_flags)` so kernel, libc
+//! and shared binaries compile once across all ASIDs, KPTI transitions and
+//! SMP vCPUs. Coherence with self-modifying code, DMA writes and `IC`
+//! maintenance reuses [`Ram`]'s atomic code-page bitmap and epoch counters.
+
+mod lift;
+
+use super::decode::{AtomicOp, Insn};
+use super::mmu::Access;
+use super::{Cpu, Exclusive, Fault, exec};
+use crate::board::Board;
+use crate::ram::Ram;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::io::Error;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::thread::JoinHandle;
+
+pub use lift::{
+    Compiler, FLAG_DZE, FLAG_FP_ENABLED, FLAG_LSE, FLAG_SP_ALIGN, FLAG_SP_SEL, FLAG_USER, is_lifted,
+};
+
+/// Hard cap on shared executable code cache size (lazily backed by Linux).
+const CODE_CACHE_BYTES: usize = 128 << 20;
+const SHARDS: usize = 64;
+
+/// Return codes from a JIT-compiled native block back to the vCPU loop.
+pub const EXIT_CONTINUE: u64 = 0;
+pub const EXIT_FALLBACK: u64 = 1;
+pub const EXIT_FAULT: u64 = 2;
+pub const EXIT_SP_ALIGN: u64 = 3;
+
+/// Status codes returned by slow memory/atomic helpers to JIT code.
+pub const STATUS_OK: u64 = 0;
+pub const STATUS_FAULT: u64 = 1;
+pub const STATUS_SMC: u64 = 2;
+pub const STATUS_EXCL_FAIL: u64 = 3;
+
+/// Native x86-64 entry point for a compiled guest region.
+///
+/// ABI: SysV AMD64 (`rdi = *mut Cpu`, `rsi = *const Board`), returning one of
+/// `EXIT_CONTINUE`, `EXIT_FALLBACK`, or `EXIT_FAULT`.
+pub type JitFn = unsafe extern "C" fn(*mut Cpu, *const Board) -> u64;
+
+/// Dual-mapped W^X anonymous memory arena backed by one Linux `memfd`.
+struct WxArena {
+    rw: NonNull<u8>,
+    rx: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: `rw` writes are serialized by `JitCache::alloc` and only target
+// freshly allocated unshared ranges; `rx` is read/executed concurrently after
+// a Release/Acquire publication fence.
+unsafe impl Send for WxArena {}
+unsafe impl Sync for WxArena {}
+
+impl WxArena {
+    fn new(len: usize) -> std::io::Result<Self> {
+        // SAFETY: standard Linux `memfd_create`, `ftruncate`, `mmap`, `close`.
+        unsafe {
+            let fd = libc::memfd_create(c"armemu-jit".as_ptr(), libc::MFD_CLOEXEC);
+            if fd < 0 {
+                return Err(Error::last_os_error());
+            }
+            if libc::ftruncate(fd, len as libc::off_t) != 0 {
+                let err = Error::last_os_error();
+                libc::close(fd);
+                return Err(err);
+            }
+            let rw = libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            );
+            if rw == libc::MAP_FAILED {
+                let err = Error::last_os_error();
+                libc::close(fd);
+                return Err(err);
+            }
+            let rx = libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_EXEC,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            );
+            let rx_err = if rx == libc::MAP_FAILED {
+                Some(Error::last_os_error())
+            } else {
+                None
+            };
+            libc::close(fd);
+            if let Some(err) = rx_err {
+                libc::munmap(rw, len);
+                return Err(err);
+            }
+            Ok(Self {
+                rw: NonNull::new_unchecked(rw.cast()),
+                rx: NonNull::new_unchecked(rx.cast()),
+                len,
+            })
+        }
+    }
+}
+
+impl Drop for WxArena {
+    fn drop(&mut self) {
+        // SAFETY: `rw` and `rx` were mapped with `self.len` bytes in `WxArena::new`.
+        unsafe {
+            libc::munmap(self.rx.as_ptr().cast(), self.len);
+            libc::munmap(self.rw.as_ptr().cast(), self.len);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    pfn: usize,
+    page_epoch: u64,
+    ic_all_epoch: u64,
+    func: JitFn,
+}
+
+#[inline]
+pub fn block_key(phys_addr: u64, flags: u8) -> u64 {
+    debug_assert!(phys_addr & 3 == 0);
+    (phys_addr >> 2) | ((flags as u64) << 40)
+}
+
+#[inline]
+fn shard_index(key: u64) -> usize {
+    ((key ^ (key >> 10)) as usize) & (SHARDS - 1)
+}
+
+const MAX_PENDING_JOBS: usize = 512;
+
+/// One asynchronous Cranelift compilation request.
+pub struct CompileJob {
+    pub phys_addr: u64,
+    pub flags: u8,
+    pub pfn: usize,
+    pub page_epoch: u64,
+    pub ic_all_epoch: u64,
+    pub start_idx: usize,
+    pub insns: Arc<[Insn; 1024]>,
+}
+
+/// Fast non-cryptographic `u64` hasher for internal `JitCache` shards
+/// (avoids SipHash overhead on millions of `JitL1`-miss lookups).
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (b as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i.wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+type FastSet<K> = HashSet<K, BuildHasherDefault<FastHasher>>;
+
+struct CompileQueue {
+    jobs: VecDeque<CompileJob>,
+    in_flight: FastSet<u64>,
+    shutdown: bool,
+}
+
+struct JitInner {
+    ram: Arc<Ram>,
+    arena: WxArena,
+    cursor: Mutex<usize>,
+    shards: [RwLock<FastMap<u64, Entry>>; SHARDS],
+    queue: Mutex<CompileQueue>,
+    cvar: Condvar,
+    compiled: AtomicUsize,
+    compile_ns: AtomicU64,
+    used_bytes: AtomicUsize,
+}
+
+impl JitInner {
+    fn publish(
+        &self,
+        phys_addr: u64,
+        flags: u8,
+        pfn: usize,
+        page_epoch: u64,
+        ic_all_epoch: u64,
+        machine_code: &[u8],
+    ) -> Option<JitFn> {
+        if machine_code.is_empty() {
+            return None;
+        }
+        let offset = {
+            let mut cursor = self.cursor.lock().unwrap();
+            let aligned = (*cursor + 15) & !15;
+            let end = aligned.checked_add(machine_code.len())?;
+            if end > self.arena.len {
+                return None;
+            }
+            // SAFETY: `[aligned .. end)` is exclusively reserved under `self.cursor`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    machine_code.as_ptr(),
+                    self.arena.rw.as_ptr().add(aligned),
+                    machine_code.len(),
+                );
+            }
+            *cursor = end;
+            self.used_bytes.store(end, Ordering::Relaxed);
+            aligned
+        };
+        std::sync::atomic::fence(Ordering::Release);
+        // SAFETY: `rx + offset` aliases the just-written x86-64 function in the
+        // `PROT_READ | PROT_EXEC` mapping and matches the `JitFn` SysV ABI.
+        let func: JitFn = unsafe { std::mem::transmute(self.arena.rx.as_ptr().add(offset)) };
+        let key = block_key(phys_addr, flags);
+        let mut shard = self.shards[shard_index(key)].write().unwrap();
+        shard.insert(
+            key,
+            Entry {
+                pfn,
+                page_epoch,
+                ic_all_epoch,
+                func,
+            },
+        );
+        self.compiled.fetch_add(1, Ordering::Relaxed);
+        Some(func)
+    }
+
+    fn worker_loop(self: Arc<Self>) {
+        let mut compiler = Compiler::default();
+        loop {
+            let job = {
+                let mut q = self.queue.lock().unwrap();
+                loop {
+                    if q.shutdown {
+                        return;
+                    }
+                    if let Some(job) = q.jobs.pop_front() {
+                        break job;
+                    }
+                    q = self.cvar.wait(q).unwrap();
+                }
+            };
+            let key = block_key(job.phys_addr, job.flags);
+            if self.ram.page_epoch(job.pfn) == job.page_epoch
+                && self.ram.ic_all_epoch() == job.ic_all_epoch
+            {
+                let t0 = std::time::Instant::now();
+                if let Some(code) = compiler.compile_region(&job.insns, job.start_idx, job.flags) {
+                    self.compile_ns
+                        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    if self.ram.page_epoch(job.pfn) == job.page_epoch
+                        && self.ram.ic_all_epoch() == job.ic_all_epoch
+                    {
+                        let _ = self.publish(
+                            job.phys_addr,
+                            job.flags,
+                            job.pfn,
+                            job.page_epoch,
+                            job.ic_all_epoch,
+                            &code,
+                        );
+                    }
+                }
+            }
+            let mut q = self.queue.lock().unwrap();
+            q.in_flight.remove(&key);
+        }
+    }
+}
+
+/// Shared, thread-safe, W^X compiled-code cache owned by [`Board`], with a
+/// lazily spawned background Cranelift compiler pool.
+pub struct JitCache {
+    inner: Arc<JitInner>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Drop for JitCache {
+    fn drop(&mut self) {
+        {
+            let mut q = self.inner.queue.lock().unwrap();
+            q.shutdown = true;
+            q.jobs.clear();
+        }
+        self.inner.cvar.notify_all();
+        let workers = std::mem::take(&mut *self.workers.lock().unwrap());
+        for handle in workers {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl JitCache {
+    pub fn new(ram: Arc<Ram>) -> std::io::Result<Self> {
+        Ok(Self {
+            inner: Arc::new(JitInner {
+                ram,
+                arena: WxArena::new(CODE_CACHE_BYTES)?,
+                cursor: Mutex::new(0),
+                shards: std::array::from_fn(|_| RwLock::new(FastMap::default())),
+                queue: Mutex::new(CompileQueue {
+                    jobs: VecDeque::new(),
+                    in_flight: FastSet::default(),
+                    shutdown: false,
+                }),
+                cvar: Condvar::new(),
+                compiled: AtomicUsize::new(0),
+                compile_ns: AtomicU64::new(0),
+                used_bytes: AtomicUsize::new(0),
+            }),
+            workers: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[inline]
+    pub fn rx_base(&self) -> usize {
+        self.inner.arena.rx.as_ptr() as usize
+    }
+
+    pub fn record_compile_ns(&self, ns: u64) {
+        self.inner.compile_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Returns `(compiled_regions, compile_ms, code_cache_kib)`.
+    pub fn stats(&self) -> (usize, u64, usize) {
+        (
+            self.inner.compiled.load(Ordering::Relaxed),
+            self.inner.compile_ns.load(Ordering::Relaxed) / 1_000_000,
+            self.inner.used_bytes.load(Ordering::Relaxed) / 1024,
+        )
+    }
+
+    /// Number of compiled regions published into this cache.
+    #[cfg(test)]
+    pub fn compiled_count(&self) -> usize {
+        self.inner.compiled.load(Ordering::Relaxed)
+    }
+
+    /// Looks up a valid compiled region for `(phys_addr, flags)`, returning
+    /// `(fn_ptr, observed_code_epoch)` if present and still coherent with `ram`.
+    pub fn lookup(&self, ram: &Ram, phys_addr: u64, flags: u8) -> Option<(JitFn, u64)> {
+        let key = block_key(phys_addr, flags);
+        let cur_code = ram.code_epoch();
+        let cur_ic = ram.ic_all_epoch();
+        let shard = self.inner.shards[shard_index(key)].read().unwrap();
+        let entry = shard.get(&key)?;
+        if entry.ic_all_epoch == cur_ic && entry.page_epoch == ram.page_epoch(entry.pfn) {
+            return Some((entry.func, cur_code));
+        }
+        None
+    }
+
+    /// Queues `job` for asynchronous background compilation (lazily spawning
+    /// compiler worker threads on first use). Returns immediately so the vCPU
+    /// never stalls on Cranelift codegen.
+    pub fn enqueue(&self, job: CompileJob) {
+        let key = block_key(job.phys_addr, job.flags);
+        let spawn = {
+            let mut q = self.inner.queue.lock().unwrap();
+            if q.shutdown || q.jobs.len() >= MAX_PENDING_JOBS || !q.in_flight.insert(key) {
+                return;
+            }
+            q.jobs.push_back(job);
+            true
+        };
+        if spawn {
+            let mut workers = self.workers.lock().unwrap();
+            if workers.is_empty() {
+                let n = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(2)
+                    .clamp(1, 8);
+                for i in 0..n {
+                    let inner = Arc::clone(&self.inner);
+                    if let Ok(h) = std::thread::Builder::new()
+                        .name(format!("armemu-jit-{i}"))
+                        .spawn(move || inner.worker_loop())
+                    {
+                        workers.push(h);
+                    }
+                }
+            }
+            self.inner.cvar.notify_one();
+        }
+    }
+
+    /// Allocates space in the W^X arena, copies `machine_code` into the `RW`
+    /// mapping, publishes the corresponding `RX` function pointer into the
+    /// sharded table, and returns it. Returns `None` if the arena cap is full.
+    pub fn publish(
+        &self,
+        phys_addr: u64,
+        flags: u8,
+        pfn: usize,
+        page_epoch: u64,
+        ic_all_epoch: u64,
+        machine_code: &[u8],
+    ) -> Option<JitFn> {
+        self.inner.publish(
+            phys_addr,
+            flags,
+            pfn,
+            page_epoch,
+            ic_all_epoch,
+            machine_code,
+        )
+    }
+}
+
+/// Per-vCPU direct-mapped L1 block cache (zero atomics, O(1) epoch-counter flush).
+/// Laid out `#[repr(C)]` so JIT epilogues probe it inline for tail-call chaining.
+/// Each 16-byte slot packs `(va: u64, meta: u32, rx_off: u32)` where `rx_off` is
+/// the byte offset from `WxArena::rx`, fitting 4 slots per 64-byte cache line.
+pub const L1_SLOTS: usize = 8192;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct L1Slot {
+    pub va: u64,
+    /// Packed `(epoch << 8) | (flags as u32)` (24-bit epoch, 8-bit context flags).
+    pub meta: u32,
+    /// Byte offset from `JitL1::rx_base` (or `u32::MAX` when empty).
+    pub rx_off: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<L1Slot>() == 16);
+    assert!(std::mem::offset_of!(L1Slot, va) == 0);
+    assert!(std::mem::offset_of!(L1Slot, meta) == 8);
+    assert!(std::mem::offset_of!(L1Slot, rx_off) == 12);
+};
+
+#[repr(C)]
+pub struct JitL1 {
+    /// Cached raw pointer to `slots.as_ptr()` for single-load JIT inline lookup.
+    pub ptr: *const L1Slot,
+    /// Base address of `WxArena::rx` so 32-bit slot offsets resolve in 1 add.
+    pub rx_base: u64,
+    /// Current 24-bit epoch shifted left by 8 (`1..0x0100_0000` in bits 31..8).
+    pub epoch_shifted: u32,
+    slots: Box<[L1Slot]>,
+    /// 1024-bit Bloom filter of `(va >> 12)` pages inserted since the last flush,
+    /// letting single-page `TLBI VAE1` skip wiping `JitL1` for data pages.
+    pages: [u64; 16],
+}
+
+const _: () = {
+    assert!(std::mem::offset_of!(JitL1, ptr) == 0);
+    assert!(std::mem::offset_of!(JitL1, rx_base) == 8);
+    assert!(std::mem::offset_of!(JitL1, epoch_shifted) == 16);
+};
+
+impl Default for JitL1 {
+    fn default() -> Self {
+        let slots = vec![
+            L1Slot {
+                va: 1,
+                meta: 0,
+                rx_off: u32::MAX,
+            };
+            L1_SLOTS
+        ]
+        .into_boxed_slice();
+        let ptr = slots.as_ptr();
+        Self {
+            ptr,
+            rx_base: 0,
+            epoch_shifted: 1 << 8,
+            slots,
+            pages: [0; 16],
+        }
+    }
+}
+
+impl JitL1 {
+    #[inline]
+    pub fn epoch(&self) -> u32 {
+        self.epoch_shifted
+    }
+
+    #[inline]
+    pub fn may_contain_page(&self, va: u64) -> bool {
+        let p = ((va >> 12) as usize) & 1023;
+        (self.pages[p >> 6] & (1u64 << (p & 63))) != 0
+    }
+
+    #[inline]
+    pub fn invalidate(&mut self) {
+        self.epoch_shifted = self.epoch_shifted.wrapping_add(1 << 8);
+        if self.epoch_shifted == 0 {
+            for slot in &mut self.slots {
+                slot.meta = 0;
+            }
+            self.epoch_shifted = 1 << 8;
+        }
+        self.pages = [0; 16];
+    }
+
+    #[inline]
+    pub fn lookup(&self, va: u64, flags: u8) -> Option<JitFn> {
+        let slot = &self.slots[((va >> 2) as usize) & (L1_SLOTS - 1)];
+        let want = self.epoch_shifted | (flags as u32);
+        if slot.va == va && slot.meta == want {
+            let addr = (self.rx_base as usize) + (slot.rx_off as usize);
+            // SAFETY: `rx_base + rx_off` was stored from a valid `JitFn` in `Self::insert`.
+            Some(unsafe { std::mem::transmute::<usize, JitFn>(addr) })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn insert(&mut self, va: u64, flags: u8, rx_base: usize, func: JitFn) {
+        if self.rx_base == 0 {
+            self.rx_base = rx_base as u64;
+        }
+        debug_assert_eq!(self.rx_base, rx_base as u64);
+        let off = (func as usize) - rx_base;
+        debug_assert!(off < CODE_CACHE_BYTES);
+        let slot = &mut self.slots[((va >> 2) as usize) & (L1_SLOTS - 1)];
+        slot.va = va;
+        slot.meta = self.epoch_shifted | (flags as u32);
+        slot.rx_off = off as u32;
+        let p = ((va >> 12) as usize) & 1023;
+        self.pages[p >> 6] |= 1u64 << (p & 63);
+    }
+}
+
+/// Global JIT configuration read once from `ARMEMU_JIT`, `ARMEMU_JIT_THRESHOLD`,
+/// and `ARMEMU_JIT_SYNC`.
+struct JitConfig {
+    enabled: bool,
+    threshold: u16,
+    sync: bool,
+}
+
+fn jit_config() -> &'static JitConfig {
+    static CONFIG: OnceLock<JitConfig> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let enabled = std::env::var("ARMEMU_JIT")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let threshold = std::env::var("ARMEMU_JIT_THRESHOLD")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .map(|t| t.max(1))
+            .unwrap_or(64);
+        let sync = std::env::var("ARMEMU_JIT_SYNC")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(threshold == 1);
+        JitConfig {
+            enabled,
+            threshold,
+            sync,
+        }
+    })
+}
+
+const HOT_SLOTS: usize = 16384;
+
+/// Per-vCPU JIT dispatch state: L1 cache, hotness counters, and reusable compiler.
+#[repr(C)]
+pub struct JitState {
+    pub l1: JitL1,
+    pub code_epoch: u64,
+    hot: Box<[u16]>,
+    compiler: Option<Box<Compiler>>,
+    pub enabled: bool,
+    pub threshold: u16,
+    pub sync: bool,
+}
+
+impl Default for JitState {
+    fn default() -> Self {
+        let cfg = jit_config();
+        Self {
+            l1: JitL1::default(),
+            code_epoch: 0,
+            hot: vec![0u16; HOT_SLOTS].into_boxed_slice(),
+            compiler: None,
+            enabled: cfg.enabled,
+            threshold: cfg.threshold,
+            sync: cfg.sync,
+        }
+    }
+}
+
+impl JitState {
+    /// Increments the hotness counter for `va` and returns `true` when it
+    /// reaches `self.threshold` (resetting the counter afterwards).
+    #[inline]
+    pub fn bump_hot(&mut self, va: u64) -> bool {
+        let idx = ((va >> 2) as usize) & (HOT_SLOTS - 1);
+        let c = self.hot[idx].saturating_add(1);
+        if c >= self.threshold {
+            self.hot[idx] = 0;
+            true
+        } else {
+            self.hot[idx] = c;
+            false
+        }
+    }
+
+    #[inline]
+    pub fn compiler(&mut self) -> &mut Compiler {
+        self.compiler.get_or_insert_with(Box::default)
+    }
+}
+
+/// Cold helper: slow guest load (TLB miss, page crossing, or MMIO).
+/// Writes the loaded value into `*out_ptr` on success and returns `STATUS_OK`,
+/// or records `cpu.pending_fault` and returns `STATUS_FAULT` so the shared
+/// JIT exit block flushes exact pre-instruction architectural state first.
+pub(super) unsafe extern "C" fn jit_load_slow(
+    cpu: *mut Cpu,
+    board: *const Board,
+    va: u64,
+    bytes: u64,
+    user: u64,
+    out_ptr: *mut u64,
+) -> u64 {
+    // SAFETY: `cpu`, `board`, and `out_ptr` are valid pointers passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let board = &*board;
+        match cpu.load(board, va, bytes as usize, user != 0) {
+            Ok(val) => {
+                out_ptr.write(val as u64);
+                STATUS_OK
+            }
+            Err(fault) => {
+                cpu.pending_fault = Some(fault);
+                STATUS_FAULT
+            }
+        }
+    }
+}
+
+/// Cold helper: slow guest store (TLB miss, page crossing, code page SMC, or MMIO).
+/// Returns `STATUS_OK`, `STATUS_FAULT` (with `cpu.pending_fault` set), or
+/// `STATUS_SMC` (succeeded, but invalidated code pages or touched MMIO).
+pub(super) unsafe extern "C" fn jit_store_slow(
+    cpu: *mut Cpu,
+    board: *const Board,
+    va: u64,
+    bytes: u64,
+    value: u64,
+    user: u64,
+) -> u64 {
+    // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let board = &*board;
+        let before_code = cpu.ram.code_epoch();
+        let before_l1 = cpu.jit.l1.epoch();
+        match cpu.store(board, va, bytes as usize, value as u128, user != 0) {
+            Ok(()) => {
+                if cpu.ram.code_epoch() != before_code || cpu.jit.l1.epoch() != before_l1 {
+                    STATUS_SMC
+                } else {
+                    STATUS_OK
+                }
+            }
+            Err(fault) => {
+                cpu.pending_fault = Some(fault);
+                STATUS_FAULT
+            }
+        }
+    }
+}
+
+/// Cold helper: slow guest integer `LDP`/`LDPSW`.
+pub(super) unsafe extern "C" fn jit_ldp_slow(
+    cpu: *mut Cpu,
+    board: *const Board,
+    va: u64,
+    size: u64,
+    sign: u64,
+    user: u64,
+    out_ptr: *mut [u64; 2],
+) -> u64 {
+    // SAFETY: `cpu`, `board`, and `out_ptr` are valid pointers passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let board = &*board;
+        let bytes = 1u64 << size;
+        let u = user != 0;
+        let first = match cpu.load(board, va, bytes as usize, u) {
+            Ok(v) => v,
+            Err(fault) => {
+                cpu.pending_fault = Some(fault);
+                return STATUS_FAULT;
+            }
+        };
+        let second = match cpu.load(board, va.wrapping_add(bytes), bytes as usize, u) {
+            Ok(v) => v,
+            Err(fault) => {
+                cpu.pending_fault = Some(fault);
+                return STATUS_FAULT;
+            }
+        };
+        let pair = if size == 2 && sign != 0 {
+            [first as i32 as i64 as u64, second as i32 as i64 as u64]
+        } else {
+            [first as u64, second as u64]
+        };
+        out_ptr.write(pair);
+        STATUS_OK
+    }
+}
+
+/// Cold helper: slow guest integer `STP`.
+pub(super) unsafe extern "C" fn jit_stp_slow(
+    cpu: *mut Cpu,
+    board: *const Board,
+    va: u64,
+    size: u64,
+    v1: u64,
+    v2: u64,
+    user: u64,
+) -> u64 {
+    // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let board = &*board;
+        let bytes = 1u64 << size;
+        let mask = (1u128 << (8 * bytes)) - 1;
+        let both = (v1 as u128 & mask) | ((v2 as u128) << (8 * bytes));
+        let before_code = cpu.ram.code_epoch();
+        let before_l1 = cpu.jit.l1.epoch();
+        match cpu.store(board, va, (2 * bytes) as usize, both, user != 0) {
+            Ok(()) => {
+                if cpu.ram.code_epoch() != before_code || cpu.jit.l1.epoch() != before_l1 {
+                    STATUS_SMC
+                } else {
+                    STATUS_OK
+                }
+            }
+            Err(fault) => {
+                cpu.pending_fault = Some(fault);
+                STATUS_FAULT
+            }
+        }
+    }
+}
+
+/// Helper for `CRC32*` / `CRC32C*` instructions (reuses SSE4.2 hardware path).
+pub(super) extern "C" fn jit_crc(value: u64, data: u64, bytes: u64, castagnoli: u64) -> u64 {
+    exec::crc(value as u32, data, bytes as u32, castagnoli != 0) as u64
+}
+
+/// Cold helper: slow vector load (`LDR b/h/s/d/q`) writing directly to `cpu.arch.v[rt]`.
+pub(super) unsafe extern "C" fn jit_vload_slow(
+    cpu: *mut Cpu,
+    board: *const Board,
+    va: u64,
+    bytes: u64,
+    rt: u64,
+    user: u64,
+) -> u64 {
+    // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let board = &*board;
+        match cpu.load(board, va, bytes as usize, user != 0) {
+            Ok(val) => {
+                cpu.arch.v[rt as usize] = val;
+                STATUS_OK
+            }
+            Err(fault) => {
+                cpu.pending_fault = Some(fault);
+                STATUS_FAULT
+            }
+        }
+    }
+}
+
+/// Cold helper: slow vector store (`STR b/h/s/d/q`) reading directly from `cpu.arch.v[rt]`.
+pub(super) unsafe extern "C" fn jit_vstore_slow(
+    cpu: *mut Cpu,
+    board: *const Board,
+    va: u64,
+    bytes: u64,
+    rt: u64,
+    user: u64,
+) -> u64 {
+    // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let board = &*board;
+        let val = cpu.arch.v[rt as usize];
+        let before_code = cpu.ram.code_epoch();
+        let before_l1 = cpu.jit.l1.epoch();
+        match cpu.store(board, va, bytes as usize, val, user != 0) {
+            Ok(()) => {
+                if cpu.ram.code_epoch() != before_code || cpu.jit.l1.epoch() != before_l1 {
+                    STATUS_SMC
+                } else {
+                    STATUS_OK
+                }
+            }
+            Err(fault) => {
+                cpu.pending_fault = Some(fault);
+                STATUS_FAULT
+            }
+        }
+    }
+}
+
+/// Cold helper: slow vector pair load (`LDP s/d/q`).
+pub(super) unsafe extern "C" fn jit_vldp_slow(
+    cpu: *mut Cpu,
+    board: *const Board,
+    va: u64,
+    size: u64,
+    rt: u64,
+    rt2: u64,
+    user: u64,
+) -> u64 {
+    // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let board = &*board;
+        let bytes = 1u64 << size;
+        let u = user != 0;
+        let first = match cpu.load(board, va, bytes as usize, u) {
+            Ok(v) => v,
+            Err(fault) => {
+                cpu.pending_fault = Some(fault);
+                return STATUS_FAULT;
+            }
+        };
+        let second = match cpu.load(board, va.wrapping_add(bytes), bytes as usize, u) {
+            Ok(v) => v,
+            Err(fault) => {
+                cpu.pending_fault = Some(fault);
+                return STATUS_FAULT;
+            }
+        };
+        cpu.arch.v[rt as usize] = first;
+        cpu.arch.v[rt2 as usize] = second;
+        STATUS_OK
+    }
+}
+
+/// Cold helper: slow vector pair store (`STP s/d/q`).
+pub(super) unsafe extern "C" fn jit_vstp_slow(
+    cpu: *mut Cpu,
+    board: *const Board,
+    va: u64,
+    size: u64,
+    rt: u64,
+    rt2: u64,
+    user: u64,
+) -> u64 {
+    // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let board = &*board;
+        let first = cpu.arch.v[rt as usize];
+        let second = cpu.arch.v[rt2 as usize];
+        let bytes = 1u64 << size;
+        let u = user != 0;
+        let before_code = cpu.ram.code_epoch();
+        let before_l1 = cpu.jit.l1.epoch();
+        let res = if size < 4 {
+            let mask = (1u128 << (8 * bytes)) - 1;
+            let both = (first & mask) | (second << (8 * bytes));
+            cpu.store(board, va, (2 * bytes) as usize, both, u)
+        } else {
+            cpu.probe_write_range(board, va, 32, u)
+                .and_then(|()| cpu.store(board, va, 16, first, u))
+                .and_then(|()| cpu.store(board, va.wrapping_add(16), 16, second, u))
+        };
+        match res {
+            Ok(()) => {
+                if cpu.ram.code_epoch() != before_code || cpu.jit.l1.epoch() != before_l1 {
+                    STATUS_SMC
+                } else {
+                    STATUS_OK
+                }
+            }
+            Err(fault) => {
+                cpu.pending_fault = Some(fault);
+                STATUS_FAULT
+            }
+        }
+    }
+}
+
+/// Cold helper: applies pending cross-vCPU TLB/IC shootdowns on a barrier.
+pub(super) unsafe extern "C" fn jit_sync_tlb(cpu: *mut Cpu, board: *const Board) {
+    // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
+    unsafe {
+        (*cpu).sync_tlb(&*board);
+    }
+}
+
+/// Helper: clears the per-vCPU exclusive reservation (`CLREX`).
+pub(super) unsafe extern "C" fn jit_clrex(cpu: *mut Cpu) {
+    // SAFETY: `cpu` is a valid pointer passed from JIT code.
+    unsafe {
+        (*cpu).exclusive = None;
+    }
+}
+
+/// Helper: reads the guest architected counter (`CNTVCT_EL0`/`CNTPCT_EL0`).
+pub(super) unsafe extern "C" fn jit_clock_now(board: *const Board) -> u64 {
+    // SAFETY: `board` is a valid pointer passed from JIT code.
+    unsafe { (*board).clock.now() }
+}
+
+/// Cold helper: slow `DC ZVA` (Write-TLB miss, code page SMC, or MMIO/abort).
+pub(super) unsafe extern "C" fn jit_dc_zva_slow(
+    cpu: *mut Cpu,
+    board: *const Board,
+    va: u64,
+    user: u64,
+) -> u64 {
+    // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let board = &*board;
+        let aligned = va & !63;
+        let u = user != 0;
+        let map_abort = |fault: Fault| match fault {
+            Fault::Abort { code, access, .. } => Fault::Abort {
+                va,
+                code,
+                access,
+                cache: false,
+            },
+            other => other,
+        };
+        let before_code = cpu.ram.code_epoch();
+        let before_l1 = cpu.jit.l1.epoch();
+        if let Err(fault) = cpu
+            .probe_write_address(board, aligned, u)
+            .map_err(map_abort)
+        {
+            cpu.pending_fault = Some(fault);
+            return STATUS_FAULT;
+        }
+        for offset in (0..64u64).step_by(16) {
+            if let Err(fault) = cpu
+                .store(board, aligned + offset, 16, 0, u)
+                .map_err(map_abort)
+            {
+                cpu.pending_fault = Some(fault);
+                return STATUS_FAULT;
+            }
+        }
+        if cpu.ram.code_epoch() != before_code || cpu.jit.l1.epoch() != before_l1 {
+            STATUS_SMC
+        } else {
+            STATUS_OK
+        }
+    }
+}
+
+const ALIGNMENT_FSC: u8 = 0x21;
+
+/// Helper: `LDXR`/`LDAXR`/`LDXP`/`LDAXP`/`LDAR`.
+/// `packed = size | (pair << 8) | (exclusive << 16)`.
+pub(super) unsafe extern "C" fn jit_ldxr(
+    cpu: *mut Cpu,
+    board: *const Board,
+    va: u64,
+    packed: u64,
+    out_ptr: *mut [u64; 2],
+) -> u64 {
+    // SAFETY: `cpu`, `board`, and `out_ptr` are valid pointers passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let board = &*board;
+        let size = (packed & 0xff) as u8;
+        let pair = ((packed >> 8) & 1) != 0;
+        let exclusive = ((packed >> 16) & 1) != 0;
+        let bytes = 1usize << (size + pair as u8);
+        if !va.is_multiple_of(bytes as u64) {
+            cpu.pending_fault = Some(Fault::Abort {
+                va,
+                code: ALIGNMENT_FSC,
+                access: Access::Read,
+                cache: false,
+            });
+            return STATUS_FAULT;
+        }
+        let user = cpu.arch.el == 0;
+        let (value, pa) = match cpu.atomic_load(board, va, bytes, user) {
+            Ok(v) => v,
+            Err(fault) => {
+                cpu.pending_fault = Some(fault);
+                return STATUS_FAULT;
+            }
+        };
+        if exclusive {
+            cpu.exclusive = Some(Exclusive {
+                va,
+                pa,
+                bytes: bytes as u8,
+                value,
+            });
+        }
+        let res = if pair {
+            let half = 8 << size;
+            let low = (value & ((1u128 << half) - 1)) as u64;
+            let high = (value >> half) as u64;
+            [low, high]
+        } else {
+            [value as u64, 0]
+        };
+        out_ptr.write(res);
+        STATUS_OK
+    }
+}
+
+/// Helper: `STXR`/`STLXR`/`STXP`/`STLXP`/`STLR`.
+/// `packed = size | (pair << 8) | (exclusive << 16)`.
+/// Returns `STATUS_OK` (stored, `rs=0`), `STATUS_EXCL_FAIL` (failed, `rs=1`),
+/// `STATUS_SMC` (stored + invalidated code/MMIO, `rs=0`), or `STATUS_FAULT`.
+pub(super) unsafe extern "C" fn jit_stxr(
+    cpu: *mut Cpu,
+    board: *const Board,
+    va: u64,
+    packed: u64,
+    v1: u64,
+    v2: u64,
+) -> u64 {
+    // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let board = &*board;
+        let size = (packed & 0xff) as u8;
+        let pair = ((packed >> 8) & 1) != 0;
+        let exclusive = ((packed >> 16) & 1) != 0;
+        let bytes = 1usize << (size + pair as u8);
+        let mon = if exclusive {
+            match cpu.exclusive.take() {
+                Some(m) if m.va == va && m.bytes == bytes as u8 => Some(m),
+                _ => return STATUS_EXCL_FAIL,
+            }
+        } else {
+            None
+        };
+        if !va.is_multiple_of(bytes as u64) {
+            cpu.pending_fault = Some(Fault::Abort {
+                va,
+                code: ALIGNMENT_FSC,
+                access: Access::Write,
+                cache: false,
+            });
+            return STATUS_FAULT;
+        }
+        let half = 8 << size;
+        let value = if pair {
+            (v1 as u128 & ((1u128 << half) - 1)) | ((v2 as u128) << half)
+        } else {
+            v1 as u128
+        };
+        let before_code = cpu.ram.code_epoch();
+        let before_l1 = cpu.jit.l1.epoch();
+        if let Some(mon) = mon {
+            match cpu.atomic_cas(board, va, bytes, Some(mon.pa), mon.value, value) {
+                Ok((true, _)) => {
+                    if cpu.ram.code_epoch() != before_code || cpu.jit.l1.epoch() != before_l1 {
+                        STATUS_SMC
+                    } else {
+                        STATUS_OK
+                    }
+                }
+                Ok((false, _)) => STATUS_EXCL_FAIL,
+                Err(fault) => {
+                    cpu.pending_fault = Some(fault);
+                    STATUS_FAULT
+                }
+            }
+        } else {
+            let user = cpu.arch.el == 0;
+            match cpu.atomic_store_release(board, va, bytes, value, user) {
+                Ok(()) => {
+                    if cpu.ram.code_epoch() != before_code || cpu.jit.l1.epoch() != before_l1 {
+                        STATUS_SMC
+                    } else {
+                        STATUS_OK
+                    }
+                }
+                Err(fault) => {
+                    cpu.pending_fault = Some(fault);
+                    STATUS_FAULT
+                }
+            }
+        }
+    }
+}
+
+/// Helper: ARMv8.1 LSE `CAS`/`CASP`.
+/// `packed = size | (pair << 8)`.
+/// Reads expected from `*exp_io`, new from `*new_in`, writes old back to `*exp_io`.
+pub(super) unsafe extern "C" fn jit_cas(
+    cpu: *mut Cpu,
+    board: *const Board,
+    va: u64,
+    packed: u64,
+    exp_io: *mut [u64; 2],
+    new_in: *const [u64; 2],
+) -> u64 {
+    // SAFETY: `cpu`, `board`, `exp_io`, `new_in` are valid pointers passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let board = &*board;
+        let size = (packed & 0xff) as u8;
+        let pair = ((packed >> 8) & 1) != 0;
+        let bytes = 1usize << (size + pair as u8);
+        if !va.is_multiple_of(bytes as u64) {
+            cpu.pending_fault = Some(Fault::Abort {
+                va,
+                code: ALIGNMENT_FSC,
+                access: Access::Write,
+                cache: false,
+            });
+            return STATUS_FAULT;
+        }
+        let exp_arr = exp_io.read();
+        let new_arr = new_in.read();
+        let before_code = cpu.ram.code_epoch();
+        let before_l1 = cpu.jit.l1.epoch();
+        if pair {
+            let half = 8 << size;
+            let mask = (1u128 << half) - 1;
+            let expected = (exp_arr[0] as u128 & mask) | ((exp_arr[1] as u128 & mask) << half);
+            let new = (new_arr[0] as u128 & mask) | ((new_arr[1] as u128 & mask) << half);
+            match cpu.atomic_cas(board, va, bytes, None, expected, new) {
+                Ok((_, old)) => {
+                    exp_io.write([(old & mask) as u64, (old >> half) as u64]);
+                    if cpu.ram.code_epoch() != before_code || cpu.jit.l1.epoch() != before_l1 {
+                        STATUS_SMC
+                    } else {
+                        STATUS_OK
+                    }
+                }
+                Err(fault) => {
+                    cpu.pending_fault = Some(fault);
+                    STATUS_FAULT
+                }
+            }
+        } else {
+            let mask = if bytes == 8 {
+                u64::MAX as u128
+            } else {
+                (1u128 << (8 * bytes)) - 1
+            };
+            let expected = exp_arr[0] as u128 & mask;
+            let new = new_arr[0] as u128 & mask;
+            match cpu.atomic_cas(board, va, bytes, None, expected, new) {
+                Ok((_, old)) => {
+                    exp_io.write([old as u64, 0]);
+                    if cpu.ram.code_epoch() != before_code || cpu.jit.l1.epoch() != before_l1 {
+                        STATUS_SMC
+                    } else {
+                        STATUS_OK
+                    }
+                }
+                Err(fault) => {
+                    cpu.pending_fault = Some(fault);
+                    STATUS_FAULT
+                }
+            }
+        }
+    }
+}
+
+/// Helper: ARMv8.1 LSE `LD<op>`/`ST<op>`/`SWP`.
+/// `packed = size | ((op as u64) << 8)`.
+pub(super) unsafe extern "C" fn jit_atomic_rmw(
+    cpu: *mut Cpu,
+    board: *const Board,
+    va: u64,
+    packed: u64,
+    operand: u64,
+    out_ptr: *mut u64,
+) -> u64 {
+    // SAFETY: `cpu`, `board`, `out_ptr` are valid pointers passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let board = &*board;
+        let size = (packed & 0xff) as u8;
+        let op = match (packed >> 8) & 0xff {
+            0 => AtomicOp::Add,
+            1 => AtomicOp::Clr,
+            2 => AtomicOp::Eor,
+            3 => AtomicOp::Set,
+            4 => AtomicOp::Smax,
+            5 => AtomicOp::Smin,
+            6 => AtomicOp::Umax,
+            7 => AtomicOp::Umin,
+            _ => AtomicOp::Swp,
+        };
+        let bytes = 1usize << size;
+        if !va.is_multiple_of(bytes as u64) {
+            cpu.pending_fault = Some(Fault::Abort {
+                va,
+                code: ALIGNMENT_FSC,
+                access: Access::Write,
+                cache: false,
+            });
+            return STATUS_FAULT;
+        }
+        let before_code = cpu.ram.code_epoch();
+        let before_l1 = cpu.jit.l1.epoch();
+        match cpu.atomic_rmw(board, va, bytes, op, operand) {
+            Ok(old) => {
+                out_ptr.write(old);
+                if cpu.ram.code_epoch() != before_code || cpu.jit.l1.epoch() != before_l1 {
+                    STATUS_SMC
+                } else {
+                    STATUS_OK
+                }
+            }
+            Err(fault) => {
+                cpu.pending_fault = Some(fault);
+                STATUS_FAULT
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::tests::machine;
+    use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, types::I64};
+    use cranelift_codegen::settings::{self, Configurable};
+    use cranelift_codegen::{Context, control::ControlPlane};
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+
+    #[test]
+    fn wx_arena_publishes_and_executes_cranelift_code_with_ram_coherency() {
+        let (mut cpu, board) = machine();
+        let cache = JitCache::new(Arc::clone(&board.ram)).unwrap();
+
+        // Build a tiny Cranelift function matching `JitFn`:
+        //   cpu.arch.x[0] = cpu.arch.x[0].wrapping_add(41); return EXIT_CONTINUE;
+        let mut flag_builder = settings::builder();
+        flag_builder.set("opt_level", "speed").unwrap();
+        let isa = cranelift_native::builder()
+            .unwrap()
+            .finish(settings::Flags::new(flag_builder))
+            .unwrap();
+        let mut ctx = Context::new();
+        ctx.func.signature.call_conv = isa.default_call_conv();
+        ctx.func.signature.params.push(AbiParam::new(I64));
+        ctx.func.signature.params.push(AbiParam::new(I64));
+        ctx.func.signature.returns.push(AbiParam::new(I64));
+
+        let mut fbc = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        let cpu_ptr = builder.block_params(entry)[0];
+        let x0 = builder.ins().load(I64, MemFlagsData::trusted(), cpu_ptr, 0);
+        let next = builder.ins().iadd_imm_s(x0, 41);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), next, cpu_ptr, 0);
+        let ret = builder.ins().iconst(I64, EXIT_CONTINUE as i64);
+        builder.ins().return_(&[ret]);
+        builder.seal_all_blocks();
+        builder.finalize(isa.frontend_config());
+
+        let code = ctx.compile(&*isa, &mut ControlPlane::default()).unwrap();
+        let pa = 0x4000_0000u64;
+        let pfn = board.ram.pfn(pa).unwrap();
+        board.ram.mark_code_page(pfn);
+        let page_epoch = board.ram.page_epoch(pfn);
+        let ic = board.ram.ic_all_epoch();
+        let f = cache
+            .publish(pa, 0, pfn, page_epoch, ic, code.code_buffer())
+            .unwrap();
+        assert_eq!(cache.compiled_count(), 1);
+
+        // Exercise L1 cache lookup & O(1) epoch invalidation.
+        let mut l1 = JitL1::default();
+        assert!(l1.lookup(pa, 0).is_none());
+        l1.insert(pa, 0, cache.rx_base(), f);
+        assert!(l1.lookup(pa, 0).is_some());
+        assert!(l1.lookup(pa, 1).is_none());
+        l1.invalidate();
+        assert!(l1.lookup(pa, 0).is_none());
+
+        // Execute through the RX mapping and verify ArchState mutation.
+        cpu.x[0] = 1;
+        let (found, _) = cache.lookup(&board.ram, pa, 0).unwrap();
+        // SAFETY: `found` was compiled by Cranelift for `JitFn`.
+        let status = unsafe { found(&mut cpu as *mut Cpu, &board as *const Board) };
+        assert_eq!(status, EXIT_CONTINUE);
+        assert_eq!(cpu.x[0], 42);
+
+        // Writing to the tracked code page invalidates the cached JIT entry.
+        board.ram.write_bytes(pa, &[0, 0, 0, 0]).unwrap();
+        assert!(cache.lookup(&board.ram, pa, 0).is_none());
+    }
+
+    fn write_words(board: &Board, addr: u64, words: &[u32]) {
+        for (i, w) in words.iter().enumerate() {
+            board
+                .ram
+                .write_bytes(addr + 4 * i as u64, &w.to_le_bytes())
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn jit_tail_call_chaining_across_pages_without_stack_growth() {
+        let (mut cpu, board) = machine();
+        cpu.jit.enabled = true;
+        cpu.jit.threshold = 1;
+        cpu.jit.sync = true;
+
+        // Page 0 (0x4000_0000): x1 += 1; b 0x4000_1000 (+0xffc = +1023 insns)
+        let page0 = [0x9100_0421u32, 0x1400_03ff];
+        // At 0x4000_1000: add x2, x2, #2
+        // At 0x4000_1004: subs x3, x3, #1
+        // At 0x4000_1008: b.ne 0x4000_0000 -> delta = -0x1008 = -1026 insns
+        let imm19 = ((-1026i32) & 0x7ffff) as u32;
+        let bne_back = 0x5400_0001u32 | (imm19 << 5);
+        let page1 = [
+            0x9100_0842u32, // add  x2, x2, #2
+            0xf100_0463,    // subs x3, x3, #1
+            bne_back,       // b.ne 0x4000_0000
+            0xd2b0_8000,    // movz x0, #0x8400, lsl #16
+            0xf280_0100,    // movk x0, #0x0008
+            0xd400_0002,    // hvc  #0 (PSCI_SYSTEM_OFF)
+        ];
+        write_words(&board, 0x4000_0000, &page0);
+        write_words(&board, 0x4000_1000, &page1);
+        cpu.x[3] = 50_000;
+        cpu.run(&board);
+        assert_eq!(cpu.x[1], 50_000);
+        assert_eq!(cpu.x[2], 100_000);
+        assert_eq!(cpu.x[3], 0);
+        assert!(board.jit.compiled_count() >= 2);
+    }
+
+    #[test]
+    fn jit_precise_data_abort_preserves_post_index_base() {
+        let (mut cpu, board) = machine();
+        cpu.jit.enabled = true;
+        cpu.jit.threshold = 1;
+        cpu.jit.sync = true;
+        cpu.sys.vbar = 0x4000_8000;
+        cpu.x[1] = 0x9000_0000; // unmapped address
+        cpu.x[2] = 0x55;
+
+        // Faulting post-index store inside a JIT region: must leave x1 untouched.
+        let prog = [
+            0x9100_0463u32, // add  x3, x3, #1 (completes before fault)
+            0xf800_8422,    // str  x2, [x1], #8 (faults -> vectors to VBAR + 0x200)
+            0x9100_0463,    // add  x3, x3, #1 (must not execute)
+        ];
+        let vector = [
+            0xd2b0_8000u32, // movz x0, #0x8400, lsl #16
+            0xf280_0100,    // movk x0, #0x0008
+            0xd400_0002,    // hvc  #0 (PSCI_SYSTEM_OFF)
+        ];
+        write_words(&board, 0x4000_0000, &prog);
+        write_words(&board, 0x4000_8200, &vector);
+        cpu.run(&board);
+        assert_eq!(cpu.x[1], 0x9000_0000);
+        assert_eq!(cpu.x[3], 1);
+        assert_eq!(cpu.sys.elr, 0x4000_0004);
+        assert_eq!(cpu.sys.far, 0x9000_0000);
+        assert_eq!(cpu.sys.esr >> 26, 0x25);
+    }
+
+    #[test]
+    fn jit_sp_alignment_fault_and_same_page_smc_with_writeback() {
+        // Part 1: SP alignment fault raised inside JIT when SCTLR.SA=1.
+        {
+            let (mut cpu, board) = machine();
+            cpu.jit.enabled = true;
+            cpu.jit.threshold = 1;
+            cpu.jit.sync = true;
+            cpu.sys.vbar = 0x4000_8000;
+            cpu.regime.sctlr |= 1 << 3; // SA
+            cpu.sp = 0x4001_0008; // misaligned (mod 16 == 8)
+
+            let prog = [
+                0xf940_03e1u32, // ldr  x1, [sp]
+            ];
+            let vector = [0xd2b0_8000u32, 0xf280_0100, 0xd400_0002];
+            write_words(&board, 0x4000_0000, &prog);
+            write_words(&board, 0x4000_8200, &vector);
+            cpu.run(&board);
+            assert_eq!(cpu.sys.esr >> 26, 0x26);
+            assert_eq!(cpu.sys.elr, 0x4000_0000);
+        }
+
+        // Part 2: Self-modifying post-index store patches next instruction in same JIT page
+        // AND preserves the post-index writeback on x2.
+        {
+            let (mut cpu, board) = machine();
+            cpu.jit.enabled = true;
+            cpu.jit.threshold = 1;
+            cpu.jit.sync = true;
+            let prog = [
+                0xb800_4441u32, // str  w1, [x2], #4 (patches 0x4000_0004, writes x2 += 4)
+                0xd280_0023,    // movz x3, #1 (overwritten with movz x3, #77)
+                0xd2b0_8000,    // movz x0, #0x8400, lsl #16
+                0xf280_0100,    // movk x0, #0x0008
+                0xd400_0002,    // hvc  #0
+            ];
+            write_words(&board, 0x4000_0000, &prog);
+            cpu.x[1] = 0xd280_09a3; // movz x3, #77
+            cpu.x[2] = 0x4000_0004;
+            cpu.run(&board);
+            assert_eq!(cpu.x[2], 0x4000_0008);
+            assert_eq!(cpu.x[3], 77);
+        }
+    }
+
+    #[test]
+    fn jit_vector_pairs_dc_zva_sysregs_and_lse_atomics() {
+        let (mut cpu, board) = machine();
+        cpu.profile = crate::cpu::Profile::NeoverseN1;
+        cpu.jit.enabled = true;
+        cpu.jit.threshold = 1;
+        cpu.jit.sync = true;
+        cpu.sys.cpacr = 3 << 20; // enable FP/AdvSIMD
+
+        let data_va = 0x4002_0000u64;
+        // Pre-fill 64 bytes at data_va + 0x40 with 0xaa so DC ZVA zeroes them.
+        board.ram.fill_bytes(data_va + 0x40, 64, 0xaa).unwrap();
+        // Initial 64-bit value for LSE CAS/LDADD at data_va + 0x80.
+        board
+            .ram
+            .write_bytes(data_va + 0x80, &10u64.to_le_bytes())
+            .unwrap();
+
+        cpu.v[0] = 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00;
+        cpu.v[1] = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
+        cpu.x[1] = data_va;
+        cpu.x[2] = data_va + 0x40;
+        cpu.x[3] = data_va + 0x80;
+        cpu.x[4] = 10; // CAS expected
+        cpu.x[5] = 25; // CAS new
+        cpu.x[6] = 17; // LDADD operand
+        cpu.x[7] = 0x1234_5678_9abc_def0;
+
+        let prog = [
+            0xad00_0420u32, // stp  q0, q1, [x1]
+            0xad40_0c22,    // ldp  q2, q3, [x1]
+            0xd50b_7422,    // dc   zva, x2
+            0xd518_d087,    // msr  tpidr_el1, x7
+            0xd538_d088,    // mrs  x8, tpidr_el1
+            0xc8e4_fc65,    // casal x4, x5, [x3]  (10 -> 25, x4 gets old 10)
+            0xf8e6_0069,    // ldaddal x6, x9, [x3] (25 -> 42, x9 gets old 25)
+            0xd503_3f9f,    // dsb  sy (Barrier)
+            0xd2b0_8000,    // movz x0, #0x8400, lsl #16
+            0xf280_0100,    // movk x0, #0x0008
+            0xd400_0002,    // hvc  #0
+        ];
+        write_words(&board, 0x4000_0000, &prog);
+        cpu.run(&board);
+
+        assert_eq!(cpu.v[2], cpu.v[0]);
+        assert_eq!(cpu.v[3], cpu.v[1]);
+        let mut zbuf = [1u8; 64];
+        board.ram.read_bytes(data_va + 0x40, &mut zbuf).unwrap();
+        assert_eq!(zbuf, [0u8; 64]);
+        assert_eq!(cpu.x[8], 0x1234_5678_9abc_def0);
+        assert_eq!(cpu.x[4], 10);
+        assert_eq!(cpu.x[9], 25);
+        assert_eq!(board.ram.read_u64(data_va + 0x80), Some(42));
+    }
+}
