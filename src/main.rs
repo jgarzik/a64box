@@ -1,124 +1,132 @@
-mod a64;
+//! armemu: a full-system AArch64 emulator for x86-64 Linux.
+
 mod board;
-mod machine;
-mod memory;
-mod simd;
-mod tree;
+mod cpu;
+mod dev;
+mod fdt;
+mod loader;
+mod ram;
 
+use board::{Board, RAM_BASE};
+use cpu::{Cpu, Stop};
 use std::error::Error;
-use std::fs::File;
+use std::ffi::OsString;
 use std::io::Read;
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::ExitCode;
-
-const RAM_BASE: u64 = 0x4000_0000;
-const ALIGN: u64 = 2 << 20;
-const USAGE: &str = "armemu -kernel Image -initrd initrd [-append CMDLINE] [-m MiB] [-machine virt] [-smp 1] [-nographic]";
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 compile_error!("armemu requires x86-64 Linux");
 
-struct Layout {
-    kernel: u64,
-    initrd: u64,
-    tree: u64,
+const USAGE: &str = "armemu -kernel Image [-initrd FILE] [-append CMDLINE] [-m MiB] \
+[-machine virt] [-smp 1] [-nographic]";
+const MAX_MIB: u64 = 64 << 10;
+
+#[derive(Debug, PartialEq, Eq)]
+struct Config {
+    kernel: PathBuf,
+    initrd: Option<PathBuf>,
+    cmdline: String,
+    mib: u64,
+    /// Report unimplemented instructions to the guest as undefined.
+    lenient: bool,
 }
 
-impl Layout {
-    fn new(
-        image: &[u8; 64],
-        kernel_len: u64,
-        initrd_len: u64,
-        ram: u64,
-    ) -> Result<Self, &'static str> {
-        if kernel_len < 64 || &image[56..60] != b"ARM\x64" {
-            return Err("expected an uncompressed arm64 Linux Image");
-        }
-        let field = |i| u64::from_le_bytes(image[i..i + 8].try_into().unwrap());
-        let kernel = field(8);
-        let size = field(16);
-        let flags = field(24);
-        if kernel & 3 != 0 || size == 0 || !matches!(flags & 7, 0 | 2) {
-            return Err("expected a little-endian 4 KiB arm64 Image with image_size");
-        }
-        let overflow = "boot files exceed guest RAM";
-        let initrd = kernel
-            .checked_add(size.max(kernel_len))
-            .and_then(|end| end.checked_next_multiple_of(ALIGN))
-            .ok_or(overflow)?;
-        let tree = ram.checked_sub(ALIGN).ok_or(overflow)? & !(ALIGN - 1);
-        if initrd_len == 0 || initrd.checked_add(initrd_len).ok_or(overflow)? > tree {
-            return Err(overflow);
-        }
-        Ok(Self {
-            kernel,
-            initrd,
-            tree,
-        })
-    }
-}
-
-fn open(path: &Path) -> Result<(File, u64), Box<dyn Error>> {
-    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let size = file.metadata()?.len();
-    Ok((file, size))
-}
-
-fn run() -> Result<(), Box<dyn Error>> {
-    let mut args = std::env::args_os().skip(1);
+/// Parses the command line. `Ok(None)` means help was requested.
+fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, String> {
+    let mut args = args.into_iter();
     let mut kernel = None;
     let mut initrd = None;
     let mut mib = 2048;
     let mut cmdline = "console=ttyAMA0".to_owned();
+    let mut lenient = false;
+    let usage = || USAGE.to_owned();
     while let Some(option) = args.next() {
-        let mut value = || args.next().ok_or(USAGE);
+        let mut value = || args.next().ok_or_else(usage);
         match option.to_str() {
-            Some("-kernel") => kernel = Some(value()?),
-            Some("-initrd") => initrd = Some(value()?),
-            Some("-append") => cmdline = value()?.into_string().map_err(|_| USAGE)?,
-            Some("-m") => mib = value()?.to_str().ok_or(USAGE)?.parse::<u64>()?,
+            Some("-kernel") => kernel = Some(PathBuf::from(value()?)),
+            Some("-initrd") => initrd = Some(PathBuf::from(value()?)),
+            Some("-append") => cmdline = value()?.into_string().map_err(|_| usage())?,
+            Some("-m") => {
+                mib = value()?
+                    .to_str()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(usage)?
+            }
             Some("-machine") if value()? == "virt" => (),
             Some("-smp") if value()? == "1" => (),
             Some("-nographic") => (),
-            Some("--help") => {
-                println!("{USAGE}");
-                return Ok(());
-            }
-            _ => return Err(format!("unsupported argument {option:?}\n{USAGE}").into()),
+            Some("--lenient") => lenient = true,
+            Some("--help") => return Ok(None),
+            _ => return Err(format!("unsupported argument {option:?}\n{USAGE}")),
         }
     }
-    if !(128..=3072).contains(&mib) || cmdline.len() >= 2048 {
-        return Err("expected 128–3072 MiB and a command line under 2048 bytes".into());
+    if !(128..=MAX_MIB).contains(&mib) || cmdline.len() >= 2048 {
+        return Err(format!(
+            "expected 128–{MAX_MIB} MiB and a command line under 2048 bytes"
+        ));
     }
-    let ram = mib << 20;
-    let (mut kernel, kernel_len) = open(Path::new(&kernel.ok_or(USAGE)?))?;
-    let (mut initrd, initrd_len) = open(Path::new(&initrd.ok_or(USAGE)?))?;
-    let mut header = [0; 64];
-    kernel.read_exact(&mut header)?;
-    let layout = Layout::new(&header, kernel_len, initrd_len, ram)?;
-    let start = RAM_BASE + layout.initrd;
-    let mut seed = [0; 40];
-    File::open("/dev/urandom")?.read_exact(&mut seed)?;
-    let tree = tree::build(ram, start..start + initrd_len, &cmdline, &seed)?;
-    if tree.len() as u64 > ALIGN {
-        return Err("device tree exceeds 2 MiB".into());
+    Ok(Some(Config {
+        kernel: kernel.ok_or_else(usage)?,
+        initrd,
+        cmdline,
+        mib,
+        lenient,
+    }))
+}
+
+/// Forwards stdin to the board and wakes the CPU thread for each byte.
+fn console() -> std::sync::mpsc::Receiver<u8> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(256);
+    let cpu_thread = std::thread::current();
+    std::thread::spawn(move || {
+        for byte in std::io::stdin().lock().bytes().map_while(Result::ok) {
+            if tx.send(byte).is_err() {
+                break;
+            }
+            cpu_thread.unpark();
+        }
+    });
+    rx
+}
+
+fn run(config: Config) -> Result<(), Box<dyn Error>> {
+    if !cpu::host_supported() {
+        return Err("this host lacks FMA, which armemu requires".into());
     }
-
-    // Populate the final guest mapping directly. The engine's software TLB
-    // reserves the low 12 bits of each host page address for permissions.
-    let mut memory = memmap2::MmapMut::map_anon(ram as usize)?;
-    let image = &mut memory[layout.kernel as usize..][..kernel_len as usize];
-    image[..64].copy_from_slice(&header);
-    kernel.read_exact(&mut image[64..])?;
-    initrd.read_exact(&mut memory[layout.initrd as usize..][..initrd_len as usize])?;
-    memory[layout.tree as usize..][..tree.len()].copy_from_slice(&tree);
-    drop((kernel, initrd));
-
-    machine::run(memory, RAM_BASE + layout.kernel, RAM_BASE + layout.tree)
+    let mut ram = ram::Ram::new(RAM_BASE, (config.mib << 20) as usize)?;
+    let (entry, tree) = loader::load(
+        &mut ram,
+        &config.kernel,
+        config.initrd.as_deref(),
+        &config.cmdline,
+    )?;
+    let mut board = Board::new(ram, Some(console()))?;
+    let mut cpu = Cpu::new(entry, tree);
+    cpu.lenient = config.lenient;
+    cpu.trace = std::env::var_os("ARMEMU_TRACE").is_some_and(|value| value == "1");
+    let stop = cpu.run(&mut board);
+    board.poll();
+    match stop {
+        Stop::PowerOff | Stop::Reset => Ok(()),
+        Stop::Unimplemented { word, pc } => Err(format!(
+            "unimplemented instruction {word:08x} at {pc:x} after {} instructions",
+            cpu.instructions
+        )
+        .into()),
+    }
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let result = match parse(std::env::args_os().skip(1)) {
+        Ok(Some(config)) => run(config),
+        Ok(None) => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Err(message) => Err(message.into()),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("armemu: {error}");
@@ -131,43 +139,53 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    fn header(offset: u64, size: u64, flags: u64) -> [u8; 64] {
-        let mut bytes = [0; 64];
-        bytes[8..16].copy_from_slice(&offset.to_le_bytes());
-        bytes[16..24].copy_from_slice(&size.to_le_bytes());
-        bytes[24..32].copy_from_slice(&flags.to_le_bytes());
-        bytes[56..60].copy_from_slice(b"ARM\x64");
-        bytes
+    fn args(list: &[&str]) -> Result<Option<Config>, String> {
+        parse(list.iter().map(OsString::from))
     }
 
     #[test]
-    fn reserves_loaded_bytes_and_uninitialized_data() {
-        for (size, length) in [(ALIGN, 64), (64, ALIGN)] {
-            let image = header(0x80000, size, 10);
-            let layout = Layout::new(&image, length, ALIGN, 4 * ALIGN).unwrap();
-            assert_eq!(layout.kernel, 0x80000);
-            assert_eq!(layout.initrd, 2 * ALIGN);
-            assert_eq!(layout.tree, 3 * ALIGN);
-            assert!(Layout::new(&image, length, ALIGN + 1, 4 * ALIGN).is_err());
-        }
+    fn accepts_qemu_style_options() {
+        let config = args(&[
+            "-machine",
+            "virt",
+            "-smp",
+            "1",
+            "-nographic",
+            "-m",
+            "512",
+            "-kernel",
+            "Image",
+            "-initrd",
+            "rd",
+            "-append",
+            "quiet",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            config,
+            Config {
+                kernel: "Image".into(),
+                initrd: Some("rd".into()),
+                cmdline: "quiet".into(),
+                mib: 512,
+                lenient: false,
+            }
+        );
+        let minimal = args(&["-kernel", "Image"]).unwrap().unwrap();
+        assert_eq!((minimal.initrd, minimal.mib), (None, 2048));
+        assert_eq!(args(&["--help"]), Ok(None));
     }
 
     #[test]
-    fn rejects_wrong_format_and_wrapping_ranges() {
-        for image in [
-            [0; 64],
-            header(0, 64, 1),
-            header(0, 64, 4),
-            header(0, 64, 6),
-            header(1, 64, 0),
-            header(0, 0, 0),
-            header(4, u64::MAX, 0),
-            header(0, u64::MAX, 0),
-        ] {
-            assert!(Layout::new(&image, 64, 1, 4 * ALIGN).is_err());
-        }
-        let image = header(0, 64, 0);
-        assert!(Layout::new(&image, 64, u64::MAX, 4 * ALIGN).is_err());
-        assert!(Layout::new(&image, 64, 0, 4 * ALIGN).is_err());
+    fn rejects_what_it_cannot_honour() {
+        assert!(args(&[]).is_err());
+        assert!(args(&["-kernel"]).is_err());
+        assert!(args(&["-kernel", "Image", "-smp", "2"]).is_err());
+        assert!(args(&["-kernel", "Image", "-machine", "raspi3b"]).is_err());
+        assert!(args(&["-kernel", "Image", "-m", "64"]).is_err());
+        assert!(args(&["-kernel", "Image", "-m", "lots"]).is_err());
+        assert!(args(&["-kernel", "Image", "-cpu", "max"]).is_err());
+        assert!(args(&["-kernel", "Image", "-append", &"x".repeat(2048)]).is_err());
     }
 }

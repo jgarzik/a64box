@@ -6,16 +6,16 @@ How to boot a guest with armemu. For installation and host setup, see the
 ## Synopsis
 
 ```bash
-armemu -kernel Image -initrd initrd [-append CMDLINE] [-m MiB]
+armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB]
        [-machine virt] [-smp 1] [-nographic]
 ```
 
 | Option | Meaning |
 |---|---|
 | `-kernel FILE` | Uncompressed arm64 Linux `Image`. Required. |
-| `-initrd FILE` | Initial ramdisk. Required. |
+| `-initrd FILE` | Initial ramdisk. |
 | `-append TEXT` | Kernel command line. Default `console=ttyAMA0`. |
-| `-m MiB` | Guest RAM, 128–3072. Default 2048. |
+| `-m MiB` | Guest RAM, 128–65536. Default 2048. |
 | `-machine virt`, `-smp 1`, `-nographic` | Accepted for QEMU compatibility. |
 
 Option names match `qemu-system-aarch64`. Any other option or value is an
@@ -25,7 +25,7 @@ error; armemu never ignores an argument.
 
 | Component | Provided |
 |---|---|
-| CPU | One AArch64 core, EL0 and EL1, 4 KiB pages |
+| CPU | One ARMv8.0 core with FP, AdvSIMD and CRC32; EL0 and EL1; 4 KiB pages |
 | Interrupts | GICv2 |
 | Timers | ARM generic timers on host wall-clock time |
 | Console | PL011 at `ttyAMA0` |
@@ -59,9 +59,8 @@ process.
 
 ## Limitations
 
-- Scalar floating point and part of AdvSIMD are unimplemented. The Ubuntu
-  kernel boots and runs `/init`; userspace stops at the first such
-  instruction.
+- The CPU has no cryptographic extension. Its ID registers say so, and
+  guests fall back to generic code.
 - Execution is interpreted. Expect it to be slower than QEMU.
 - One vCPU, no storage, no network, no UEFI.
 
@@ -73,8 +72,8 @@ The [roadmap](roadmap.md) tracks each of these.
 |---|---|
 | `unsupported argument` | An option armemu does not implement. |
 | `boot files exceed guest RAM` | Raise `-m`, or shrink the initramfs. |
-| `unimplemented XXXXXXXX at ...` | The guest ran an instruction armemu lacks. Report the encoding. |
-| `bad fetch` | The guest jumped outside RAM, usually after an earlier emulation fault. |
+| `unimplemented instruction XXXXXXXX at ...` | The guest ran an instruction armemu lacks. Report the encoding. |
+| `this host lacks FMA` | The host CPU predates x86-64-v3, which armemu requires. |
 
 Set `ARMEMU_TRACE=1` to log every executed instruction to stderr when
 preparing a report.

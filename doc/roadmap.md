@@ -7,19 +7,20 @@ the performance and reliability milestones as well.
 
 ## Milestones
 
-### Reach the rescue shell
+### Boot Ubuntu to a login
 
-- Implement scalar floating point with FPCR and FPSR status, and the
-  remaining AdvSIMD encodings Ubuntu userspace uses.
-- Reach the BusyBox prompt and pass `tools/bench` against QEMU.
-- Deliver an undefined-instruction exception to the guest for unallocated
-  encodings, while still stopping on unimplemented ones.
+- Add a VirtIO block device over MMIO and attach the live-server ISO.
+- Boot through systemd to the installer or a login on the serial console.
+- Put the host terminal in raw mode so guest line editing works.
 
 ### Architecture core
 
-- Validate A64 instructions, FP status, precise exceptions, exclusive
-  monitors and code invalidation against independent oracles.
-- Add differential tests that compare instruction results with QEMU.
+- Extend the differential tests from single instructions to exception
+  entry and return, system registers, translation faults and sequences.
+- Add the cryptographic extension, then LSE atomics, and advertise each
+  once it passes.
+- Validate exclusive monitors and code invalidation against independent
+  oracles.
 
 ### Native translation
 

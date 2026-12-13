@@ -1,10 +1,10 @@
 //! Device tree for the single-core virt board.
-use crate::RAM_BASE;
+use crate::board::{GIC_BASE, RAM_BASE, UART_BASE, UART_SIZE, UART_SPI};
 use vm_fdt::{Error, FdtWriter};
 
 pub fn build(
     ram: u64,
-    initrd: std::ops::Range<u64>,
+    initrd: Option<std::ops::Range<u64>>,
     args: &str,
     seed: &[u8; 40],
 ) -> Result<Vec<u8>, Error> {
@@ -20,8 +20,10 @@ pub fn build(
     fdt.property("rng-seed", &seed[..32])?;
     fdt.property("kaslr-seed", &seed[32..])?;
     fdt.property_string("stdout-path", "/pl011@9000000")?;
-    fdt.property_u64("linux,initrd-start", initrd.start)?;
-    fdt.property_u64("linux,initrd-end", initrd.end)?;
+    if let Some(initrd) = initrd {
+        fdt.property_u64("linux,initrd-start", initrd.start)?;
+        fdt.property_u64("linux,initrd-end", initrd.end)?;
+    }
     fdt.end_node(node)?;
 
     let node = fdt.begin_node("memory@40000000")?;
@@ -47,7 +49,7 @@ pub fn build(
     let node = fdt.begin_node("intc@8000000")?;
     fdt.property_phandle(1)?;
     fdt.property_string("compatible", "arm,cortex-a15-gic")?;
-    fdt.property_array_u64("reg", &[0x8000000, 0x10000, 0x8010000, 0x10000])?;
+    fdt.property_array_u64("reg", &[GIC_BASE, 0x10000, GIC_BASE + 0x10000, 0x10000])?;
     fdt.property_null("interrupt-controller")?;
     fdt.property_u32("#interrupt-cells", 3)?;
     fdt.property_u32("#address-cells", 0)?;
@@ -71,8 +73,8 @@ pub fn build(
 
     let node = fdt.begin_node("pl011@9000000")?;
     fdt.property("compatible", b"arm,pl011\0arm,primecell\0")?;
-    fdt.property_array_u64("reg", &[0x9000000, 0x1000])?;
-    fdt.property_array_u32("interrupts", &[0, 1, 4])?;
+    fdt.property_array_u64("reg", &[UART_BASE, UART_SIZE])?;
+    fdt.property_array_u32("interrupts", &[0, UART_SPI as u32, 4])?;
     fdt.property_array_u32("clocks", &[2, 2])?;
     fdt.property("clock-names", b"uartclk\0apb_pclk\0")?;
     fdt.end_node(node)?;

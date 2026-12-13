@@ -1,0 +1,170 @@
+//! Direct Linux boot: places the kernel, initramfs and device tree in RAM.
+
+use crate::board::RAM_BASE;
+use crate::ram::Ram;
+use std::error::Error;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+const ALIGN: u64 = 2 << 20;
+/// Bytes of host entropy per boot: `rng-seed`, then `kaslr-seed`.
+const SEED: usize = 40;
+
+/// Offsets from the base of RAM.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub kernel: u64,
+    pub initrd: u64,
+    pub tree: u64,
+}
+
+impl Layout {
+    /// Validates an arm64 Image header and lays out the boot files.
+    pub fn new(
+        image: &[u8; 64],
+        kernel_len: u64,
+        initrd_len: u64,
+        ram: u64,
+    ) -> Result<Self, &'static str> {
+        if kernel_len < 64 || &image[56..60] != b"ARM\x64" {
+            return Err("expected an uncompressed arm64 Linux Image");
+        }
+        let field = |i| u64::from_le_bytes(image[i..i + 8].try_into().unwrap());
+        let (kernel, size, flags) = (field(8), field(16), field(24));
+        if kernel & 3 != 0 || size == 0 || !matches!(flags & 7, 0 | 2) {
+            return Err("expected a little-endian 4 KiB arm64 Image with image_size");
+        }
+        let overflow = "boot files exceed guest RAM";
+        let initrd = kernel
+            .checked_add(size.max(kernel_len))
+            .and_then(|end| end.checked_next_multiple_of(ALIGN))
+            .ok_or(overflow)?;
+        let tree = ram.checked_sub(ALIGN).ok_or(overflow)? & !(ALIGN - 1);
+        if initrd.checked_add(initrd_len).ok_or(overflow)? > tree {
+            return Err(overflow);
+        }
+        Ok(Self {
+            kernel,
+            initrd,
+            tree,
+        })
+    }
+}
+
+fn open(path: &Path) -> Result<(File, u64), Box<dyn Error>> {
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let size = file.metadata()?.len();
+    Ok((file, size))
+}
+
+/// Loads the boot files and returns the entry point and tree address.
+pub fn load(
+    ram: &mut Ram,
+    kernel: &Path,
+    initrd: Option<&Path>,
+    cmdline: &str,
+) -> Result<(u64, u64), Box<dyn Error>> {
+    let (mut kernel, kernel_len) = open(kernel)?;
+    let mut initrd = initrd.map(open).transpose()?;
+    let initrd_len = initrd.as_ref().map_or(0, |(_, len)| *len);
+    let mut header = [0; 64];
+    kernel.read_exact(&mut header)?;
+    let layout = Layout::new(&header, kernel_len, initrd_len, ram.len())?;
+
+    let start = RAM_BASE + layout.initrd;
+    let mut seed = [0; SEED];
+    File::open("/dev/urandom")?.read_exact(&mut seed)?;
+    let range = initrd.is_some().then_some(start..start + initrd_len);
+    let tree = crate::fdt::build(ram.len(), range, cmdline, &seed)?;
+    if tree.len() as u64 > ALIGN {
+        return Err("device tree exceeds 2 MiB".into());
+    }
+
+    let missing = "boot files exceed guest RAM";
+    let image = ram
+        .slice_mut(RAM_BASE + layout.kernel, kernel_len as usize)
+        .ok_or(missing)?;
+    image[..64].copy_from_slice(&header);
+    kernel.read_exact(&mut image[64..])?;
+    if let Some((file, len)) = &mut initrd {
+        file.read_exact(ram.slice_mut(start, *len as usize).ok_or(missing)?)?;
+    }
+    let tree_address = RAM_BASE + layout.tree;
+    ram.slice_mut(tree_address, tree.len())
+        .ok_or(missing)?
+        .copy_from_slice(&tree);
+    Ok((RAM_BASE + layout.kernel, tree_address))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(offset: u64, size: u64, flags: u64) -> [u8; 64] {
+        let mut bytes = [0; 64];
+        bytes[8..16].copy_from_slice(&offset.to_le_bytes());
+        bytes[16..24].copy_from_slice(&size.to_le_bytes());
+        bytes[24..32].copy_from_slice(&flags.to_le_bytes());
+        bytes[56..60].copy_from_slice(b"ARM\x64");
+        bytes
+    }
+
+    #[test]
+    fn reserves_loaded_bytes_and_uninitialized_data() {
+        for (size, length) in [(ALIGN, 64), (64, ALIGN)] {
+            let image = header(0x80000, size, 10);
+            let layout = Layout::new(&image, length, ALIGN, 4 * ALIGN).unwrap();
+            assert_eq!(
+                layout,
+                Layout {
+                    kernel: 0x80000,
+                    initrd: 2 * ALIGN,
+                    tree: 3 * ALIGN
+                }
+            );
+            assert!(Layout::new(&image, length, ALIGN + 1, 4 * ALIGN).is_err());
+        }
+        // The initramfs is optional.
+        assert!(Layout::new(&header(0, 64, 0), 64, 0, 4 * ALIGN).is_ok());
+    }
+
+    #[test]
+    fn rejects_wrong_format_and_wrapping_ranges() {
+        for image in [
+            [0; 64],
+            header(0, 64, 1),
+            header(0, 64, 4),
+            header(0, 64, 6),
+            header(1, 64, 0),
+            header(0, 0, 0),
+            header(4, u64::MAX, 0),
+            header(0, u64::MAX, 0),
+        ] {
+            assert!(Layout::new(&image, 64, 1, 4 * ALIGN).is_err());
+        }
+        let image = header(0, 64, 0);
+        assert!(Layout::new(&image, 64, u64::MAX, 4 * ALIGN).is_err());
+        assert!(Layout::new(&image, 63, 0, 4 * ALIGN).is_err());
+    }
+
+    #[test]
+    fn loads_files_and_tree_into_ram() {
+        let dir = std::env::temp_dir().join(format!("armemu-loader-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (kernel, initrd) = (dir.join("Image"), dir.join("initrd"));
+        let mut image = header(0x80000, 4096, 2).to_vec();
+        image.resize(4096, 0xaa);
+        std::fs::write(&kernel, &image).unwrap();
+        std::fs::write(&initrd, b"ramdisk").unwrap();
+        let mut ram = Ram::new(RAM_BASE, 8 << 20).unwrap();
+        let (entry, tree) = load(&mut ram, &kernel, Some(&initrd), "console=ttyAMA0").unwrap();
+        assert_eq!((entry, tree), (RAM_BASE + 0x80000, RAM_BASE + (6 << 20)));
+        assert_eq!(ram.slice(entry + 4095, 1), Some(&[0xaa][..]));
+        assert_eq!(ram.slice(RAM_BASE + ALIGN, 7), Some(&b"ramdisk"[..]));
+        // The flattened tree starts with its big-endian magic.
+        assert_eq!(ram.slice(tree, 4), Some(&[0xd0, 0x0d, 0xfe, 0xed][..]));
+        assert!(load(&mut ram, &dir.join("missing"), None, "").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
