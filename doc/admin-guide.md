@@ -5,8 +5,8 @@ the [user guide](user-guide.md).
 
 ## Host requirements
 
-- x86-64 Linux. No other host builds. Ubuntu on Intel and AMD CPUs is the
-  tested configuration.
+- x86-64 Linux on a CPU with FMA support (x86-64-v3 or newer). No other
+  host builds. Ubuntu on Intel and AMD CPUs is the tested configuration.
 - A stable Rust toolchain with 2024 edition support.
 - No privileges, kernel modules or `/dev/kvm` access.
 
@@ -23,21 +23,25 @@ install -m 755 target/release/armemu /usr/local/bin/
 ## Resource use
 
 - **Memory.** Guest RAM is one private anonymous mapping of the `-m` size,
-  populated on first touch. Budget the full size plus a small fixed
-  overhead per guest.
+  populated on first touch. Budget the full size plus bounded emulator
+  caches (up to ~40 MiB lazily allocated for the decode cache and software
+  TLB).
 - **CPU.** One thread runs the guest and consumes a full core while the
   guest is busy. An idle guest sleeps in `WFI`. A second thread blocks on
   stdin.
 - **Files.** The kernel and initramfs are read once at start and closed.
-  armemu writes no files.
-- **Entropy.** Each launch reads 40 bytes from `/dev/urandom`.
+  Writable `-drive` images and `ARMEMU_STATS` logs are the only files
+  armemu writes.
+- **Entropy.** Each launch reads 40 bytes from Linux `getrandom(2)`.
 
 ## Process control
 
 The exit status is zero after a guest power-off or reset and non-zero on a
-usage error, a boot-file error or an emulation stop. armemu installs no
-signal handlers; `SIGTERM` and `SIGINT` end the process at once with no
-guest shutdown.
+usage error, a boot-file error or an emulation stop. When stdin is a
+terminal, armemu installs `SIGINT`, `SIGTERM` and `SIGHUP` handlers only to
+restore terminal mode before exiting; under non-interactive supervision
+(piped stdin) it installs no signal handlers, and `SIGTERM` and `SIGINT`
+end the process at once with no guest shutdown.
 
 Run guests under a supervisor that captures stdout as the console log and
 stderr as diagnostics.

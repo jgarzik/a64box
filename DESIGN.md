@@ -40,8 +40,8 @@ layer what exists and what it is designed to become.
   guest memory: software TLB [exists]
                 fastmem, KVM shadow tables [planned]
                         |
-  board: GICv2, timers, PL011, PSCI [exists]
-         GICv3, VirtIO, UEFI [planned]
+  board: GICv2, timers, PL011, PL031, VirtIO-blk, PSCI [exists]
+         GICv3, VirtIO-net/PCI, UEFI [planned]
                         |
                 x86-64 Linux host
 ```
