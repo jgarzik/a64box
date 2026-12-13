@@ -898,8 +898,8 @@ impl Cpu {
                     })
                     .ok_or(Self::abort(va, EXTERNAL, Access::Write));
                 // An MMIO write (such as VirtIO notify) may DMA into RAM and
-                // invalidate code pages; refresh the fetch cursor on next step.
-                self.invalidate_fetch();
+                // invalidate code pages; wipe fetch/L1 only if `code_epoch` moved.
+                self.sync_code_epoch();
                 res
             }
         }

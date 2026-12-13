@@ -311,6 +311,21 @@ impl Cpu {
         self.jit.l1.invalidate();
     }
 
+    /// Synchronizes `fetch_page` and `JitL1` with `ram.code_epoch()`, wiping
+    /// cached translations only when a tracked code page was actually modified.
+    #[inline]
+    pub(super) fn sync_code_epoch(&mut self) {
+        let epoch = self.ram.code_epoch();
+        if self.jit.code_epoch != epoch {
+            self.invalidate_fetch();
+            self.jit.code_epoch = epoch;
+            self.fetch_page.code_epoch = epoch;
+        } else if self.fetch_page.va != EMPTY_FETCH && self.fetch_page.code_epoch != epoch {
+            self.fetch_page.va = EMPTY_FETCH;
+            self.fetch_page.code_epoch = epoch;
+        }
+    }
+
     /// Invalidates fetch/JIT L1 entries affected by a page-scoped `TLBI VAE1`.
     /// When `wide` is false (a single 4 KiB page) and no cached JIT entry lies on
     /// `va`'s 4 KiB page, `JitL1` stays completely warm across data-page TLBIs.
@@ -587,11 +602,7 @@ impl Cpu {
         }
         board.poll();
         self.irq = board.irq_pending(vcpu);
-        let epoch = self.ram.code_epoch();
-        if self.fetch_page.code_epoch != epoch || self.jit.code_epoch != epoch {
-            self.invalidate_fetch();
-            self.jit.code_epoch = epoch;
-        }
+        self.sync_code_epoch();
     }
 
     /// Writes the counters to the statistics log: instructions, waits,
@@ -1154,6 +1165,58 @@ pub mod tests {
         for _ in words {
             cpu.step(board).unwrap();
         }
+    }
+
+    #[test]
+    fn poll_and_non_code_mmio_preserve_jit_l1() {
+        let (mut cpu, board) = machine();
+        let pa = 0x4000_0000u64;
+        // Write a tiny lifted function (`nop; ret`) and insert it into JitL1.
+        board
+            .ram
+            .write_bytes(pa, &0xd503_201fu32.to_le_bytes())
+            .unwrap();
+        let mut compiler = jit::Compiler::default();
+        let mut insns = [decode::decode(0xd503_201f); 1024];
+        insns[0] = decode::decode(0x9100_0400); // add x0, x0, #1
+        insns[1] = decode::decode(0xd65f_03c0); // ret
+        let code = compiler.compile_region(&insns, 0, 0).unwrap();
+        let pfn = board.ram.pfn(pa).unwrap();
+        let f = board
+            .jit
+            .publish(
+                pa,
+                0,
+                pfn,
+                board.ram.page_epoch(pfn),
+                board.ram.ic_all_epoch(),
+                code,
+            )
+            .unwrap();
+        cpu.sync_code_epoch();
+        cpu.jit.l1.insert(pa, 0, board.jit.rx_base(), f);
+        // Simulate an empty `fetch_page` with a stale `code_epoch` (e.g. after TLBI/TTBR0).
+        cpu.fetch_page.va = EMPTY_FETCH;
+        cpu.fetch_page.code_epoch = 0;
+
+        // `poll()` must not wipe `JitL1` when `ram.code_epoch()` has not advanced.
+        let epoch_before = cpu.jit.l1.epoch();
+        cpu.poll(&board);
+        assert_eq!(cpu.jit.l1.epoch(), epoch_before);
+        assert!(cpu.jit.l1.lookup(pa, 0).is_some());
+
+        // A non-code MMIO write (PL011 UART DR) must also leave `JitL1` intact.
+        cpu.store(&board, 0x0900_0000, 4, b'A' as u128, false)
+            .unwrap();
+        assert_eq!(cpu.jit.l1.epoch(), epoch_before);
+        assert!(cpu.jit.l1.lookup(pa, 0).is_some());
+
+        // Invalidating a tracked code page (as VirtIO DMA does) must wipe `JitL1`.
+        board.ram.mark_code_page(pfn);
+        board.ram.invalidate_code_range(pa, 4);
+        cpu.poll(&board);
+        assert_ne!(cpu.jit.l1.epoch(), epoch_before);
+        assert!(cpu.jit.l1.lookup(pa, 0).is_none());
     }
 
     #[test]
