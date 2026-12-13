@@ -1,0 +1,1144 @@
+//! Pure-Rust, zero-dependency rootless user-mode network stack (`-netdev user`).
+//!
+//! Emulates QEMU's standard `10.0.2.0/24` virtual LAN:
+//! - Guest IP (DHCP): `10.0.2.15`
+//! - Gateway / host loopback alias: `10.0.2.2` (`52:55:0a:00:02:02`)
+//! - DNS proxy: `10.0.2.3` (forwards UDP/53 to host `/etc/resolv.conf`)
+//! - Outbound TCP/UDP NAT and inbound `hostfwd=tcp|udp` via `std::net`
+//!
+//! Every frame parser validates lengths and bounds strictly so arbitrary or
+//! malformed guest packets never panic or exceed connection limits.
+
+use std::collections::VecDeque;
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::time::{Duration, Instant};
+
+pub const GATEWAY_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
+pub const GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+pub const DNS_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
+pub const GUEST_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
+const SUBNET_MASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 0);
+
+const ETH_HLEN: usize = 14;
+const ETH_TYPE_IPV4: u16 = 0x0800;
+const ETH_TYPE_ARP: u16 = 0x0806;
+
+const IP_PROTO_ICMP: u8 = 1;
+const IP_PROTO_TCP: u8 = 6;
+const IP_PROTO_UDP: u8 = 17;
+
+const TCP_FIN: u8 = 0x01;
+const TCP_SYN: u8 = 0x02;
+const TCP_RST: u8 = 0x04;
+const TCP_PSH: u8 = 0x08;
+const TCP_ACK: u8 = 0x10;
+
+const TCP_MSS: usize = 1460;
+const TCP_WINDOW: u16 = 65535;
+const MAX_TCP_CONNS: usize = 128;
+const MAX_UDP_FLOWS: usize = 64;
+const MAX_RX_QUEUE: usize = 256;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardProto {
+    Tcp,
+    Udp,
+}
+
+/// Host-to-guest port forwarding rule (`hostfwd=tcp|udp:[hostaddr]:hostport-[guestaddr]:guestport`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostFwd {
+    pub proto: ForwardProto,
+    pub host_addr: Ipv4Addr,
+    pub host_port: u16,
+    pub guest_addr: Ipv4Addr,
+    pub guest_port: u16,
+}
+
+impl HostFwd {
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let (proto_s, rest) = spec
+            .split_once(':')
+            .ok_or_else(|| format!("invalid hostfwd {spec:?}"))?;
+        let proto = match proto_s {
+            "tcp" => ForwardProto::Tcp,
+            "udp" => ForwardProto::Udp,
+            _ => return Err(format!("unsupported hostfwd protocol {proto_s:?}")),
+        };
+        let (host_part, guest_part) = rest
+            .split_once('-')
+            .ok_or_else(|| format!("invalid hostfwd {spec:?}"))?;
+        let (h_ip_s, h_port_s) = host_part
+            .split_once(':')
+            .ok_or_else(|| format!("invalid hostfwd host {host_part:?}"))?;
+        let (g_ip_s, g_port_s) = guest_part
+            .split_once(':')
+            .ok_or_else(|| format!("invalid hostfwd guest {guest_part:?}"))?;
+        let host_addr = if h_ip_s.is_empty() {
+            Ipv4Addr::LOCALHOST
+        } else {
+            h_ip_s
+                .parse::<Ipv4Addr>()
+                .map_err(|_| format!("invalid hostfwd host IP {h_ip_s:?}"))?
+        };
+        let guest_addr = if g_ip_s.is_empty() {
+            GUEST_IP
+        } else {
+            g_ip_s
+                .parse::<Ipv4Addr>()
+                .map_err(|_| format!("invalid hostfwd guest IP {g_ip_s:?}"))?
+        };
+        let host_port = h_port_s
+            .parse::<u16>()
+            .map_err(|_| format!("invalid hostfwd host port {h_port_s:?}"))?;
+        let guest_port = g_port_s
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p != 0)
+            .ok_or_else(|| format!("invalid hostfwd guest port {g_port_s:?}"))?;
+        Ok(Self {
+            proto,
+            host_addr,
+            host_port,
+            guest_addr,
+            guest_port,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TcpState {
+    /// Host initiated SYN to guest (`hostfwd`), waiting for guest SYN-ACK.
+    SynSent,
+    /// Active bidirectional stream.
+    Established,
+    /// Host sent FIN to guest, waiting for guest FIN/ACK.
+    FinWait,
+}
+
+struct TcpConn {
+    guest_ip: Ipv4Addr,
+    guest_port: u16,
+    remote_ip: Ipv4Addr,
+    remote_port: u16,
+    /// Next sequence number we send to the guest.
+    host_seq: u32,
+    /// Next sequence number we expect from the guest.
+    guest_seq: u32,
+    guest_window: u16,
+    state: TcpState,
+    stream: TcpStream,
+    /// Pending guest -> host bytes if host socket returned `WouldBlock`.
+    to_host: VecDeque<u8>,
+    last_active: Instant,
+}
+
+struct UdpFlow {
+    guest_ip: Ipv4Addr,
+    guest_port: u16,
+    remote_ip: Ipv4Addr,
+    remote_port: u16,
+    socket: UdpSocket,
+    last_active: Instant,
+}
+
+struct TcpFwdListener {
+    listener: TcpListener,
+    guest_ip: Ipv4Addr,
+    guest_port: u16,
+}
+
+struct UdpFwdListener {
+    socket: UdpSocket,
+    guest_ip: Ipv4Addr,
+    guest_port: u16,
+    last_peer: Option<SocketAddr>,
+    local_port: u16,
+}
+
+/// Rootless user-mode network stack.
+pub struct UserNet {
+    guest_mac: [u8; 6],
+    host_dns: SocketAddrV4,
+    ip_id: u16,
+    ephemeral_port: u16,
+    seq_seed: u32,
+    rx_queue: VecDeque<Vec<u8>>,
+    tcp_conns: Vec<TcpConn>,
+    udp_flows: Vec<UdpFlow>,
+    tcp_fwds: Vec<TcpFwdListener>,
+    udp_fwds: Vec<UdpFwdListener>,
+}
+
+impl UserNet {
+    pub fn new(guest_mac: [u8; 6], forwards: &[HostFwd]) -> io::Result<Self> {
+        let mut tcp_fwds = Vec::new();
+        let mut udp_fwds = Vec::new();
+        for fwd in forwards {
+            let bind_addr = SocketAddrV4::new(fwd.host_addr, fwd.host_port);
+            match fwd.proto {
+                ForwardProto::Tcp => {
+                    let listener = TcpListener::bind(bind_addr)?;
+                    listener.set_nonblocking(true)?;
+                    tcp_fwds.push(TcpFwdListener {
+                        listener,
+                        guest_ip: fwd.guest_addr,
+                        guest_port: fwd.guest_port,
+                    });
+                }
+                ForwardProto::Udp => {
+                    let socket = UdpSocket::bind(bind_addr)?;
+                    socket.set_nonblocking(true)?;
+                    let local_port = socket.local_addr()?.port();
+                    udp_fwds.push(UdpFwdListener {
+                        socket,
+                        guest_ip: fwd.guest_addr,
+                        guest_port: fwd.guest_port,
+                        last_peer: None,
+                        local_port,
+                    });
+                }
+            }
+        }
+        Ok(Self {
+            guest_mac,
+            host_dns: discover_host_dns(),
+            ip_id: 1,
+            ephemeral_port: 49152,
+            seq_seed: 0x1020_3040,
+            rx_queue: VecDeque::with_capacity(64),
+            tcp_conns: Vec::new(),
+            udp_flows: Vec::new(),
+            tcp_fwds,
+            udp_fwds,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn tcp_fwd_port(&self, idx: usize) -> Option<u16> {
+        self.tcp_fwds
+            .get(idx)
+            .and_then(|f| f.listener.local_addr().ok())
+            .map(|a| a.port())
+    }
+
+    fn next_ip_id(&mut self) -> u16 {
+        let id = self.ip_id;
+        self.ip_id = self.ip_id.wrapping_add(1);
+        id
+    }
+
+    fn next_seq(&mut self) -> u32 {
+        self.seq_seed = self.seq_seed.wrapping_add(64_000);
+        self.seq_seed
+    }
+
+    fn next_ephemeral(&mut self) -> u16 {
+        let p = self.ephemeral_port;
+        self.ephemeral_port = if p >= 65000 { 49152 } else { p + 1 };
+        p
+    }
+
+    fn enqueue_rx(&mut self, frame: Vec<u8>) {
+        if self.rx_queue.len() < MAX_RX_QUEUE {
+            self.rx_queue.push_back(frame);
+        }
+    }
+
+    /// Consumes one outbound Ethernet frame transmitted by the guest.
+    pub fn send_frame(&mut self, frame: &[u8]) {
+        if frame.len() < ETH_HLEN {
+            return;
+        }
+        let src_mac: [u8; 6] = frame[6..12].try_into().unwrap();
+        if src_mac[0] & 1 == 0 && src_mac != [0; 6] {
+            self.guest_mac = src_mac;
+        }
+        let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+        let payload = &frame[ETH_HLEN..];
+        match ethertype {
+            ETH_TYPE_ARP => self.handle_arp(payload),
+            ETH_TYPE_IPV4 => self.handle_ipv4(payload),
+            _ => (),
+        }
+    }
+
+    /// Polls host sockets/listeners and returns the next Ethernet frame for the guest.
+    pub fn recv_frame(&mut self, out: &mut [u8]) -> Option<usize> {
+        self.poll_host();
+        let frame = self.rx_queue.pop_front()?;
+        if frame.len() > out.len() {
+            return None;
+        }
+        out[..frame.len()].copy_from_slice(&frame);
+        Some(frame.len())
+    }
+
+    fn handle_arp(&mut self, arp: &[u8]) {
+        if arp.len() < 28 {
+            return;
+        }
+        let htype = u16::from_be_bytes([arp[0], arp[1]]);
+        let ptype = u16::from_be_bytes([arp[2], arp[3]]);
+        let oper = u16::from_be_bytes([arp[6], arp[7]]);
+        if htype != 1 || ptype != ETH_TYPE_IPV4 || arp[4] != 6 || arp[5] != 4 || oper != 1 {
+            return;
+        }
+        let sha: [u8; 6] = arp[8..14].try_into().unwrap();
+        let spa: [u8; 4] = arp[14..18].try_into().unwrap();
+        let tpa = Ipv4Addr::new(arp[24], arp[25], arp[26], arp[27]);
+        // Answer ARP for any non-guest address in 10.0.2.0/24 (gateway, DNS, etc.).
+        if tpa == GUEST_IP || tpa.octets()[..3] != [10, 0, 2] {
+            return;
+        }
+        let mut reply = Vec::with_capacity(ETH_HLEN + 28);
+        reply.extend_from_slice(&sha);
+        reply.extend_from_slice(&GATEWAY_MAC);
+        reply.extend_from_slice(&ETH_TYPE_ARP.to_be_bytes());
+        reply.extend_from_slice(&1u16.to_be_bytes()); // Ethernet
+        reply.extend_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
+        reply.push(6);
+        reply.push(4);
+        reply.extend_from_slice(&2u16.to_be_bytes()); // Reply
+        reply.extend_from_slice(&GATEWAY_MAC);
+        reply.extend_from_slice(&tpa.octets());
+        reply.extend_from_slice(&sha);
+        reply.extend_from_slice(&spa);
+        self.enqueue_rx(reply);
+    }
+
+    fn handle_ipv4(&mut self, ip: &[u8]) {
+        if ip.len() < 20 {
+            return;
+        }
+        let version = ip[0] >> 4;
+        let ihl = ((ip[0] & 0x0f) as usize) * 4;
+        if version != 4 || ihl < 20 || ihl > ip.len() {
+            return;
+        }
+        let total_len = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+        if total_len < ihl || total_len > ip.len() {
+            return;
+        }
+        let proto = ip[9];
+        let src = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
+        let dst = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
+        let body = &ip[ihl..total_len];
+        match proto {
+            IP_PROTO_ICMP => self.handle_icmp(src, dst, body),
+            IP_PROTO_UDP => self.handle_udp(src, dst, body),
+            IP_PROTO_TCP => self.handle_tcp(src, dst, body),
+            _ => (),
+        }
+    }
+
+    fn emit_ipv4(&mut self, src: Ipv4Addr, dst: Ipv4Addr, proto: u8, payload: &[u8]) {
+        let total_len = 20 + payload.len();
+        if total_len > u16::MAX as usize {
+            return;
+        }
+        let id = self.next_ip_id();
+        let mut frame = Vec::with_capacity(ETH_HLEN + total_len);
+        let dst_mac = if dst == Ipv4Addr::BROADCAST {
+            [0xff; 6]
+        } else {
+            self.guest_mac
+        };
+        frame.extend_from_slice(&dst_mac);
+        frame.extend_from_slice(&GATEWAY_MAC);
+        frame.extend_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
+        let hdr_start = frame.len();
+        frame.push(0x45);
+        frame.push(0);
+        frame.extend_from_slice(&(total_len as u16).to_be_bytes());
+        frame.extend_from_slice(&id.to_be_bytes());
+        frame.extend_from_slice(&0x4000u16.to_be_bytes()); // DF
+        frame.push(64); // TTL
+        frame.push(proto);
+        frame.extend_from_slice(&[0, 0]); // checksum placeholder
+        frame.extend_from_slice(&src.octets());
+        frame.extend_from_slice(&dst.octets());
+        let csum = internet_checksum(&frame[hdr_start..hdr_start + 20]);
+        frame[hdr_start + 10..hdr_start + 12].copy_from_slice(&csum.to_be_bytes());
+        frame.extend_from_slice(payload);
+        self.enqueue_rx(frame);
+    }
+
+    fn handle_icmp(&mut self, src: Ipv4Addr, dst: Ipv4Addr, icmp: &[u8]) {
+        if icmp.len() < 8 || icmp[0] != 8 || icmp[1] != 0 {
+            return;
+        }
+        // Echo reply for virtual gateway/DNS or any reachable host ping.
+        let mut reply = icmp.to_vec();
+        reply[0] = 0; // Echo Reply
+        reply[2] = 0;
+        reply[3] = 0;
+        let csum = internet_checksum(&reply);
+        reply[2..4].copy_from_slice(&csum.to_be_bytes());
+        self.emit_ipv4(dst, src, IP_PROTO_ICMP, &reply);
+    }
+
+    fn emit_udp(
+        &mut self,
+        src: Ipv4Addr,
+        src_port: u16,
+        dst: Ipv4Addr,
+        dst_port: u16,
+        payload: &[u8],
+    ) {
+        let udp_len = 8 + payload.len();
+        if udp_len > u16::MAX as usize {
+            return;
+        }
+        let mut udp = Vec::with_capacity(udp_len);
+        udp.extend_from_slice(&src_port.to_be_bytes());
+        udp.extend_from_slice(&dst_port.to_be_bytes());
+        udp.extend_from_slice(&(udp_len as u16).to_be_bytes());
+        udp.extend_from_slice(&[0, 0]);
+        udp.extend_from_slice(payload);
+        let csum = transport_checksum(src, dst, IP_PROTO_UDP, &udp);
+        let csum = if csum == 0 { 0xffff } else { csum };
+        udp[6..8].copy_from_slice(&csum.to_be_bytes());
+        self.emit_ipv4(src, dst, IP_PROTO_UDP, &udp);
+    }
+
+    fn handle_udp(&mut self, src: Ipv4Addr, dst: Ipv4Addr, udp: &[u8]) {
+        if udp.len() < 8 {
+            return;
+        }
+        let src_port = u16::from_be_bytes([udp[0], udp[1]]);
+        let dst_port = u16::from_be_bytes([udp[2], udp[3]]);
+        let len = u16::from_be_bytes([udp[4], udp[5]]) as usize;
+        if len < 8 || len > udp.len() {
+            return;
+        }
+        let payload = &udp[8..len];
+        if src_port == 68 && dst_port == 67 {
+            self.handle_dhcp(payload);
+            return;
+        }
+        // Check if this is a reply to a UDP hostfwd listener.
+        if dst == GATEWAY_IP
+            && let Some(fwd) = self
+                .udp_fwds
+                .iter()
+                .find(|f| f.guest_port == src_port && f.local_port == dst_port)
+            && let Some(peer) = fwd.last_peer
+        {
+            let _ = fwd.socket.send_to(payload, peer);
+            return;
+        }
+        let target = if dst == DNS_IP && dst_port == 53 {
+            SocketAddr::V4(self.host_dns)
+        } else if dst == GATEWAY_IP {
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, dst_port))
+        } else {
+            SocketAddr::V4(SocketAddrV4::new(dst, dst_port))
+        };
+        let now = Instant::now();
+        if let Some(flow) = self.udp_flows.iter_mut().find(|f| {
+            f.guest_ip == src
+                && f.guest_port == src_port
+                && f.remote_ip == dst
+                && f.remote_port == dst_port
+        }) {
+            flow.last_active = now;
+            let _ = flow.socket.send_to(payload, target);
+            return;
+        }
+        if self.udp_flows.len() >= MAX_UDP_FLOWS {
+            self.udp_flows.remove(0);
+        }
+        if let Ok(socket) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+            && socket.set_nonblocking(true).is_ok()
+        {
+            let _ = socket.send_to(payload, target);
+            self.udp_flows.push(UdpFlow {
+                guest_ip: src,
+                guest_port: src_port,
+                remote_ip: dst,
+                remote_port: dst_port,
+                socket,
+                last_active: now,
+            });
+        }
+    }
+
+    fn handle_dhcp(&mut self, bootp: &[u8]) {
+        if bootp.len() < 240 || bootp[0] != 1 {
+            return;
+        }
+        // Check DHCP magic cookie 99.130.83.99.
+        if bootp[236..240] != [99, 130, 83, 99] {
+            return;
+        }
+        let mut msg_type = None;
+        let mut i = 240;
+        while i < bootp.len() {
+            let opt = bootp[i];
+            i += 1;
+            if opt == 255 {
+                break;
+            }
+            if opt == 0 {
+                continue;
+            }
+            if i >= bootp.len() {
+                break;
+            }
+            let len = bootp[i] as usize;
+            i += 1;
+            if i + len > bootp.len() {
+                break;
+            }
+            if opt == 53 && len == 1 {
+                msg_type = Some(bootp[i]);
+            }
+            i += len;
+        }
+        let reply_type = match msg_type {
+            Some(1) => 2u8, // DISCOVER -> OFFER
+            Some(3) => 5u8, // REQUEST -> ACK
+            _ => return,
+        };
+        let mut resp = vec![0u8; 300];
+        resp[0] = 2; // BOOTREPLY
+        resp[1] = 1; // Ethernet
+        resp[2] = 6; // HLEN
+        resp[4..8].copy_from_slice(&bootp[4..8]); // xid
+        resp[10..12].copy_from_slice(&bootp[10..12]); // flags
+        resp[16..20].copy_from_slice(&GUEST_IP.octets()); // yiaddr
+        resp[20..24].copy_from_slice(&GATEWAY_IP.octets()); // siaddr
+        resp[28..34].copy_from_slice(&bootp[28..34]); // chaddr
+        resp[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        let mut pos = 240;
+        let push_opt = |buf: &mut [u8], pos: &mut usize, code: u8, data: &[u8]| {
+            buf[*pos] = code;
+            buf[*pos + 1] = data.len() as u8;
+            buf[*pos + 2..*pos + 2 + data.len()].copy_from_slice(data);
+            *pos += 2 + data.len();
+        };
+        push_opt(&mut resp, &mut pos, 53, &[reply_type]);
+        push_opt(&mut resp, &mut pos, 54, &GATEWAY_IP.octets());
+        push_opt(&mut resp, &mut pos, 51, &86400u32.to_be_bytes());
+        push_opt(&mut resp, &mut pos, 1, &SUBNET_MASK.octets());
+        push_opt(&mut resp, &mut pos, 3, &GATEWAY_IP.octets());
+        push_opt(&mut resp, &mut pos, 6, &DNS_IP.octets());
+        resp[pos] = 255;
+        resp.truncate(pos + 1);
+        self.emit_udp(GATEWAY_IP, 67, Ipv4Addr::BROADCAST, 68, &resp);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_tcp(
+        &mut self,
+        src: Ipv4Addr,
+        src_port: u16,
+        dst: Ipv4Addr,
+        dst_port: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        payload: &[u8],
+    ) {
+        let has_syn = flags & TCP_SYN != 0;
+        let hdr_len = if has_syn { 24 } else { 20 };
+        let mut tcp = Vec::with_capacity(hdr_len + payload.len());
+        tcp.extend_from_slice(&src_port.to_be_bytes());
+        tcp.extend_from_slice(&dst_port.to_be_bytes());
+        tcp.extend_from_slice(&seq.to_be_bytes());
+        tcp.extend_from_slice(&ack.to_be_bytes());
+        tcp.push(((hdr_len / 4) as u8) << 4);
+        tcp.push(flags);
+        tcp.extend_from_slice(&TCP_WINDOW.to_be_bytes());
+        tcp.extend_from_slice(&[0, 0]); // checksum
+        tcp.extend_from_slice(&[0, 0]); // urgent
+        if has_syn {
+            // MSS option = 1460
+            tcp.extend_from_slice(&[2, 4, (TCP_MSS >> 8) as u8, (TCP_MSS & 0xff) as u8]);
+        }
+        tcp.extend_from_slice(payload);
+        let csum = transport_checksum(src, dst, IP_PROTO_TCP, &tcp);
+        tcp[16..18].copy_from_slice(&csum.to_be_bytes());
+        self.emit_ipv4(src, dst, IP_PROTO_TCP, &tcp);
+    }
+
+    fn handle_tcp(&mut self, src: Ipv4Addr, dst: Ipv4Addr, tcp: &[u8]) {
+        if tcp.len() < 20 {
+            return;
+        }
+        let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
+        let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+        let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+        let ack = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
+        let data_off = ((tcp[12] >> 4) as usize) * 4;
+        if data_off < 20 || data_off > tcp.len() {
+            return;
+        }
+        let flags = tcp[13];
+        let window = u16::from_be_bytes([tcp[14], tcp[15]]);
+        let payload = &tcp[data_off..];
+        let now = Instant::now();
+
+        let existing = self.tcp_conns.iter().position(|c| {
+            c.guest_ip == src
+                && c.guest_port == src_port
+                && c.remote_ip == dst
+                && c.remote_port == dst_port
+        });
+
+        if flags & TCP_RST != 0 {
+            if let Some(idx) = existing {
+                self.tcp_conns.swap_remove(idx);
+            }
+            return;
+        }
+
+        if let Some(idx) = existing {
+            let conn = &mut self.tcp_conns[idx];
+            conn.last_active = now;
+            conn.guest_window = window;
+
+            if conn.state == TcpState::SynSent && (flags & (TCP_SYN | TCP_ACK) == TCP_SYN | TCP_ACK)
+            {
+                conn.guest_seq = seq.wrapping_add(1);
+                conn.state = TcpState::Established;
+                let (h_seq, g_seq) = (conn.host_seq, conn.guest_seq);
+                self.emit_tcp(dst, dst_port, src, src_port, h_seq, g_seq, TCP_ACK, &[]);
+                return;
+            }
+
+            let mut need_ack = false;
+            if !payload.is_empty() && seq == conn.guest_seq {
+                conn.guest_seq = conn.guest_seq.wrapping_add(payload.len() as u32);
+                conn.to_host.extend(payload);
+                need_ack = true;
+            }
+            let got_fin =
+                flags & TCP_FIN != 0 && seq.wrapping_add(payload.len() as u32) == conn.guest_seq;
+            if got_fin {
+                conn.guest_seq = conn.guest_seq.wrapping_add(1);
+                need_ack = true;
+            }
+            // Flush queued bytes to host socket.
+            flush_to_host(conn);
+
+            let (h_seq, g_seq, state) = (conn.host_seq, conn.guest_seq, conn.state);
+            if got_fin {
+                if state == TcpState::FinWait {
+                    self.emit_tcp(dst, dst_port, src, src_port, h_seq, g_seq, TCP_ACK, &[]);
+                    self.tcp_conns.swap_remove(idx);
+                } else {
+                    self.tcp_conns[idx].host_seq = h_seq.wrapping_add(1);
+                    let _ = self.tcp_conns[idx]
+                        .stream
+                        .shutdown(std::net::Shutdown::Write);
+                    self.emit_tcp(
+                        dst,
+                        dst_port,
+                        src,
+                        src_port,
+                        h_seq,
+                        g_seq,
+                        TCP_FIN | TCP_ACK,
+                        &[],
+                    );
+                    self.tcp_conns.swap_remove(idx);
+                }
+            } else if need_ack {
+                self.emit_tcp(dst, dst_port, src, src_port, h_seq, g_seq, TCP_ACK, &[]);
+            }
+            return;
+        }
+
+        // New outbound guest TCP connection (`SYN` without `ACK`).
+        if flags & (TCP_SYN | TCP_ACK) == TCP_SYN {
+            if self.tcp_conns.len() >= MAX_TCP_CONNS {
+                self.emit_tcp(
+                    dst,
+                    dst_port,
+                    src,
+                    src_port,
+                    0,
+                    seq.wrapping_add(1),
+                    TCP_RST | TCP_ACK,
+                    &[],
+                );
+                return;
+            }
+            let target_ip = if dst == GATEWAY_IP {
+                Ipv4Addr::LOCALHOST
+            } else {
+                dst
+            };
+            let target = SocketAddr::V4(SocketAddrV4::new(target_ip, dst_port));
+            match TcpStream::connect_timeout(&target, Duration::from_millis(200)) {
+                Ok(stream) => {
+                    if stream.set_nonblocking(true).is_err() || stream.set_nodelay(true).is_err() {
+                        return;
+                    }
+                    let host_seq = self.next_seq();
+                    let guest_seq = seq.wrapping_add(1);
+                    self.tcp_conns.push(TcpConn {
+                        guest_ip: src,
+                        guest_port: src_port,
+                        remote_ip: dst,
+                        remote_port: dst_port,
+                        host_seq: host_seq.wrapping_add(1),
+                        guest_seq,
+                        guest_window: window.max(TCP_MSS as u16),
+                        state: TcpState::Established,
+                        stream,
+                        to_host: VecDeque::new(),
+                        last_active: now,
+                    });
+                    self.emit_tcp(
+                        dst,
+                        dst_port,
+                        src,
+                        src_port,
+                        host_seq,
+                        guest_seq,
+                        TCP_SYN | TCP_ACK,
+                        &[],
+                    );
+                }
+                Err(_) => {
+                    self.emit_tcp(
+                        dst,
+                        dst_port,
+                        src,
+                        src_port,
+                        0,
+                        seq.wrapping_add(1),
+                        TCP_RST | TCP_ACK,
+                        &[],
+                    );
+                }
+            }
+        } else if flags & TCP_ACK != 0 {
+            self.emit_tcp(dst, dst_port, src, src_port, ack, 0, TCP_RST, &[]);
+        }
+    }
+
+    fn poll_host(&mut self) {
+        let now = Instant::now();
+
+        // 1. Accept inbound `hostfwd=tcp` connections.
+        let mut accepted = Vec::new();
+        for fwd in &self.tcp_fwds {
+            while self.tcp_conns.len() + accepted.len() < MAX_TCP_CONNS {
+                match fwd.listener.accept() {
+                    Ok((stream, _)) => {
+                        if stream.set_nonblocking(true).is_ok() && stream.set_nodelay(true).is_ok()
+                        {
+                            accepted.push((stream, fwd.guest_ip, fwd.guest_port));
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+        }
+        for (stream, guest_ip, guest_port) in accepted {
+            let remote_port = self.next_ephemeral();
+            let host_seq = self.next_seq();
+            self.tcp_conns.push(TcpConn {
+                guest_ip,
+                guest_port,
+                remote_ip: GATEWAY_IP,
+                remote_port,
+                host_seq: host_seq.wrapping_add(1),
+                guest_seq: 0,
+                guest_window: TCP_WINDOW,
+                state: TcpState::SynSent,
+                stream,
+                to_host: VecDeque::new(),
+                last_active: now,
+            });
+            self.emit_tcp(
+                GATEWAY_IP,
+                remote_port,
+                guest_ip,
+                guest_port,
+                host_seq,
+                0,
+                TCP_SYN,
+                &[],
+            );
+        }
+
+        // 2. Poll active TCP streams (host -> guest and pending guest -> host flushes).
+        struct TcpOut {
+            src: Ipv4Addr,
+            sp: u16,
+            dst: Ipv4Addr,
+            dp: u16,
+            seq: u32,
+            ack: u32,
+            flags: u8,
+            payload: Vec<u8>,
+        }
+        let mut tcp_packets: Vec<TcpOut> = Vec::new();
+        let mut buf = [0u8; TCP_MSS];
+        let mut i = 0;
+        while i < self.tcp_conns.len() {
+            let conn = &mut self.tcp_conns[i];
+            if now.duration_since(conn.last_active) > IDLE_TIMEOUT {
+                self.tcp_conns.swap_remove(i);
+                continue;
+            }
+            flush_to_host(conn);
+            if conn.state == TcpState::Established
+                && self.rx_queue.len() + tcp_packets.len() < MAX_RX_QUEUE
+            {
+                let max_read = (conn.guest_window as usize).clamp(1, TCP_MSS);
+                match conn.stream.read(&mut buf[..max_read]) {
+                    Ok(0) => {
+                        let seq = conn.host_seq;
+                        conn.host_seq = conn.host_seq.wrapping_add(1);
+                        conn.state = TcpState::FinWait;
+                        conn.last_active = now;
+                        tcp_packets.push(TcpOut {
+                            src: conn.remote_ip,
+                            sp: conn.remote_port,
+                            dst: conn.guest_ip,
+                            dp: conn.guest_port,
+                            seq,
+                            ack: conn.guest_seq,
+                            flags: TCP_FIN | TCP_ACK,
+                            payload: Vec::new(),
+                        });
+                    }
+                    Ok(n) => {
+                        let seq = conn.host_seq;
+                        conn.host_seq = conn.host_seq.wrapping_add(n as u32);
+                        conn.last_active = now;
+                        tcp_packets.push(TcpOut {
+                            src: conn.remote_ip,
+                            sp: conn.remote_port,
+                            dst: conn.guest_ip,
+                            dp: conn.guest_port,
+                            seq,
+                            ack: conn.guest_seq,
+                            flags: TCP_PSH | TCP_ACK,
+                            payload: buf[..n].to_vec(),
+                        });
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => (),
+                    Err(_) => {
+                        tcp_packets.push(TcpOut {
+                            src: conn.remote_ip,
+                            sp: conn.remote_port,
+                            dst: conn.guest_ip,
+                            dp: conn.guest_port,
+                            seq: conn.host_seq,
+                            ack: conn.guest_seq,
+                            flags: TCP_RST | TCP_ACK,
+                            payload: Vec::new(),
+                        });
+                        self.tcp_conns.swap_remove(i);
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+        for p in tcp_packets {
+            self.emit_tcp(p.src, p.sp, p.dst, p.dp, p.seq, p.ack, p.flags, &p.payload);
+        }
+
+        // 3. Poll outbound UDP NAT sockets.
+        let mut udp_packets = Vec::new();
+        let mut ubuf = [0u8; 1500];
+        let mut j = 0;
+        while j < self.udp_flows.len() {
+            let flow = &mut self.udp_flows[j];
+            if now.duration_since(flow.last_active) > IDLE_TIMEOUT {
+                self.udp_flows.swap_remove(j);
+                continue;
+            }
+            while let Ok((n, _)) = flow.socket.recv_from(&mut ubuf) {
+                flow.last_active = now;
+                udp_packets.push((
+                    flow.remote_ip,
+                    flow.remote_port,
+                    flow.guest_ip,
+                    flow.guest_port,
+                    ubuf[..n].to_vec(),
+                ));
+                if udp_packets.len() >= 16 {
+                    break;
+                }
+            }
+            j += 1;
+        }
+        for fwd in &mut self.udp_fwds {
+            while let Ok((n, peer)) = fwd.socket.recv_from(&mut ubuf) {
+                fwd.last_peer = Some(peer);
+                udp_packets.push((
+                    GATEWAY_IP,
+                    fwd.local_port,
+                    fwd.guest_ip,
+                    fwd.guest_port,
+                    ubuf[..n].to_vec(),
+                ));
+                if udp_packets.len() >= 32 {
+                    break;
+                }
+            }
+        }
+        for (src, sp, dst, dp, payload) in udp_packets {
+            self.emit_udp(src, sp, dst, dp, &payload);
+        }
+    }
+}
+
+fn flush_to_host(conn: &mut TcpConn) {
+    while !conn.to_host.is_empty() {
+        let (front, _) = conn.to_host.as_slices();
+        if front.is_empty() {
+            conn.to_host.make_contiguous();
+            continue;
+        }
+        match conn.stream.write(front) {
+            Ok(0) => break,
+            Ok(n) => {
+                conn.to_host.drain(..n);
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(_) => {
+                conn.to_host.clear();
+                break;
+            }
+        }
+    }
+}
+
+fn discover_host_dns() -> SocketAddrV4 {
+    if let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("nameserver")
+                && let Some(addr_str) = rest.split_whitespace().next()
+                && let Ok(IpAddr::V4(v4)) = addr_str.parse::<IpAddr>()
+            {
+                return SocketAddrV4::new(v4, 53);
+            }
+        }
+    }
+    SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53)
+}
+
+fn internet_checksum(data: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    let (pairs, rem) = data.as_chunks::<2>();
+    for &[hi, lo] in pairs {
+        sum += u16::from_be_bytes([hi, lo]) as u32;
+    }
+    if let Some(&last) = rem.first() {
+        sum += (last as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn transport_checksum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, segment: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    for b in src.octets().as_chunks::<2>().0 {
+        sum += u16::from_be_bytes(*b) as u32;
+    }
+    for b in dst.octets().as_chunks::<2>().0 {
+        sum += u16::from_be_bytes(*b) as u32;
+    }
+    sum += proto as u32;
+    sum += segment.len() as u32;
+    let (pairs, rem) = segment.as_chunks::<2>();
+    for &[hi, lo] in pairs {
+        sum += u16::from_be_bytes([hi, lo]) as u32;
+    }
+    if let Some(&last) = rem.first() {
+        sum += (last as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+
+    fn make_ipv4_frame(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, body: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&GATEWAY_MAC);
+        frame.extend_from_slice(&TEST_MAC);
+        frame.extend_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
+        let total = (20 + body.len()) as u16;
+        let ip_start = frame.len();
+        frame.extend_from_slice(&[0x45, 0]);
+        frame.extend_from_slice(&total.to_be_bytes());
+        frame.extend_from_slice(&[0, 1, 0, 0, 64, proto, 0, 0]);
+        frame.extend_from_slice(&src.octets());
+        frame.extend_from_slice(&dst.octets());
+        let cs = internet_checksum(&frame[ip_start..ip_start + 20]);
+        frame[ip_start + 10..ip_start + 12].copy_from_slice(&cs.to_be_bytes());
+        frame.extend_from_slice(body);
+        frame
+    }
+
+    #[test]
+    fn arp_icmp_and_dhcp_handshakes() {
+        let mut net = UserNet::new(TEST_MAC, &[]).unwrap();
+        let mut rx = [0u8; 2048];
+
+        // 1. ARP request for 10.0.2.2.
+        let mut arp = Vec::new();
+        arp.extend_from_slice(&[0xff; 6]);
+        arp.extend_from_slice(&TEST_MAC);
+        arp.extend_from_slice(&ETH_TYPE_ARP.to_be_bytes());
+        arp.extend_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1]);
+        arp.extend_from_slice(&TEST_MAC);
+        arp.extend_from_slice(&GUEST_IP.octets());
+        arp.extend_from_slice(&[0; 6]);
+        arp.extend_from_slice(&GATEWAY_IP.octets());
+        net.send_frame(&arp);
+        let n = net.recv_frame(&mut rx).unwrap();
+        assert_eq!(&rx[..6], &TEST_MAC);
+        assert_eq!(&rx[6..12], &GATEWAY_MAC);
+        assert_eq!(u16::from_be_bytes([rx[20], rx[21]]), 2); // ARP reply
+        assert!(n >= 42);
+
+        // 2. ICMP echo request -> echo reply.
+        let mut icmp = [8, 0, 0, 0, 0x12, 0x34, 0, 1, b'h', b'i'];
+        let cs = internet_checksum(&icmp);
+        icmp[2..4].copy_from_slice(&cs.to_be_bytes());
+        net.send_frame(&make_ipv4_frame(GUEST_IP, GATEWAY_IP, IP_PROTO_ICMP, &icmp));
+        let n = net.recv_frame(&mut rx).unwrap();
+        assert_eq!(rx[ETH_HLEN + 20], 0); // Echo reply
+        assert_eq!(&rx[ETH_HLEN + 28..n], b"hi");
+
+        // 3. DHCP DISCOVER -> DHCPOFFER assigning 10.0.2.15.
+        let mut bootp = vec![0u8; 244];
+        bootp[0] = 1;
+        bootp[4..8].copy_from_slice(&0xdead_beefu32.to_be_bytes());
+        bootp[28..34].copy_from_slice(&TEST_MAC);
+        bootp[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        bootp[240..244].copy_from_slice(&[53, 1, 1, 255]);
+        let mut udp = Vec::new();
+        udp.extend_from_slice(&68u16.to_be_bytes());
+        udp.extend_from_slice(&67u16.to_be_bytes());
+        udp.extend_from_slice(&((8 + bootp.len()) as u16).to_be_bytes());
+        udp.extend_from_slice(&[0, 0]);
+        udp.extend_from_slice(&bootp);
+        net.send_frame(&make_ipv4_frame(
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::BROADCAST,
+            IP_PROTO_UDP,
+            &udp,
+        ));
+        let n = net.recv_frame(&mut rx).unwrap();
+        assert!(n > ETH_HLEN + 20 + 8 + 240);
+        let yiaddr = &rx[ETH_HLEN + 20 + 8 + 16..ETH_HLEN + 20 + 8 + 20];
+        assert_eq!(yiaddr, &GUEST_IP.octets());
+    }
+
+    #[test]
+    fn tcp_hostfwd_end_to_end_echo() {
+        let fwd = HostFwd::parse("tcp::0-:22").unwrap();
+        let mut net = UserNet::new(TEST_MAC, &[fwd]).unwrap();
+        let host_port = net.tcp_fwd_port(0).unwrap();
+
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, host_port)).unwrap();
+        client.set_nonblocking(true).unwrap();
+
+        // Poll UserNet: should deliver SYN to guest:22.
+        let mut rx = [0u8; 2048];
+        let mut got_syn = None;
+        for _ in 0..50 {
+            if let Some(n) = net.recv_frame(&mut rx) {
+                got_syn = Some(rx[..n].to_vec());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let syn = got_syn.expect("hostfwd did not emit SYN");
+        let tcp = &syn[ETH_HLEN + 20..];
+        let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
+        let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+        let host_isn = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+        assert_eq!(dst_port, 22);
+        assert_ne!(tcp[13] & TCP_SYN, 0);
+
+        // Guest replies SYN-ACK.
+        let guest_isn = 0x5555_0000u32;
+        let mut synack = vec![0u8; 20];
+        synack[0..2].copy_from_slice(&22u16.to_be_bytes());
+        synack[2..4].copy_from_slice(&src_port.to_be_bytes());
+        synack[4..8].copy_from_slice(&guest_isn.to_be_bytes());
+        synack[8..12].copy_from_slice(&host_isn.wrapping_add(1).to_be_bytes());
+        synack[12] = 0x50;
+        synack[13] = TCP_SYN | TCP_ACK;
+        synack[14..16].copy_from_slice(&TCP_WINDOW.to_be_bytes());
+        net.send_frame(&make_ipv4_frame(
+            GUEST_IP,
+            GATEWAY_IP,
+            IP_PROTO_TCP,
+            &synack,
+        ));
+        assert!(net.recv_frame(&mut rx).is_some()); // ACK
+
+        // Host writes "ping" -> guest receives PSH+ACK with "ping".
+        client.write_all(b"ping").unwrap();
+        let mut got_data = None;
+        for _ in 0..50 {
+            if let Some(n) = net.recv_frame(&mut rx) {
+                got_data = Some(rx[..n].to_vec());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let pkt = got_data.expect("guest did not receive hostfwd payload");
+        assert_eq!(&pkt[ETH_HLEN + 40..], b"ping");
+
+        // Guest sends "pong" back -> host reads "pong".
+        let mut pong = vec![0u8; 20];
+        pong[0..2].copy_from_slice(&22u16.to_be_bytes());
+        pong[2..4].copy_from_slice(&src_port.to_be_bytes());
+        pong[4..8].copy_from_slice(&guest_isn.wrapping_add(1).to_be_bytes());
+        pong[8..12].copy_from_slice(&host_isn.wrapping_add(5).to_be_bytes());
+        pong[12] = 0x50;
+        pong[13] = TCP_PSH | TCP_ACK;
+        pong[14..16].copy_from_slice(&TCP_WINDOW.to_be_bytes());
+        pong.extend_from_slice(b"pong");
+        net.send_frame(&make_ipv4_frame(GUEST_IP, GATEWAY_IP, IP_PROTO_TCP, &pong));
+        let mut reply = [0u8; 4];
+        for _ in 0..50 {
+            if client.read_exact(&mut reply).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(&reply, b"pong");
+    }
+
+    #[test]
+    fn malformed_frames_never_panic() {
+        let mut net = UserNet::new(TEST_MAC, &[]).unwrap();
+        for len in 0..80 {
+            let buf: Vec<u8> = (0..len).map(|i| (i * 37) as u8).collect();
+            net.send_frame(&buf);
+        }
+        assert!(HostFwd::parse("tcp::2222-:22").is_ok());
+        assert!(HostFwd::parse("udp:127.0.0.1:5353-10.0.2.15:53").is_ok());
+        assert!(HostFwd::parse("sctp::1-:2").is_err());
+        assert!(HostFwd::parse("tcp::2222-:0").is_err());
+    }
+}

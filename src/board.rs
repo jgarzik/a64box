@@ -18,6 +18,7 @@ use crate::dev::{
     pl011::Pl011,
     pl031::Pl031,
     virtio::{DeviceWorker, VirtioBlock},
+    virtio_net::VirtioNet,
 };
 use crate::ram::Ram;
 use std::io::Write;
@@ -225,24 +226,32 @@ impl Board {
     }
 
     /// Starts asynchronous host I/O worker threads for VirtIO devices that
-    /// benefit from off-CPU I/O (such as `io_uring`-backed `VirtioBlock`).
+    /// benefit from off-CPU I/O (such as `io_uring`-backed `VirtioBlock` and `VirtioNet`).
     pub fn start_io_workers(self: &Arc<Self>) {
         let mut workers = self.device_workers.lock().unwrap();
         for (slot_idx, dev_arc) in self.virtio.iter().enumerate() {
-            let is_block = matches!(&*dev_arc.lock().unwrap(), VirtioDev::Block(_));
-            if is_block {
-                let weak_board = Arc::downgrade(self);
-                let spi = VIRTIO_SPI + slot_idx;
-                let irq_cb = Arc::new(move |level: bool| {
-                    if let Some(board) = weak_board.upgrade() {
-                        board.set_shared_irq(spi, level);
-                    }
-                });
-                if let Some(worker) =
-                    VirtioBlock::start_worker(Arc::clone(dev_arc), Arc::clone(&self.ram), irq_cb)
-                {
-                    workers.push(worker);
+            let kind = match &*dev_arc.lock().unwrap() {
+                VirtioDev::Block(_) => 1,
+                VirtioDev::Net(_) => 2,
+                VirtioDev::Rng(_) => 0,
+            };
+            if kind == 0 {
+                continue;
+            }
+            let weak_board = Arc::downgrade(self);
+            let spi = VIRTIO_SPI + slot_idx;
+            let irq_cb = Arc::new(move |level: bool| {
+                if let Some(board) = weak_board.upgrade() {
+                    board.set_shared_irq(spi, level);
                 }
+            });
+            let worker = if kind == 1 {
+                VirtioBlock::start_worker(Arc::clone(dev_arc), Arc::clone(&self.ram), irq_cb)
+            } else {
+                VirtioNet::start_worker(Arc::clone(dev_arc), Arc::clone(&self.ram), irq_cb)
+            };
+            if let Some(w) = worker {
+                workers.push(w);
             }
         }
     }

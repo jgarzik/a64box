@@ -359,15 +359,60 @@ struct ParsedRequest {
     data: Vec<(u64, usize, bool)>,
 }
 
-struct WorkerSignal {
+pub(crate) struct WorkerSignal {
     pending: Mutex<(bool, bool)>, // (has_work, shutdown)
     cv: Condvar,
+}
+
+impl WorkerSignal {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pending: Mutex::new((false, false)),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn notify_work(&self) {
+        let mut state = self.pending.lock().unwrap();
+        state.0 = true;
+        self.cv.notify_one();
+    }
+
+    pub(crate) fn wait_work(&self) -> bool {
+        let mut state = self.pending.lock().unwrap();
+        while !state.0 && !state.1 {
+            state = self.cv.wait(state).unwrap();
+        }
+        let shutdown = state.1;
+        state.0 = false;
+        shutdown
+    }
+
+    pub(crate) fn wait_timeout(&self, timeout: std::time::Duration) -> bool {
+        let mut state = self.pending.lock().unwrap();
+        if !state.0 && !state.1 {
+            let (next, _) = self.cv.wait_timeout(state, timeout).unwrap();
+            state = next;
+        }
+        let shutdown = state.1;
+        state.0 = false;
+        shutdown
+    }
 }
 
 /// Owned handle for a background VirtIO device worker thread, joined cleanly on drop.
 pub struct DeviceWorker {
     signal: Arc<WorkerSignal>,
     handle: Option<JoinHandle<()>>,
+}
+
+impl DeviceWorker {
+    pub(crate) fn new(signal: Arc<WorkerSignal>, handle: JoinHandle<()>) -> Self {
+        Self {
+            signal,
+            handle: Some(handle),
+        }
+    }
 }
 
 impl Drop for DeviceWorker {
@@ -460,10 +505,7 @@ impl VirtioBlock {
                 return None;
             }
             let backend = blk.backend.take()?;
-            let signal = Arc::new(WorkerSignal {
-                pending: Mutex::new((false, false)),
-                cv: Condvar::new(),
-            });
+            let signal = WorkerSignal::new();
             blk.worker_signal = Some(Arc::clone(&signal));
             (backend, blk.read_only, blk.sectors, signal)
         };
@@ -482,10 +524,7 @@ impl VirtioBlock {
                 )
             })
             .expect("failed to spawn virtio-blk worker thread");
-        Some(DeviceWorker {
-            signal,
-            handle: Some(handle),
-        })
+        Some(DeviceWorker::new(signal, handle))
     }
 
     fn notify(&mut self, ram: &Ram) {
@@ -493,9 +532,7 @@ impl VirtioBlock {
             return;
         }
         if let Some(signal) = &self.worker_signal {
-            let mut state = signal.pending.lock().unwrap();
-            state.0 = true;
-            signal.cv.notify_one();
+            signal.notify_work();
             return;
         }
         // Synchronous path (used by unit tests without a Board worker).
@@ -659,15 +696,8 @@ fn block_worker_loop(
 ) {
     let mut io_reqs = Vec::with_capacity(16);
     loop {
-        {
-            let mut state = signal.pending.lock().unwrap();
-            while !state.0 && !state.1 {
-                state = signal.cv.wait(state).unwrap();
-            }
-            if state.1 {
-                return;
-            }
-            state.0 = false;
+        if signal.wait_work() {
+            return;
         }
         // Drain all available requests, performing actual disk I/O outside the device lock.
         loop {
