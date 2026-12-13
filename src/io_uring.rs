@@ -395,6 +395,9 @@ impl KernelRing {
                         .pop_cqe()
                         .ok_or_else(|| Error::other("missing io_uring completion"))?;
                     let idx = cqe.user_data as usize;
+                    if idx >= pending.len() {
+                        return Err(Error::other("io_uring out-of-range completion user_data"));
+                    }
                     if cqe.res < 0 {
                         let err = Error::from_raw_os_error(-cqe.res);
                         if err.kind() != ErrorKind::Interrupted {
@@ -491,14 +494,20 @@ impl IoRing {
 
     pub fn fdatasync(&mut self, fd: RawFd) -> io::Result<()> {
         if let Some(ring) = &mut self.kernel {
-            ring.fdatasync(fd)
-        } else {
-            // SAFETY: `fd` is a valid open file descriptor.
-            if unsafe { libc::fdatasync(fd) } < 0 {
-                Err(Error::last_os_error())
-            } else {
-                Ok(())
+            match ring.fdatasync(fd) {
+                Ok(()) => return Ok(()),
+                Err(_) => {
+                    // Tear down kernel ring on protocol/enter failure so stale CQEs
+                    // cannot corrupt subsequent operations, and fall back to POSIX.
+                    self.kernel = None;
+                }
             }
+        }
+        // SAFETY: `fd` is a valid open file descriptor.
+        if unsafe { libc::fdatasync(fd) } < 0 {
+            Err(Error::last_os_error())
+        } else {
+            Ok(())
         }
     }
 
@@ -542,7 +551,22 @@ impl IoRing {
     ) -> io::Result<()> {
         if let Some(ring) = &mut self.kernel {
             // SAFETY: forwarded from caller.
-            return unsafe { ring.rw_batch(fd, segments, write) };
+            match unsafe { ring.rw_batch(fd, segments, write) } {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    // Drop the kernel ring if an enter/protocol error may have left
+                    // unpopped CQEs in flight; retry transparently on POSIX only for
+                    // ring-level failures (ENOSYS/EPERM/Other), otherwise propagate.
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::Unsupported | ErrorKind::PermissionDenied | ErrorKind::Other
+                    ) {
+                        self.kernel = None;
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
         }
         for &seg in segments {
             let mut done = 0usize;

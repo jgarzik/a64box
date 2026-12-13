@@ -414,8 +414,12 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
     )?;
     let board = Arc::new(Board::with_devices(Arc::clone(&ram), config.smp, devices));
     board.start_io_workers();
-    let wake = Arc::clone(&board);
-    board.attach_console(console::start(move || wake.notify_console()));
+    let wake = Arc::downgrade(&board);
+    board.attach_console(console::start(move || {
+        if let Some(board) = wake.upgrade() {
+            board.notify_console();
+        }
+    }));
     let trace = std::env::var_os("ARMEMU_TRACE").is_some_and(|value| value == "1");
     let stats = if let Some(path) = std::env::var_os("ARMEMU_STATS") {
         let log = std::fs::File::create(&path)

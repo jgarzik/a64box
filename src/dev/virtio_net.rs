@@ -263,32 +263,37 @@ fn net_worker_loop(
         }
         // 1. Pop all available TX frames under the device lock, then transmit outside the lock.
         tx_frames.clear();
-        let mut raised = false;
         {
             let mut guard = slot.lock().unwrap();
             let crate::dev::VirtioDev::Net(net) = &mut *guard else {
                 return;
             };
+            let mut tx_raised = false;
             loop {
                 match net.pop_tx_frame(&ram, &mut tx_scratch) {
                     Some(Some(head)) => {
                         tx_frames.push(tx_scratch[NET_HDR_LEN..].to_vec());
                         if net.mmio.queues[1].push_used(&ram, head, 0).is_some() {
                             net.mmio.interrupts |= 1;
-                            raised = true;
+                            tx_raised = true;
                         } else {
                             net.mmio.fail();
-                            raised = true;
+                            tx_raised = true;
                             break;
                         }
                     }
                     Some(None) => break,
                     None => {
                         net.mmio.fail();
-                        raised = true;
+                        tx_raised = true;
                         break;
                     }
                 }
+            }
+            // Update GIC level while holding `slot.lock()` (matching `Board::write`'s
+            // `slot -> gic` lock order) so a concurrent `INTERRUPT_ACK` cannot race.
+            if tx_raised {
+                irq_cb(net.mmio.interrupt());
             }
         }
         for frame in &tx_frames {
@@ -321,21 +326,28 @@ fn net_worker_loop(
             let crate::dev::VirtioDev::Net(net) = &mut *guard else {
                 return;
             };
-            match net.deliver_rx_frame(&ram, &rx_buf[..n]) {
+            let mut stop_rx = false;
+            let rx_raised = match net.deliver_rx_frame(&ram, &rx_buf[..n]) {
                 Some(true) => {
-                    raised = true;
                     delivered += 1;
+                    true
                 }
-                Some(false) => break,
+                Some(false) => {
+                    stop_rx = true;
+                    false
+                }
                 None => {
                     net.mmio.fail();
-                    raised = true;
-                    break;
+                    stop_rx = true;
+                    true
                 }
+            };
+            if rx_raised {
+                irq_cb(net.mmio.interrupt());
             }
-        }
-        if raised {
-            irq_cb(true);
+            if stop_rx {
+                break;
+            }
         }
     }
 }

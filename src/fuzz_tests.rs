@@ -265,18 +265,24 @@ fn fuzz_qcow2_parser_and_io() {
     let iters = 250 * fuzz_scale();
     let path = temp_file("qcow2-fuzz.img");
 
-    // Minimal valid QCOW2 v3 header seed (64 KiB clusters, 256 KiB virtual disk).
+    // Minimal valid QCOW2 v3 header seed (512-byte clusters, 64 KiB virtual disk,
+    // L1 at offset 512, refcount table at offset 1024, refcount block at offset 1536).
     let mut seed = vec![0u8; 4096];
     seed[0..4].copy_from_slice(b"QFI\xfb");
     seed[4..8].copy_from_slice(&3u32.to_be_bytes()); // version 3
-    seed[20..24].copy_from_slice(&16u32.to_be_bytes()); // cluster_bits = 16
-    seed[24..32].copy_from_slice(&(256 * 1024u64).to_be_bytes()); // size
-    seed[36..40].copy_from_slice(&1u32.to_be_bytes()); // l1_size = 1
-    seed[40..48].copy_from_slice(&512u64.to_be_bytes()); // l1_table_offset
-    seed[48..56].copy_from_slice(&1024u64.to_be_bytes()); // refcount_table_offset
-    seed[56..60].copy_from_slice(&1u32.to_be_bytes()); // refcount_table_clusters
+    seed[20..24].copy_from_slice(&9u32.to_be_bytes()); // cluster_bits = 9 (512B)
+    seed[24..32].copy_from_slice(&(64 * 1024u64).to_be_bytes()); // virtual size
+    seed[36..40].copy_from_slice(&2u32.to_be_bytes()); // l1_size = 2
+    seed[40..48].copy_from_slice(&512u64.to_be_bytes()); // l1_table_offset = cluster 1
+    seed[48..56].copy_from_slice(&1024u64.to_be_bytes()); // refcount_table_offset = cluster 2
+    seed[56..60].copy_from_slice(&1u32.to_be_bytes()); // refcount_table_clusters = 1
     seed[96..100].copy_from_slice(&4u32.to_be_bytes()); // refcount_order = 4 (16-bit)
     seed[100..104].copy_from_slice(&104u32.to_be_bytes()); // header_length = 104
+    // Point refcount_table[0] -> cluster 3 (offset 1536) with clusters 0..=3 refcount = 1.
+    seed[1024..1032].copy_from_slice(&1536u64.to_be_bytes());
+    for c in 0..4usize {
+        seed[1536 + c * 2..1536 + c * 2 + 2].copy_from_slice(&1u16.to_be_bytes());
+    }
 
     let ram = Ram::new(RAM_BASE, 64 * 1024).unwrap();
     for _ in 0..iters {

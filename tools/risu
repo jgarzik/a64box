@@ -368,14 +368,14 @@ def run_engine(engine, args, blob, work, expect):
     path = work / "Image"
     path.write_bytes(blob)
     env = os.environ.copy()
-    env.pop("ARMEMU_NO_JIT", None)
-    env.pop("ARMEMU_JIT_THRESHOLD", None)
+    for k in ("ARMEMU_JIT", "ARMEMU_NO_JIT", "ARMEMU_JIT_THRESHOLD"):
+        env.pop(k, None)
     if engine == "qemu":
         cmd = [args.qemu, "-accel", "tcg", "-machine", "virt-8.2,gic-version=2",
                "-cpu", "neoverse-n1", "-nodefaults", "-display", "none",
                "-serial", "stdio", "-m", "256", "-kernel", path]
     elif engine == "armemu-t0":
-        env["ARMEMU_NO_JIT"] = "1"
+        env["ARMEMU_JIT"] = "0"
         cmd = [args.armemu, "-cpu", "neoverse-n1", "-m", "256", "-kernel", path]
     else:
         env["ARMEMU_JIT_THRESHOLD"] = "1"

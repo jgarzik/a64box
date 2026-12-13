@@ -262,44 +262,44 @@ impl JitInner {
         if machine_code.is_empty() || machine_code.len() > self.half_len {
             return None;
         }
-        let offset = {
-            let mut st = self.arena_state.lock().unwrap();
-            let half_end = (st.active_half + 1) * self.half_len;
-            let mut aligned = (st.cursor + 15) & !15;
-            let mut end = aligned.checked_add(machine_code.len())?;
-            if end > half_end {
-                // Attempt epoch-quiescent flip to the inactive half of the W^X arena.
-                let cur_epoch = self.reclaim_epoch.load(Ordering::Acquire);
-                if !self.all_vcpus_quiesced(cur_epoch) {
-                    return None;
-                }
-                for shard in &self.shards {
-                    shard.write().unwrap().clear();
-                }
-                st.active_half ^= 1;
-                st.reclaims += 1;
-                aligned = st.active_half * self.half_len;
-                end = aligned + machine_code.len();
-                self.reclaim_epoch.fetch_add(1, Ordering::Release);
+        let mut st = self.arena_state.lock().unwrap();
+        let half_end = (st.active_half + 1) * self.half_len;
+        let mut aligned = (st.cursor + 15) & !15;
+        let mut end = aligned.checked_add(machine_code.len())?;
+        if end > half_end {
+            // Attempt epoch-quiescent flip to the inactive half of the W^X arena.
+            let cur_epoch = self.reclaim_epoch.load(Ordering::Acquire);
+            if !self.all_vcpus_quiesced(cur_epoch) {
+                return None;
             }
-            // SAFETY: `[aligned .. end)` lies exclusively in the quiescent active half
-            // under `self.arena_state`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    machine_code.as_ptr(),
-                    self.arena.rw.as_ptr().add(aligned),
-                    machine_code.len(),
-                );
+            for shard in &self.shards {
+                shard.write().unwrap().clear();
             }
-            st.cursor = end;
-            self.used_bytes
-                .store(end - st.active_half * self.half_len, Ordering::Relaxed);
-            aligned
-        };
+            st.active_half ^= 1;
+            st.reclaims += 1;
+            aligned = st.active_half * self.half_len;
+            end = aligned + machine_code.len();
+            self.reclaim_epoch.fetch_add(1, Ordering::Release);
+        }
+        // SAFETY: `[aligned .. end)` lies exclusively in the quiescent active half
+        // under `self.arena_state`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                machine_code.as_ptr(),
+                self.arena.rw.as_ptr().add(aligned),
+                machine_code.len(),
+            );
+        }
+        st.cursor = end;
+        self.used_bytes
+            .store(end - st.active_half * self.half_len, Ordering::Relaxed);
         std::sync::atomic::fence(Ordering::Release);
-        // SAFETY: `rx + offset` aliases the just-written x86-64 function in the
+        // SAFETY: `rx + aligned` aliases the just-written x86-64 function in the
         // `PROT_READ | PROT_EXEC` mapping and matches the `JitFn` SysV ABI.
-        let func = unsafe { code_addr_to_fn(self.arena.rx.as_ptr().add(offset) as usize) };
+        // Hold `arena_state` across `shard.insert` (preserving `arena_state -> shards`
+        // lock order) so a concurrent arena flip cannot clear `shards` before we insert
+        // a pointer from the retired half.
+        let func = unsafe { code_addr_to_fn(self.arena.rx.as_ptr().add(aligned) as usize) };
         let key = block_key(phys_addr, flags);
         let mut shard = self.shards[shard_index(key)].write().unwrap();
         shard.insert(
@@ -715,9 +715,13 @@ struct JitConfig {
 fn jit_config() -> &'static JitConfig {
     static CONFIG: OnceLock<JitConfig> = OnceLock::new();
     CONFIG.get_or_init(|| {
-        let enabled = std::env::var("ARMEMU_JIT")
-            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(true);
+        let disabled_by_no_jit = std::env::var("ARMEMU_NO_JIT")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let enabled = !disabled_by_no_jit
+            && std::env::var("ARMEMU_JIT")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
         let threshold = std::env::var("ARMEMU_JIT_THRESHOLD")
             .ok()
             .and_then(|v| v.parse::<u16>().ok())

@@ -60,7 +60,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         img = build_image(Path(tmp))
         base_env = os.environ.copy()
-        for k in ("ARMEMU_NO_JIT", "ARMEMU_JIT_THRESHOLD", "ARMEMU_CODE_CACHE_MIB"):
+        for k in ("ARMEMU_JIT", "ARMEMU_NO_JIT", "ARMEMU_JIT_THRESHOLD", "ARMEMU_CODE_CACHE_MIB"):
             base_env.pop(k, None)
 
         runs = [
@@ -69,7 +69,7 @@ def main():
                       "-nodefaults", "-display", "none", "-serial", "stdio",
                       "-kernel", str(img)], base_env),
             ("armemu-t0", [args.armemu, "-cpu", "neoverse-n1", "-smp", "4", "-m", "256",
-                           "-kernel", str(img)], {**base_env, "ARMEMU_NO_JIT": "1"}),
+                           "-kernel", str(img)], {**base_env, "ARMEMU_JIT": "0"}),
             ("armemu-t2", [args.armemu, "-cpu", "neoverse-n1", "-smp", "4", "-m", "256",
                            "-kernel", str(img)], {**base_env, "ARMEMU_JIT_THRESHOLD": "1"}),
             ("armemu-reclaim", [args.armemu, "-cpu", "neoverse-n1", "-smp", "4", "-m", "256",

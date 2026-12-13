@@ -40,6 +40,7 @@ const TCP_WINDOW: u16 = 65535;
 const MAX_TCP_CONNS: usize = 128;
 const MAX_UDP_FLOWS: usize = 64;
 const MAX_RX_QUEUE: usize = 256;
+const MAX_TO_HOST_BUF: usize = 256 * 1024;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +137,10 @@ struct TcpConn {
     stream: TcpStream,
     /// Pending guest -> host bytes if host socket returned `WouldBlock`.
     to_host: VecDeque<u8>,
+    /// Guest has sent FIN; half-close (`shutdown(Write)`) once `to_host` drains.
+    guest_fin: bool,
+    /// `shutdown(Write)` has already been issued on `stream`.
+    write_shut: bool,
     last_active: Instant,
 }
 
@@ -618,43 +623,31 @@ impl UserNet {
             }
 
             let mut need_ack = false;
-            if !payload.is_empty() && seq == conn.guest_seq {
-                conn.guest_seq = conn.guest_seq.wrapping_add(payload.len() as u32);
-                conn.to_host.extend(payload);
-                need_ack = true;
+            if !payload.is_empty() && seq == conn.guest_seq && !conn.guest_fin {
+                let room = MAX_TO_HOST_BUF.saturating_sub(conn.to_host.len());
+                let take = payload.len().min(room);
+                if take > 0 {
+                    conn.guest_seq = conn.guest_seq.wrapping_add(take as u32);
+                    conn.to_host.extend(&payload[..take]);
+                    need_ack = true;
+                }
             }
             let got_fin =
                 flags & TCP_FIN != 0 && seq.wrapping_add(payload.len() as u32) == conn.guest_seq;
-            if got_fin {
+            if got_fin && !conn.guest_fin {
                 conn.guest_seq = conn.guest_seq.wrapping_add(1);
+                conn.guest_fin = true;
                 need_ack = true;
             }
-            // Flush queued bytes to host socket.
+            // Flush queued bytes to host socket; half-close write direction once drained.
             flush_to_host(conn);
 
-            let (h_seq, g_seq, state) = (conn.host_seq, conn.guest_seq, conn.state);
-            if got_fin {
-                if state == TcpState::FinWait {
-                    self.emit_tcp(dst, dst_port, src, src_port, h_seq, g_seq, TCP_ACK, &[]);
-                    self.tcp_conns.swap_remove(idx);
-                } else {
-                    self.tcp_conns[idx].host_seq = h_seq.wrapping_add(1);
-                    let _ = self.tcp_conns[idx]
-                        .stream
-                        .shutdown(std::net::Shutdown::Write);
-                    self.emit_tcp(
-                        dst,
-                        dst_port,
-                        src,
-                        src_port,
-                        h_seq,
-                        g_seq,
-                        TCP_FIN | TCP_ACK,
-                        &[],
-                    );
-                    self.tcp_conns.swap_remove(idx);
-                }
-            } else if need_ack {
+            let (h_seq, g_seq, state, guest_fin) =
+                (conn.host_seq, conn.guest_seq, conn.state, conn.guest_fin);
+            if got_fin && state == TcpState::FinWait {
+                self.emit_tcp(dst, dst_port, src, src_port, h_seq, g_seq, TCP_ACK, &[]);
+                self.tcp_conns.swap_remove(idx);
+            } else if need_ack || guest_fin {
                 self.emit_tcp(dst, dst_port, src, src_port, h_seq, g_seq, TCP_ACK, &[]);
             }
             return;
@@ -697,6 +690,8 @@ impl UserNet {
                             state: TcpState::Established,
                             stream,
                             to_host: VecDeque::new(),
+                            guest_fin: false,
+                            write_shut: false,
                             last_active: now,
                         });
                         self.emit_tcp(
@@ -721,6 +716,8 @@ impl UserNet {
                             state: TcpState::Connecting,
                             stream,
                             to_host: VecDeque::new(),
+                            guest_fin: false,
+                            write_shut: false,
                             last_active: now,
                         });
                     }
@@ -776,6 +773,8 @@ impl UserNet {
                 state: TcpState::SynSent,
                 stream,
                 to_host: VecDeque::new(),
+                guest_fin: false,
+                write_shut: false,
                 last_active: now,
             });
             self.emit_tcp(
@@ -869,8 +868,9 @@ impl UserNet {
                     Ok(0) => {
                         let seq = conn.host_seq;
                         conn.host_seq = conn.host_seq.wrapping_add(1);
-                        conn.state = TcpState::FinWait;
                         conn.last_active = now;
+                        let remove = conn.guest_fin;
+                        conn.state = TcpState::FinWait;
                         tcp_packets.push(TcpOut {
                             src: conn.remote_ip,
                             sp: conn.remote_port,
@@ -881,6 +881,10 @@ impl UserNet {
                             flags: TCP_FIN | TCP_ACK,
                             payload: Vec::new(),
                         });
+                        if remove {
+                            self.tcp_conns.swap_remove(i);
+                            continue;
+                        }
                     }
                     Ok(n) => {
                         let seq = conn.host_seq;
@@ -1101,6 +1105,10 @@ fn flush_to_host(conn: &mut TcpConn) {
                 break;
             }
         }
+    }
+    if conn.guest_fin && !conn.write_shut && conn.to_host.is_empty() {
+        conn.write_shut = true;
+        let _ = conn.stream.shutdown(std::net::Shutdown::Write);
     }
 }
 
