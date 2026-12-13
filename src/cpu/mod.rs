@@ -659,6 +659,10 @@ impl Cpu {
         let vcpu = self.vcpu_index();
         self.tlb_epoch = board.register_vcpu(vcpu);
         let stop = self.run_loop(board);
+        if self.timer_state != [false; 2] {
+            self.timer_state = [false; 2];
+            board.set_timers(vcpu, false, false);
+        }
         board.unregister_vcpu(vcpu);
         if stop == Stop::CpuOff {
             board.cpu_off(vcpu);
@@ -772,8 +776,24 @@ pub fn run_machine(
         if let Some(s) = stats {
             cpu0.set_stats(s);
         }
-        cpu0.run(board);
-        total.fetch_add(cpu0.instructions, std::sync::atomic::Ordering::Relaxed);
+        loop {
+            let stop = cpu0.run(board);
+            total.fetch_add(cpu0.instructions, std::sync::atomic::Ordering::Relaxed);
+            if stop != Stop::CpuOff || board.is_stopped() {
+                break;
+            }
+            let Some(start) = board.wait_for_cpu_on(0) else {
+                break;
+            };
+            let stats = cpu0.diag.stats.take();
+            cpu0 = Cpu::new(Arc::clone(&board.ram), start.entry, start.context);
+            cpu0.profile = profile;
+            cpu0.lenient = lenient;
+            cpu0.trace = trace;
+            if let Some(s) = stats {
+                cpu0.set_stats(s);
+            }
+        }
         if !board.is_stopped() {
             board.request_stop(Stop::PowerOff);
         }
