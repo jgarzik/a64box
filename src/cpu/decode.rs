@@ -485,7 +485,8 @@ fn signed(word: u32, low: u32, count: u32) -> i32 {
 
 /// Decodes a logical immediate, or `None` for a reserved encoding.
 pub fn bitmask(n: bool, immr: u32, imms: u32, wide: bool) -> Option<u64> {
-    let len = 31 - ((n as u32) << 6 | (!imms & 63)).leading_zeros();
+    // The element size comes from the highest set bit of N:NOT(imms).
+    let len = 31u32.checked_sub(((n as u32) << 6 | (!imms & 63)).leading_zeros())?;
     if len == 0 || len > 6 || n && !wide {
         return None;
     }
@@ -1264,6 +1265,9 @@ mod tests {
 
     #[test]
     fn logical_immediates() {
+        // All ones with N clear leaves no length bit at all.
+        assert_eq!(bitmask(false, 0, 0b111111, true), None);
+        assert_eq!(bitmask(false, 0, 0b111111, false), None);
         assert_eq!(bitmask(false, 0, 0, false), Some(1));
         assert_eq!(bitmask(false, 0, 0b110000, false), Some(0x0101_0101));
         assert_eq!(bitmask(true, 0, 0, true), Some(1));

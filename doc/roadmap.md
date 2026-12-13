@@ -21,6 +21,8 @@ profile from `ARMEMU_STATS` names the first targets.
 
 - Extend the differential tests from single instructions to exception
   entry and return, system registers, translation faults and sequences.
+- Model software step, hardware breakpoints and watchpoints, so `gdb` and
+  `perf` breakpoints inside the guest work instead of stopping the machine.
 - Add the cryptographic extension, then LSE atomics, and advertise each
   once it passes.
 - Validate exclusive monitors and code invalidation against independent

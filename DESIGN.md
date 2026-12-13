@@ -81,7 +81,10 @@ reports a Cortex-A57 identity.
   machine with the instruction and PC. Nothing executes as a no-op. Only
   EL1 can hit such a gap: everything EL0 can reach in this profile is
   modelled, so an unknown system register access from EL0 is undefined, and
-  a guest process cannot stop the machine.
+  no instruction a guest process executes can stop the machine. Self-hosted
+  debug is the one indirect route left: single-stepping or setting a
+  hardware breakpoint, as `gdb` does through `ptrace`, makes the kernel
+  enable debug features armemu does not model yet, and that stops it.
 - **System registers.** Registers are keyed by their packed encoding. EL0
   access rules and the EL1 trap controls apply before any side effect, and
   registers of absent extensions are undefined, matching the ID registers.

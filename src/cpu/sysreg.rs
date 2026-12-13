@@ -45,9 +45,9 @@ pub struct Timer {
 impl Timer {
     /// Whether the timer asserts its interrupt: enabled, unmasked and due.
     pub fn fired(&self, now: u64) -> bool {
-        // The architecture compares as a signed difference, so a compare
-        // value that wrapped below the counter has already passed.
-        self.control & 3 == 1 && now.wrapping_sub(self.compare) as i64 >= 0
+        // The comparison is unsigned, as on QEMU: a guest parks a timer
+        // by writing the largest compare value.
+        self.control & 3 == 1 && now >= self.compare
     }
 }
 
@@ -808,14 +808,15 @@ mod tests {
     }
 
     #[test]
-    fn timer_condition_is_a_signed_difference() {
+    fn timer_condition_is_unsigned() {
         let timer = |compare| Timer {
             control: 1,
             compare,
         };
         assert!(timer(100).fired(100) && timer(100).fired(101) && !timer(100).fired(99));
-        // A compare value "behind" a small counter by wrapping has fired.
-        assert!(timer(5u64.wrapping_sub(10)).fired(5));
+        // A guest parks a timer by setting the largest compare value.
+        assert!(!timer(u64::MAX).fired(5));
+        assert!(!timer(1 << 63).fired(5));
         assert!(
             !Timer {
                 control: 3,
@@ -830,14 +831,12 @@ mod tests {
             }
             .fired(5)
         );
-        // TVAL is signed: a negative value names a moment already past.
         let (mut cpu, mut board) = machine();
-        cpu.x[0] = (-1000i32) as u32 as u64;
-        cpu.system_write(&mut board, key(3, 3, 14, 3, 0), 0)
-            .unwrap();
+        cpu.x[0] = u64::MAX;
+        cpu.system_write(&mut board, CNTV_CVAL_EL0, 0).unwrap();
         cpu.x[0] = 1;
-        cpu.system_write(&mut board, key(3, 3, 14, 3, 1), 0)
-            .unwrap();
-        assert!(cpu.sys.cntv.fired(board.clock.now()));
+        cpu.system_write(&mut board, CNTV_CTL_EL0, 0).unwrap();
+        assert_eq!(cpu.system_read(&mut board, CNTV_CTL_EL0, 0), Ok(1));
+        assert_eq!(cpu.timer_lines(board.clock.now()), [false, false]);
     }
 }

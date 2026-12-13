@@ -513,24 +513,25 @@ pub mod tests {
     fn unimplemented_stops_unless_lenient() {
         let (mut cpu, mut board) = machine();
         cpu.sys.vbar = 0x4000_8000;
-        // An AES instruction: allocated, not implemented.
-        let word = 0x4e284800u32;
+        // mrs x0, s3_0_c15_c0_0: a register armemu does not model.
+        let word = 0xd538f000u32;
         board
             .ram
             .slice_mut(cpu.pc, 4)
             .unwrap()
             .copy_from_slice(&word.to_le_bytes());
-        if cpu.execute(&mut board, decode::decode(word), word) == Err(Fault::Unimplemented) {
-            assert_eq!(
-                cpu.step(&mut board),
-                Err(Stop::Unimplemented {
-                    word,
-                    pc: 0x4000_0000
-                })
-            );
-            cpu.lenient = true;
-            cpu.step(&mut board).unwrap();
-            assert_eq!(cpu.pc, 0x4000_8200);
-        }
+        assert_eq!(
+            cpu.step(&mut board),
+            Err(Stop::Unimplemented {
+                word,
+                pc: 0x4000_0000
+            })
+        );
+        // Lenient runs report the gap to the guest as undefined.
+        cpu.lenient = true;
+        cpu.step(&mut board).unwrap();
+        assert_eq!(cpu.pc, 0x4000_8200);
+        assert_eq!(cpu.sys.esr >> 26, 0);
+        assert_eq!(cpu.sys.elr, 0x4000_0000);
     }
 }

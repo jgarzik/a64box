@@ -392,11 +392,14 @@ impl Cpu {
                 unsafe { std::ptr::copy_nonoverlapping(host, bytes.as_mut_ptr(), size) };
                 Ok(u128::from_le_bytes(bytes))
             }
-            // Devices see accesses of at most eight bytes.
+            // Device registers are 32 bits wide: a wider access is a run
+            // of register accesses, and a narrower one sees only its bytes.
             Err(pa) => (0..size)
-                .step_by(8)
+                .step_by(4)
                 .try_fold(0u128, |value, done| {
-                    let part = board.read(pa + done as u64, (size - done).min(8))?;
+                    let width = (size - done).min(4);
+                    let part =
+                        board.read(pa + done as u64, width)? & (u64::MAX >> (64 - 8 * width));
                     Some(value | (part as u128) << (8 * done))
                 })
                 .ok_or(Self::abort(va, EXTERNAL, Access::Read)),
@@ -428,10 +431,10 @@ impl Cpu {
                 Ok(())
             }
             Err(pa) => (0..size)
-                .step_by(8)
+                .step_by(4)
                 .try_for_each(|done| {
-                    let part = (value >> (8 * done)) as u64;
-                    board.write(pa + done as u64, (size - done).min(8), part)
+                    let part = (value >> (8 * done)) as u32 as u64;
+                    board.write(pa + done as u64, (size - done).min(4), part)
                 })
                 .ok_or(Self::abort(va, EXTERNAL, Access::Write)),
         }

@@ -228,6 +228,37 @@ mod tests {
     }
 
     #[test]
+    fn device_registers_are_accessed_at_their_own_width() {
+        use crate::cpu::tests::machine;
+        let (mut cpu, mut board) = machine();
+        // One 8-byte store, as `stp w0, w1` makes, spans GICC_CTLR and
+        // GICC_PMR: both registers must be written.
+        let cpu_interface = GIC_BASE + 0x1_0000;
+        cpu.store(&mut board, cpu_interface, 8, 0xf0_0000_0001, false)
+            .unwrap();
+        assert_eq!(cpu.load(&mut board, cpu_interface, 4, false).unwrap(), 1);
+        assert_eq!(
+            cpu.load(&mut board, cpu_interface + 4, 4, false).unwrap(),
+            0xf0
+        );
+        assert_eq!(
+            cpu.load(&mut board, cpu_interface, 8, false).unwrap(),
+            0xf0_0000_0001
+        );
+        // A byte load returns a byte, whatever the register holds.
+        cpu.store(&mut board, GIC_BASE + 0x104, 4, 0xffff_ffff, false)
+            .unwrap();
+        assert_eq!(
+            cpu.load(&mut board, GIC_BASE + 0x104, 1, false).unwrap(),
+            0xff
+        );
+        assert_eq!(
+            cpu.load(&mut board, GIC_BASE + 0x104, 2, false).unwrap(),
+            0xffff
+        );
+    }
+
+    #[test]
     fn unmapped_addresses_decode_to_nothing() {
         let mut board = Board::new(Ram::new(RAM_BASE, 4096).unwrap(), None).unwrap();
         assert_eq!(board.read(0x1000, 4), None);
