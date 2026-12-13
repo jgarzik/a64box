@@ -4,6 +4,7 @@
 //! untouched and reports a [`Fault`]. Executors therefore perform all
 //! faultable work before their first register write.
 
+mod cache;
 pub mod decode;
 mod exec;
 mod fp;
@@ -13,7 +14,11 @@ mod stats;
 mod sysreg;
 
 use crate::board::Board;
+use crate::ram::Ram;
+use cache::DecodeCache;
 use mmu::{Access, Regime, Tlb};
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 use sysreg::Sys;
 
 pub use fp::host_supported;
@@ -68,8 +73,10 @@ pub const TIMER_HZ: u64 = 62_500_000;
 /// Instructions between interrupt and timer polls.
 const POLL_INTERVAL: u32 = 1024;
 
+/// Hot architectural core state, laid out for a pinned JIT state pointer
+/// and tight L1 cache residency.
 #[repr(C)]
-pub struct Cpu {
+pub struct ArchState {
     pub x: [u64; 31],
     /// The stack pointer selected by PSTATE.EL and PSTATE.SP.
     pub sp: u64,
@@ -81,14 +88,81 @@ pub struct Cpu {
     pub sp_sel: bool,
     /// PSTATE.IL: the next instruction raises an Illegal State exception.
     pub illegal: bool,
-    pub v: [u128; 32],
+    _pad: [u8; 3],
     pub fpcr: u32,
     pub fpsr: u32,
+    /// Affinity / logical processor index (reported in MPIDR_EL1 and routed to GIC).
+    pub vcpu_id: u64,
+    pub v: [u128; 32],
+}
+
+const _: () = {
+    assert!(std::mem::offset_of!(ArchState, x) == 0);
+    assert!(std::mem::offset_of!(ArchState, sp) == 248);
+    assert!(std::mem::offset_of!(ArchState, pc) == 256);
+    assert!(std::mem::offset_of!(ArchState, nzcv) == 264);
+    assert!(std::mem::offset_of!(ArchState, fpcr) == 272);
+    assert!(std::mem::offset_of!(ArchState, fpsr) == 276);
+    assert!(std::mem::offset_of!(ArchState, vcpu_id) == 280);
+    assert!(std::mem::offset_of!(ArchState, v) == 288);
+    assert!(std::mem::size_of::<ArchState>() == 800);
+};
+
+/// Cold telemetry and profiling state kept off the hot CPU cache lines.
+struct Diagnostics {
+    /// Where to append one line of counters each second.
+    stats: Option<Stats>,
+    /// Exceptions taken, by ESR class; class 64 counts interrupts.
+    taken: [u64; 65],
+    waits: u64,
+}
+
+impl Default for Diagnostics {
+    fn default() -> Self {
+        Self {
+            stats: None,
+            taken: [0; 65],
+            waits: 0,
+        }
+    }
+}
+
+const EMPTY_FETCH: u64 = 1;
+
+/// Hot current-page fetch cursor: eliminates both TLB lookup and decode while
+/// execution stays within the same 4 KiB page.
+pub(super) struct FetchPage {
+    pub va: u64,
+    pub user: bool,
+    pub code_epoch: u64,
+    pub insns: *const decode::Insn,
+}
+
+impl FetchPage {
+    const fn empty() -> Self {
+        Self {
+            va: EMPTY_FETCH,
+            user: false,
+            code_epoch: 0,
+            insns: std::ptr::null(),
+        }
+    }
+}
+
+pub struct Cpu {
+    pub arch: ArchState,
+    /// Current decoded fetch page for the hot run loop.
+    pub(super) fetch_page: FetchPage,
     /// Stack pointers of the banks not currently selected.
     banked_sp: [u64; 2],
     pub regime: Regime,
     pub sys: Sys,
     pub tlb: Tlb,
+    /// Bounded physical-page cache of decoded A64 instructions.
+    pub(super) decode_cache: DecodeCache,
+    /// Shared guest RAM owned alongside the TLB so cached host pointers
+    /// can never outlive the underlying mapping.
+    ram: Arc<Ram>,
     /// Address marked by the last exclusive load.
     exclusive: Option<u64>,
     /// An interrupt was pending at the last poll.
@@ -100,29 +174,46 @@ pub struct Cpu {
     /// Log every instruction and the state it starts from to stderr.
     pub trace: bool,
     pub instructions: u64,
-    /// Where to append one line of counters each second.
-    pub stats: Option<Stats>,
-    /// Exceptions taken, by ESR class; class 64 counts interrupts.
-    taken: [u64; 65],
-    waits: u64,
+    diag: Box<Diagnostics>,
+}
+
+impl Deref for Cpu {
+    type Target = ArchState;
+
+    #[inline]
+    fn deref(&self) -> &ArchState {
+        &self.arch
+    }
+}
+
+impl DerefMut for Cpu {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut ArchState {
+        &mut self.arch
+    }
 }
 
 impl Cpu {
-    pub fn new(pc: u64, x0: u64) -> Self {
+    pub fn new(ram: Arc<Ram>, pc: u64, x0: u64) -> Self {
         let mut x = [0; 31];
         x[0] = x0;
         Self {
-            x,
-            sp: 0,
-            pc,
-            nzcv: 0,
-            daif: 15,
-            el: 1,
-            sp_sel: true,
-            illegal: false,
-            v: [0; 32],
-            fpcr: 0,
-            fpsr: 0,
+            arch: ArchState {
+                x,
+                sp: 0,
+                pc,
+                nzcv: 0,
+                daif: 15,
+                el: 1,
+                sp_sel: true,
+                illegal: false,
+                _pad: [0; 3],
+                fpcr: 0,
+                fpsr: 0,
+                vcpu_id: 0,
+                v: [0; 32],
+            },
+            fetch_page: FetchPage::empty(),
             banked_sp: [0; 2],
             regime: Regime {
                 sctlr: sysreg::SCTLR_RESET,
@@ -130,16 +221,30 @@ impl Cpu {
             },
             sys: Sys::default(),
             tlb: Tlb::default(),
+            decode_cache: DecodeCache::default(),
+            ram,
             exclusive: None,
             irq: false,
-            countdown: 1,
+            countdown: 0,
             lenient: false,
             trace: false,
             instructions: 0,
-            stats: None,
-            taken: [0; 65],
-            waits: 0,
+            diag: Box::default(),
         }
+    }
+
+    #[inline]
+    pub(super) fn invalidate_fetch(&mut self) {
+        self.fetch_page.va = EMPTY_FETCH;
+    }
+
+    pub fn set_stats(&mut self, stats: Stats) {
+        self.diag.stats = Some(stats);
+    }
+
+    #[inline]
+    pub fn vcpu_index(&self) -> usize {
+        self.arch.vcpu_id as usize
     }
 
     #[inline]
@@ -174,18 +279,24 @@ impl Cpu {
 
     /// Changes exception level and stack selection, swapping the banked SP.
     fn set_mode(&mut self, el: u8, sp_sel: bool) {
-        let (old, new) = (Self::bank(self.el, self.sp_sel), Self::bank(el, sp_sel));
+        let (old, new) = (
+            Self::bank(self.arch.el, self.arch.sp_sel),
+            Self::bank(el, sp_sel),
+        );
         if old != new {
-            self.banked_sp[old] = self.sp;
-            self.sp = self.banked_sp[new];
+            self.banked_sp[old] = self.arch.sp;
+            self.arch.sp = self.banked_sp[new];
         }
-        (self.el, self.sp_sel) = (el, sp_sel);
+        if self.arch.el != el {
+            self.invalidate_fetch();
+        }
+        (self.arch.el, self.arch.sp_sel) = (el, sp_sel);
     }
 
     /// SP_EL0 as seen from EL1 with SP_EL1 selected.
     fn sp_el0(&mut self) -> &mut u64 {
-        if Self::bank(self.el, self.sp_sel) == 0 {
-            &mut self.sp
+        if Self::bank(self.arch.el, self.arch.sp_sel) == 0 {
+            &mut self.arch.sp
         } else {
             &mut self.banked_sp[0]
         }
@@ -213,6 +324,9 @@ impl Cpu {
         } else {
             self.illegal = spsr >> 20 & 1 != 0;
             self.set_mode(el, sp_sel);
+        }
+        if self.irq && self.arch.daif & MASK_I == 0 {
+            self.countdown = 0;
         }
     }
 
@@ -274,7 +388,7 @@ impl Cpu {
             Fault::PowerOff | Fault::Reset => unreachable!(),
         };
         self.sys.esr = class << 26 | 1 << 25 | iss;
-        self.taken[class as usize] += 1;
+        self.diag.taken[class as usize] += 1;
         self.enter(0, return_pc);
     }
 
@@ -286,18 +400,25 @@ impl Cpu {
     fn poll(&mut self, board: &mut Board) {
         self.countdown = POLL_INTERVAL;
         let now = board.clock.now();
+        let el = self.arch.el;
+        let pc = self.arch.pc;
         if self
+            .diag
             .stats
             .as_mut()
-            .is_some_and(|stats| stats.sample(now, self.el, self.pc))
+            .is_some_and(|stats| stats.sample(now, el, pc))
         {
             self.report(now);
         }
+        let vcpu = self.vcpu_index();
         let [virt, phys] = self.timer_lines(now);
-        board.gic.set_private(27, virt);
-        board.gic.set_private(30, phys);
+        board.gic.set_private(vcpu, 27, virt);
+        board.gic.set_private(vcpu, 30, phys);
         board.poll();
-        self.irq = board.gic.pending();
+        self.irq = board.gic.pending(vcpu);
+        if self.fetch_page.code_epoch != self.ram.code_epoch() {
+            self.invalidate_fetch();
+        }
     }
 
     /// Writes the counters to the statistics log: instructions, waits,
@@ -305,28 +426,30 @@ impl Cpu {
     #[cold]
     fn report(&mut self, now: u64) {
         let classes: Vec<String> = (0..64)
-            .filter(|&class| self.taken[class] != 0)
-            .map(|class| format!("ec{class:02x}={}", self.taken[class]))
+            .filter(|&class| self.diag.taken[class] != 0)
+            .map(|class| format!("ec{class:02x}={}", self.diag.taken[class]))
             .collect();
         let counters = format!(
             "insns={} waits={} irqs={} {:?} {}",
             self.instructions,
-            self.waits,
-            self.taken[64],
+            self.diag.waits,
+            self.diag.taken[64],
             self.tlb.counts,
             classes.join(" ")
         );
-        if let Some(stats) = &mut self.stats {
+        if let Some(stats) = &mut self.diag.stats {
             stats.write(now, &counters);
         }
     }
 
     /// Sleeps until an interrupt is pending or a timer can fire.
     fn wait(&mut self, board: &mut Board) {
-        self.waits += 1;
+        self.diag.waits += 1;
         loop {
             self.poll(board);
-            if self.irq {
+            if self.irq || board.quit_requested() {
+                // Deliver a waking interrupt or exit before running more instructions.
+                self.countdown = 0;
                 return;
             }
             let now = board.clock.now();
@@ -356,32 +479,18 @@ impl Cpu {
         line
     }
 
-    /// Executes one instruction, taking any exception it raises.
-    #[inline]
-    fn step(&mut self, board: &mut Board) -> Result<(), Stop> {
-        let mut word = 0;
-        let result = if self.illegal {
-            Err(Fault::IllegalState)
-        } else if self.pc & 3 != 0 {
-            Err(Fault::PcAlignment)
-        } else {
-            self.fetch(board).and_then(|fetched| {
-                word = fetched;
-                if self.trace {
-                    eprintln!("{}", self.trace_line(word));
-                }
-                self.execute(board, decode::decode(word), word)
-            })
-        };
-        match result {
-            Ok(()) => Ok(()),
-            Err(Fault::PowerOff) => Err(Stop::PowerOff),
-            Err(Fault::Reset) => Err(Stop::Reset),
-            Err(Fault::Unimplemented) if !self.lenient => {
+    #[cold]
+    fn handle_fault(&mut self, board: &mut Board, fault: Fault) -> Result<(), Stop> {
+        match fault {
+            Fault::PowerOff => Err(Stop::PowerOff),
+            Fault::Reset => Err(Stop::Reset),
+            Fault::Unimplemented if !self.lenient => {
+                let word = self.fetch_word(board).unwrap_or(0);
                 Err(Stop::Unimplemented { word, pc: self.pc })
             }
-            Err(fault) => {
+            fault => {
                 if fault == Fault::Unimplemented {
+                    let word = self.fetch_word(board).unwrap_or(0);
                     eprintln!("armemu: unimplemented {word:08x} at {:x}", self.pc);
                 }
                 self.exception(fault);
@@ -390,23 +499,92 @@ impl Cpu {
         }
     }
 
+    /// Executes one instruction, taking any exception it raises.
+    #[inline]
+    fn step(&mut self, board: &mut Board) -> Result<(), Stop> {
+        let result = if self.illegal {
+            Err(Fault::IllegalState)
+        } else if self.pc & 3 != 0 {
+            Err(Fault::PcAlignment)
+        } else {
+            if self.trace {
+                match self.fetch_word(board) {
+                    Ok(word) => eprintln!("{}", self.trace_line(word)),
+                    Err(fault) => return self.handle_fault(board, fault),
+                }
+            }
+            let pc = self.arch.pc;
+            let user = self.arch.el == 0;
+            let insn = if (pc & !4095) == self.fetch_page.va
+                && self.fetch_page.user == user
+                && self.fetch_page.code_epoch == self.ram.code_epoch()
+            {
+                // SAFETY: `fetch_page.insns` holds 1024 decoded Insn entries in `decode_cache`.
+                Ok(unsafe { *self.fetch_page.insns.add(((pc & 4095) >> 2) as usize) })
+            } else {
+                self.fetch_insn_slow(board)
+            };
+            insn.and_then(|insn| self.execute(board, insn))
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(fault) => self.handle_fault(board, fault),
+        }
+    }
+
     /// Runs until the guest powers off or hits an unimplemented instruction.
     pub fn run(&mut self, board: &mut Board) -> Stop {
         loop {
-            self.countdown -= 1;
-            if self.countdown == 0 {
-                self.poll(board);
+            self.poll(board);
+            if board.quit_requested() {
+                return Stop::PowerOff;
             }
             if self.irq && self.daif & MASK_I == 0 {
-                if board.gic.pending() {
-                    self.taken[64] += 1;
+                if board.gic.pending(self.vcpu_index()) {
+                    self.diag.taken[64] += 1;
                     self.enter(0x80, self.pc);
                 }
                 self.irq = false;
             }
-            self.instructions += 1;
-            if let Err(stop) = self.step(board) {
-                return stop;
+            if self.trace {
+                while self.countdown > 0 {
+                    self.countdown -= 1;
+                    self.instructions += 1;
+                    if let Err(stop) = self.step(board) {
+                        return stop;
+                    }
+                }
+                continue;
+            }
+            // Hot batch loop: stays on the decoded current page with zero TLB
+            // lookup and zero instruction decode until a page exit or poll.
+            while self.countdown > 0 {
+                self.countdown -= 1;
+                self.instructions += 1;
+                let pc = self.arch.pc;
+                let result = if !self.arch.illegal && (pc & 3) == 0 {
+                    let user = self.arch.el == 0;
+                    let insn = if (pc & !4095) == self.fetch_page.va && self.fetch_page.user == user
+                    {
+                        // SAFETY: `fetch_page.insns` points to 1024 decoded entries in `decode_cache`.
+                        Ok(unsafe { *self.fetch_page.insns.add(((pc & 4095) >> 2) as usize) })
+                    } else {
+                        self.fetch_insn_slow(board)
+                    };
+                    match insn {
+                        Ok(insn) => self.execute(board, insn),
+                        Err(fault) => Err(fault),
+                    }
+                } else if self.arch.illegal {
+                    Err(Fault::IllegalState)
+                } else {
+                    Err(Fault::PcAlignment)
+                };
+                if let Err(fault) = result
+                    && let Err(stop) = self.handle_fault(board, fault)
+                {
+                    return stop;
+                }
             }
         }
     }
@@ -418,19 +596,16 @@ pub mod tests {
 
     /// A CPU at EL1 and a board with RAM at 1 GiB.
     pub fn machine() -> (Cpu, Board) {
-        let board = Board::new(crate::ram::Ram::new(0x4000_0000, 1 << 20).unwrap(), None).unwrap();
-        (Cpu::new(0x4000_0000, 0), board)
+        let ram = Arc::new(Ram::new(0x4000_0000, 1 << 20).unwrap());
+        let board = Board::new(Arc::clone(&ram), None).unwrap();
+        (Cpu::new(ram, 0x4000_0000, 0), board)
     }
 
     /// Places `words` at the PC and executes them in order.
     pub fn run(cpu: &mut Cpu, board: &mut Board, words: &[u32]) {
         for (i, word) in words.iter().enumerate() {
             let pa = cpu.pc + 4 * i as u64;
-            board
-                .ram
-                .slice_mut(pa, 4)
-                .unwrap()
-                .copy_from_slice(&word.to_le_bytes());
+            board.ram.write_bytes(pa, &word.to_le_bytes()).unwrap();
         }
         for _ in words {
             cpu.step(board).unwrap();
@@ -515,11 +690,7 @@ pub mod tests {
         cpu.sys.vbar = 0x4000_8000;
         // mrs x0, s3_0_c15_c0_0: a register armemu does not model.
         let word = 0xd538f000u32;
-        board
-            .ram
-            .slice_mut(cpu.pc, 4)
-            .unwrap()
-            .copy_from_slice(&word.to_le_bytes());
+        board.ram.write_bytes(cpu.pc, &word.to_le_bytes()).unwrap();
         assert_eq!(
             cpu.step(&mut board),
             Err(Stop::Unimplemented {
@@ -533,5 +704,43 @@ pub mod tests {
         assert_eq!(cpu.pc, 0x4000_8200);
         assert_eq!(cpu.sys.esr >> 26, 0);
         assert_eq!(cpu.sys.elr, 0x4000_0000);
+    }
+
+    #[test]
+    fn self_modifying_code_invalidates_decode_cache_immediately() {
+        let (mut cpu, mut board) = machine();
+        // Program on one 4 KiB page:
+        //   0x00: str w1, [x2]         (overwrites instruction at 0x04 with movz x0, #42)
+        //   0x04: movz x0, #1          (original instruction, already decoded in page cache!)
+        //   0x08: movz x0, #0x8400, lsl #16
+        //   0x0c: movk x0, #8          (PSCI SYSTEM_OFF)
+        //   0x10: hvc #0
+        // First prime the write TLB on this page BEFORE decoding it, so we also
+        // test that decoding evicts pre-existing Write-TLB entries!
+        cpu.store(&mut board, 0x4000_0100, 4, 0, false).unwrap();
+        assert!(cpu.tlb.lookup(0x4000_0100, Access::Write, false).is_some());
+
+        let words = [
+            0xb900_0041u32, // str w1, [x2]
+            0xd280_0020,    // movz x0, #1
+            0xd2b0_8000,    // movz x0, #0x8400, lsl #16
+            0xf280_0100,    // movk x0, #8
+            0xd400_0002,    // hvc #0
+        ];
+        for (i, w) in words.iter().enumerate() {
+            board
+                .ram
+                .write_bytes(0x4000_0000 + 4 * i as u64, &w.to_le_bytes())
+                .unwrap();
+        }
+        // Patch word: movz x3, #42 (0xd280_0543) so x0 can still hold PSCI_SYSTEM_OFF.
+        cpu.x[1] = 0xd280_0543;
+        cpu.x[2] = 0x4000_0004;
+        // Pre-mark the code page to simulate another vCPU already having
+        // decoded it while this vCPU still holds a cached Write-TLB entry.
+        let pfn = board.ram.pfn(0x4000_0000).unwrap();
+        board.ram.mark_code_page(pfn);
+        assert_eq!(cpu.run(&mut board), Stop::PowerOff);
+        assert_eq!(cpu.x[3], 42);
     }
 }

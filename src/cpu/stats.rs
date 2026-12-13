@@ -14,6 +14,8 @@ use std::io::Write;
 const PROFILE_PERIOD: u32 = 30;
 /// Smallest share of host time, in percent, that lists an address.
 const PROFILE_FLOOR: f64 = 0.02;
+/// Hard cap on distinct EL1 profile buckets per window.
+const MAX_KERNEL_BUCKETS: usize = 65_536;
 
 pub struct Stats {
     log: Box<dyn Write>,
@@ -45,7 +47,12 @@ impl Stats {
         let elapsed = now.saturating_sub(std::mem::replace(&mut self.last, now));
         self.levels[(el != 0) as usize] += elapsed;
         if el != 0 {
-            *self.kernel.entry(pc & !63).or_default() += elapsed;
+            let bucket = pc & !63;
+            if let Some(slot) = self.kernel.get_mut(&bucket) {
+                *slot += elapsed;
+            } else if self.kernel.len() < MAX_KERNEL_BUCKETS {
+                self.kernel.insert(bucket, elapsed);
+            }
         }
         now >= self.due
     }
@@ -128,5 +135,14 @@ mod tests {
             .filter(|&line| stats.render(line, "x").contains("profile"))
             .count();
         assert_eq!(profiles, 2);
+    }
+
+    #[test]
+    fn kernel_profile_buckets_are_bounded() {
+        let mut stats = Stats::new(Box::new(std::io::sink()));
+        for i in 0..(MAX_KERNEL_BUCKETS as u64 + 100) {
+            stats.sample(i + 1, 1, i * 64);
+        }
+        assert_eq!(stats.kernel.len(), MAX_KERNEL_BUCKETS);
     }
 }

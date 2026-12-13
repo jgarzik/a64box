@@ -18,7 +18,7 @@ pub enum Access {
 }
 
 const SLOTS: usize = 1024;
-const SETS: usize = 8;
+const SETS: usize = 32;
 const KINDS: usize = 6;
 const EMPTY: u64 = 1;
 
@@ -33,19 +33,51 @@ struct Entry {
 
 struct Set {
     asid: Option<u16>,
+    last_used: u64,
     entries: Box<[Entry]>,
+    /// Lazily allocated per-ASID high-half (`TTBR1`) table, used only when
+    /// the guest maps non-global (`nG=1`) high-half pages (such as Linux KPTI).
+    high: Option<Box<[Entry]>>,
+}
+
+impl Set {
+    fn high_mut(&mut self) -> &mut [Entry] {
+        self.high.get_or_insert_with(empty_entries)
+    }
 }
 
 pub struct Tlb {
-    sets: Vec<Set>,
+    /// Direct pointers to the two active lookup tables:
+    /// `[0]` = current per-ASID low-half set (`TTBR0`, VA bit 55 == 0),
+    /// `[1]` = shared global table (`TTBR1`, VA bit 55 == 1) when `!kpti_mode`,
+    ///         or current per-ASID high-half table when `kpti_mode`.
+    /// Point to fixed heap allocations owned by `sets` and `global`,
+    /// eliminating double pointer chasing on every memory access.
+    tables: [*mut Entry; 2],
+    /// Shared table for global high-half (`TTBR1`) translations when `!kpti_mode`.
+    global: Box<[Entry]>,
+    /// True once a non-global (`nG=1`) high-half page is cached (e.g. KPTI);
+    /// switches high-half lookups to per-ASID `Set::high` tables so context
+    /// switches keep both kernel and user translations warm without flushing.
+    kpti_mode: bool,
+    /// True if a global (`nG=0`) high-half page was cached while in `kpti_mode`.
+    high_has_global: bool,
+    /// True if a global (`nG=0`) low-half page was ever cached in an ASID set.
+    low_has_global: bool,
+    /// Per-ASID tables for low-half (`TTBR0`) and KPTI high-half translations.
+    sets: Box<[Set]>,
     current: usize,
-    victim: usize,
+    tick: u64,
     /// Which 2 MiB and 1 GiB regions may hold pages cached from a block
     /// mapping, as bitmaps indexed by the low bits of the region number.
     /// Set on insert, cleared only by a full flush; a collision costs a
     /// wider scan and nothing else.
     medium: [u64; 64],
     large: u64,
+    /// Small Bloom filter of host page frames that may have cached Write-TLB
+    /// entries, letting `evict_write_host_page` skip table scans in O(1) when
+    /// no write entry exists for a newly decoded code page.
+    write_pages: [u64; 64],
     pub counts: TlbCounts,
 }
 
@@ -63,48 +95,74 @@ pub struct TlbCounts {
 /// Address bits a translation depends on: the top byte may be a tag.
 const TRANSLATED: u64 = 0x00ff_ffff_ffff_f000;
 
+fn empty_entries() -> Box<[Entry]> {
+    vec![
+        Entry {
+            tag: EMPTY,
+            addend: 0,
+        };
+        SLOTS * KINDS
+    ]
+    .into_boxed_slice()
+}
+
 impl Default for Tlb {
     fn default() -> Self {
-        let set = || Set {
-            asid: None,
-            entries: vec![
-                Entry {
-                    tag: EMPTY,
-                    addend: 0
-                };
-                SLOTS * KINDS
-            ]
-            .into(),
-        };
-        let mut tlb = Self {
-            sets: (0..SETS).map(|_| set()).collect(),
+        let mut global = empty_entries();
+        let mut sets: Box<[Set]> = (0..SETS)
+            .map(|_| Set {
+                asid: None,
+                last_used: 0,
+                entries: empty_entries(),
+                high: None,
+            })
+            .collect();
+        sets[0].asid = Some(0);
+        sets[0].last_used = 1;
+        let tables = [sets[0].entries.as_mut_ptr(), global.as_mut_ptr()];
+        Self {
+            tables,
+            global,
+            kpti_mode: false,
+            high_has_global: false,
+            low_has_global: false,
+            sets,
             current: 0,
-            victim: 0,
+            tick: 1,
             medium: [0; 64],
             large: 0,
+            write_pages: [0; 64],
             counts: TlbCounts::default(),
-        };
-        tlb.sets[0].asid = Some(0);
-        tlb
+        }
     }
 }
 
 #[inline]
 fn slot(va: u64, access: Access, user: bool) -> usize {
-    (access as usize + 3 * user as usize) * SLOTS + (va >> 12) as usize % SLOTS
+    (access as usize + 3 * user as usize) * SLOTS + ((va >> 12) as usize & (SLOTS - 1))
 }
 
 impl Tlb {
     /// Host address for `va` when the page is cached for this access.
     #[inline]
     pub fn lookup(&self, va: u64, access: Access, user: bool) -> Option<*mut u8> {
-        let entry = &self.sets[self.current].entries[slot(va, access, user)];
+        let table = self.tables[(va >> 55 & 1) as usize];
+        // SAFETY: `table` points to `SLOTS * KINDS` valid `Entry` elements owned by `self`.
+        let entry = unsafe { &*table.add(slot(va, access, user)) };
         (entry.tag == va & !4095).then(|| (va as usize).wrapping_add(entry.addend) as *mut u8)
     }
 
     /// Caches one 4 KiB page. `shift` is the size of the mapping it came
     /// from, which decides how far an invalidation must reach.
-    fn insert(&mut self, va: u64, access: Access, user: bool, page: *mut u8, shift: u8) {
+    fn insert(
+        &mut self,
+        va: u64,
+        access: Access,
+        user: bool,
+        page: *mut u8,
+        shift: u8,
+        non_global: bool,
+    ) {
         if shift > 12 {
             if shift > 21 {
                 self.large |= 1 << (va >> 30 & 63);
@@ -112,86 +170,229 @@ impl Tlb {
                 self.medium[(va >> 27 & 63) as usize] |= 1 << (va >> 21 & 63);
             }
         }
+        let high = (va >> 55 & 1) as usize;
+        if high != 0 {
+            if non_global && !self.kpti_mode {
+                self.kpti_mode = true;
+                self.global.fill(Entry {
+                    tag: EMPTY,
+                    addend: 0,
+                });
+                self.tables[1] = self.sets[self.current].high_mut().as_mut_ptr();
+            } else if !non_global && self.kpti_mode {
+                self.high_has_global = true;
+            }
+        } else if !non_global {
+            self.low_has_global = true;
+        }
         let page_va = va & !4095;
-        self.sets[self.current].entries[slot(va, access, user)] = Entry {
+        let entry = Entry {
             tag: page_va,
             addend: (page as usize).wrapping_sub(page_va as usize),
         };
+        if access == Access::Write {
+            let hp = (page as usize) >> 12;
+            self.write_pages[(hp >> 6) & 63] |= 1u64 << (hp & 63);
+        }
+        let table = self.tables[high];
+        // SAFETY: `table` points to `SLOTS * KINDS` valid `Entry` elements owned by `self`.
+        unsafe {
+            *table.add(slot(va, access, user)) = entry;
+        }
     }
 
-    /// Selects the table set for `asid`, recycling the oldest set on a miss.
+    /// Selects the per-ASID table set for `asid`, recycling the least-recently-used
+    /// set on a miss. Shared global (`TTBR1`) entries stay intact across switches,
+    /// and per-ASID KPTI high-half tables survive switches without flushing.
     pub fn switch(&mut self, asid: u16) {
         if self.sets[self.current].asid == Some(asid) {
             return;
         }
-        if let Some(found) = self.sets.iter().position(|set| set.asid == Some(asid)) {
-            self.current = found;
-            return;
+        self.tick += 1;
+        let target = if let Some(found) = self.sets.iter().position(|set| set.asid == Some(asid)) {
+            found
+        } else {
+            // Recycle the least-recently-used set other than `self.current`.
+            // Freed sets from `flush_asid` have `last_used == 0` and are picked first.
+            let victim = (0..SETS)
+                .filter(|&i| i != self.current)
+                .min_by_key(|&i| self.sets[i].last_used)
+                .unwrap();
+            self.counts.recycled_sets += 1;
+            let set = &mut self.sets[victim];
+            set.entries.fill(Entry {
+                tag: EMPTY,
+                addend: 0,
+            });
+            if let Some(high) = &mut set.high {
+                high.fill(Entry {
+                    tag: EMPTY,
+                    addend: 0,
+                });
+            }
+            set.asid = Some(asid);
+            victim
+        };
+        self.current = target;
+        let set = &mut self.sets[target];
+        set.last_used = self.tick;
+        self.tables[0] = set.entries.as_mut_ptr();
+        if self.kpti_mode {
+            self.tables[1] = set.high_mut().as_mut_ptr();
         }
-        self.victim = (self.victim + 1) % SETS;
-        if self.victim == self.current {
-            self.victim = (self.victim + 1) % SETS;
-        }
-        self.current = self.victim;
-        self.counts.recycled_sets += 1;
-        self.sets[self.current].entries.fill(Entry {
-            tag: EMPTY,
-            addend: 0,
-        });
-        self.sets[self.current].asid = Some(asid);
     }
 
     pub fn flush(&mut self) {
+        self.global.fill(Entry {
+            tag: EMPTY,
+            addend: 0,
+        });
+        self.kpti_mode = false;
+        self.high_has_global = false;
+        self.low_has_global = false;
         for set in &mut self.sets {
             set.entries.fill(Entry {
                 tag: EMPTY,
                 addend: 0,
             });
-        }
-        self.medium = [0; 64];
-        self.large = 0;
-        self.counts.full_flushes += 1;
-    }
-
-    pub fn flush_asid(&mut self, asid: u16) {
-        self.counts.asid_flushes += 1;
-        for set in &mut self.sets {
-            if set.asid == Some(asid) {
-                set.entries.fill(Entry {
+            if let Some(high) = &mut set.high {
+                high.fill(Entry {
                     tag: EMPTY,
                     addend: 0,
                 });
             }
         }
+        self.tables[1] = self.global.as_mut_ptr();
+        self.medium = [0; 64];
+        self.large = 0;
+        self.write_pages = [0; 64];
+        self.counts.full_flushes += 1;
     }
 
-    /// Drops every cached page whose translation covers `va`, from every
-    /// set, since global mappings may be cached in any.
+    pub fn flush_asid(&mut self, asid: u16) {
+        self.counts.asid_flushes += 1;
+        for (idx, set) in self.sets.iter_mut().enumerate() {
+            if set.asid == Some(asid) {
+                set.entries.fill(Entry {
+                    tag: EMPTY,
+                    addend: 0,
+                });
+                if let Some(high) = &mut set.high {
+                    high.fill(Entry {
+                        tag: EMPTY,
+                        addend: 0,
+                    });
+                }
+                if idx != self.current {
+                    set.asid = None;
+                    set.last_used = 0;
+                }
+            }
+        }
+    }
+
+    fn flush_table_range(entries: &mut [Entry], va: u64, first: usize, count: usize, mask: u64) {
+        for kind in 0..KINDS {
+            let base = kind * SLOTS;
+            for offset in 0..count {
+                let entry = &mut entries[base + ((first + offset) & (SLOTS - 1))];
+                if (entry.tag ^ va) & mask == 0 {
+                    entry.tag = EMPTY;
+                }
+            }
+        }
+    }
+
+    fn evict_write_in_table(entries: &mut [Entry], host_page: usize) {
+        for user in [false, true] {
+            let base = (Access::Write as usize + 3 * user as usize) * SLOTS;
+            for entry in &mut entries[base..base + SLOTS] {
+                if entry.tag != EMPTY
+                    && (entry.tag as usize).wrapping_add(entry.addend) == host_page
+                {
+                    entry.tag = EMPTY;
+                }
+            }
+        }
+    }
+
+    /// Removes any cached Write-TLB entry targeting `host_page`, forcing future
+    /// guest stores to this code page onto the slow path so the decode cache
+    /// invalidates immediately.
+    pub fn evict_write_host_page(&mut self, host_page: *mut u8) {
+        let target = host_page as usize;
+        let hp = target >> 12;
+        if self.write_pages[(hp >> 6) & 63] & (1u64 << (hp & 63)) == 0 {
+            return;
+        }
+        if !self.kpti_mode {
+            Self::evict_write_in_table(&mut self.global, target);
+        }
+        for set in &mut self.sets {
+            if set.asid.is_some() {
+                Self::evict_write_in_table(&mut set.entries, target);
+                if let Some(high) = &mut set.high {
+                    Self::evict_write_in_table(high, target);
+                }
+            }
+        }
+    }
+
+    /// Drops every cached page whose translation covers `va`. When `asid` is
+    /// `Some(a)`, only that ASID's set (or the shared global table) is scanned
+    /// unless global entries are present in per-ASID tables; when `None`,
+    /// every matching set is scanned.
     ///
     /// A guest invalidates a block mapping with one instruction, but its
     /// pages were cached one by one. Where the region around `va` may hold
     /// such pages, the scan widens to that 2 MiB or 1 GiB region; anywhere
     /// else it touches one slot. Tag bits in the top byte never take part
     /// in the comparison.
-    pub fn flush_page(&mut self, va: u64) {
+    pub fn flush_page(&mut self, va: u64, asid: Option<u16>) {
         let large = self.large >> (va >> 30 & 63) & 1 != 0;
         let medium = self.medium[(va >> 27 & 63) as usize] >> (va >> 21 & 63) & 1 != 0;
-        let (shift, slots) = match (medium, large) {
-            (_, true) => (30, 0..SLOTS),
-            (true, _) => (21, 0..512),
-            _ => (12, 0..1),
+        let (shift, count) = match (medium, large) {
+            (_, true) => (30, SLOTS),
+            (true, _) => (21, 512),
+            _ => (12, 1),
         };
         self.counts.page_flushes += 1;
         self.counts.wide_flushes += (shift > 12) as u64;
-        let first = (va >> 12) as usize & !(slots.len() - 1);
-        for set in &mut self.sets {
-            for kind in 0..KINDS {
-                for slot in slots.clone() {
-                    let entry = &mut set.entries[kind * SLOTS + (first + slot) % SLOTS];
-                    if (entry.tag ^ va) & (TRANSLATED >> shift << shift) == 0 {
-                        entry.tag = EMPTY;
+        let first = (va >> 12) as usize & !(count - 1);
+        let mask = TRANSLATED >> shift << shift;
+        if va >> 55 & 1 != 0 {
+            if !self.kpti_mode {
+                Self::flush_table_range(&mut self.global, va, first, count, mask);
+            } else if let Some(target_asid) = asid
+                && !self.high_has_global
+            {
+                for set in &mut self.sets {
+                    if set.asid == Some(target_asid) {
+                        if let Some(high) = &mut set.high {
+                            Self::flush_table_range(high, va, first, count, mask);
+                        }
+                        break;
                     }
                 }
+            } else {
+                for set in &mut self.sets {
+                    if let Some(high) = &mut set.high {
+                        Self::flush_table_range(high, va, first, count, mask);
+                    }
+                }
+            }
+        } else if let Some(target_asid) = asid
+            && !self.low_has_global
+        {
+            for set in &mut self.sets {
+                if set.asid == Some(target_asid) {
+                    Self::flush_table_range(&mut set.entries, va, first, count, mask);
+                    break;
+                }
+            }
+        } else {
+            for set in &mut self.sets {
+                Self::flush_table_range(&mut set.entries, va, first, count, mask);
             }
         }
     }
@@ -219,14 +420,30 @@ pub struct Regime {
     pub ttbr: [u64; 2],
 }
 
+/// Result of a stage-one page-table walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mapping {
+    pub pa: u64,
+    /// Log2 of the leaf mapping size (12, 21 or 30).
+    pub shift: u8,
+    /// Descriptor bit 11 (nG): true if the translation is ASID-specific.
+    pub non_global: bool,
+}
+
 impl Regime {
-    pub fn asid(&self) -> u16 {
-        let asid = (self.ttbr[(self.tcr >> 22 & 1) as usize] >> 48) as u16;
+    /// Masks a raw 16-bit ASID field according to `TCR_EL1.AS`.
+    #[inline]
+    pub fn mask_asid(&self, raw: u16) -> u16 {
         if self.tcr >> 36 & 1 != 0 {
-            asid
+            raw
         } else {
-            asid & 0xff
+            raw & 0xff
         }
+    }
+
+    pub fn asid(&self) -> u16 {
+        let raw = (self.ttbr[(self.tcr >> 22 & 1) as usize] >> 48) as u16;
+        self.mask_asid(raw)
     }
 
     /// Walks the stage-one tables. The error is a fault status code.
@@ -238,22 +455,26 @@ impl Regime {
         user: bool,
     ) -> Result<u64, u8> {
         self.walk_mapping(read_table, va, access, user)
-            .map(|(pa, _)| pa)
+            .map(|m| m.pa)
     }
 
-    /// As [`Self::walk`], also returning log2 of the mapping's size.
+    /// As [`Self::walk`], also returning mapping size and `nG` attribute.
     pub fn walk_mapping(
         &self,
         read_table: impl Fn(u64) -> Option<u64>,
         va: u64,
         access: Access,
         user: bool,
-    ) -> Result<(u64, u8), u8> {
+    ) -> Result<Mapping, u8> {
         if self.sctlr & SCTLR_M == 0 {
             return if va >> PA_BITS != 0 {
                 Err(ADDRESS_SIZE)
             } else {
-                Ok((va, 12))
+                Ok(Mapping {
+                    pa: va,
+                    shift: 12,
+                    non_global: false,
+                })
             };
         }
         let high = (va >> 55 & 1) as u32;
@@ -323,7 +544,11 @@ impl Regime {
                 }
             };
             return if allowed {
-                Ok((pa, shift as u8))
+                Ok(Mapping {
+                    pa,
+                    shift: shift as u8,
+                    non_global: descriptor & (1 << 11) != 0,
+                })
             } else {
                 fault(PERMISSION)
             };
@@ -333,9 +558,9 @@ impl Regime {
 
 impl Cpu {
     /// Translates without touching the TLB. The error is a status code.
-    pub fn walk(&self, board: &Board, va: u64, access: Access, user: bool) -> Result<u64, u8> {
+    pub fn walk(&self, va: u64, access: Access, user: bool) -> Result<u64, u8> {
         self.regime
-            .walk(|pa| board.ram.read_u64(pa), va, access, user)
+            .walk(|pa| self.ram.read_u64(pa), va, access, user)
     }
 
     fn abort(va: u64, code: u8, access: Access) -> Fault {
@@ -352,22 +577,33 @@ impl Cpu {
     #[cold]
     fn resolve(
         &mut self,
-        board: &mut Board,
         va: u64,
         access: Access,
         user: bool,
     ) -> Result<Result<*mut u8, u64>, Fault> {
-        let (pa, shift) = self
+        let mapping = self
             .regime
-            .walk_mapping(|pa| board.ram.read_u64(pa), va, access, user)
+            .walk_mapping(|pa| self.ram.read_u64(pa), va, access, user)
             .map_err(|code| Self::abort(va, code, access))?;
         self.tlb.counts.misses += 1;
-        Ok(match board.ram.page(pa) {
+        Ok(match self.ram.page_ptr(mapping.pa) {
             Some(page) => {
-                self.tlb.insert(va, access, user, page, shift);
+                // Writing to a physical page with cached decoded instructions
+                // clears its code-page bit, bumps code_epoch, and invalidates
+                // the cached decoded page before inserting a Write-TLB entry.
+                if access == Access::Write
+                    && let Some(pfn) = self.ram.pfn(mapping.pa)
+                    && self.ram.is_code_page(pfn)
+                {
+                    self.ram.clear_code_page(pfn);
+                    self.decode_cache.invalidate_pfn(pfn);
+                    self.invalidate_fetch();
+                }
+                self.tlb
+                    .insert(va, access, user, page, mapping.shift, mapping.non_global);
                 Ok(page.wrapping_add((va & 4095) as usize))
             }
-            None => Err(pa),
+            None => Err(mapping.pa),
         })
     }
 
@@ -385,7 +621,7 @@ impl Cpu {
             let high = self.load_slow(board, va.wrapping_add(room as u64), size - room, user)?;
             return Ok(low | high << (8 * room));
         }
-        match self.resolve(board, va, Access::Read, user)? {
+        match self.resolve(va, Access::Read, user)? {
             Ok(host) => {
                 let mut bytes = [0; 16];
                 // SAFETY: `host` points into a RAM page with `size` bytes left.
@@ -394,15 +630,18 @@ impl Cpu {
             }
             // Device registers are 32 bits wide: a wider access is a run
             // of register accesses, and a narrower one sees only its bytes.
-            Err(pa) => (0..size)
-                .step_by(4)
-                .try_fold(0u128, |value, done| {
-                    let width = (size - done).min(4);
-                    let part =
-                        board.read(pa + done as u64, width)? & (u64::MAX >> (64 - 8 * width));
-                    Some(value | (part as u128) << (8 * done))
-                })
-                .ok_or(Self::abort(va, EXTERNAL, Access::Read)),
+            Err(pa) => {
+                let vcpu = self.vcpu_index();
+                (0..size)
+                    .step_by(4)
+                    .try_fold(0u128, |value, done| {
+                        let width = (size - done).min(4);
+                        let part = board.read(vcpu, pa + done as u64, width)?
+                            & (u64::MAX >> (64 - 8 * width));
+                        Some(value | (part as u128) << (8 * done))
+                    })
+                    .ok_or(Self::abort(va, EXTERNAL, Access::Read))
+            }
         }
     }
 
@@ -417,27 +656,72 @@ impl Cpu {
     ) -> Result<(), Fault> {
         let room = 4096 - (va & 4095) as usize;
         if size > room {
-            // Fault on either page before writing to either.
+            // Fault on either page (translation or unmapped external address)
+            // before writing to either.
             let next = va.wrapping_add(room as u64);
-            let _ = self.resolve(board, va, Access::Write, user)?;
-            let _ = self.resolve(board, next, Access::Write, user)?;
+            self.probe_write_address(board, va, user)?;
+            self.probe_write_address(board, next, user)?;
             self.store_slow(board, va, room, value, user)?;
             return self.store_slow(board, next, size - room, value >> (8 * room), user);
         }
-        match self.resolve(board, va, Access::Write, user)? {
+        match self.resolve(va, Access::Write, user)? {
             Ok(host) => {
                 // SAFETY: `host` points into a RAM page with `size` bytes left.
                 unsafe { std::ptr::copy_nonoverlapping(value.to_le_bytes().as_ptr(), host, size) };
                 Ok(())
             }
-            Err(pa) => (0..size)
-                .step_by(4)
-                .try_for_each(|done| {
-                    let part = (value >> (8 * done)) as u32 as u64;
-                    board.write(pa + done as u64, (size - done).min(4), part)
-                })
-                .ok_or(Self::abort(va, EXTERNAL, Access::Write)),
+            Err(pa) => {
+                let vcpu = self.vcpu_index();
+                let res = (0..size)
+                    .step_by(4)
+                    .try_for_each(|done| {
+                        let part = (value >> (8 * done)) as u32 as u64;
+                        board.write(vcpu, pa + done as u64, (size - done).min(4), part)
+                    })
+                    .ok_or(Self::abort(va, EXTERNAL, Access::Write));
+                // An MMIO write (such as VirtIO notify) may DMA into RAM and
+                // invalidate code pages; refresh the fetch cursor on next step.
+                self.invalidate_fetch();
+                res
+            }
         }
+    }
+
+    /// Checks that a single address is writable (RAM or decoded device),
+    /// raising the exact abort it would take without modifying state.
+    pub(super) fn probe_write_address(
+        &mut self,
+        board: &mut Board,
+        va: u64,
+        user: bool,
+    ) -> Result<(), Fault> {
+        if self.tlb.lookup(va, Access::Write, user).is_some() {
+            return Ok(());
+        }
+        match self.resolve(va, Access::Write, user)? {
+            Ok(_) => Ok(()),
+            Err(pa) if board.decodes(pa) => Ok(()),
+            Err(_) => Err(Self::abort(va, EXTERNAL, Access::Write)),
+        }
+    }
+
+    /// Checks every page touched by a contiguous write of `size` bytes
+    /// (1..=4096) in ascending address order so a fault reports the lowest
+    /// faulting address and writes nothing before aborting.
+    pub(super) fn probe_write_range(
+        &mut self,
+        board: &mut Board,
+        va: u64,
+        size: usize,
+        user: bool,
+    ) -> Result<(), Fault> {
+        debug_assert!(size > 0 && size <= 4096);
+        self.probe_write_address(board, va, user)?;
+        let room = 4096 - (va & 4095) as usize;
+        if size > room {
+            self.probe_write_address(board, va.wrapping_add(room as u64), user)?;
+        }
+        Ok(())
     }
 
     /// Loads `size` bytes, at most 16, little-endian.
@@ -449,6 +733,7 @@ impl Cpu {
         size: usize,
         user: bool,
     ) -> Result<u128, Fault> {
+        debug_assert!(matches!(size, 1 | 2 | 4 | 8 | 16));
         if (va & 4095) as usize + size <= 4096
             && let Some(host) = self.tlb.lookup(va, Access::Read, user)
         {
@@ -476,6 +761,7 @@ impl Cpu {
         value: u128,
         user: bool,
     ) -> Result<(), Fault> {
+        debug_assert!(matches!(size, 1 | 2 | 4 | 8 | 16));
         if (va & 4095) as usize + size <= 4096
             && let Some(host) = self.tlb.lookup(va, Access::Write, user)
         {
@@ -494,22 +780,66 @@ impl Cpu {
         self.store_slow(board, va, size, value, user)
     }
 
-    /// Fetches the instruction at the PC.
-    #[inline]
-    pub fn fetch(&mut self, board: &mut Board) -> Result<u32, Fault> {
+    /// Fetches the raw 32-bit instruction word at `self.pc` (used on cold
+    /// trace and unimplemented-instruction reporting paths).
+    #[cold]
+    pub fn fetch_word(&mut self, board: &mut Board) -> Result<u32, Fault> {
         let (pc, user) = (self.pc, self.el == 0);
         if let Some(host) = self.tlb.lookup(pc, Access::Fetch, user) {
             // SAFETY: the PC is 4-byte aligned, so the word lies in the page.
             return Ok(unsafe { host.cast::<u32>().read_unaligned() });
         }
-        match self.resolve(board, pc, Access::Fetch, user)? {
+        match self.resolve(pc, Access::Fetch, user)? {
             // SAFETY: as above.
             Ok(host) => Ok(unsafe { host.cast::<u32>().read_unaligned() }),
-            Err(pa) => board.read(pa, 4).map(|word| word as u32).ok_or(Self::abort(
-                pc,
-                EXTERNAL,
-                Access::Fetch,
-            )),
+            Err(pa) => board
+                .read(self.vcpu_index(), pa, 4)
+                .map(|word| word as u32)
+                .ok_or(Self::abort(pc, EXTERNAL, Access::Fetch)),
+        }
+    }
+
+    /// Resolves the fetch page for `self.pc`, populating the decode cache and
+    /// `self.fetch_page` cursor for RAM pages or returning a directly decoded
+    /// instruction for rare non-RAM fetches.
+    #[cold]
+    pub(super) fn fetch_insn_slow(
+        &mut self,
+        board: &mut Board,
+    ) -> Result<super::decode::Insn, Fault> {
+        let (pc, user) = (self.pc, self.el == 0);
+        let page_va = pc & !4095;
+        let host_page = if let Some(host) = self.tlb.lookup(page_va, Access::Fetch, user) {
+            Ok(host)
+        } else {
+            match self.resolve(pc, Access::Fetch, user)? {
+                Ok(host) => Ok(host.wrapping_sub((pc & 4095) as usize)),
+                Err(pa) => Err(pa),
+            }
+        };
+        match host_page {
+            Ok(page) => {
+                // SAFETY: `page` is a 4 KiB page pointer inside `self.ram`.
+                let (insns, code_epoch) = unsafe {
+                    self.decode_cache
+                        .get_or_decode(&self.ram, &mut self.tlb, page)
+                };
+                self.fetch_page = super::FetchPage {
+                    va: page_va,
+                    user,
+                    code_epoch,
+                    insns,
+                };
+                // SAFETY: `insns` holds 1024 decoded instructions for this 4 KiB page.
+                Ok(unsafe { *insns.add(((pc & 4095) >> 2) as usize) })
+            }
+            Err(pa) => {
+                let word = board
+                    .read(self.vcpu_index(), pa, 4)
+                    .map(|word| word as u32)
+                    .ok_or(Self::abort(pc, EXTERNAL, Access::Fetch))?;
+                Ok(super::decode::decode(word))
+            }
         }
     }
 }
@@ -693,7 +1023,7 @@ mod tests {
     fn tlb_sets_survive_switches() {
         let mut tlb = Tlb::default();
         let mut page = [0u8; 4096];
-        tlb.insert(0x7000, Access::Read, false, page.as_mut_ptr(), 12);
+        tlb.insert(0x7000, Access::Read, false, page.as_mut_ptr(), 12, true);
         assert!(tlb.lookup(0x7008, Access::Read, false).is_some());
         assert!(tlb.lookup(0x7008, Access::Write, false).is_none());
         assert!(tlb.lookup(0x7008, Access::Read, true).is_none());
@@ -701,44 +1031,107 @@ mod tests {
         assert!(tlb.lookup(0x7008, Access::Read, false).is_none());
         tlb.switch(0);
         assert!(tlb.lookup(0x7008, Access::Read, false).is_some());
-        tlb.flush_page(0x7000);
+        tlb.flush_page(0x7000, None);
         assert!(tlb.lookup(0x7008, Access::Read, false).is_none());
         // Pages cached from a block go together, whichever page is named,
         // and tag bits do not hide an entry.
-        tlb.insert(0x20_3000, Access::Read, false, page.as_mut_ptr(), 21);
-        tlb.insert(0x40_3000, Access::Read, false, page.as_mut_ptr(), 12);
+        tlb.insert(0x20_3000, Access::Read, false, page.as_mut_ptr(), 21, true);
+        tlb.insert(0x40_3000, Access::Read, false, page.as_mut_ptr(), 12, true);
         tlb.insert(
             0x7700_0000_0060_0000,
             Access::Write,
             true,
             page.as_mut_ptr(),
             12,
+            true,
         );
-        tlb.flush_page(0x3f_f000);
+        tlb.flush_page(0x3f_f000, None);
         assert!(tlb.lookup(0x20_3000, Access::Read, false).is_none());
         assert!(tlb.lookup(0x40_3000, Access::Read, false).is_some());
-        tlb.flush_page(0x60_0000);
+        tlb.flush_page(0x60_0000, None);
         assert!(
             tlb.lookup(0x7700_0000_0060_0000, Access::Write, true)
                 .is_none()
         );
-        tlb.insert(0x4000_5000, Access::Read, false, page.as_mut_ptr(), 30);
-        tlb.flush_page(0x7fff_f000);
+        tlb.insert(
+            0x4000_5000,
+            Access::Read,
+            false,
+            page.as_mut_ptr(),
+            30,
+            true,
+        );
+        tlb.flush_page(0x7fff_f000, None);
         assert!(tlb.lookup(0x4000_5000, Access::Read, false).is_none());
         assert!(tlb.lookup(0x40_3000, Access::Read, false).is_some());
         // A block cached elsewhere does not widen an invalidation here.
-        tlb.insert(0x1_0020_1000, Access::Read, false, page.as_mut_ptr(), 12);
-        tlb.insert(0x1_0020_2000, Access::Read, false, page.as_mut_ptr(), 12);
-        tlb.insert(0x1_8020_0000, Access::Read, false, page.as_mut_ptr(), 21);
-        tlb.flush_page(0x1_0020_1000);
+        tlb.insert(
+            0x1_0020_1000,
+            Access::Read,
+            false,
+            page.as_mut_ptr(),
+            12,
+            true,
+        );
+        tlb.insert(
+            0x1_0020_2000,
+            Access::Read,
+            false,
+            page.as_mut_ptr(),
+            12,
+            true,
+        );
+        tlb.insert(
+            0x1_8020_0000,
+            Access::Read,
+            false,
+            page.as_mut_ptr(),
+            21,
+            true,
+        );
+        tlb.flush_page(0x1_0020_1000, None);
         assert!(tlb.lookup(0x1_0020_1000, Access::Read, false).is_none());
         assert!(tlb.lookup(0x1_0020_2000, Access::Read, false).is_some());
-        // More address spaces than sets: the current one is never recycled.
-        tlb.insert(0x7000, Access::Read, false, page.as_mut_ptr(), 12);
-        for asid in 10..30 {
+        // More address spaces than sets: the LRU set is recycled.
+        tlb.insert(0x7000, Access::Read, false, page.as_mut_ptr(), 12, true);
+        for asid in 10..(10 + SETS as u16 + 10) {
             tlb.switch(asid);
         }
         tlb.switch(0);
         assert!(tlb.lookup(0x7008, Access::Read, false).is_none());
+    }
+
+    #[test]
+    fn global_kernel_entries_survive_switches_and_asid_scoped_flushes() {
+        let mut tlb = Tlb::default();
+        let mut page = [0u8; 4096];
+        let kva = 0xffff_8000_8000_1000;
+        let uva = 0x0000_0000_0040_1000;
+        // Global kernel entry in TTBR1 and user entries in ASID 1 and ASID 2.
+        tlb.switch(1);
+        tlb.insert(kva, Access::Fetch, false, page.as_mut_ptr(), 12, false);
+        tlb.insert(uva, Access::Read, true, page.as_mut_ptr(), 12, true);
+        tlb.switch(2);
+        tlb.insert(uva, Access::Read, true, page.as_mut_ptr(), 12, true);
+        // Cycling through > SETS ASIDs keeps global kernel translations intact.
+        for asid in 100..(100 + SETS as u16 * 2) {
+            tlb.switch(asid);
+            assert!(tlb.lookup(kva, Access::Fetch, false).is_some());
+        }
+        // ASID-scoped page flush drops only the named ASID, not another ASID.
+        tlb.switch(1);
+        tlb.insert(uva, Access::Read, true, page.as_mut_ptr(), 12, true);
+        tlb.switch(2);
+        tlb.insert(uva, Access::Read, true, page.as_mut_ptr(), 12, true);
+        tlb.flush_page(uva, Some(1));
+        assert!(tlb.lookup(uva, Access::Read, true).is_some());
+        tlb.switch(1);
+        assert!(tlb.lookup(uva, Access::Read, true).is_none());
+        // Non-global TTBR1 entry (KPTI) is isolated per ASID and survives switching back.
+        tlb.insert(kva, Access::Read, false, page.as_mut_ptr(), 12, true);
+        tlb.switch(2);
+        assert!(tlb.lookup(kva, Access::Read, false).is_none());
+        tlb.switch(1);
+        assert!(tlb.lookup(kva, Access::Read, false).is_some());
     }
 }

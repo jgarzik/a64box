@@ -6,8 +6,9 @@
 //! Ctrl-A Ctrl-A sends one Ctrl-A. Piped input passes through untouched.
 
 use std::io::Read;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::{Arc, OnceLock};
 
 const ESCAPE: u8 = 1;
 
@@ -75,17 +76,28 @@ fn raw_mode() -> bool {
             return false;
         }
         libc::atexit(restore);
-        let handler = restore_and_exit as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = restore_and_exit as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        libc::sigemptyset(&mut action.sa_mask);
         for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            libc::signal(signal, handler);
+            libc::sigaction(signal, &action, std::ptr::null_mut());
         }
     }
     true
 }
 
-/// Starts the reader thread. It unparks the calling thread for each byte.
-pub fn start() -> Receiver<u8> {
+/// Host console channel and cooperative quit flag for `Ctrl-A x`.
+pub struct Console {
+    pub input: Receiver<u8>,
+    pub quit: Arc<AtomicBool>,
+}
+
+/// Starts the reader thread. It unparks the calling thread for each byte
+/// or quit request.
+pub fn start() -> Console {
     let (tx, rx) = sync_channel(256);
+    let quit = Arc::new(AtomicBool::new(false));
+    let quit_flag = Arc::clone(&quit);
     let cpu_thread = std::thread::current();
     let mut escape = raw_mode().then(Escape::default);
     std::thread::spawn(move || {
@@ -97,11 +109,17 @@ pub fn start() -> Receiver<u8> {
                 Key::Send(byte) if tx.send(byte).is_err() => break,
                 Key::Send(_) => cpu_thread.unpark(),
                 Key::Nothing => (),
-                Key::Quit => std::process::exit(0),
+                Key::Quit => {
+                    // First Ctrl-A x requests a clean shutdown; a second one forces exit.
+                    if quit_flag.swap(true, Ordering::SeqCst) {
+                        std::process::exit(0);
+                    }
+                    cpu_thread.unpark();
+                }
             }
         }
     });
-    rx
+    Console { input: rx, quit }
 }
 
 #[cfg(test)]

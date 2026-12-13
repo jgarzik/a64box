@@ -47,37 +47,61 @@ pub fn add_with_carry(a: u64, b: u64, carry: bool, wide: bool) -> (u64, u8) {
         let (sum, c1) = a.overflowing_add(b);
         let (sum, c2) = sum.overflowing_add(carry as u64);
         let overflow = ((a ^ sum) & (b ^ sum)) >> 63 != 0;
-        (
-            sum,
-            negative_zero(sum, true) | (u8::from(c1 || c2) * C) | (u8::from(overflow) * V),
-        )
+        let flags = (((sum >> 63) as u8) * N)
+            | (u8::from(sum == 0) * Z)
+            | (u8::from(c1 || c2) * C)
+            | (u8::from(overflow) * V);
+        (sum, flags)
     } else {
         let (a, b) = (a as u32, b as u32);
         let wide_sum = a as u64 + b as u64 + carry as u64;
         let sum = wide_sum as u32;
         let overflow = ((a ^ sum) & (b ^ sum)) >> 31 != 0;
-        let flags = negative_zero(sum as u64, false)
+        let flags = (((sum >> 31) as u8) * N)
+            | (u8::from(sum == 0) * Z)
             | (u8::from(wide_sum >> 32 != 0) * C)
             | (u8::from(overflow) * V);
         (sum as u64, flags)
     }
 }
 
-/// Evaluates a condition code against NZCV.
+/// Bit `nzcv` of `COND_TABLE[cond]` is 1 iff condition `cond` holds for `nzcv`.
+const COND_TABLE: [u16; 16] = {
+    let mut table = [0u16; 16];
+    let mut cond = 0usize;
+    while cond < 16 {
+        let mut mask = 0u16;
+        let mut nzcv = 0u8;
+        while nzcv < 16 {
+            let n = nzcv & N != 0;
+            let z = nzcv & Z != 0;
+            let c = nzcv & C != 0;
+            let v = nzcv & V != 0;
+            let holds = match cond >> 1 {
+                0 => z != (cond & 1 != 0),
+                1 => c != (cond & 1 != 0),
+                2 => n != (cond & 1 != 0),
+                3 => v != (cond & 1 != 0),
+                4 => (c && !z) != (cond & 1 != 0),
+                5 => (n == v) != (cond & 1 != 0),
+                6 => (n == v && !z) != (cond & 1 != 0),
+                _ => true,
+            };
+            if holds {
+                mask |= 1u16 << nzcv;
+            }
+            nzcv += 1;
+        }
+        table[cond] = mask;
+        cond += 1;
+    }
+    table
+};
+
+/// Evaluates a condition code against NZCV without branches.
 #[inline]
 pub fn condition(nzcv: u8, cond: u8) -> bool {
-    let (n, z, c, v) = (nzcv & N != 0, nzcv & Z != 0, nzcv & C != 0, nzcv & V != 0);
-    let base = match cond >> 1 {
-        0 => z,
-        1 => c,
-        2 => n,
-        3 => v,
-        4 => c && !z,
-        5 => n == v,
-        6 => n == v && !z,
-        _ => return true,
-    };
-    base != (cond & 1 != 0)
+    (COND_TABLE[(cond & 15) as usize] >> (nzcv & 15)) & 1 != 0
 }
 
 #[inline]
@@ -139,15 +163,56 @@ fn bitfield(op: Bitfield, dst: u64, src: u64, immr: u32, imms: u32, wide: bool) 
     trim(result, wide)
 }
 
-fn crc(mut value: u32, data: u64, bytes: u32, castagnoli: bool) -> u32 {
-    let polynomial = if castagnoli { 0x82f6_3b78 } else { 0xedb8_8320 };
-    for index in 0..bytes {
-        value ^= (data >> (8 * index)) as u8 as u32;
-        for _ in 0..8 {
+const fn make_crc_table(polynomial: u32) -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut value = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
             value = value >> 1 ^ if value & 1 != 0 { polynomial } else { 0 };
+            bit += 1;
         }
+        table[i] = value;
+        i += 1;
+    }
+    table
+}
+
+const CRC32_TABLE: [u32; 256] = make_crc_table(0xedb8_8320);
+const CRC32C_TABLE: [u32; 256] = make_crc_table(0x82f6_3b78);
+
+#[target_feature(enable = "sse4.2")]
+unsafe fn crc32c_hw(value: u32, data: u64, bytes: u32) -> u32 {
+    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u16, _mm_crc32_u32, _mm_crc32_u64};
+    match bytes {
+        1 => _mm_crc32_u8(value, data as u8),
+        2 => _mm_crc32_u16(value, data as u16),
+        4 => _mm_crc32_u32(value, data as u32),
+        _ => _mm_crc32_u64(value as u64, data) as u32,
+    }
+}
+
+fn crc_sw(mut value: u32, data: u64, bytes: u32, castagnoli: bool) -> u32 {
+    let table = if castagnoli {
+        &CRC32C_TABLE
+    } else {
+        &CRC32_TABLE
+    };
+    for index in 0..bytes {
+        let byte = (data >> (8 * index)) as u8;
+        value = (value >> 8) ^ table[((value as u8) ^ byte) as usize];
     }
     value
+}
+
+#[inline]
+fn crc(value: u32, data: u64, bytes: u32, castagnoli: bool) -> u32 {
+    if castagnoli && std::arch::is_x86_feature_detected!("sse4.2") {
+        // SAFETY: SSE4.2 support is checked at runtime above.
+        return unsafe { crc32c_hw(value, data, bytes) };
+    }
+    crc_sw(value, data, bytes, castagnoli)
 }
 
 impl Cpu {
@@ -209,11 +274,12 @@ impl Cpu {
         Ok(())
     }
 
-    /// Executes one decoded instruction. `word` is its encoding.
+    /// Executes one decoded instruction.
     #[inline]
-    pub fn execute(&mut self, board: &mut Board, insn: Insn, word: u32) -> Result<(), Fault> {
-        let next = self.pc.wrapping_add(4);
-        let target = |offset: i32| self.pc.wrapping_add(offset as i64 as u64);
+    pub fn execute(&mut self, board: &mut Board, insn: Insn) -> Result<(), Fault> {
+        let pc = self.pc;
+        let next = pc.wrapping_add(4);
+        let target = |offset: i32| pc.wrapping_add(offset as i64 as u64);
         match insn {
             Insn::AddSubImm {
                 wide,
@@ -666,7 +732,7 @@ impl Cpu {
                     let both = first & mask | second << (8 * bytes);
                     self.store(board, va, 2 * bytes as usize, both, user)?;
                 } else {
-                    self.store_probe(board, second_va.wrapping_add(15), user)?;
+                    self.probe_write_range(board, va, 32, user)?;
                     self.store(board, va, 16, first, user)?;
                     self.store(board, second_va, 16, second, user)?;
                 }
@@ -757,7 +823,7 @@ impl Cpu {
                 self.check_fp()?;
                 self.float(insn);
             }
-            Insn::Simd(_) => simd::execute(self, board, word)?,
+            Insn::Simd(word) => simd::execute(self, board, word)?,
             Insn::Undefined => return Err(Fault::Undefined),
         }
         self.pc = next;
@@ -965,6 +1031,13 @@ mod tests {
             crc(!0, 0x3837_3635_3433_3231, 8, false),
             crc(crc(!0, 0x3433_3231, 4, false), 0x3837_3635, 4, false)
         );
+        // Hardware SSE4.2 CRC32C and the table fallback must agree for every width.
+        for bytes in [1, 2, 4, 8] {
+            assert_eq!(
+                crc(0x1234_5678, 0xdead_beef_cafe_babe, bytes, true),
+                crc_sw(0x1234_5678, 0xdead_beef_cafe_babe, bytes, true)
+            );
+        }
     }
 
     #[test]
@@ -1034,9 +1107,8 @@ mod tests {
         let data = 0x4000_2000;
         board
             .ram
-            .slice_mut(data, 8)
-            .unwrap()
-            .copy_from_slice(&0x8000_0000_ffff_8080u64.to_le_bytes());
+            .write_bytes(data, &0x8000_0000_ffff_8080u64.to_le_bytes())
+            .unwrap();
         cpu.x[1] = data;
         // ldrsb w0, [x1]; ldrsh x2, [x1]; ldrsw x3, [x1, #4]; ldr x4, [x1], #8.
         run(
@@ -1099,14 +1171,49 @@ mod tests {
         run(&mut cpu, &mut board, &[0xd4000002]);
         assert_eq!(cpu.x[0], u64::MAX);
         cpu.x[0] = PSCI_SYSTEM_OFF as u64;
-        assert_eq!(
-            cpu.execute(&mut board, Insn::Hvc(0), 0),
-            Err(Fault::PowerOff)
-        );
+        assert_eq!(cpu.execute(&mut board, Insn::Hvc(0)), Err(Fault::PowerOff));
         cpu.el = 0;
-        assert_eq!(
-            cpu.execute(&mut board, Insn::Hvc(0), 0),
-            Err(Fault::Undefined)
-        );
+        assert_eq!(cpu.execute(&mut board, Insn::Hvc(0)), Err(Fault::Undefined));
+    }
+
+    #[test]
+    fn cross_page_stores_abort_precisely() {
+        let (mut cpu, mut board) = machine();
+        cpu.sys.cpacr = 3 << 20;
+        cpu.sys.vbar = 0x4000_8000;
+        // Last page of the 1 MiB RAM ends at 0x4010_0000; 0x4010_0000 is unmapped.
+        let end = 0x4010_0000u64;
+        // 1) Cross-page 8-byte STR straddling RAM end: RAM bytes must stay zero.
+        cpu.x[1] = end - 4;
+        cpu.x[2] = 0xdead_beef_cafe_babe;
+        // str x2, [x1]
+        run(&mut cpu, &mut board, &[0xf900_0022]);
+        assert_eq!(cpu.sys.esr >> 26, 0x25);
+        assert_eq!(cpu.sys.far, end);
+        let mut tail = [0u8; 4];
+        board.ram.read_bytes(end - 4, &mut tail).unwrap();
+        assert_eq!(tail, [0, 0, 0, 0]);
+
+        // 2) Cross-page 32-byte STP Q0, Q1 straddling RAM end: RAM bytes stay zero,
+        //    and FAR reports the second page (end).
+        cpu.pc = 0x4000_0000;
+        cpu.v[0] = u128::MAX;
+        cpu.v[1] = u128::MAX;
+        cpu.x[1] = end - 16;
+        // stp q0, q1, [x1]
+        run(&mut cpu, &mut board, &[0xad00_0420]);
+        assert_eq!(cpu.sys.esr >> 26, 0x25);
+        assert_eq!(cpu.sys.far, end);
+        let mut tail16 = [0u8; 16];
+        board.ram.read_bytes(end - 16, &mut tail16).unwrap();
+        assert!(tail16.iter().all(|&b| b == 0));
+
+        // 3) 32-byte STP Q0, Q1 where BOTH pages are unmapped: FAR must report
+        //    the first faulting address (va), not va + 31.
+        cpu.pc = 0x4000_0000;
+        cpu.x[1] = 0x9000_0ff0;
+        run(&mut cpu, &mut board, &[0xad00_0420]);
+        assert_eq!(cpu.sys.esr >> 26, 0x25);
+        assert_eq!(cpu.sys.far, 0x9000_0ff0);
     }
 }

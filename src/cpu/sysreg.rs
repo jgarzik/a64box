@@ -52,7 +52,6 @@ impl Timer {
 }
 
 /// EL1 registers with no dedicated field elsewhere in the CPU.
-#[derive(Default)]
 pub struct Sys {
     pub spsr: u64,
     pub elr: u64,
@@ -75,9 +74,38 @@ pub struct Sys {
     pub cntp: Timer,
     pub mdscr: u64,
     pub os_lock: bool,
-    /// Breakpoint and watchpoint value and control registers. They hold
-    /// what the guest writes and never match.
-    pub debug: [[u64; 16]; 4],
+    /// Breakpoint and watchpoint value and control registers. Boxed off the
+    /// hot CPU cache lines; they hold what the guest writes and never match.
+    pub debug: Box<[[u64; 16]; 4]>,
+}
+
+impl Default for Sys {
+    fn default() -> Self {
+        Self {
+            spsr: 0,
+            elr: 0,
+            esr: 0,
+            far: 0,
+            vbar: 0,
+            cpacr: 0,
+            par: 0,
+            mair: 0,
+            amair: 0,
+            afsr: [0; 2],
+            contextidr: 0,
+            tpidr_el0: 0,
+            tpidrro_el0: 0,
+            tpidr_el1: 0,
+            actlr: 0,
+            csselr: 0,
+            cntkctl: 0,
+            cntv: Timer::default(),
+            cntp: Timer::default(),
+            mdscr: 0,
+            os_lock: false,
+            debug: Box::new([[0; 16]; 4]),
+        }
+    }
 }
 
 const fn el1(crn: u32, crm: u32, op2: u32) -> u16 {
@@ -261,7 +289,7 @@ impl Cpu {
         let now = || board.clock.now();
         Ok(match k {
             MIDR_EL1 => MIDR,
-            MPIDR_EL1 => 1 << 31,
+            MPIDR_EL1 => (1 << 31) | self.arch.vcpu_id,
             REVIDR_EL1 | AIDR_EL1 | MDRAR_EL1 | MDCCINT_EL1 | DBGPRCR_EL1 | OSDLR_EL1 => 0,
             CCSIDR_EL1 => 0x701f_e01a,
             CLIDR_EL1 => 0x0a20_0023,
@@ -298,7 +326,7 @@ impl Cpu {
             MAIR_EL1 => self.sys.mair,
             AMAIR_EL1 => self.sys.amair,
             VBAR_EL1 => self.sys.vbar,
-            ISR_EL1 => (board.gic.pending() as u64) << 7,
+            ISR_EL1 => (board.gic.pending(self.vcpu_index()) as u64) << 7,
             CONTEXTIDR_EL1 => self.sys.contextidr,
             TPIDR_EL1 => self.sys.tpidr_el1,
             TPIDR_EL0 => self.sys.tpidr_el0,
@@ -356,17 +384,20 @@ impl Cpu {
             SCTLR_EL1 => {
                 self.regime.sctlr = value;
                 self.tlb.flush();
+                self.invalidate_fetch();
             }
             ACTLR_EL1 => self.sys.actlr = value,
             CPACR_EL1 => self.sys.cpacr = value & 3 << 20,
             TTBR0_EL1 | TTBR1_EL1 => {
                 self.regime.ttbr[(k & 1) as usize] = value;
                 self.tlb.switch(self.regime.asid());
+                self.invalidate_fetch();
             }
             TCR_EL1 => {
                 self.regime.tcr = value;
                 self.tlb.flush();
                 self.tlb.switch(self.regime.asid());
+                self.invalidate_fetch();
             }
             SPSR_EL1 => self.sys.spsr = value,
             ELR_EL1 => self.sys.elr = value,
@@ -374,7 +405,12 @@ impl Cpu {
             SP_EL0 => return Err(Fault::Undefined),
             SPSEL => self.set_mode(self.el, value & 1 != 0),
             NZCV => self.nzcv = (value >> 28) as u8 & 15,
-            DAIF => self.daif = (value >> 6) as u8 & 15,
+            DAIF => {
+                self.daif = (value >> 6) as u8 & 15;
+                if self.irq && self.daif & super::MASK_I == 0 {
+                    self.countdown = 0;
+                }
+            }
             FPCR => {
                 self.check_fp()?;
                 self.fpcr = (value & FPCR_MASK) as u32
@@ -415,7 +451,7 @@ impl Cpu {
                         1 => timer.control = value & 3,
                         _ => timer.compare = value,
                     }
-                    self.countdown = 1;
+                    self.countdown = 0;
                 } else if (op0, op1, crn) == (2, 0, 0) && op2 >= 4 {
                     // An enabled breakpoint or watchpoint would never fire.
                     if op2 & 1 != 0 && value & 1 != 0 {
@@ -458,26 +494,43 @@ impl Cpu {
             (3, 7, 4, 1) => {
                 let va = value & !(ZERO_BLOCK - 1);
                 let user = self.el == 0;
-                // The block lies in one page, so the first store decides.
-                // A fault is an ordinary write fault at the address given:
-                // DC ZVA is a store, not cache maintenance, and a kernel
-                // only resolves copy-on-write for the former.
+                // The block lies in one page, so probing once validates the
+                // whole block before writing. A fault is an ordinary write
+                // fault at the address given: DC ZVA is a store, not cache
+                // maintenance, and a kernel only resolves copy-on-write for
+                // the former.
+                let map_abort = |fault| match fault {
+                    Fault::Abort { code, access, .. } => Fault::Abort {
+                        va: value,
+                        code,
+                        access,
+                        cache: false,
+                    },
+                    other => other,
+                };
+                self.probe_write_address(board, va, user)
+                    .map_err(map_abort)?;
                 for offset in (0..ZERO_BLOCK).step_by(16) {
                     self.store(board, va + offset, 16, 0, user)
-                        .map_err(|fault| match fault {
-                            Fault::Abort { code, access, .. } => Fault::Abort {
-                                va: value,
-                                code,
-                                access,
-                                cache: false,
-                            },
-                            other => other,
-                        })?;
+                        .map_err(map_abort)?;
                 }
             }
-            // Instruction and data cache maintenance needs no action: the
-            // interpreter reads guest memory directly.
-            (0, 7, 1 | 5, 0) | (3, 7, 5, 1) => (),
+            // Instruction cache maintenance bumps the code-page epoch so
+            // cached decoded or translated pages refresh.
+            (0, 7, 1 | 5, 0) => {
+                self.ram.bump_ic_all_epoch();
+                self.invalidate_fetch();
+            }
+            (3, 7, 5, 1) => {
+                if let Ok(pa) = self.walk(value, Access::Read, self.el == 0) {
+                    if let Some(pfn) = self.ram.pfn(pa) {
+                        self.decode_cache.invalidate_pfn(pfn);
+                    }
+                    self.ram.invalidate_code_range(pa & !4095, 4096);
+                }
+                self.invalidate_fetch();
+            }
+            // Data cache maintenance needs no action on coherent host RAM.
             (0, 7, 6 | 10 | 14, 1 | 2) | (3, 7, 10 | 11 | 14, 1) => (),
             (0, 7, 8, 0..=3) => {
                 let access = if op2 & 1 != 0 {
@@ -485,38 +538,34 @@ impl Cpu {
                 } else {
                     Access::Read
                 };
-                self.sys.par = match self.walk(board, value, access, op2 & 2 != 0) {
+                self.sys.par = match self.walk(value, access, op2 & 2 != 0) {
                     Ok(pa) => pa & 0x0000_ffff_ffff_f000 | 1 << 11,
                     Err(code) => 1 | (code as u64) << 1 | 1 << 11,
                 };
             }
-            (0, 8, 3 | 7, 0) => self.tlb.flush(),
-            (0, 8, 3 | 7, 2) => self.tlb.flush_asid((value >> 48) as u16),
-            (0, 8, 3 | 7, 1 | 3 | 5 | 7) => self.tlb.flush_page(page),
+            (0, 8, 3 | 7, 0) => {
+                self.tlb.flush();
+                self.invalidate_fetch();
+            }
+            (0, 8, 3 | 7, 2) => {
+                self.tlb
+                    .flush_asid(self.regime.mask_asid((value >> 48) as u16));
+                self.invalidate_fetch();
+            }
+            // VAE1/VALE1 carry an ASID in bits 63:48; VAAE1/VAALE1 match all ASIDs.
+            (0, 8, 3 | 7, 1 | 5) => {
+                self.tlb
+                    .flush_page(page, Some(self.regime.mask_asid((value >> 48) as u16)));
+                self.invalidate_fetch();
+            }
+            (0, 8, 3 | 7, 3 | 7) => {
+                self.tlb.flush_page(page, None);
+                self.invalidate_fetch();
+            }
             (0..=3, 7 | 8, ..) => return Err(Fault::Undefined),
             _ => return Err(Fault::Unimplemented),
         }
         Ok(())
-    }
-
-    /// Faults if a store to `va` would, without writing.
-    pub(super) fn store_probe(
-        &mut self,
-        board: &mut Board,
-        va: u64,
-        user: bool,
-    ) -> Result<(), Fault> {
-        if self.tlb.lookup(va, Access::Write, user).is_some() {
-            return Ok(());
-        }
-        self.walk(board, va, Access::Write, user)
-            .map(drop)
-            .map_err(|code| Fault::Abort {
-                va,
-                code,
-                access: Access::Write,
-                cache: false,
-            })
     }
 
     /// MSR to a PSTATE field.
@@ -534,7 +583,10 @@ impl Cpu {
                 if op2 == 6 {
                     self.daif |= crm
                 } else {
-                    self.daif &= !crm
+                    self.daif &= !crm;
+                    if self.irq && self.daif & super::MASK_I == 0 {
+                        self.countdown = 0;
+                    }
                 }
             }
             _ => return Err(Fault::Undefined),
@@ -675,10 +727,11 @@ mod tests {
     #[test]
     fn zero_block_and_address_translation() {
         let (mut cpu, mut board) = machine();
-        board.ram.slice_mut(0x4000_1000, 128).unwrap().fill(0xff);
+        board.ram.fill_bytes(0x4000_1000, 128, 0xff).unwrap();
         cpu.x[0] = 0x4000_1047;
         cpu.system_write(&mut board, DC_ZVA, 0).unwrap();
-        let bytes = board.ram.slice(0x4000_1000, 128).unwrap();
+        let mut bytes = [0u8; 128];
+        board.ram.read_bytes(0x4000_1000, &mut bytes).unwrap();
         assert!(bytes[..64].iter().all(|&b| b == 0xff) && bytes[64..].iter().all(|&b| b == 0));
         cpu.x[0] = 0x9000_0047;
         assert!(matches!(
@@ -712,13 +765,9 @@ mod tests {
 
     /// Maps VA 0x4000_0000 with one 2 MiB block and turns the MMU on.
     fn block_mapped() -> (Cpu, Board) {
-        let (mut cpu, mut board) = machine();
-        let mut entry = |pa: u64, value: u64| {
-            board
-                .ram
-                .slice_mut(pa, 8)
-                .unwrap()
-                .copy_from_slice(&value.to_le_bytes())
+        let (mut cpu, board) = machine();
+        let entry = |pa: u64, value: u64| {
+            board.ram.write_bytes(pa, &value.to_le_bytes()).unwrap();
         };
         entry(0x4000_1008, 0x4000_2000 | 3);
         entry(0x4000_2000, 0x4000_0000 | 1 << 10 | 1);

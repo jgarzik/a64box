@@ -14,6 +14,7 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 compile_error!("armemu requires x86-64 Linux");
@@ -141,24 +142,24 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
     if !cpu::host_supported() {
         return Err("this host lacks FMA, which armemu requires".into());
     }
-    let mut ram = ram::Ram::new(RAM_BASE, (config.mib << 20) as usize)?;
+    let ram = Arc::new(ram::Ram::new(RAM_BASE, (config.mib << 20) as usize)?);
     let disk = config.drive.as_ref().map(open_drive).transpose()?;
     let (entry, tree) = loader::load(
-        &mut ram,
+        &ram,
         &config.kernel,
         config.initrd.as_deref(),
         &config.cmdline,
         disk.is_some(),
     )?;
-    let mut board = Board::new(ram, Some(console::start()))?;
+    let mut board = Board::new(Arc::clone(&ram), Some(console::start()))?;
     board.disk = disk;
-    let mut cpu = Cpu::new(entry, tree);
+    let mut cpu = Cpu::new(ram, entry, tree);
     cpu.lenient = config.lenient;
     cpu.trace = std::env::var_os("ARMEMU_TRACE").is_some_and(|value| value == "1");
     if let Some(path) = std::env::var_os("ARMEMU_STATS") {
         let log = std::fs::File::create(&path)
             .map_err(|error| format!("{}: {error}", std::path::Path::new(&path).display()))?;
-        cpu.stats = Some(cpu::Stats::new(Box::new(log)));
+        cpu.set_stats(cpu::Stats::new(Box::new(log)));
     }
     let stop = cpu.run(&mut board);
     board.poll();

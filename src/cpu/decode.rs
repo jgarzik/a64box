@@ -466,6 +466,8 @@ pub enum Insn {
     Undefined,
 }
 
+const _: () = assert!(std::mem::size_of::<Insn>() <= 16);
+
 fn bits(word: u32, low: u32, count: u32) -> u32 {
     word >> low & ((1 << count) - 1)
 }

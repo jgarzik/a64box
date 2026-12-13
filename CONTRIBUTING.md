@@ -25,6 +25,7 @@ steps.
 
 ```bash
 cargo fmt --check
+cargo clippy --release --locked --all-targets -- -D warnings
 cargo test --release --locked
 cargo test --locked
 cargo build --release --locked

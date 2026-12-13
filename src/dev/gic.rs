@@ -1,88 +1,160 @@
-//! GICv2 distributor and CPU interface for one processor.
+//! GICv2 distributor and per-vCPU interfaces.
 //!
+//! Interrupts 0..32 (SGIs and PPIs) are banked per vCPU inside [`GicCpu`];
+//! shared peripheral interrupts 32..256 live on the shared distributor.
 //! Private and shared peripheral interrupts are level-sensitive: an input
 //! stays pending while its line is high. Software-generated interrupts and
 //! writes to the set-pending registers latch.
 
 const IRQS: usize = 256;
 const WORDS: usize = IRQS / 32;
+const SPIS: usize = IRQS - 32;
+const SPI_WORDS: usize = WORDS - 1;
 const SPURIOUS: u32 = 1023;
 /// GICC_IIDR for a GICv2 from Arm.
 const CPU_INTERFACE_ID: u64 = 0x0002_043b;
 
-pub struct Gic {
-    distributor_on: bool,
+/// Per-vCPU GICv2 state: CPU interface registers plus banked SGI/PPI (IDs 0..32).
+struct GicCpu {
     interface_on: bool,
     priority_mask: u8,
     binary_point: u8,
-    enabled: [u32; WORDS],
-    latched: [u32; WORDS],
-    level: [u32; WORDS],
-    active: [u32; WORDS],
-    config: [u32; IRQS / 16],
-    priority: [u8; IRQS],
+    enabled: u32,
+    latched: u32,
+    level: u32,
+    active: u32,
+    config: [u32; 2],
+    priority: [u8; 32],
 }
 
-fn bit(words: &[u32; WORDS], id: usize) -> bool {
-    words[id / 32] >> (id % 32) & 1 != 0
-}
-
-fn assign(words: &mut [u32; WORDS], id: usize, value: bool) {
-    words[id / 32] = words[id / 32] & !(1 << (id % 32)) | (value as u32) << (id % 32);
-}
-
-impl Gic {
-    pub fn new() -> Self {
-        let mut enabled = [0; WORDS];
-        enabled[0] = 0xffff;
+impl GicCpu {
+    fn new() -> Self {
         Self {
-            distributor_on: false,
             interface_on: false,
             priority_mask: 0,
             binary_point: 0,
-            enabled,
-            latched: [0; WORDS],
-            level: [0; WORDS],
-            active: [0; WORDS],
-            config: [0; IRQS / 16],
-            priority: [0; IRQS],
+            // SGIs (0..16) are permanently enabled in GICv2.
+            enabled: 0xffff,
+            latched: 0,
+            level: 0,
+            active: 0,
+            config: [0; 2],
+            priority: [0; 32],
+        }
+    }
+}
+
+pub struct Gic {
+    distributor_on: bool,
+    cpus: Vec<GicCpu>,
+    /// Shared peripheral interrupt state (IDs 32..IRQS, word index = id/32 - 1).
+    spi_enabled: [u32; SPI_WORDS],
+    spi_latched: [u32; SPI_WORDS],
+    spi_level: [u32; SPI_WORDS],
+    spi_active: [u32; SPI_WORDS],
+    spi_config: [u32; SPIS / 16],
+    spi_priority: [u8; SPIS],
+    spi_targets: [u8; SPIS],
+    /// vCPU that acknowledged an active SPI, or `u8::MAX` if not owned by one.
+    spi_owner: [u8; SPIS],
+}
+
+fn assign_u32(word: &mut u32, bit: usize, value: bool) {
+    *word = *word & !(1 << bit) | (value as u32) << bit;
+}
+
+impl Gic {
+    pub fn new(vcpus: usize) -> Self {
+        assert!((1..=8).contains(&vcpus), "GICv2 supports 1..=8 vCPUs");
+        Self {
+            distributor_on: false,
+            cpus: (0..vcpus).map(|_| GicCpu::new()).collect(),
+            spi_enabled: [0; SPI_WORDS],
+            spi_latched: [0; SPI_WORDS],
+            spi_level: [0; SPI_WORDS],
+            spi_active: [0; SPI_WORDS],
+            spi_config: [0; SPIS / 16],
+            spi_priority: [0; SPIS],
+            // Default all SPIs to CPU 0 so single-core guests work before
+            // configuring GICD_ITARGETSR.
+            spi_targets: [1; SPIS],
+            spi_owner: [u8::MAX; SPIS],
         }
     }
 
-    /// Drives a private peripheral interrupt line, IDs 16 to 31.
-    pub fn set_private(&mut self, id: usize, level: bool) {
-        assign(&mut self.level, id, level);
+    /// Drives a private peripheral interrupt line on `cpu`, IDs 16 to 31.
+    pub fn set_private(&mut self, cpu: usize, id: usize, level: bool) {
+        if id < 32
+            && let Some(iface) = self.cpus.get_mut(cpu)
+        {
+            assign_u32(&mut iface.level, id, level);
+        }
     }
 
     /// Drives shared peripheral interrupt `spi`, which is ID `32 + spi`.
     pub fn set_shared(&mut self, spi: usize, level: bool) {
-        assign(&mut self.level, 32 + spi, level);
+        if spi < SPIS {
+            assign_u32(&mut self.spi_level[spi / 32], spi % 32, level);
+        }
     }
 
-    fn running_priority(&self) -> u8 {
-        (0..IRQS)
-            .filter(|&id| bit(&self.active, id))
-            .map(|id| self.priority[id])
-            .min()
-            .unwrap_or(255)
+    fn running_priority(&self, cpu: usize) -> u8 {
+        let iface = &self.cpus[cpu];
+        let mut best = 255u8;
+        let mut active = iface.active;
+        while active != 0 {
+            let id = active.trailing_zeros() as usize;
+            best = best.min(iface.priority[id]);
+            active &= active - 1;
+        }
+        let target_bit = 1u8 << cpu;
+        for word in 0..SPI_WORDS {
+            let mut active = self.spi_active[word];
+            while active != 0 {
+                let spi = word * 32 + active.trailing_zeros() as usize;
+                let owner = self.spi_owner[spi];
+                if owner == cpu as u8
+                    || (owner == u8::MAX && self.spi_targets[spi] & target_bit != 0)
+                {
+                    best = best.min(self.spi_priority[spi]);
+                }
+                active &= active - 1;
+            }
+        }
+        best
     }
 
-    /// The interrupt the CPU interface would acknowledge next.
-    fn best(&self) -> Option<usize> {
-        if !self.distributor_on || !self.interface_on {
+    /// The interrupt `cpu`'s interface would acknowledge next.
+    fn best(&self, cpu: usize) -> Option<usize> {
+        let iface = &self.cpus[cpu];
+        if !self.distributor_on || !iface.interface_on {
             return None;
         }
-        let limit = self.priority_mask.min(self.running_priority());
+        let limit = iface.priority_mask.min(self.running_priority(cpu));
         let mut best = None;
         let mut best_priority = limit;
-        for word in 0..WORDS {
-            let mut set =
-                (self.latched[word] | self.level[word]) & self.enabled[word] & !self.active[word];
+
+        let mut set = (iface.latched | iface.level) & iface.enabled & !iface.active;
+        while set != 0 {
+            let id = set.trailing_zeros() as usize;
+            if iface.priority[id] < best_priority {
+                best = Some(id);
+                best_priority = iface.priority[id];
+            }
+            set &= set - 1;
+        }
+
+        let target_bit = 1u8 << cpu;
+        for word in 0..SPI_WORDS {
+            let mut set = (self.spi_latched[word] | self.spi_level[word])
+                & self.spi_enabled[word]
+                & !self.spi_active[word];
             while set != 0 {
-                let id = word * 32 + set.trailing_zeros() as usize;
-                if self.priority[id] < best_priority {
-                    best = Some(id);
-                    best_priority = self.priority[id];
+                let spi = word * 32 + set.trailing_zeros() as usize;
+                if self.spi_targets[spi] & target_bit != 0 && self.spi_priority[spi] < best_priority
+                {
+                    best = Some(32 + spi);
+                    best_priority = self.spi_priority[spi];
                 }
                 set &= set - 1;
             }
@@ -90,67 +162,133 @@ impl Gic {
         best
     }
 
-    /// Whether the IRQ output to the processor is asserted.
-    pub fn pending(&self) -> bool {
-        self.best().is_some()
+    /// Whether the IRQ output to `cpu` is asserted.
+    pub fn pending(&self, cpu: usize) -> bool {
+        self.best(cpu).is_some()
     }
 
-    fn acknowledge(&mut self) -> u32 {
-        let Some(id) = self.best() else {
+    fn acknowledge(&mut self, cpu: usize) -> u32 {
+        let Some(id) = self.best(cpu) else {
             return SPURIOUS;
         };
-        assign(&mut self.latched, id, false);
-        assign(&mut self.active, id, true);
+        if id < 32 {
+            let iface = &mut self.cpus[cpu];
+            assign_u32(&mut iface.latched, id, false);
+            assign_u32(&mut iface.active, id, true);
+        } else {
+            let spi = id - 32;
+            assign_u32(&mut self.spi_latched[spi / 32], spi % 32, false);
+            assign_u32(&mut self.spi_active[spi / 32], spi % 32, true);
+            self.spi_owner[spi] = cpu as u8;
+        }
         id as u32
     }
 
-    fn word(offset: u64) -> usize {
-        (offset as usize & 0x7f) / 4 % WORDS
+    fn word(offset: u64) -> Option<usize> {
+        let index = (offset as usize & 0x7f) / 4;
+        (index < WORDS).then_some(index)
     }
 
-    pub fn read(&mut self, offset: u64, size: usize) -> u64 {
+    pub fn read(&mut self, cpu: usize, offset: u64, size: usize) -> u64 {
         if offset >= 0x1_0000 {
             return match offset & 0xffff {
-                0x00 => self.interface_on as u64,
-                0x04 => self.priority_mask as u64,
-                0x08 => self.binary_point as u64,
-                0x0c => self.acknowledge() as u64,
-                0x14 => self.running_priority() as u64,
-                0x18 => self.best().map_or(SPURIOUS, |id| id as u32) as u64,
+                0x00 => self.cpus[cpu].interface_on as u64,
+                0x04 => self.cpus[cpu].priority_mask as u64,
+                0x08 => self.cpus[cpu].binary_point as u64,
+                0x0c => self.acknowledge(cpu) as u64,
+                0x14 => self.running_priority(cpu) as u64,
+                0x18 => self.best(cpu).map_or(SPURIOUS, |id| id as u32) as u64,
                 0xfc => CPU_INTERFACE_ID,
                 _ => 0,
             };
         }
         let word = Self::word(offset);
+        let iface = &self.cpus[cpu];
         match offset {
             0x000 => self.distributor_on as u64,
-            0x004 => (WORDS - 1) as u64,
+            0x004 => (((self.cpus.len() - 1) << 5) | (WORDS - 1)) as u64,
             0x008 => 0x43b,
-            0x100..=0x1ff => self.enabled[word] as u64,
-            0x200..=0x2ff => (self.latched[word] | self.level[word]) as u64,
-            0x300..=0x3ff => self.active[word] as u64,
+            0x100..=0x1ff => word.map_or(0, |w| {
+                if w == 0 {
+                    iface.enabled
+                } else {
+                    self.spi_enabled[w - 1]
+                }
+            }) as u64,
+            0x200..=0x2ff => word.map_or(0, |w| {
+                if w == 0 {
+                    iface.latched | iface.level
+                } else {
+                    self.spi_latched[w - 1] | self.spi_level[w - 1]
+                }
+            }) as u64,
+            0x300..=0x3ff => word.map_or(0, |w| {
+                if w == 0 {
+                    iface.active
+                } else {
+                    self.spi_active[w - 1]
+                }
+            }) as u64,
             0x400..=0x7ff => {
                 let first = (offset - 0x400) as usize;
                 (0..size).fold(0, |v, i| {
-                    v | (self.priority[(first + i) % IRQS] as u64) << (8 * i)
+                    let id = first + i;
+                    let byte = if id < 32 {
+                        iface.priority[id]
+                    } else if id < IRQS {
+                        self.spi_priority[id - 32]
+                    } else {
+                        0
+                    };
+                    v | (byte as u64) << (8 * i)
                 })
             }
-            // Every interrupt targets the one processor.
-            0x800..=0xbff => 0x0101_0101 & (u64::MAX >> (64 - 8 * size)),
-            0xc00..=0xcff => self.config[(offset as usize - 0xc00) / 4 % (IRQS / 16)] as u64,
+            0x800..=0xbff => {
+                let first = (offset - 0x800) as usize;
+                let self_bit = 1u8 << cpu;
+                (0..size).fold(0, |v, i| {
+                    let id = first + i;
+                    let byte = if id < 32 {
+                        self_bit
+                    } else if id < IRQS {
+                        self.spi_targets[id - 32]
+                    } else {
+                        0
+                    };
+                    v | (byte as u64) << (8 * i)
+                })
+            }
+            0xc00..=0xcff => {
+                let index = (offset as usize - 0xc00) / 4;
+                if index < 2 {
+                    iface.config[index] as u64
+                } else {
+                    self.spi_config.get(index - 2).copied().unwrap_or(0) as u64
+                }
+            }
             0xfe8 => 0x2b,
             _ => 0,
         }
     }
 
-    pub fn write(&mut self, offset: u64, size: usize, value: u64) {
+    pub fn write(&mut self, cpu: usize, offset: u64, size: usize, value: u64) {
         let v = value as u32;
         if offset >= 0x1_0000 {
+            let iface = &mut self.cpus[cpu];
             match offset & 0xffff {
-                0x00 => self.interface_on = v & 1 != 0,
-                0x04 => self.priority_mask = v as u8,
-                0x08 => self.binary_point = v as u8 & 7,
-                0x10 | 0x1000 => assign(&mut self.active, (v as usize % IRQS) & 0x3ff, false),
+                0x00 => iface.interface_on = v & 1 != 0,
+                0x04 => iface.priority_mask = v as u8,
+                0x08 => iface.binary_point = v as u8 & 7,
+                0x10 | 0x1000 => {
+                    let id = (v & 0x3ff) as usize;
+                    if id < 32 {
+                        assign_u32(&mut iface.active, id, false);
+                    } else if id < IRQS {
+                        let spi = id - 32;
+                        assign_u32(&mut self.spi_active[spi / 32], spi % 32, false);
+                        self.spi_owner[spi] = u8::MAX;
+                    }
+                }
                 _ => (),
             }
             return;
@@ -158,35 +296,117 @@ impl Gic {
         let word = Self::word(offset);
         match offset {
             0x000 => self.distributor_on = v & 1 != 0,
-            0x100..=0x17f => self.enabled[word] |= v,
-            0x180..=0x1ff => {
-                self.enabled[word] &= !v;
-                self.enabled[0] |= 0xffff;
+            0x100..=0x17f => {
+                if let Some(w) = word {
+                    if w == 0 {
+                        self.cpus[cpu].enabled |= v;
+                    } else {
+                        self.spi_enabled[w - 1] |= v;
+                    }
+                }
             }
-            0x200..=0x27f => self.latched[word] |= v,
-            0x280..=0x2ff => self.latched[word] &= !v,
-            0x300..=0x37f => self.active[word] |= v,
-            0x380..=0x3ff => self.active[word] &= !v,
+            0x180..=0x1ff => {
+                if let Some(w) = word {
+                    if w == 0 {
+                        self.cpus[cpu].enabled = (self.cpus[cpu].enabled & !v) | 0xffff;
+                    } else {
+                        self.spi_enabled[w - 1] &= !v;
+                    }
+                }
+            }
+            0x200..=0x27f => {
+                if let Some(w) = word {
+                    if w == 0 {
+                        self.cpus[cpu].latched |= v;
+                    } else {
+                        self.spi_latched[w - 1] |= v;
+                    }
+                }
+            }
+            0x280..=0x2ff => {
+                if let Some(w) = word {
+                    if w == 0 {
+                        self.cpus[cpu].latched &= !v;
+                    } else {
+                        self.spi_latched[w - 1] &= !v;
+                    }
+                }
+            }
+            0x300..=0x37f => {
+                if let Some(w) = word {
+                    if w == 0 {
+                        self.cpus[cpu].active |= v;
+                    } else {
+                        self.spi_active[w - 1] |= v;
+                    }
+                }
+            }
+            0x380..=0x3ff => {
+                if let Some(w) = word {
+                    if w == 0 {
+                        self.cpus[cpu].active &= !v;
+                    } else {
+                        let cleared = self.spi_active[w - 1] & v;
+                        self.spi_active[w - 1] &= !v;
+                        let mut bits = cleared;
+                        while bits != 0 {
+                            let spi = (w - 1) * 32 + bits.trailing_zeros() as usize;
+                            self.spi_owner[spi] = u8::MAX;
+                            bits &= bits - 1;
+                        }
+                    }
+                }
+            }
             0x400..=0x7ff => {
                 let first = (offset - 0x400) as usize;
                 for i in 0..size {
-                    self.priority[(first + i) % IRQS] = (value >> (8 * i)) as u8;
+                    let id = first + i;
+                    let byte = (value >> (8 * i)) as u8;
+                    if id < 32 {
+                        self.cpus[cpu].priority[id] = byte;
+                    } else if id < IRQS {
+                        self.spi_priority[id - 32] = byte;
+                    }
                 }
             }
-            0xc00..=0xcff => self.config[(offset as usize - 0xc00) / 4 % (IRQS / 16)] = v,
-            // GICD_SGIR: deliver when the one processor is a target.
+            0x800..=0xbff => {
+                // Only SPI target registers (IDs 32..IRQS) are writable.
+                let first = (offset - 0x800) as usize;
+                let valid_mask = ((1u16 << self.cpus.len()) - 1) as u8;
+                for i in 0..size {
+                    let id = first + i;
+                    if (32..IRQS).contains(&id) {
+                        self.spi_targets[id - 32] = ((value >> (8 * i)) as u8) & valid_mask;
+                    }
+                }
+            }
+            0xc00..=0xcff => {
+                let index = (offset as usize - 0xc00) / 4;
+                if index < 2 {
+                    self.cpus[cpu].config[index] = v;
+                } else if let Some(slot) = self.spi_config.get_mut(index - 2) {
+                    *slot = v;
+                }
+            }
+            // GICD_SGIR: route to the target CPU set.
             0xf00 => {
-                let to_self = match v >> 24 & 3 {
-                    0 => v >> 16 & 1 != 0,
-                    2 => true,
-                    _ => false,
-                };
-                if to_self {
-                    assign(&mut self.latched, (v & 15) as usize, true);
+                let sgi = (v & 15) as usize;
+                let filter = v >> 24 & 3;
+                let mask = (v >> 16 & 0xff) as u8;
+                for (target, iface) in self.cpus.iter_mut().enumerate() {
+                    let deliver = match filter {
+                        0 => mask & (1 << target) != 0,
+                        1 => target != cpu,
+                        2 => target == cpu,
+                        _ => false,
+                    };
+                    if deliver {
+                        assign_u32(&mut iface.latched, sgi, true);
+                    }
                 }
             }
-            0xf10..=0xf1f => self.latched[0] &= !(v & 0xffff),
-            0xf20..=0xf2f => self.latched[0] |= v & 0xffff,
+            0xf10..=0xf1f => self.cpus[cpu].latched &= !(v & 0xffff),
+            0xf20..=0xf2f => self.cpus[cpu].latched |= v & 0xffff,
             _ => (),
         }
     }
@@ -199,10 +419,10 @@ mod tests {
     const CPU: u64 = 0x1_0000;
 
     fn enabled() -> Gic {
-        let mut gic = Gic::new();
-        gic.write(0, 4, 1);
-        gic.write(CPU, 4, 1);
-        gic.write(CPU + 4, 4, 0xff);
+        let mut gic = Gic::new(1);
+        gic.write(0, 0, 4, 1);
+        gic.write(0, CPU, 4, 1);
+        gic.write(0, CPU + 4, 4, 0xff);
         gic
     }
 
@@ -210,73 +430,147 @@ mod tests {
     fn level_interrupt_lifecycle() {
         let mut gic = enabled();
         gic.set_shared(1, true);
-        assert!(!gic.pending());
-        gic.write(0x104, 4, 2);
-        gic.write(0x400 + 33, 1, 0x80);
-        assert!(gic.pending());
-        assert_eq!(gic.read(CPU + 0x18, 4), 33);
-        assert_eq!(gic.read(CPU + 0x0c, 4), 33);
+        assert!(!gic.pending(0));
+        gic.write(0, 0x104, 4, 2);
+        gic.write(0, 0x400 + 33, 1, 0x80);
+        assert!(gic.pending(0));
+        assert_eq!(gic.read(0, CPU + 0x18, 4), 33);
+        assert_eq!(gic.read(0, CPU + 0x0c, 4), 33);
         // Active: not signalled again, even with the line still high.
-        assert!(!gic.pending());
-        assert_eq!(gic.read(CPU + 0x0c, 4), 1023);
-        gic.write(CPU + 0x10, 4, 33);
-        assert!(gic.pending());
+        assert!(!gic.pending(0));
+        assert_eq!(gic.read(0, CPU + 0x0c, 4), 1023);
+        gic.write(0, CPU + 0x10, 4, 33);
+        assert!(gic.pending(0));
         gic.set_shared(1, false);
-        assert!(!gic.pending());
+        assert!(!gic.pending(0));
     }
 
     #[test]
     fn priorities_and_masks() {
         let mut gic = enabled();
-        gic.write(0x100, 4, 3 << 27);
-        gic.write(0x400 + 27, 1, 0xa0);
-        gic.write(0x400 + 28, 1, 0x40);
-        gic.set_private(27, true);
-        gic.set_private(28, true);
-        assert_eq!(gic.read(CPU + 0x0c, 4), 28);
+        gic.write(0, 0x100, 4, 3 << 27);
+        gic.write(0, 0x400 + 27, 1, 0xa0);
+        gic.write(0, 0x400 + 28, 1, 0x40);
+        gic.set_private(0, 27, true);
+        gic.set_private(0, 28, true);
+        assert_eq!(gic.read(0, CPU + 0x0c, 4), 28);
         // A lower-priority interrupt cannot preempt the active one.
-        assert!(!gic.pending());
-        assert_eq!(gic.read(CPU + 0x14, 4), 0x40);
-        gic.write(CPU + 0x10, 4, 28);
-        gic.set_private(28, false);
-        assert_eq!(gic.read(CPU + 0x18, 4), 27);
-        gic.write(CPU + 4, 4, 0xa0);
-        assert!(!gic.pending());
-        gic.write(CPU + 4, 4, 0xff);
-        gic.write(0, 4, 0);
-        assert!(!gic.pending());
+        assert!(!gic.pending(0));
+        assert_eq!(gic.read(0, CPU + 0x14, 4), 0x40);
+        gic.write(0, CPU + 0x10, 4, 28);
+        gic.set_private(0, 28, false);
+        assert_eq!(gic.read(0, CPU + 0x18, 4), 27);
+        gic.write(0, CPU + 4, 4, 0xa0);
+        assert!(!gic.pending(0));
+        gic.write(0, CPU + 4, 4, 0xff);
+        gic.write(0, 0, 4, 0);
+        assert!(!gic.pending(0));
     }
 
     #[test]
     fn software_interrupts_latch_once() {
         let mut gic = enabled();
-        gic.write(0xf00, 4, 2 << 24 | 5);
-        assert_eq!(gic.read(CPU + 0x0c, 4), 5);
-        gic.write(CPU + 0x10, 4, 5);
-        assert!(!gic.pending());
-        // Targeting other processors delivers nothing here.
-        gic.write(0xf00, 4, 1 << 24 | 5);
-        assert!(!gic.pending());
-        gic.write(0xf00, 4, 1 << 16 | 6);
-        assert!(gic.pending());
+        gic.write(0, 0xf00, 4, 2 << 24 | 5);
+        assert_eq!(gic.read(0, CPU + 0x0c, 4), 5);
+        gic.write(0, CPU + 0x10, 4, 5);
+        assert!(!gic.pending(0));
+        // Targeting other processors delivers nothing on a 1-vCPU GIC.
+        gic.write(0, 0xf00, 4, 1 << 24 | 5);
+        assert!(!gic.pending(0));
+        gic.write(0, 0xf00, 4, 1 << 16 | 6);
+        assert!(gic.pending(0));
         // SGIs cannot be disabled.
-        gic.write(0x180, 4, 0xffff);
-        assert!(gic.pending());
+        gic.write(0, 0x180, 4, 0xffff);
+        assert!(gic.pending(0));
+    }
+
+    #[test]
+    fn multi_vcpu_banking_and_sgi_routing() {
+        let mut gic = Gic::new(2);
+        gic.write(0, 0, 4, 1);
+        for cpu in 0..2 {
+            gic.write(cpu, CPU, 4, 1);
+            gic.write(cpu, CPU + 4, 4, 0xff);
+        }
+        // CPU 0 sends SGI 3 to all other CPUs: only CPU 1 receives it.
+        gic.write(0, 0xf00, 4, 1 << 24 | 3);
+        assert!(!gic.pending(0));
+        assert!(gic.pending(1));
+        assert_eq!(gic.read(1, CPU + 0x0c, 4), 3);
+        gic.write(1, CPU + 0x10, 4, 3);
+        assert!(!gic.pending(1));
+
+        // Banked PPIs stay isolated per vCPU.
+        gic.write(1, 0x100, 4, 1 << 27);
+        gic.set_private(1, 27, true);
+        assert!(!gic.pending(0));
+        assert!(gic.pending(1));
+
+        // SPI target routing directs IRQ 33 solely to CPU 1.
+        gic.write(0, 0x104, 4, 2);
+        gic.write(0, 0x800 + 33, 1, 2);
+        gic.set_shared(1, true);
+        assert!(!gic.pending(0));
+        assert_eq!(gic.read(1, CPU + 0x0c, 4), 27);
+        gic.write(1, CPU + 0x10, 4, 27);
+        gic.set_private(1, 27, false);
+        assert_eq!(gic.read(1, CPU + 0x0c, 4), 33);
+        gic.write(1, CPU + 0x10, 4, 33);
+        gic.set_shared(1, false);
+
+        // A multi-target SPI active on CPU 0 must not raise CPU 1's running priority.
+        gic.write(0, 0x800 + 33, 1, 0b11);
+        gic.write(0, 0x400 + 33, 1, 0x20);
+        gic.set_shared(1, true);
+        assert_eq!(gic.read(0, CPU + 0x0c, 4), 33);
+        assert_eq!(gic.read(0, CPU + 0x14, 4), 0x20);
+        assert_eq!(gic.read(1, CPU + 0x14, 4), 0xff);
+        gic.write(0, 0x400 + 34, 1, 0x80);
+        gic.write(0, 0x104, 4, 4);
+        gic.write(0, 0x800 + 34, 1, 0b10);
+        gic.set_shared(2, true);
+        assert_eq!(gic.read(1, CPU + 0x0c, 4), 34);
     }
 
     #[test]
     fn register_views() {
         let mut gic = enabled();
-        assert_eq!(gic.read(4, 4), 7);
-        gic.write(0x420, 4, 0x4433_2211);
-        assert_eq!(gic.read(0x421, 1), 0x22);
-        assert_eq!(gic.read(0x420, 4), 0x4433_2211);
-        assert_eq!(gic.read(0x820, 4), 0x0101_0101);
-        gic.write(0xc08, 4, 0xaaaa_aaaa);
-        assert_eq!(gic.read(0xc08, 4), 0xaaaa_aaaa);
-        gic.write(0x204, 4, 1 << 8);
-        assert_eq!(gic.read(0x284, 4), 1 << 8);
-        gic.write(0x284, 4, 1 << 8);
-        assert_eq!(gic.read(0x204, 4), 0);
+        assert_eq!(gic.read(0, 4, 4), 7);
+        gic.write(0, 0x420, 4, 0x4433_2211);
+        assert_eq!(gic.read(0, 0x421, 1), 0x22);
+        assert_eq!(gic.read(0, 0x420, 4), 0x4433_2211);
+        assert_eq!(gic.read(0, 0x820, 4), 0x0101_0101);
+        gic.write(0, 0xc08, 4, 0xaaaa_aaaa);
+        assert_eq!(gic.read(0, 0xc08, 4), 0xaaaa_aaaa);
+        gic.write(0, 0x204, 4, 1 << 8);
+        assert_eq!(gic.read(0, 0x284, 4), 1 << 8);
+        gic.write(0, 0x284, 4, 1 << 8);
+        assert_eq!(gic.read(0, 0x204, 4), 0);
+    }
+
+    #[test]
+    fn out_of_range_ids_and_offsets_do_not_alias() {
+        let mut gic = enabled();
+        // Activate IRQ 255, then write spurious EOIR (1023): IRQ 255 must stay active.
+        gic.write(0, 0x11c, 4, 1 << 31);
+        gic.write(0, 0x21c, 4, 1 << 31);
+        assert_eq!(gic.read(0, CPU + 0x0c, 4), 255);
+        assert_eq!(gic.read(0, 0x31c, 4), 1 << 31);
+        gic.write(0, CPU + 0x10, 4, SPURIOUS as u64);
+        assert_eq!(gic.read(0, 0x31c, 4), 1 << 31);
+        gic.write(0, CPU + 0x10, 4, 255);
+        assert_eq!(gic.read(0, 0x31c, 4), 0);
+
+        // Unimplemented register banks beyond IRQS read as zero and ignore writes.
+        gic.write(0, 0x120, 4, 0xffff_ffff);
+        assert_eq!(gic.read(0, 0x120, 4), 0);
+        assert_eq!(gic.read(0, 0x100, 4), 0xffff);
+        gic.write(0, 0x500, 4, 0x1122_3344);
+        assert_eq!(gic.read(0, 0x500, 4), 0);
+        assert_eq!(gic.read(0, 0x400, 4), 0);
+        assert_eq!(gic.read(0, 0x900, 4), 0);
+        gic.write(0, 0xc40, 4, 0x5555_5555);
+        assert_eq!(gic.read(0, 0xc40, 4), 0);
+        assert_eq!(gic.read(0, 0xc00, 4), 0);
     }
 }

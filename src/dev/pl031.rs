@@ -12,6 +12,8 @@ const ID: [u8; 8] = [0x31, 0x10, 0x14, 0x00, 0x0d, 0xf0, 0x05, 0xb1];
 pub struct Pl031 {
     /// Guest seconds minus host seconds.
     offset: u32,
+    /// Last value written to RTCLR.
+    load: u32,
     alarm: u32,
     /// The alarm has been set and has not fired yet.
     armed: bool,
@@ -24,9 +26,14 @@ impl Pl031 {
         (host_seconds as u32).wrapping_add(self.offset)
     }
 
+    /// Whether an alarm is armed and waiting for host time to advance.
+    pub fn is_armed(&self) -> bool {
+        self.armed
+    }
+
     /// Latches the alarm interrupt once guest time reaches the match value.
     pub fn poll(&mut self, host_seconds: u64) {
-        if self.armed && self.time(host_seconds) >= self.alarm {
+        if self.armed && self.time(host_seconds).wrapping_sub(self.alarm) < 0x8000_0000 {
             self.armed = false;
             self.raw = true;
         }
@@ -42,7 +49,7 @@ impl Pl031 {
         (match offset {
             0x000 => self.time(host_seconds),
             0x004 => self.alarm,
-            0x008 => self.offset.wrapping_add(host_seconds as u32),
+            0x008 => self.load,
             // The clock is always enabled.
             0x00c => 1,
             0x010 => self.mask as u32,
@@ -60,7 +67,10 @@ impl Pl031 {
                 self.alarm = value;
                 self.armed = true;
             }
-            0x008 => self.offset = value.wrapping_sub(host_seconds as u32),
+            0x008 => {
+                self.load = value;
+                self.offset = value.wrapping_sub(host_seconds as u32);
+            }
             0x010 => self.mask = value & 1 != 0,
             0x01c if value & 1 != 0 => self.raw = false,
             _ => (),
@@ -78,10 +88,11 @@ mod tests {
         let mut rtc = Pl031::default();
         assert_eq!(rtc.read(0, 1_700_000_000), 1_700_000_000);
         assert_eq!(rtc.read(0, 1_700_000_005), 1_700_000_005);
-        // Loading a time moves the guest's view only.
+        // Loading a time moves the guest's view only; RTCLR reads back what was loaded.
         rtc.write(8, 1000, 1_700_000_005);
         assert_eq!(rtc.read(0, 1_700_000_005), 1000);
         assert_eq!(rtc.read(0, 1_700_000_065), 1060);
+        assert_eq!(rtc.read(8, 1_700_000_065), 1000);
         assert_eq!(rtc.read(0xc, 0), 1);
         assert_eq!(rtc.read(0xfe0, 0), 0x31);
         assert_eq!(rtc.read(0xff0, 0), 0x0d);
@@ -107,5 +118,17 @@ mod tests {
         rtc.write(4, 150, 200);
         assert_eq!(rtc.read(0x14, 200), 1);
         assert!(!rtc.interrupt());
+    }
+
+    #[test]
+    fn alarm_handles_32bit_wraparound() {
+        let mut rtc = Pl031::default();
+        rtc.write(8, (u32::MAX - 2) as u64, 100);
+        rtc.write(4, 2, 100);
+        rtc.write(0x10, 1, 100);
+        rtc.poll(104); // guest time = 1, before alarm = 2
+        assert!(!rtc.interrupt());
+        rtc.poll(105); // guest time = 2, matches alarm
+        assert!(rtc.interrupt());
     }
 }
