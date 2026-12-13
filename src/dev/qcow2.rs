@@ -7,7 +7,7 @@
 //! extended L2, writable snapshots) are rejected with an explicit error.
 
 use crate::dev::virtio::{BlockBackend, RawDisk, SECTOR};
-use crate::io_uring::IoRing;
+use crate::io_uring::{IoRing, IoSegment};
 use crate::ram::Ram;
 use std::collections::HashMap;
 use std::fs::File;
@@ -652,23 +652,7 @@ impl Qcow2Disk {
                 .write_all_at(fd, l2_offset + (l2_idx as u64) * 8, &new_l2.to_be_bytes())?;
             // Release refcount of the previous cluster if it was a standard or compressed
             // cluster in this image (prevents leaked-cluster reports in `qemu-img check`).
-            if (cur_l2 & QCOW_OFLAG_COMPRESSED) != 0 {
-                let csize_shift = 62 - (self.cluster_bits - 8);
-                let coffset = cur_l2 & ((1u64 << csize_shift) - 1);
-                let nb_csectors =
-                    ((cur_l2 >> csize_shift) & ((1u64 << (self.cluster_bits - 8)) - 1)) + 1;
-                let csize = (nb_csectors * 512).saturating_sub(coffset & 511);
-                let first_c = coffset >> self.cluster_bits;
-                let last_c = coffset.saturating_add(csize.saturating_sub(1)) >> self.cluster_bits;
-                for c in first_c..=last_c {
-                    let _ = self.dec_refcount(c);
-                }
-            } else {
-                let old_off = cur_l2 & L2_OFFSET_MASK;
-                if old_off >= (self.cluster_size as u64) {
-                    let _ = self.dec_refcount(old_off >> self.cluster_bits);
-                }
-            }
+            self.release_old_l2_refcount(cur_l2);
             return Ok(());
         };
 
@@ -681,16 +665,286 @@ impl Qcow2Disk {
         Ok(())
     }
 
-    fn write_all_bytes(&mut self, mut offset: u64, mut src: &[u8]) -> io::Result<()> {
-        while !src.is_empty() {
-            let guest_cluster = offset >> self.cluster_bits;
-            let in_cluster = (offset as usize) & (self.cluster_size - 1);
-            let take = src.len().min(self.cluster_size - in_cluster);
-            self.write_cluster_slice(guest_cluster, in_cluster, &src[..take])?;
-            offset += take as u64;
-            src = &src[take..];
+    fn release_old_l2_refcount(&mut self, cur_l2: u64) {
+        if (cur_l2 & QCOW_OFLAG_COMPRESSED) != 0 {
+            let csize_shift = 62 - (self.cluster_bits - 8);
+            let coffset = cur_l2 & ((1u64 << csize_shift) - 1);
+            let nb_csectors =
+                ((cur_l2 >> csize_shift) & ((1u64 << (self.cluster_bits - 8)) - 1)) + 1;
+            let csize = (nb_csectors * 512).saturating_sub(coffset & 511);
+            let first_c = coffset >> self.cluster_bits;
+            let last_c = coffset.saturating_add(csize.saturating_sub(1)) >> self.cluster_bits;
+            for c in first_c..=last_c {
+                let _ = self.dec_refcount(c);
+            }
+        } else {
+            let old_off = cur_l2 & L2_OFFSET_MASK;
+            if old_off >= (self.cluster_size as u64) {
+                let _ = self.dec_refcount(old_off >> self.cluster_bits);
+            }
         }
-        Ok(())
+    }
+
+    /// Prepares a refcount update for `cluster_idx = 1`, either appending a small
+    /// write to `meta_ops` (common 8/16/32/64-bit fast path) or performing it
+    /// inline when a new refcount block must be allocated or `refcount_bits < 8`.
+    fn queue_refcount_one(
+        &mut self,
+        cluster_idx: u64,
+        meta_ops: &mut Vec<(u64, [u8; 8], usize)>,
+    ) -> io::Result<()> {
+        let rt_idx = (cluster_idx / self.refcounts_per_block) as usize;
+        let rb_idx = cluster_idx % self.refcounts_per_block;
+        if rt_idx >= self.refcount_table.len() {
+            return Err(Error::new(
+                ErrorKind::OutOfMemory,
+                "qcow2 refcount table full",
+            ));
+        }
+        let rb_offset = self.refcount_table[rt_idx] & L1_OFFSET_MASK;
+        if rb_offset != 0 && self.refcount_bits >= 8 {
+            self.validate_cluster_offset(rb_offset)?;
+            let bytes = (self.refcount_bits / 8) as usize;
+            let pos = rb_offset
+                .checked_add(rb_idx.saturating_mul(bytes as u64))
+                .ok_or_else(|| Error::new(ErrorKind::InvalidData, "refcount offset overflow"))?;
+            let mut val = [0u8; 8];
+            val[bytes - 1] = 1;
+            meta_ops.push((pos, val, bytes));
+            return Ok(());
+        }
+        self.set_refcount(cluster_idx, 1)
+    }
+
+    fn read_segments_direct(&mut self, ram: &Ram, segs: &[(u64, usize, u64)]) -> Option<bool> {
+        let mut io_segs: Vec<IoSegment> = Vec::with_capacity(segs.len());
+        let mut scratch: Vec<u8> = Vec::new();
+        for &(pa, len, file_offset) in segs {
+            let base_ptr = ram.host_range(pa, len)?;
+            if len == 0 {
+                continue;
+            }
+            let mut done = 0usize;
+            while done < len {
+                let off = file_offset.checked_add(done as u64)?;
+                let rem = len - done;
+                if off >= self.virtual_size {
+                    ram.fill_bytes(pa + done as u64, rem, 0)?;
+                    break;
+                }
+                let guest_cluster = off >> self.cluster_bits;
+                let in_cluster = (off as usize) & (self.cluster_size - 1);
+                let max_rem = (self.virtual_size - off) as usize;
+                let take = rem.min(self.cluster_size - in_cluster).min(max_rem);
+                let Ok(entry) = self.l2_entry(guest_cluster) else {
+                    return Some(false);
+                };
+                if (entry & QCOW_OFLAG_COMPRESSED) != 0 {
+                    let Ok(full) = self.read_compressed_cluster(entry) else {
+                        return Some(false);
+                    };
+                    ram.write_bytes(pa + done as u64, &full[in_cluster..in_cluster + take])?;
+                } else if self.version >= 3 && (entry & QCOW_L2_ZERO) != 0 {
+                    ram.fill_bytes(pa + done as u64, take, 0)?;
+                } else {
+                    let host_offset = entry & L2_OFFSET_MASK;
+                    if host_offset != 0 {
+                        let Some(pos) = host_offset.checked_add(in_cluster as u64) else {
+                            return Some(false);
+                        };
+                        io_segs.push(IoSegment {
+                            // SAFETY: `done + take <= len` and `base_ptr` came from `ram.host_range`.
+                            ptr: unsafe { base_ptr.add(done) },
+                            len: take,
+                            file_offset: pos,
+                        });
+                    } else if let Some(backing) = &mut self.backing {
+                        scratch.resize(take, 0);
+                        if backing.read_exact_bytes(off, &mut scratch).is_err() {
+                            return Some(false);
+                        }
+                        ram.write_bytes(pa + done as u64, &scratch)?;
+                    } else {
+                        ram.fill_bytes(pa + done as u64, take, 0)?;
+                    }
+                }
+                done += take;
+            }
+        }
+        let ok = if io_segs.is_empty() {
+            true
+        } else {
+            // SAFETY: Every pointer came from `ram.host_range(pa, len)` and `ram` outlives this call.
+            unsafe { self.ring.rw_batch(self.file.as_raw_fd(), &io_segs, false) }.is_ok()
+        };
+        for &(pa, len, _) in segs {
+            if len > 0 {
+                ram.invalidate_code_range(pa, len);
+            }
+        }
+        Some(ok)
+    }
+
+    fn write_segments_direct(&mut self, ram: &Ram, segs: &[(u64, usize, u64)]) -> Option<bool> {
+        if self.read_only {
+            return Some(false);
+        }
+        // Validate every guest RAM range and virtual offset upfront before mutating metadata.
+        for &(pa, len, file_offset) in segs {
+            ram.host_range(pa, len)?;
+            if file_offset
+                .checked_add(len as u64)
+                .is_none_or(|end| end > self.virtual_size)
+            {
+                return Some(false);
+            }
+        }
+
+        // Detect which guest clusters are completely overwritten sequentially `[0..cluster_size)`
+        // by this request so newly allocated clusters skip zero-fill and copy-on-write reads.
+        let mut full_clusters: Vec<(u64, usize)> = Vec::new();
+        for &(_, len, file_offset) in segs {
+            let mut done = 0usize;
+            while done < len {
+                let off = file_offset.checked_add(done as u64)?;
+                let gc = off >> self.cluster_bits;
+                let in_c = (off as usize) & (self.cluster_size - 1);
+                let take = (len - done).min(self.cluster_size - in_c);
+                if let Some(entry) = full_clusters.iter_mut().find(|(c, _)| *c == gc) {
+                    if entry.1 == in_c {
+                        entry.1 += take;
+                    } else {
+                        entry.1 = usize::MAX;
+                    }
+                } else if in_c == 0 {
+                    full_clusters.push((gc, take));
+                } else {
+                    full_clusters.push((gc, usize::MAX));
+                }
+                done += take;
+            }
+        }
+        let is_full_overwrite = |gc: u64, cluster_size: usize| -> bool {
+            full_clusters
+                .iter()
+                .any(|&(c, cov)| c == gc && cov == cluster_size)
+        };
+
+        let mut data_segs: Vec<IoSegment> = Vec::with_capacity(segs.len());
+        let mut meta_ops: Vec<(u64, [u8; 8], usize)> = Vec::new();
+        let mut pending_allocs: Vec<(u64, u64, u64, usize, u64, u64)> = Vec::new();
+        // (guest_cluster, new_host_offset, l2_offset, l2_idx, cur_l2, new_cluster_idx)
+        let mut cow_scratch: Vec<u8> = Vec::new();
+
+        for &(pa, len, file_offset) in segs {
+            let base_ptr = ram.host_range(pa, len)?;
+            let mut done = 0usize;
+            while done < len {
+                let off = file_offset.checked_add(done as u64)?;
+                let gc = off >> self.cluster_bits;
+                let in_c = (off as usize) & (self.cluster_size - 1);
+                let take = (len - done).min(self.cluster_size - in_c);
+
+                // Reuse cluster already allocated earlier in this same scatter-gather request.
+                if let Some(&(_, new_off, _, _, _, _)) = pending_allocs.iter().find(|p| p.0 == gc) {
+                    data_segs.push(IoSegment {
+                        // SAFETY: `done + take <= len` and `base_ptr` lies in `ram`.
+                        ptr: unsafe { base_ptr.add(done) },
+                        len: take,
+                        file_offset: new_off + in_c as u64,
+                    });
+                    done += take;
+                    continue;
+                }
+
+                let l1_idx = (gc / self.l2_entries as u64) as usize;
+                let l2_idx = (gc % self.l2_entries as u64) as usize;
+                let Ok(l2_offset) = self.ensure_l2_for_write(l1_idx) else {
+                    return Some(false);
+                };
+                let Ok(cur_l2) = self.load_l2(l2_offset).map(|l2| l2[l2_idx]) else {
+                    return Some(false);
+                };
+                let is_writable_in_place = (cur_l2 & QCOW_OFLAG_COMPRESSED) == 0
+                    && (cur_l2 & QCOW_OFLAG_COPIED) != 0
+                    && (cur_l2 & L2_OFFSET_MASK) != 0
+                    && !(self.version >= 3 && (cur_l2 & QCOW_L2_ZERO) != 0);
+
+                if is_writable_in_place {
+                    let host_offset = cur_l2 & L2_OFFSET_MASK;
+                    if self.validate_cluster_offset(host_offset).is_err() {
+                        return Some(false);
+                    }
+                    data_segs.push(IoSegment {
+                        // SAFETY: `done + take <= len` and `base_ptr` lies in `ram`.
+                        ptr: unsafe { base_ptr.add(done) },
+                        len: take,
+                        file_offset: host_offset + in_c as u64,
+                    });
+                } else if is_full_overwrite(gc, self.cluster_size) {
+                    let Ok((cluster_idx, new_offset)) = self.alloc_cluster_offset() else {
+                        return Some(false);
+                    };
+                    pending_allocs.push((gc, new_offset, l2_offset, l2_idx, cur_l2, cluster_idx));
+                    data_segs.push(IoSegment {
+                        // SAFETY: `done + take <= len` and `base_ptr` lies in `ram`.
+                        ptr: unsafe { base_ptr.add(done) },
+                        len: take,
+                        file_offset: new_offset + in_c as u64,
+                    });
+                } else {
+                    // Partial copy-on-write cluster: handle via single-cluster RMW helper.
+                    cow_scratch.resize(take, 0);
+                    ram.read_bytes(pa + done as u64, &mut cow_scratch)?;
+                    if self.write_cluster_slice(gc, in_c, &cow_scratch).is_err() {
+                        return Some(false);
+                    }
+                }
+                done += take;
+            }
+        }
+
+        // 1. Submit ALL data writes directly from guest RAM in one `io_uring_enter`.
+        let fd = self.file.as_raw_fd();
+        if !data_segs.is_empty()
+            // SAFETY: Every pointer came from `ram.host_range` and `ram` outlives this call.
+            && unsafe { self.ring.rw_batch(fd, &data_segs, true) }.is_err()
+        {
+            return Some(false);
+        }
+
+        // 2. Commit refcount + L2 table updates for newly allocated clusters in one
+        //    batched `io_uring_enter` after data is safely written.
+        if !pending_allocs.is_empty() {
+            for &(_, new_offset, l2_offset, l2_idx, _, cluster_idx) in &pending_allocs {
+                if self.queue_refcount_one(cluster_idx, &mut meta_ops).is_err() {
+                    return Some(false);
+                }
+                let new_l2 = new_offset | QCOW_OFLAG_COPIED;
+                if let Some(entries) = self.l2_cache.get_mut(&l2_offset) {
+                    entries[l2_idx] = new_l2;
+                }
+                meta_ops.push((l2_offset + (l2_idx as u64) * 8, new_l2.to_be_bytes(), 8));
+            }
+            if !meta_ops.is_empty() {
+                let meta_segs: Vec<IoSegment> = meta_ops
+                    .iter()
+                    .map(|(off, bytes, len)| IoSegment {
+                        ptr: bytes.as_ptr().cast_mut(),
+                        len: *len,
+                        file_offset: *off,
+                    })
+                    .collect();
+                // SAFETY: `meta_ops` is not modified or reallocated during `rw_batch`.
+                if unsafe { self.ring.rw_batch(fd, &meta_segs, true) }.is_err() {
+                    return Some(false);
+                }
+            }
+            for &(_, _, _, _, cur_l2, _) in &pending_allocs {
+                self.release_old_l2_refcount(cur_l2);
+            }
+        }
+        Some(true)
     }
 }
 
@@ -700,35 +954,11 @@ impl BlockBackend for Qcow2Disk {
     }
 
     fn read_segments(&mut self, ram: &Ram, segs: &[(u64, usize, u64)]) -> Option<bool> {
-        let mut buf = Vec::new();
-        for &(pa, len, file_offset) in segs {
-            ram.host_range(pa, len)?;
-            if len == 0 {
-                continue;
-            }
-            buf.resize(len, 0);
-            if self.read_exact_bytes(file_offset, &mut buf).is_err() {
-                return Some(false);
-            }
-            ram.write_bytes(pa, &buf)?;
-        }
-        Some(true)
+        self.read_segments_direct(ram, segs)
     }
 
     fn write_segments(&mut self, ram: &Ram, segs: &[(u64, usize, u64)]) -> Option<bool> {
-        let mut buf = Vec::new();
-        for &(pa, len, file_offset) in segs {
-            ram.host_range(pa, len)?;
-            if len == 0 {
-                continue;
-            }
-            buf.resize(len, 0);
-            ram.read_bytes(pa, &mut buf)?;
-            if self.write_all_bytes(file_offset, &buf).is_err() {
-                return Some(false);
-            }
-        }
-        Some(true)
+        self.write_segments_direct(ram, segs)
     }
 
     fn flush(&mut self) -> bool {
@@ -936,6 +1166,50 @@ mod tests {
         let mut verify = vec![0u8; expected.len()];
         ov2.read_exact_bytes(0, &mut verify).unwrap();
         assert_eq!(verify, expected);
+
+        // Scatter-gather 32x 4 KiB descriptors covering 2 full clusters (clusters 4..6)
+        // in one batched `write_segments`, then read back via `read_segments` and verify
+        // both byte-exact round-trip and `qemu-img check`.
+        let sg_data: Vec<u8> = (0..131072).map(|i| ((i * 73) ^ (i >> 5)) as u8).collect();
+        ram.write_bytes(0x4004_0000, &sg_data).unwrap();
+        let sg_segs: Vec<(u64, usize, u64)> = (0..32)
+            .map(|i| {
+                (
+                    0x4004_0000 + (i as u64) * 4096,
+                    4096,
+                    4 * 65536 + (i as u64) * 4096,
+                )
+            })
+            .collect();
+        let mut ov3 = Qcow2Disk::open(&overlay, false).unwrap();
+        assert_eq!(ov3.write_segments(&ram, &sg_segs), Some(true));
+        // Overwrite in-place via scatter-gather batch as well.
+        assert_eq!(ov3.write_segments(&ram, &sg_segs), Some(true));
+        let rd_segs: Vec<(u64, usize, u64)> = (0..32)
+            .map(|i| {
+                (
+                    0x4008_0000 + (i as u64) * 4096,
+                    4096,
+                    4 * 65536 + (i as u64) * 4096,
+                )
+            })
+            .collect();
+        assert_eq!(ov3.read_segments(&ram, &rd_segs), Some(true));
+        let mut sg_back = vec![0u8; sg_data.len()];
+        ram.read_bytes(0x4008_0000, &mut sg_back).unwrap();
+        assert_eq!(sg_back, sg_data);
+        assert!(ov3.flush());
+        drop(ov3);
+
+        let check2 = Command::new("qemu-img")
+            .args(["check", overlay.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            check2.status.success(),
+            "qemu-img check after SG batch failed: {}",
+            String::from_utf8_lossy(&check2.stderr)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
