@@ -8,6 +8,3 @@ publish = false
 [dependencies]
 memmap2 = "0.9"
 vm-fdt = "0.3"
-
-[build-dependencies]
-cc = "1"

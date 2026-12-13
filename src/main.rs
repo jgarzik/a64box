@@ -10,9 +10,8 @@ const RAM_BASE: u64 = 0x4000_0000;
 const ALIGN: u64 = 2 << 20;
 const USAGE: &str = "armemu -kernel Image -initrd initrd [-append CMDLINE] [-m MiB] [-machine virt] [-smp 1] [-nographic]";
 
-unsafe extern "C" {
-    fn armemu_run(ram: *mut u8, len: usize, entry: u64, dtb: u64) -> i32;
-}
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+compile_error!("armemu requires x86-64 Linux");
 
 struct Layout {
     kernel: u64,
@@ -110,21 +109,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     memory[layout.tree as usize..][..tree.len()].copy_from_slice(&tree);
     drop((kernel, initrd));
 
-    // SAFETY: the mapping is page aligned and exclusively borrowed for this
-    // synchronous invocation. The process runs a single engine instance.
-    let status = unsafe {
-        armemu_run(
-            memory.as_mut_ptr(),
-            memory.len(),
-            RAM_BASE + layout.kernel,
-            RAM_BASE + layout.tree,
-        )
-    };
-    match status {
-        0 => Ok(()),
-        2 => Err("guest requested reset".into()),
-        _ => Err("cannot initialize x86-64 translator".into()),
-    }
+    Err("CPU backend unavailable".into())
 }
 
 fn main() -> ExitCode {

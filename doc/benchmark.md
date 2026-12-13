@@ -1,4 +1,8 @@
-# Ubuntu rescue benchmark
+# Archived C engine measurements
+
+These results apply exclusively to the retired arm64emu-system integration.
+Use checkout `29fc8ac` for reproduction.
+
 
 The [raw samples](ubuntu-26.04.1.jsonl) compare armemu at `29fc8ac` with
 [QEMU 11.1.4](https://download.qemu.org/qemu-11.1.4.tar.xz) on an Intel Core
