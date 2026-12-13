@@ -1,18 +1,20 @@
 //! Bounded physical-page cache of decoded A64 instructions.
 //!
-//! Pages are keyed by physical page frame number (PFN) so shared kernel and
-//! library code stays decoded across ASID switches. Each cached page is marked
-//! in [`Ram`]'s atomic code-page bitmap; writes to a marked page clear its bit
-//! and bump [`Ram::code_epoch`], and `IC IALLU` bumps [`Ram::ic_all_epoch`],
-//! guaranteeing coherence for both self-modifying code and DMA transfers.
+//! Pages are keyed by physical page frame number (PFN) in a 2-way
+//! set-associative table so shared kernel and library code stays decoded
+//! across ASID switches without direct-mapped conflict thrashing. Each cached
+//! page is marked in [`Ram`]'s atomic code-page bitmap; writes to a marked
+//! page clear its bit and bump [`Ram::code_epoch`], and `IC IALLU` bumps
+//! [`Ram::ic_all_epoch`], guaranteeing coherence for both self-modifying code
+//! and DMA transfers.
 
 use super::decode::{self, Insn};
 use super::mmu::Tlb;
 use crate::ram::Ram;
 
-/// Number of 4 KiB guest code pages held in the direct-mapped cache.
-/// 1024 pages * 16 KiB/page = 16 MiB hard upper bound, allocated lazily.
-const CACHE_PAGES: usize = 1024;
+/// 1024 sets * 2 ways = 2048 4 KiB pages (8 MiB of guest code, 32 MiB hard
+/// host-memory cap, allocated lazily).
+const CACHE_SETS: usize = 1024;
 const INVALID_PFN: usize = usize::MAX;
 const INSNS_PER_PAGE: usize = 1024;
 
@@ -34,21 +36,36 @@ impl Slot {
     }
 }
 
+struct CacheSet {
+    ways: [Slot; 2],
+    /// Next way to replace on a miss (0 or 1, flipped on every hit/fill).
+    victim: u8,
+}
+
+impl CacheSet {
+    fn empty() -> Self {
+        Self {
+            ways: [Slot::empty(), Slot::empty()],
+            victim: 0,
+        }
+    }
+}
+
 pub struct DecodeCache {
-    slots: Box<[Slot]>,
+    sets: Box<[CacheSet]>,
 }
 
 impl Default for DecodeCache {
     fn default() -> Self {
         Self {
-            slots: (0..CACHE_PAGES).map(|_| Slot::empty()).collect(),
+            sets: (0..CACHE_SETS).map(|_| CacheSet::empty()).collect(),
         }
     }
 }
 
 #[inline]
-fn slot_index(pfn: usize) -> usize {
-    (pfn ^ (pfn >> 10)) & (CACHE_PAGES - 1)
+fn set_index(pfn: usize) -> usize {
+    (pfn ^ (pfn >> 10)) & (CACHE_SETS - 1)
 }
 
 impl DecodeCache {
@@ -65,19 +82,24 @@ impl DecodeCache {
         host_page: *const u8,
     ) -> *const Insn {
         let pfn = ram.pfn_of_host_ptr(host_page);
-        let idx = slot_index(pfn);
+        let idx = set_index(pfn);
         let cur_code = ram.code_epoch();
         let cur_ic = ram.ic_all_epoch();
-        let slot = &mut self.slots[idx];
-        if slot.pfn == pfn && slot.ic_all_epoch == cur_ic {
-            if slot.code_epoch == cur_code {
-                return slot.insns.as_ref().unwrap().as_ptr();
-            }
-            // Another page was invalidated; if this page's code bit is still
-            // set, its decoded instructions remain valid.
-            if ram.is_code_page(pfn) {
-                slot.code_epoch = cur_code;
-                return slot.insns.as_ref().unwrap().as_ptr();
+        let set = &mut self.sets[idx];
+        for way in 0..2 {
+            let slot = &mut set.ways[way];
+            if slot.pfn == pfn && slot.ic_all_epoch == cur_ic {
+                if slot.code_epoch == cur_code {
+                    set.victim = (way ^ 1) as u8;
+                    return slot.insns.as_ref().unwrap().as_ptr();
+                }
+                // Another page was invalidated; if this page's code bit is
+                // still set, its decoded instructions remain valid.
+                if ram.is_code_page(pfn) {
+                    slot.code_epoch = cur_code;
+                    set.victim = (way ^ 1) as u8;
+                    return slot.insns.as_ref().unwrap().as_ptr();
+                }
             }
         }
         // SAFETY: forwarded from caller.
@@ -101,7 +123,17 @@ impl DecodeCache {
         if !ram.mark_code_page(pfn) {
             tlb.evict_write_host_page(host_page as *mut u8);
         }
-        let slot = &mut self.slots[idx];
+        let set = &mut self.sets[idx];
+        // Prefer overwriting an already-matching stale way or an empty way.
+        let way = if set.ways[0].pfn == pfn || set.ways[0].pfn == INVALID_PFN {
+            0
+        } else if set.ways[1].pfn == pfn || set.ways[1].pfn == INVALID_PFN {
+            1
+        } else {
+            set.victim as usize
+        };
+        set.victim = (way ^ 1) as u8;
+        let slot = &mut set.ways[way];
         let buf = slot
             .insns
             .get_or_insert_with(|| Box::new([Insn::Undefined; INSNS_PER_PAGE]));
@@ -120,9 +152,11 @@ impl DecodeCache {
     /// Drops the cached decoded page for `pfn`, if present.
     #[inline]
     pub fn invalidate_pfn(&mut self, pfn: usize) {
-        let slot = &mut self.slots[slot_index(pfn)];
-        if slot.pfn == pfn {
-            slot.pfn = INVALID_PFN;
+        let set = &mut self.sets[set_index(pfn)];
+        for slot in &mut set.ways {
+            if slot.pfn == pfn {
+                slot.pfn = INVALID_PFN;
+            }
         }
     }
 }

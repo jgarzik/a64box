@@ -47,37 +47,61 @@ pub fn add_with_carry(a: u64, b: u64, carry: bool, wide: bool) -> (u64, u8) {
         let (sum, c1) = a.overflowing_add(b);
         let (sum, c2) = sum.overflowing_add(carry as u64);
         let overflow = ((a ^ sum) & (b ^ sum)) >> 63 != 0;
-        (
-            sum,
-            negative_zero(sum, true) | (u8::from(c1 || c2) * C) | (u8::from(overflow) * V),
-        )
+        let flags = (((sum >> 63) as u8) * N)
+            | (u8::from(sum == 0) * Z)
+            | (u8::from(c1 || c2) * C)
+            | (u8::from(overflow) * V);
+        (sum, flags)
     } else {
         let (a, b) = (a as u32, b as u32);
         let wide_sum = a as u64 + b as u64 + carry as u64;
         let sum = wide_sum as u32;
         let overflow = ((a ^ sum) & (b ^ sum)) >> 31 != 0;
-        let flags = negative_zero(sum as u64, false)
+        let flags = (((sum >> 31) as u8) * N)
+            | (u8::from(sum == 0) * Z)
             | (u8::from(wide_sum >> 32 != 0) * C)
             | (u8::from(overflow) * V);
         (sum as u64, flags)
     }
 }
 
-/// Evaluates a condition code against NZCV.
+/// Bit `nzcv` of `COND_TABLE[cond]` is 1 iff condition `cond` holds for `nzcv`.
+const COND_TABLE: [u16; 16] = {
+    let mut table = [0u16; 16];
+    let mut cond = 0usize;
+    while cond < 16 {
+        let mut mask = 0u16;
+        let mut nzcv = 0u8;
+        while nzcv < 16 {
+            let n = nzcv & N != 0;
+            let z = nzcv & Z != 0;
+            let c = nzcv & C != 0;
+            let v = nzcv & V != 0;
+            let holds = match cond >> 1 {
+                0 => z != (cond & 1 != 0),
+                1 => c != (cond & 1 != 0),
+                2 => n != (cond & 1 != 0),
+                3 => v != (cond & 1 != 0),
+                4 => (c && !z) != (cond & 1 != 0),
+                5 => (n == v) != (cond & 1 != 0),
+                6 => (n == v && !z) != (cond & 1 != 0),
+                _ => true,
+            };
+            if holds {
+                mask |= 1u16 << nzcv;
+            }
+            nzcv += 1;
+        }
+        table[cond] = mask;
+        cond += 1;
+    }
+    table
+};
+
+/// Evaluates a condition code against NZCV without branches.
 #[inline]
 pub fn condition(nzcv: u8, cond: u8) -> bool {
-    let (n, z, c, v) = (nzcv & N != 0, nzcv & Z != 0, nzcv & C != 0, nzcv & V != 0);
-    let base = match cond >> 1 {
-        0 => z,
-        1 => c,
-        2 => n,
-        3 => v,
-        4 => c && !z,
-        5 => n == v,
-        6 => n == v && !z,
-        _ => return true,
-    };
-    base != (cond & 1 != 0)
+    (COND_TABLE[(cond & 15) as usize] >> (nzcv & 15)) & 1 != 0
 }
 
 #[inline]

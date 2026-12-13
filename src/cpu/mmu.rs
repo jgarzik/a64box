@@ -35,22 +35,36 @@ struct Set {
     asid: Option<u16>,
     last_used: u64,
     entries: Box<[Entry]>,
+    /// Lazily allocated per-ASID high-half (`TTBR1`) table, used only when
+    /// the guest maps non-global (`nG=1`) high-half pages (such as Linux KPTI).
+    high: Option<Box<[Entry]>>,
+}
+
+impl Set {
+    fn high_mut(&mut self) -> &mut [Entry] {
+        self.high.get_or_insert_with(empty_entries)
+    }
 }
 
 pub struct Tlb {
     /// Direct pointers to the two active lookup tables:
-    /// `[0]` = current per-ASID set (`TTBR0`, VA bit 55 == 0),
-    /// `[1]` = shared global kernel table (`TTBR1`, VA bit 55 == 1).
+    /// `[0]` = current per-ASID low-half set (`TTBR0`, VA bit 55 == 0),
+    /// `[1]` = shared global table (`TTBR1`, VA bit 55 == 1) when `!kpti_mode`,
+    ///         or current per-ASID high-half table when `kpti_mode`.
     /// Point to fixed heap allocations owned by `sets` and `global`,
     /// eliminating double pointer chasing on every memory access.
     tables: [*mut Entry; 2],
-    /// Shared table for global high-half (`TTBR1`) translations.
+    /// Shared table for global high-half (`TTBR1`) translations when `!kpti_mode`.
     global: Box<[Entry]>,
-    /// True only if a non-global (`nG=1`) high-half page was ever cached in `global`.
-    global_has_nonglobal: bool,
-    /// True only if a global (`nG=0`) low-half page was ever cached in an ASID set.
+    /// True once a non-global (`nG=1`) high-half page is cached (e.g. KPTI);
+    /// switches high-half lookups to per-ASID `Set::high` tables so context
+    /// switches keep both kernel and user translations warm without flushing.
+    kpti_mode: bool,
+    /// True if a global (`nG=0`) high-half page was cached while in `kpti_mode`.
+    high_has_global: bool,
+    /// True if a global (`nG=0`) low-half page was ever cached in an ASID set.
     low_has_global: bool,
-    /// Per-ASID tables for low-half (`TTBR0`) translations.
+    /// Per-ASID tables for low-half (`TTBR0`) and KPTI high-half translations.
     sets: Box<[Set]>,
     current: usize,
     tick: u64,
@@ -96,6 +110,7 @@ impl Default for Tlb {
                 asid: None,
                 last_used: 0,
                 entries: empty_entries(),
+                high: None,
             })
             .collect();
         sets[0].asid = Some(0);
@@ -104,7 +119,8 @@ impl Default for Tlb {
         Self {
             tables,
             global,
-            global_has_nonglobal: false,
+            kpti_mode: false,
+            high_has_global: false,
             low_has_global: false,
             sets,
             current: 0,
@@ -150,9 +166,18 @@ impl Tlb {
             }
         }
         let high = (va >> 55 & 1) as usize;
-        if high != 0 && non_global {
-            self.global_has_nonglobal = true;
-        } else if high == 0 && !non_global {
+        if high != 0 {
+            if non_global && !self.kpti_mode {
+                self.kpti_mode = true;
+                self.global.fill(Entry {
+                    tag: EMPTY,
+                    addend: 0,
+                });
+                self.tables[1] = self.sets[self.current].high_mut().as_mut_ptr();
+            } else if !non_global && self.kpti_mode {
+                self.high_has_global = true;
+            }
+        } else if !non_global {
             self.low_has_global = true;
         }
         let page_va = va & !4095;
@@ -168,40 +193,44 @@ impl Tlb {
     }
 
     /// Selects the per-ASID table set for `asid`, recycling the least-recently-used
-    /// set on a miss. Shared global (`TTBR1`) entries stay intact across switches.
+    /// set on a miss. Shared global (`TTBR1`) entries stay intact across switches,
+    /// and per-ASID KPTI high-half tables survive switches without flushing.
     pub fn switch(&mut self, asid: u16) {
         if self.sets[self.current].asid == Some(asid) {
             return;
         }
-        if self.global_has_nonglobal {
-            self.global.fill(Entry {
+        self.tick += 1;
+        let target = if let Some(found) = self.sets.iter().position(|set| set.asid == Some(asid)) {
+            found
+        } else {
+            // Recycle the least-recently-used set other than `self.current`.
+            // Freed sets from `flush_asid` have `last_used == 0` and are picked first.
+            let victim = (0..SETS)
+                .filter(|&i| i != self.current)
+                .min_by_key(|&i| self.sets[i].last_used)
+                .unwrap();
+            self.counts.recycled_sets += 1;
+            let set = &mut self.sets[victim];
+            set.entries.fill(Entry {
                 tag: EMPTY,
                 addend: 0,
             });
-            self.global_has_nonglobal = false;
-        }
-        self.tick += 1;
-        if let Some(found) = self.sets.iter().position(|set| set.asid == Some(asid)) {
-            self.current = found;
-            self.sets[found].last_used = self.tick;
-            self.tables[0] = self.sets[found].entries.as_mut_ptr();
-            return;
-        }
-        // Recycle the least-recently-used set other than `self.current`.
-        let victim = (0..SETS)
-            .filter(|&i| i != self.current)
-            .min_by_key(|&i| self.sets[i].last_used)
-            .unwrap();
-        self.current = victim;
-        self.counts.recycled_sets += 1;
-        let set = &mut self.sets[victim];
-        set.entries.fill(Entry {
-            tag: EMPTY,
-            addend: 0,
-        });
-        set.asid = Some(asid);
+            if let Some(high) = &mut set.high {
+                high.fill(Entry {
+                    tag: EMPTY,
+                    addend: 0,
+                });
+            }
+            set.asid = Some(asid);
+            victim
+        };
+        self.current = target;
+        let set = &mut self.sets[target];
         set.last_used = self.tick;
         self.tables[0] = set.entries.as_mut_ptr();
+        if self.kpti_mode {
+            self.tables[1] = set.high_mut().as_mut_ptr();
+        }
     }
 
     pub fn flush(&mut self) {
@@ -209,14 +238,22 @@ impl Tlb {
             tag: EMPTY,
             addend: 0,
         });
-        self.global_has_nonglobal = false;
+        self.kpti_mode = false;
+        self.high_has_global = false;
         self.low_has_global = false;
         for set in &mut self.sets {
             set.entries.fill(Entry {
                 tag: EMPTY,
                 addend: 0,
             });
+            if let Some(high) = &mut set.high {
+                high.fill(Entry {
+                    tag: EMPTY,
+                    addend: 0,
+                });
+            }
         }
+        self.tables[1] = self.global.as_mut_ptr();
         self.medium = [0; 64];
         self.large = 0;
         self.counts.full_flushes += 1;
@@ -224,19 +261,22 @@ impl Tlb {
 
     pub fn flush_asid(&mut self, asid: u16) {
         self.counts.asid_flushes += 1;
-        if self.global_has_nonglobal {
-            self.global.fill(Entry {
-                tag: EMPTY,
-                addend: 0,
-            });
-            self.global_has_nonglobal = false;
-        }
-        for set in &mut self.sets {
+        for (idx, set) in self.sets.iter_mut().enumerate() {
             if set.asid == Some(asid) {
                 set.entries.fill(Entry {
                     tag: EMPTY,
                     addend: 0,
                 });
+                if let Some(high) = &mut set.high {
+                    high.fill(Entry {
+                        tag: EMPTY,
+                        addend: 0,
+                    });
+                }
+                if idx != self.current {
+                    set.asid = None;
+                    set.last_used = 0;
+                }
             }
         }
     }
@@ -271,17 +311,23 @@ impl Tlb {
     /// invalidates immediately.
     pub fn evict_write_host_page(&mut self, host_page: *mut u8) {
         let target = host_page as usize;
-        Self::evict_write_in_table(&mut self.global, target);
+        if !self.kpti_mode {
+            Self::evict_write_in_table(&mut self.global, target);
+        }
         for set in &mut self.sets {
             if set.asid.is_some() {
                 Self::evict_write_in_table(&mut set.entries, target);
+                if let Some(high) = &mut set.high {
+                    Self::evict_write_in_table(high, target);
+                }
             }
         }
     }
 
     /// Drops every cached page whose translation covers `va`. When `asid` is
-    /// `Some(a)`, only that ASID's low-half set (or the high-half global table
-    /// for high addresses) is scanned; when `None`, every low-half set is scanned.
+    /// `Some(a)`, only that ASID's set (or the shared global table) is scanned
+    /// unless global entries are present in per-ASID tables; when `None`,
+    /// every matching set is scanned.
     ///
     /// A guest invalidates a block mapping with one instruction, but its
     /// pages were cached one by one. Where the region around `va` may hold
@@ -301,7 +347,26 @@ impl Tlb {
         let first = (va >> 12) as usize & !(count - 1);
         let mask = TRANSLATED >> shift << shift;
         if va >> 55 & 1 != 0 {
-            Self::flush_table_range(&mut self.global, va, first, count, mask);
+            if !self.kpti_mode {
+                Self::flush_table_range(&mut self.global, va, first, count, mask);
+            } else if let Some(target_asid) = asid
+                && !self.high_has_global
+            {
+                for set in &mut self.sets {
+                    if set.asid == Some(target_asid) {
+                        if let Some(high) = &mut set.high {
+                            Self::flush_table_range(high, va, first, count, mask);
+                        }
+                        break;
+                    }
+                }
+            } else {
+                for set in &mut self.sets {
+                    if let Some(high) = &mut set.high {
+                        Self::flush_table_range(high, va, first, count, mask);
+                    }
+                }
+            }
         } else if let Some(target_asid) = asid
             && !self.low_has_global
         {
@@ -1046,9 +1111,11 @@ mod tests {
         assert!(tlb.lookup(uva, Access::Read, true).is_some());
         tlb.switch(1);
         assert!(tlb.lookup(uva, Access::Read, true).is_none());
-        // Non-global TTBR1 entry is dropped on ASID switch for strictness.
+        // Non-global TTBR1 entry (KPTI) is isolated per ASID and survives switching back.
         tlb.insert(kva, Access::Read, false, page.as_mut_ptr(), 12, true);
         tlb.switch(2);
         assert!(tlb.lookup(kva, Access::Read, false).is_none());
+        tlb.switch(1);
+        assert!(tlb.lookup(kva, Access::Read, false).is_some());
     }
 }

@@ -71,11 +71,22 @@ reports a Cortex-A57 identity.
 - **Precise exceptions.** An instruction commits the PC and its register
   writeback only after every faultable operation succeeds. An access that
   crosses a page translates both pages before it writes either.
-- **Shared decode.** The decoder follows the Arm ARM encoding index and
-  turns each word into a typed operation of at most 16 bytes, small enough
-  to cache per page. The interpreter consumes it today; the native emitter
-  is its second intended consumer. AdvSIMD words decode inside their
-  executor, by encoding class.
+- **Hot/cold state split.** Architectural registers live in a compact,
+  16-byte-aligned `#[repr(C)]` `ArchState` block (800 bytes, with
+  compile-time layout assertions) separated from cold debug registers and
+  telemetry, preparing a fixed vCPU pointer ABI for native translation.
+- **Shared decode and page cache.** The decoder follows the Arm ARM
+  encoding index and turns each word into a typed operation of at most 16
+  bytes (enforced at compile time), cached in a bounded 2-way
+  set-associative physical-page `DecodeCache` (up to 2048 4 KiB pages,
+  lazily allocated). Keying by physical page frame shares decoded kernel
+  and library pages across ASID switches, and a current-page fetch cursor
+  skips both TLB lookup and decode on the hot loop. Coherence is enforced
+  through `Ram`'s lock-free atomic code-page bitmap and epoch counters:
+  decoding a page marks it and evicts matching Write-TLB entries; CPU
+  stores to marked pages, DMA writes and `IC` maintenance clear the bit
+  and bump the epoch. AdvSIMD words remain `Insn::Simd(u32)` and decode
+  inside their executor so `Insn` stays within 16 bytes.
 - **Three outcomes.** An unallocated encoding raises the guest's undefined
   instruction exception. An allocated encoding armemu lacks stops the
   machine with the instruction and PC. Nothing executes as a no-op. Only
@@ -115,24 +126,38 @@ advertised only when complete.
 
 ## Memory
 
+Guest RAM is owned as a lock-free, `Send + Sync` shared `Arc<Ram>` accessed
+exclusively via bounds-checked raw pointers (never `&[u8]`/`&mut [u8]`
+references over live guest memory), preventing Rust aliasing UB against
+cached TLB pointers and allowing concurrent vCPU and DMA access. A
+1-bit-per-4 KiB-page atomic bitmap and monotonic epoch counters track pages
+that hold cached decoded or translated code.
+
 Stage-one translation walks the guest's tables on a miss and fills a
 direct-mapped software TLB. Separate tables per access kind and exception
-level make a hit a single tag compare with no permission check.
+level make a hit a single direct-pointer tag compare with no permission
+check or double indirection.
 
 Only RAM pages enter the TLB. Device addresses always miss, which routes
 every MMIO access through the board.
 
-The TLB keeps eight sets of tables, each tagged with an ASID. A context
-switch selects the set for the new ASID instead of flushing, so returning
-to a process finds its translations intact. `TLBI` by ASID clears one set,
-and writes to `SCTLR` or `TCR` clear everything.
+The TLB separates high-half (`TTBR1`) global kernel translations into a
+shared table that survives context switches, alongside 32 LRU per-ASID
+sets for low-half (`TTBR0`) mappings. When a guest maps non-global
+(`nG=1`) high-half pages (such as Linux KPTI on Cortex-A57), the TLB
+automatically switches high-half lookups to per-ASID tables so kernel and
+user entries both stay warm across context switches without flushing.
+`TLBI` by ASID clears one set and returns inactive sets to the head of the
+recycle order; writes to `SCTLR` or `TCR` clear everything.
 
-`TLBI` by address clears the page from every set, ignoring the tag byte.
-Entries are 4 KiB pages even when the guest mapped a 2 MiB or 1 GiB block,
-and a guest invalidates a block with one instruction. Once pages from
-a block are cached, the TLB marks their 2 MiB or 1 GiB region in a small
-bitmap, and invalidation by address inside a marked region clears the whole
-region. Elsewhere it stays a single-slot operation.
+`TLBI` by address respects ASID scoping on `VAE1`/`VALE1` (scanning only
+the matching set or shared global table unless global entries exist in
+per-ASID tables) and scans all sets on `VAAE1`/`VAALE1`, ignoring the tag
+byte. Entries are 4 KiB pages even when the guest mapped a 2 MiB or 1 GiB
+block, and a guest invalidates a block with one instruction. Once pages
+from a block are cached, the TLB marks their 2 MiB or 1 GiB region in a
+small bitmap, and invalidation by address inside a marked region clears
+the whole region. Elsewhere it stays a single-slot operation.
 
 ### Hardware-assisted translation
 
