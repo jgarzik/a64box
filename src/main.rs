@@ -2,6 +2,7 @@ mod a64;
 mod board;
 mod machine;
 mod memory;
+mod simd;
 mod tree;
 
 use std::error::Error;

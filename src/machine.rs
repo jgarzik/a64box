@@ -127,7 +127,15 @@ impl Machine {
         let pc = self.cpu.pc;
         let mut next = pc.wrapping_add(4);
         let d = z((i & 31) as usize);
-        if i & 0x0a000000 == 0x08000000 {
+        if i & 0x3f000000 == 0x0c000000 {
+            if !self.structure(i)? {
+                return Ok(false);
+            }
+        } else if i & 0x0e000000 == 0x0e000000 {
+            if !crate::simd::execute(i, &mut self.v, &mut self.cpu) {
+                return Ok(false);
+            }
+        } else if i & 0x0a000000 == 0x08000000 {
             if !self.load_store(i)? {
                 return Ok(false);
             }
@@ -230,6 +238,37 @@ impl Machine {
             return Ok(false);
         }
         self.cpu.pc = next;
+        Ok(true)
+    }
+    fn structure(&mut self, i: u32) -> Result<bool, Fault> {
+        let d = (i & 31) as usize;
+        let n = (i >> 5 & 31) as usize;
+        let m = (i >> 16 & 31) as usize;
+        let size = 8 << ((i >> 30) & 1);
+        let count = match i >> 12 & 15 {
+            7 => 1,
+            10 => 2,
+            6 => 3,
+            2 => 4,
+            _ => return Ok(false),
+        };
+        let load = i >> 22 & 1 != 0;
+        let mut addr = self.cpu.x[n];
+        for j in 0..count {
+            let v = &mut self.v[(d + j) % 32];
+            let value = self.mem.transfer(addr, size, (!load).then_some(*v))?;
+            if load {
+                *v = value
+            }
+            addr = addr.wrapping_add(size as u64)
+        }
+        if i >> 23 & 1 != 0 {
+            self.cpu.x[n] = if m == 31 {
+                addr
+            } else {
+                self.cpu.x[n].wrapping_add(self.cpu.x[m])
+            };
+        }
         Ok(true)
     }
     fn load_store(&mut self, i: u32) -> Result<bool, Fault> {
