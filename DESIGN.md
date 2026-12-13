@@ -235,10 +235,11 @@ Current T2 architecture:
   cache.
 - **Shared sharded cache & async compiler pool (`JitCache`).** A 64-shard
   `RwLock` map keys compiled regions by `(phys_addr, context_flags)` where
-  `context_flags` captures EL, `SPSEL`, `PAN`, `UAO`, `TBI0`/`TBI1`,
-  `FPEN`, `DZE` and CPU profile (`LSE`). Entries carry `(page_epoch,
-  ic_all_epoch)` so SMC, DMA writes and `IC IALLU*` invalidate stale code
-  immediately. When a block crosses the hotness threshold (default 64,
+  `context_flags` captures EL (`USER`), `SCTLR.SA`/`SA0` (`SP_ALIGN`),
+  `CPACR_EL1.FPEN` (`FP_ENABLED`), `SP_SEL`, `SCTLR_EL1.DZE` (`DZE`) and
+  CPU profile (`LSE`). Entries carry `(page_epoch, ic_all_epoch)` and check
+  `Ram::is_code_page` so SMC, DMA writes and `IC IALLU*` invalidate stale
+  code immediately. When a block crosses the hotness threshold (default 64,
   configurable via `ARMEMU_JIT_THRESHOLD`), the vCPU hands an `Arc` to the
   decoded page to a lazily-spawned background worker pool (1–8 threads,
   bounded 512-job queue) and keeps executing without stalling.

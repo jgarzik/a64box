@@ -6,9 +6,9 @@
 //! `NZCV` are promoted to Cranelift SSA variables so Cranelift keeps hot
 //! registers and loop state in native x86-64 registers across iterations.
 //!
-//! Guest loads and stores emit an inline x86-64 software TLB lookup; only the
-//! cold TLB-miss / MMIO / cross-page branch flushes live registers and calls
-//! into Rust helpers, guaranteeing exact architectural state on every fault
+//! Guest loads and stores emit an inline x86-64 software TLB lookup; cold
+//! TLB-miss / MMIO / cross-page accesses call into Rust helpers, and only
+//! faults or SMC jump to the shared epilogue to flush live architectural state
 //! with zero spills on the TLB-hit fast path.
 
 use super::super::decode::{

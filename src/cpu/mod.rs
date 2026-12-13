@@ -810,9 +810,8 @@ impl Cpu {
         if !self.jit.bump_hot(pc) {
             return JitLookup::Cold;
         }
-        let ic_all = self.ram.ic_all_epoch();
         // SAFETY: `page` is a valid 4 KiB page inside `self.ram`.
-        let (insns_arc, code_epoch, page_epoch) = unsafe {
+        let (insns_arc, code_epoch, page_epoch, ic_all) = unsafe {
             self.decode_cache
                 .get_or_decode_arc(&self.ram, &mut self.tlb, page)
         };
@@ -846,7 +845,10 @@ impl Cpu {
             return JitLookup::Unlifted;
         };
         board.jit.record_compile_ns(t0.elapsed().as_nanos() as u64);
-        if self.ram.page_epoch(pfn) != page_epoch || self.ram.ic_all_epoch() != ic_all {
+        if !self.ram.is_code_page(pfn)
+            || self.ram.page_epoch(pfn) != page_epoch
+            || self.ram.ic_all_epoch() != ic_all
+        {
             return JitLookup::Cold;
         }
         let Some(func) = board.jit.publish(pa, flags, pfn, page_epoch, ic_all, &code) else {
@@ -917,7 +919,10 @@ impl Cpu {
             };
             match insn {
                 Ok(insn) => {
-                    if self.jit.enabled && !jit::is_lifted(insn, self.jit_flags()) {
+                    if self.diag.stats.is_some()
+                        && self.jit.enabled
+                        && !jit::is_lifted(insn, self.jit_flags())
+                    {
                         self.record_fallback_kind(insn);
                     }
                     self.execute(board, insn)

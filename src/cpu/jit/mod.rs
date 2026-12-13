@@ -1,6 +1,6 @@
 //! Shared dual-mapped W^X JIT code cache and Cranelift execution backend.
 //!
-//! Native x86-64 code is allocated inside a bounded 64 MiB `memfd_create`
+//! Native x86-64 code is allocated inside a bounded 128 MiB `memfd_create`
 //! arena mapped twice: once `PROT_READ | PROT_WRITE` for emission and once
 //! `PROT_READ | PROT_EXEC` for execution across all vCPU threads. This
 //! maintains strict W^X without `mprotect` syscalls or host TLB shootdowns.
@@ -48,7 +48,7 @@ pub const STATUS_EXCL_FAIL: u64 = 3;
 /// Native x86-64 entry point for a compiled guest region.
 ///
 /// ABI: SysV AMD64 (`rdi = *mut Cpu`, `rsi = *const Board`), returning one of
-/// `EXIT_CONTINUE`, `EXIT_FALLBACK`, or `EXIT_FAULT`.
+/// `EXIT_CONTINUE`, `EXIT_FALLBACK`, `EXIT_FAULT`, or `EXIT_SP_ALIGN`.
 pub type JitFn = unsafe extern "C" fn(*mut Cpu, *const Board) -> u64;
 
 /// Dual-mapped W^X anonymous memory arena backed by one Linux `memfd`.
@@ -271,14 +271,16 @@ impl JitInner {
                 }
             };
             let key = block_key(job.phys_addr, job.flags);
-            if self.ram.page_epoch(job.pfn) == job.page_epoch
+            if self.ram.is_code_page(job.pfn)
+                && self.ram.page_epoch(job.pfn) == job.page_epoch
                 && self.ram.ic_all_epoch() == job.ic_all_epoch
             {
                 let t0 = std::time::Instant::now();
                 if let Some(code) = compiler.compile_region(&job.insns, job.start_idx, job.flags) {
                     self.compile_ns
                         .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    if self.ram.page_epoch(job.pfn) == job.page_epoch
+                    if self.ram.is_code_page(job.pfn)
+                        && self.ram.page_epoch(job.pfn) == job.page_epoch
                         && self.ram.ic_all_epoch() == job.ic_all_epoch
                     {
                         let _ = self.publish(
@@ -374,7 +376,10 @@ impl JitCache {
         let cur_ic = ram.ic_all_epoch();
         let shard = self.inner.shards[shard_index(key)].read().unwrap();
         let entry = shard.get(&key)?;
-        if entry.ic_all_epoch == cur_ic && entry.page_epoch == ram.page_epoch(entry.pfn) {
+        if entry.ic_all_epoch == cur_ic
+            && entry.page_epoch == ram.page_epoch(entry.pfn)
+            && ram.is_code_page(entry.pfn)
+        {
             return Some((entry.func, cur_code));
         }
         None
@@ -668,7 +673,7 @@ pub(super) unsafe extern "C" fn jit_load_slow(
 
 /// Cold helper: slow guest store (TLB miss, page crossing, code page SMC, or MMIO).
 /// Returns `STATUS_OK`, `STATUS_FAULT` (with `cpu.pending_fault` set), or
-/// `STATUS_SMC` (succeeded, but invalidated code pages or touched MMIO).
+/// `STATUS_SMC` (succeeded, but invalidated code pages or `JitL1`).
 pub(super) unsafe extern "C" fn jit_store_slow(
     cpu: *mut Cpu,
     board: *const Board,
