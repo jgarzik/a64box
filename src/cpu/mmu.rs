@@ -40,10 +40,12 @@ pub struct Tlb {
     sets: Vec<Set>,
     current: usize,
     victim: usize,
-    /// Whether pages of 2 MiB and of 1 GiB block mappings may be cached,
-    /// for the lower and the upper address range. Set on insert, cleared
-    /// only by a full flush.
-    blocks: [[bool; 2]; 2],
+    /// Which 2 MiB and 1 GiB regions may hold pages cached from a block
+    /// mapping, as bitmaps indexed by the low bits of the region number.
+    /// Set on insert, cleared only by a full flush; a collision costs a
+    /// wider scan and nothing else.
+    medium: [u64; 64],
+    large: u64,
 }
 
 /// Address bits a translation depends on: the top byte may be a tag.
@@ -66,7 +68,8 @@ impl Default for Tlb {
             sets: (0..SETS).map(|_| set()).collect(),
             current: 0,
             victim: 0,
-            blocks: [[false; 2]; 2],
+            medium: [0; 64],
+            large: 0,
         };
         tlb.sets[0].asid = Some(0);
         tlb
@@ -90,7 +93,11 @@ impl Tlb {
     /// from, which decides how far an invalidation must reach.
     fn insert(&mut self, va: u64, access: Access, user: bool, page: *mut u8, shift: u8) {
         if shift > 12 {
-            self.blocks[(va >> 55 & 1) as usize][(shift > 21) as usize] = true;
+            if shift > 21 {
+                self.large |= 1 << (va >> 30 & 63);
+            } else {
+                self.medium[(va >> 27 & 63) as usize] |= 1 << (va >> 21 & 63);
+            }
         }
         let page_va = va & !4095;
         self.sets[self.current].entries[slot(va, access, user)] = Entry {
@@ -127,7 +134,8 @@ impl Tlb {
                 addend: 0,
             });
         }
-        self.blocks = [[false; 2]; 2];
+        self.medium = [0; 64];
+        self.large = 0;
     }
 
     pub fn flush_asid(&mut self, asid: u16) {
@@ -145,11 +153,13 @@ impl Tlb {
     /// set, since global mappings may be cached in any.
     ///
     /// A guest invalidates a block mapping with one instruction, but its
-    /// pages were cached one by one. When blocks may be cached, the scan
-    /// widens to the 2 MiB or 1 GiB region around `va`. Tag bits in the
-    /// top byte never take part in the comparison.
+    /// pages were cached one by one. Where the region around `va` may hold
+    /// such pages, the scan widens to that 2 MiB or 1 GiB region; anywhere
+    /// else it touches one slot. Tag bits in the top byte never take part
+    /// in the comparison.
     pub fn flush_page(&mut self, va: u64) {
-        let [medium, large] = self.blocks[(va >> 55 & 1) as usize];
+        let large = self.large >> (va >> 30 & 63) & 1 != 0;
+        let medium = self.medium[(va >> 27 & 63) as usize] >> (va >> 21 & 63) & 1 != 0;
         let (shift, slots) = match (medium, large) {
             (_, true) => (30, 0..SLOTS),
             (true, _) => (21, 0..512),
@@ -694,6 +704,13 @@ mod tests {
         tlb.flush_page(0x7fff_f000);
         assert!(tlb.lookup(0x4000_5000, Access::Read, false).is_none());
         assert!(tlb.lookup(0x40_3000, Access::Read, false).is_some());
+        // A block cached elsewhere does not widen an invalidation here.
+        tlb.insert(0x1_0020_1000, Access::Read, false, page.as_mut_ptr(), 12);
+        tlb.insert(0x1_0020_2000, Access::Read, false, page.as_mut_ptr(), 12);
+        tlb.insert(0x1_8020_0000, Access::Read, false, page.as_mut_ptr(), 21);
+        tlb.flush_page(0x1_0020_1000);
+        assert!(tlb.lookup(0x1_0020_1000, Access::Read, false).is_none());
+        assert!(tlb.lookup(0x1_0020_2000, Access::Read, false).is_some());
         // More address spaces than sets: the current one is never recycled.
         tlb.insert(0x7000, Access::Read, false, page.as_mut_ptr(), 12);
         for asid in 10..30 {

@@ -127,8 +127,9 @@ and writes to `SCTLR` or `TCR` clear everything.
 `TLBI` by address clears the page from every set, ignoring the tag byte.
 Entries are 4 KiB pages even when the guest mapped a 2 MiB or 1 GiB block,
 and a guest invalidates a block with one instruction. Once pages from
-blocks are cached, invalidation by address therefore clears the whole
-aligned region around the address.
+a block are cached, the TLB marks their 2 MiB or 1 GiB region in a small
+bitmap, and invalidation by address inside a marked region clears the whole
+region. Elsewhere it stays a single-slot operation.
 
 ### Hardware-assisted translation
 
