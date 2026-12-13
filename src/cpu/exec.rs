@@ -625,7 +625,11 @@ impl Cpu {
                 self.exception_return();
                 return Ok(());
             }
-            Insn::Hint(_) | Insn::Barrier | Insn::Prefetch => (),
+            Insn::Hint(_) | Insn::Prefetch => (),
+            Insn::Barrier => {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                self.sync_tlb(board);
+            }
             Insn::Wfi => {
                 self.pc = next;
                 self.wait(board);
@@ -758,9 +762,14 @@ impl Cpu {
                         cache: false,
                     });
                 }
-                let value = self.load(board, va, bytes, self.el == 0)?;
+                let (value, pa) = self.atomic_load(board, va, bytes, self.el == 0)?;
                 if exclusive {
-                    self.exclusive = Some(va);
+                    self.exclusive = Some(super::Exclusive {
+                        va,
+                        pa,
+                        bytes: bytes as u8,
+                        value,
+                    });
                 }
                 if pair {
                     let half = 8 << size;
@@ -782,13 +791,20 @@ impl Cpu {
             } => {
                 let va = self.base(rn)?;
                 let bytes = 1usize << (size + pair as u8);
-                // A store that fails the monitor check touches no memory
-                // and so reports no fault, as on the reference.
-                if exclusive && self.exclusive.take() != Some(va) {
-                    self.set_reg(rs, 1);
-                    self.pc = next;
-                    return Ok(());
-                }
+                let mon = if exclusive {
+                    match self.exclusive.take() {
+                        Some(m) if m.va == va && m.bytes == bytes as u8 => Some(m),
+                        _ => {
+                            // A store that fails the monitor check touches no memory
+                            // and so reports no fault, as on the reference.
+                            self.set_reg(rs, 1);
+                            self.pc = next;
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    None
+                };
                 if va % bytes as u64 != 0 {
                     return Err(Fault::Abort {
                         va,
@@ -803,9 +819,12 @@ impl Cpu {
                 } else {
                     self.reg(rt) as u128
                 };
-                self.store(board, va, bytes, value, self.el == 0)?;
-                if exclusive {
-                    self.set_reg(rs, 0);
+                if let Some(mon) = mon {
+                    let (ok, _) =
+                        self.atomic_cas(board, va, bytes, Some(mon.pa), mon.value, value)?;
+                    self.set_reg(rs, u64::from(!ok));
+                } else {
+                    self.atomic_store_release(board, va, bytes, value, self.el == 0)?;
                 }
             }
 

@@ -8,7 +8,7 @@
 use super::decode::key;
 use super::mmu::Access;
 use super::{Cpu, Fault, TIMER_HZ};
-use crate::board::Board;
+use crate::board::{Board, TlbOp};
 
 /// RES1 bits, with the MMU, caches and alignment checks off.
 pub const SCTLR_RESET: u64 = 0x30d0_0800;
@@ -516,10 +516,14 @@ impl Cpu {
                 }
             }
             // Instruction cache maintenance bumps the code-page epoch so
-            // cached decoded or translated pages refresh.
+            // cached decoded or translated pages refresh. `crm == 1` is
+            // inner-shareable (`IC IALLUIS`) and synchronizes across vCPUs.
             (0, 7, 1 | 5, 0) => {
                 self.ram.bump_ic_all_epoch();
                 self.invalidate_fetch();
+                if crm == 1 {
+                    self.shootdown_tlb(board, TlbOp::CodeSync);
+                }
             }
             (3, 7, 5, 1) => {
                 if let Ok(pa) = self.walk(value, Access::Read, self.el == 0) {
@@ -529,6 +533,7 @@ impl Cpu {
                     self.ram.invalidate_code_range(pa & !4095, 4096);
                 }
                 self.invalidate_fetch();
+                self.shootdown_tlb(board, TlbOp::CodeSync);
             }
             // Data cache maintenance needs no action on coherent host RAM.
             (0, 7, 6 | 10 | 14, 1 | 2) | (3, 7, 10 | 11 | 14, 1) => (),
@@ -546,21 +551,45 @@ impl Cpu {
             (0, 8, 3 | 7, 0) => {
                 self.tlb.flush();
                 self.invalidate_fetch();
+                if crm == 3 {
+                    self.shootdown_tlb(board, TlbOp::All);
+                }
             }
             (0, 8, 3 | 7, 2) => {
-                self.tlb
-                    .flush_asid(self.regime.mask_asid((value >> 48) as u16));
+                let asid = self.regime.mask_asid((value >> 48) as u16);
+                self.tlb.flush_asid(asid);
                 self.invalidate_fetch();
+                if crm == 3 {
+                    self.shootdown_tlb(board, TlbOp::Asid(asid));
+                }
             }
             // VAE1/VALE1 carry an ASID in bits 63:48; VAAE1/VAALE1 match all ASIDs.
             (0, 8, 3 | 7, 1 | 5) => {
-                self.tlb
-                    .flush_page(page, Some(self.regime.mask_asid((value >> 48) as u16)));
+                let asid = self.regime.mask_asid((value >> 48) as u16);
+                self.tlb.flush_page(page, Some(asid));
                 self.invalidate_fetch();
+                if crm == 3 {
+                    self.shootdown_tlb(
+                        board,
+                        TlbOp::Page {
+                            va: page,
+                            asid: Some(asid),
+                        },
+                    );
+                }
             }
             (0, 8, 3 | 7, 3 | 7) => {
                 self.tlb.flush_page(page, None);
                 self.invalidate_fetch();
+                if crm == 3 {
+                    self.shootdown_tlb(
+                        board,
+                        TlbOp::Page {
+                            va: page,
+                            asid: None,
+                        },
+                    );
+                }
             }
             (0..=3, 7 | 8, ..) => return Err(Fault::Undefined),
             _ => return Err(Fault::Unimplemented),

@@ -13,7 +13,7 @@ use crate::cpu::Stop;
 use crate::dev::{gic::Gic, pl011::Pl011, pl031::Pl031, virtio::VirtioBlock};
 use crate::ram::Ram;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::Thread;
@@ -56,10 +56,24 @@ fn wall_seconds() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-/// Cache-line-isolated per-vCPU IRQ hint and `WFI` wake handle.
+/// Inner-shareable TLB or instruction-cache maintenance broadcast across vCPUs.
+#[derive(Clone, Copy, Debug)]
+pub enum TlbOp {
+    All,
+    Asid(u16),
+    Page { va: u64, asid: Option<u16> },
+    CodeSync,
+}
+
+const TLB_LOG: usize = 64;
+
+/// Cache-line-isolated per-vCPU IRQ hint, shootdown ack and `WFI` wake handle.
 #[repr(align(64))]
 struct VcpuWake {
     irq_pending: AtomicBool,
+    online: AtomicBool,
+    sleeping: AtomicBool,
+    tlb_seen: AtomicU64,
     thread: Mutex<Option<Thread>>,
 }
 
@@ -67,6 +81,9 @@ impl VcpuWake {
     fn new() -> Self {
         Self {
             irq_pending: AtomicBool::new(false),
+            online: AtomicBool::new(false),
+            sleeping: AtomicBool::new(false),
+            tlb_seen: AtomicU64::new(0),
             thread: Mutex::new(None),
         }
     }
@@ -119,6 +136,9 @@ pub struct Board {
     rtc_armed: AtomicBool,
     /// Per-vCPU IRQ-pending flags and thread handles for lock-free polls and wakes.
     wakes: Box<[VcpuWake]>,
+    /// Monotonic counter and bounded ring of inner-shareable TLB/IC broadcasts.
+    tlb_epoch: AtomicU64,
+    tlb_log: Mutex<[TlbOp; TLB_LOG]>,
     quit: OnceLock<Arc<AtomicBool>>,
     stopped: AtomicBool,
     stop_reason: Mutex<Option<Stop>>,
@@ -144,6 +164,8 @@ impl Board {
             console_rx_pending: AtomicBool::new(false),
             rtc_armed: AtomicBool::new(false),
             wakes: (0..vcpus).map(|_| VcpuWake::new()).collect(),
+            tlb_epoch: AtomicU64::new(0),
+            tlb_log: Mutex::new([TlbOp::All; TLB_LOG]),
             quit: OnceLock::new(),
             stopped: AtomicBool::new(false),
             stop_reason: Mutex::new(None),
@@ -157,11 +179,96 @@ impl Board {
         self.console_rx_pending.store(true, Ordering::Release);
     }
 
-    /// Registers the calling thread as the wake target for `vcpu`.
-    pub fn register_vcpu(&self, vcpu: usize) {
+    #[inline]
+    pub fn vcpus(&self) -> usize {
+        self.wakes.len()
+    }
+
+    /// Registers the calling thread as the wake target for `vcpu` and marks it online.
+    pub fn register_vcpu(&self, vcpu: usize) -> u64 {
+        let epoch = self.tlb_epoch.load(Ordering::Acquire);
         if let Some(wake) = self.wakes.get(vcpu) {
             *wake.thread.lock().unwrap() = Some(std::thread::current());
+            wake.tlb_seen.store(epoch, Ordering::Release);
+            wake.sleeping.store(false, Ordering::Release);
+            wake.online.store(true, Ordering::Release);
         }
+        epoch
+    }
+
+    /// Marks `vcpu` offline so active shootdowns do not wait on it.
+    pub fn unregister_vcpu(&self, vcpu: usize) {
+        if let Some(wake) = self.wakes.get(vcpu) {
+            wake.online.store(false, Ordering::Release);
+            *wake.thread.lock().unwrap() = None;
+        }
+    }
+
+    /// Marks whether `vcpu` is parked in `WFI` (sleeping vCPUs sync TLB on wake).
+    #[inline]
+    pub fn set_sleeping(&self, vcpu: usize, sleeping: bool) {
+        if let Some(wake) = self.wakes.get(vcpu) {
+            wake.sleeping.store(sleeping, Ordering::SeqCst);
+        }
+    }
+
+    #[inline]
+    pub fn tlb_epoch(&self) -> u64 {
+        self.tlb_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn ack_tlbi(&self, vcpu: usize, epoch: u64) {
+        if let Some(wake) = self.wakes.get(vcpu) {
+            wake.tlb_seen.store(epoch, Ordering::Release);
+        }
+    }
+
+    /// Records an inner-shareable TLB/IC maintenance operation and returns its epoch.
+    pub fn broadcast_tlbi(&self, op: TlbOp) -> u64 {
+        let mut log = self.tlb_log.lock().unwrap();
+        let next = self.tlb_epoch.load(Ordering::Relaxed) + 1;
+        log[((next - 1) as usize) & (TLB_LOG - 1)] = op;
+        self.tlb_epoch.store(next, Ordering::Release);
+        next
+    }
+
+    /// Copies shootdown operations after `since` into `out`. Returns `(latest, None)`
+    /// if more than `TLB_LOG` operations occurred, telling the caller to flush all.
+    pub fn collect_tlbi(&self, since: u64, out: &mut [TlbOp; TLB_LOG]) -> (u64, Option<usize>) {
+        let log = self.tlb_log.lock().unwrap();
+        let latest = self.tlb_epoch.load(Ordering::Acquire);
+        let count = latest.saturating_sub(since) as usize;
+        if count == 0 {
+            return (latest, Some(0));
+        }
+        if count > TLB_LOG {
+            return (latest, None);
+        }
+        for (i, dst) in out.iter_mut().take(count).enumerate() {
+            *dst = log[((since as usize) + i) & (TLB_LOG - 1)];
+        }
+        (latest, Some(count))
+    }
+
+    /// Returns true once every other online, non-sleeping vCPU has observed `target`.
+    pub fn all_vcpus_acked(&self, sender: usize, target: u64) -> bool {
+        if self.wakes.len() <= 1 || self.is_stopped() {
+            return true;
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+        for (i, wake) in self.wakes.iter().enumerate() {
+            if i == sender {
+                continue;
+            }
+            if wake.online.load(Ordering::Acquire)
+                && !wake.sleeping.load(Ordering::Acquire)
+                && wake.tlb_seen.load(Ordering::Acquire) < target
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Signals that host console input or a `Ctrl-A x` quit request arrived.

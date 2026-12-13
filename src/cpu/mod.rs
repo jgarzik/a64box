@@ -13,7 +13,7 @@ mod simd;
 mod stats;
 mod sysreg;
 
-use crate::board::Board;
+use crate::board::{Board, TlbOp};
 use crate::ram::Ram;
 use cache::DecodeCache;
 use mmu::{Access, Regime, Tlb};
@@ -149,6 +149,16 @@ impl FetchPage {
     }
 }
 
+/// Per-vCPU exclusive reservation captured by `LDXR`/`LDXP` and validated
+/// atomically on `STXR`/`STXP` via `LOCK CMPXCHG` / `CMPXCHG16B`.
+#[derive(Clone, Copy)]
+pub(super) struct Exclusive {
+    pub va: u64,
+    pub pa: u64,
+    pub bytes: u8,
+    pub value: u128,
+}
+
 pub struct Cpu {
     pub arch: ArchState,
     /// Current decoded fetch page for the hot run loop.
@@ -163,8 +173,10 @@ pub struct Cpu {
     /// Shared guest RAM owned alongside the TLB so cached host pointers
     /// can never outlive the underlying mapping.
     ram: Arc<Ram>,
-    /// Address marked by the last exclusive load.
-    exclusive: Option<u64>,
+    /// Reservation marked by the last exclusive load.
+    exclusive: Option<Exclusive>,
+    /// Last cross-vCPU TLB/IC shootdown epoch applied to this vCPU.
+    tlb_epoch: u64,
     /// An interrupt was pending at the last poll.
     irq: bool,
     /// Last virtual/physical timer output levels pushed to the GIC, so steady-state
@@ -227,6 +239,7 @@ impl Cpu {
             decode_cache: DecodeCache::default(),
             ram,
             exclusive: None,
+            tlb_epoch: 0,
             irq: false,
             timer_state: [false; 2],
             countdown: 0,
@@ -401,8 +414,72 @@ impl Cpu {
         [self.sys.cntv, self.sys.cntp].map(|t| t.fired(now))
     }
 
+    /// Applies any pending inner-shareable TLB or IC shootdowns broadcast by
+    /// other vCPUs. Lock-free single atomic load in the steady state.
+    #[inline]
+    pub(super) fn sync_tlb(&mut self, board: &Board) {
+        if self.tlb_epoch != board.tlb_epoch() {
+            self.sync_tlb_slow(board);
+        }
+    }
+
+    #[cold]
+    fn sync_tlb_slow(&mut self, board: &Board) {
+        let mut ops = [TlbOp::All; 64];
+        let (latest, count) = board.collect_tlbi(self.tlb_epoch, &mut ops);
+        match count {
+            None => {
+                self.tlb.flush();
+                self.invalidate_fetch();
+            }
+            Some(n) => {
+                for &op in &ops[..n] {
+                    match op {
+                        TlbOp::All => self.tlb.flush(),
+                        TlbOp::Asid(asid) => self.tlb.flush_asid(asid),
+                        TlbOp::Page { va, asid } => self.tlb.flush_page(va, asid),
+                        TlbOp::CodeSync => (),
+                    }
+                }
+                if n > 0 {
+                    self.invalidate_fetch();
+                }
+            }
+        }
+        self.tlb_epoch = latest;
+        board.ack_tlbi(self.vcpu_index(), latest);
+    }
+
+    /// Broadcasts an inner-shareable TLB/IC maintenance op (already applied
+    /// locally) and waits for all other online, non-sleeping vCPUs to observe
+    /// it while draining any concurrent incoming shootdowns to prevent deadlock.
+    pub(super) fn shootdown_tlb(&mut self, board: &Board, op: TlbOp) {
+        if board.vcpus() <= 1 {
+            return;
+        }
+        let me = self.vcpu_index();
+        let target = board.broadcast_tlbi(op);
+        if self.tlb_epoch + 1 == target {
+            self.tlb_epoch = target;
+            board.ack_tlbi(me, target);
+        } else {
+            self.sync_tlb(board);
+        }
+        let mut spins = 0u32;
+        while !board.all_vcpus_acked(me, target) {
+            self.sync_tlb(board);
+            if spins < 64 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
     fn poll(&mut self, board: &Board) {
         self.countdown = POLL_INTERVAL;
+        self.sync_tlb(board);
         let now = board.clock.now();
         let el = self.arch.el;
         let pc = self.arch.pc;
@@ -451,6 +528,7 @@ impl Cpu {
     /// Sleeps until an interrupt is pending or a timer can fire.
     fn wait(&mut self, board: &Board) {
         self.diag.waits += 1;
+        let vcpu = self.vcpu_index();
         loop {
             self.poll(board);
             if self.irq || board.is_stopped() {
@@ -466,9 +544,22 @@ impl Cpu {
                 .filter(|t| t.control & 3 == 1 && !t.fired(now))
                 .map(|t| t.compare.wrapping_sub(now))
                 .min();
+            // Mark sleeping before parking so cross-vCPU TLBI shootdowns do not
+            // wait on a parked vCPU; re-sync TLB before and immediately after.
+            board.set_sleeping(vcpu, true);
+            self.sync_tlb(board);
+            if board.irq_pending(vcpu) || board.is_stopped() {
+                board.set_sleeping(vcpu, false);
+                self.sync_tlb(board);
+                self.irq = board.irq_pending(vcpu);
+                self.countdown = 0;
+                return;
+            }
             board.wait(deadline.map(|ticks| {
                 std::time::Duration::from_nanos(ticks.saturating_mul(1_000_000_000 / TIMER_HZ))
             }));
+            board.set_sleeping(vcpu, false);
+            self.sync_tlb(board);
         }
     }
 
@@ -540,7 +631,14 @@ impl Cpu {
 
     /// Runs until the guest powers off or hits an unimplemented instruction.
     pub fn run(&mut self, board: &Board) -> Stop {
-        board.register_vcpu(self.vcpu_index());
+        let vcpu = self.vcpu_index();
+        self.tlb_epoch = board.register_vcpu(vcpu);
+        let stop = self.run_loop(board);
+        board.unregister_vcpu(vcpu);
+        stop
+    }
+
+    fn run_loop(&mut self, board: &Board) -> Stop {
         loop {
             self.poll(board);
             if board.is_stopped() {
@@ -751,5 +849,109 @@ pub mod tests {
         board.ram.mark_code_page(pfn);
         assert_eq!(cpu.run(&board), Stop::PowerOff);
         assert_eq!(cpu.x[3], 42);
+    }
+
+    #[test]
+    fn smp_llsc_64bit_and_128bit_counters_are_atomic() {
+        let ram = Arc::new(Ram::new(0x4000_0000, 1 << 20).unwrap());
+        let board = Arc::new(Board::new(Arc::clone(&ram), 2, None));
+        let counter_pa = 0x4000_2000u64;
+        let pair_pa = 0x4000_2010u64;
+        let iters = 2000u64;
+
+        // Program at 0x4000_0000:
+        //   0x00: ldaxr x2, [x1]
+        //   0x04: add   x2, x2, #1
+        //   0x08: stlxr w3, x2, [x1]
+        //   0x0c: cbnz  w3, -12 (0x00)
+        //   0x10: ldaxp x4, x5, [x6]
+        //   0x14: add   x4, x4, #1
+        //   0x18: add   x5, x5, #1
+        //   0x1c: stlxp w3, x4, x5, [x6]
+        //   0x20: cbnz  w3, -16 (0x10)
+        //   0x24: subs  x0, x0, #1
+        //   0x28: b.ne  -40 (0x00)
+        let prog: [u32; 11] = [
+            0xc85f_fc22, // 0x00: ldaxr x2, [x1]
+            0x9100_0442, // 0x04: add   x2, x2, #1
+            0xc803_fc22, // 0x08: stlxr w3, x2, [x1]
+            0x35ff_ffa3, // 0x0c: cbnz  w3, -12 (0x00)
+            0xc87f_94c4, // 0x10: ldaxp x4, x5, [x6]
+            0x9100_0484, // 0x14: add   x4, x4, #1
+            0x9100_04a5, // 0x18: add   x5, x5, #1
+            0xc823_94c4, // 0x1c: stlxp w3, x4, x5, [x6]
+            0x35ff_ff83, // 0x20: cbnz  w3, -16 (0x10)
+            0xf100_0400, // 0x24: subs  x0, x0, #1
+            0x54ff_fec1, // 0x28: b.ne  -40 (0x00)
+        ];
+        for (i, w) in prog.iter().enumerate() {
+            ram.write_bytes(0x4000_0000 + 4 * i as u64, &w.to_le_bytes())
+                .unwrap();
+        }
+        let end_pc = 0x4000_0000 + 4 * prog.len() as u64;
+        let handles: Vec<_> = (0..2)
+            .map(|id| {
+                let r = Arc::clone(&ram);
+                let b = Arc::clone(&board);
+                std::thread::spawn(move || {
+                    let mut cpu = Cpu::new(r, 0x4000_0000, iters);
+                    cpu.vcpu_id = id;
+                    cpu.x[1] = counter_pa;
+                    cpu.x[6] = pair_pa;
+                    while cpu.pc != end_pc {
+                        cpu.step(&b).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(ram.read_u64(counter_pa), Some(iters * 2));
+        assert_eq!(ram.read_u64(pair_pa), Some(iters * 2));
+        assert_eq!(ram.read_u64(pair_pa + 8), Some(iters * 2));
+    }
+
+    #[test]
+    fn concurrent_tlbi_is_shootdown_is_deadlock_free_and_evicts_remote_tlb() {
+        let ram = Arc::new(Ram::new(0x4000_0000, 1 << 20).unwrap());
+        let board = Arc::new(Board::new(Arc::clone(&ram), 2, None));
+        let start = Arc::new(std::sync::Barrier::new(2));
+
+        let b0 = Arc::clone(&board);
+        let r0 = Arc::clone(&ram);
+        let s0 = Arc::clone(&start);
+        let t0 = std::thread::spawn(move || {
+            let mut cpu = Cpu::new(r0, 0x4000_0000, 0);
+            cpu.vcpu_id = 0;
+            cpu.tlb_epoch = b0.register_vcpu(0);
+            s0.wait();
+            for _ in 0..20 {
+                cpu.shootdown_tlb(&b0, TlbOp::All);
+            }
+            b0.unregister_vcpu(0);
+        });
+
+        let b1 = Arc::clone(&board);
+        let r1 = Arc::clone(&ram);
+        let s1 = Arc::clone(&start);
+        let t1 = std::thread::spawn(move || {
+            let mut cpu = Cpu::new(r1, 0x4000_0000, 0);
+            cpu.vcpu_id = 1;
+            cpu.tlb_epoch = b1.register_vcpu(1);
+            // Prime a TLB entry on vCPU 1 before concurrent shootdowns begin.
+            cpu.load(&b1, 0x4000_1000, 8, false).unwrap();
+            assert!(cpu.tlb.lookup(0x4000_1000, Access::Read, false).is_some());
+            s1.wait();
+            for _ in 0..20 {
+                cpu.shootdown_tlb(&b1, TlbOp::All);
+            }
+            cpu.sync_tlb(&b1);
+            assert!(cpu.tlb.lookup(0x4000_1000, Access::Read, false).is_none());
+            b1.unregister_vcpu(1);
+        });
+
+        t0.join().unwrap();
+        t1.join().unwrap();
     }
 }
