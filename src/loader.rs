@@ -58,6 +58,30 @@ fn open(path: &Path) -> Result<(File, u64), Box<dyn Error>> {
     Ok((file, size))
 }
 
+/// Fills `buf` with host entropy via Linux `getrandom(2)`.
+fn fill_random(buf: &mut [u8]) -> std::io::Result<()> {
+    let mut done = 0;
+    while done < buf.len() {
+        // SAFETY: `buf[done..]` is valid writable memory of `buf.len() - done` bytes.
+        let n = unsafe {
+            libc::getrandom(
+                buf[done..].as_mut_ptr().cast::<libc::c_void>(),
+                buf.len() - done,
+                0,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        done += n as usize;
+    }
+    Ok(())
+}
+
 /// Loads the boot files and returns the entry point and tree address.
 pub fn load(
     ram: &mut Ram,
@@ -75,7 +99,7 @@ pub fn load(
 
     let start = RAM_BASE + layout.initrd;
     let mut seed = [0; SEED];
-    File::open("/dev/urandom")?.read_exact(&mut seed)?;
+    fill_random(&mut seed)?;
     let range = initrd.is_some().then_some(start..start + initrd_len);
     let tree = crate::fdt::build(ram.len(), range, cmdline, &seed, disk)?;
     if tree.len() as u64 > ALIGN {

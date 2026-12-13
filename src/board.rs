@@ -3,9 +3,12 @@
 //! The layout follows QEMU's `virt` machine so its device trees and guest
 //! kernels apply unchanged.
 
+use crate::console::Console;
 use crate::dev::{gic::Gic, pl011::Pl011, pl031::Pl031, virtio::VirtioBlock};
 use crate::ram::Ram;
 use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,9 +34,11 @@ pub struct Clock {
 
 impl Clock {
     /// Counter ticks at [`crate::cpu::TIMER_HZ`] since power-on.
+    #[inline]
     pub fn now(&self) -> u64 {
-        let nanos = self.start.elapsed().as_nanos();
-        (nanos * crate::cpu::TIMER_HZ as u128 / 1_000_000_000) as u64
+        const { assert!(1_000_000_000 % crate::cpu::TIMER_HZ == 0) };
+        const NS_PER_TICK: u128 = 1_000_000_000 / crate::cpu::TIMER_HZ as u128;
+        (self.start.elapsed().as_nanos() / NS_PER_TICK) as u64
     }
 }
 
@@ -53,11 +58,16 @@ pub struct Board {
     pub disk: Option<VirtioBlock>,
     /// Console input, sent by a reader thread that unparks this thread.
     input: Option<Receiver<u8>>,
+    quit: Option<Arc<AtomicBool>>,
     output: Box<dyn Write>,
 }
 
 impl Board {
-    pub fn new(ram: Ram, input: Option<Receiver<u8>>) -> std::io::Result<Self> {
+    pub fn new(ram: Ram, console: Option<Console>) -> std::io::Result<Self> {
+        let (input, quit) = match console {
+            Some(c) => (Some(c.input), Some(c.quit)),
+            None => (None, None),
+        };
         Ok(Self {
             ram,
             clock: Clock {
@@ -68,8 +78,17 @@ impl Board {
             rtc: Pl031::default(),
             disk: None,
             input,
+            quit,
             output: Box::new(std::io::stdout()),
         })
+    }
+
+    /// Whether the user requested an exit via the console escape sequence.
+    #[inline]
+    pub fn quit_requested(&self) -> bool {
+        self.quit
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
     /// Redirects console output.
@@ -91,9 +110,13 @@ impl Board {
         if pa.wrapping_sub(GIC_BASE) < GIC_SIZE {
             Some(self.gic.read(pa - GIC_BASE, size))
         } else if pa.wrapping_sub(UART_BASE) < UART_SIZE {
-            Some(self.uart.read(pa - UART_BASE))
+            let value = self.uart.read(pa - UART_BASE);
+            self.gic.set_shared(UART_SPI, self.uart.interrupt());
+            Some(value)
         } else if pa.wrapping_sub(RTC_BASE) < RTC_SIZE {
-            Some(self.rtc.read(pa - RTC_BASE, wall_seconds()))
+            let value = self.rtc.read(pa - RTC_BASE, wall_seconds());
+            self.gic.set_shared(RTC_SPI, self.rtc.interrupt());
+            Some(value)
         } else if pa.wrapping_sub(VIRTIO_BASE) < VIRTIO_SIZE {
             self.disk
                 .as_ref()
@@ -108,8 +131,10 @@ impl Board {
             self.gic.write(pa - GIC_BASE, size, value);
         } else if pa.wrapping_sub(UART_BASE) < UART_SIZE {
             self.uart.write(pa - UART_BASE, value);
+            self.gic.set_shared(UART_SPI, self.uart.interrupt());
         } else if pa.wrapping_sub(RTC_BASE) < RTC_SIZE {
             self.rtc.write(pa - RTC_BASE, value, wall_seconds());
+            self.gic.set_shared(RTC_SPI, self.rtc.interrupt());
         } else if pa.wrapping_sub(VIRTIO_BASE) < VIRTIO_SIZE {
             let disk = self.disk.as_mut()?;
             disk.write(pa - VIRTIO_BASE, value, &mut self.ram);
@@ -122,10 +147,10 @@ impl Board {
 
     /// Moves console data and refreshes the device interrupt lines.
     pub fn poll(&mut self) {
-        let output = self.uart.take_output();
-        if !output.is_empty() {
-            let _ = self.output.write_all(&output);
+        if !self.uart.output().is_empty() {
+            let _ = self.output.write_all(self.uart.output());
             let _ = self.output.flush();
+            self.uart.clear_output();
         }
         while self.uart.can_receive() {
             match self.input.as_ref().map(Receiver::try_recv) {
@@ -140,8 +165,10 @@ impl Board {
             }
         }
         self.gic.set_shared(UART_SPI, self.uart.interrupt());
-        self.rtc.poll(wall_seconds());
-        self.gic.set_shared(RTC_SPI, self.rtc.interrupt());
+        if self.rtc.is_armed() {
+            self.rtc.poll(wall_seconds());
+            self.gic.set_shared(RTC_SPI, self.rtc.interrupt());
+        }
         if let Some(disk) = &self.disk {
             self.gic.set_shared(VIRTIO_SPI, disk.interrupt());
         }
@@ -149,6 +176,9 @@ impl Board {
 
     /// Blocks until a device may need service or `timeout` passes.
     pub fn wait(&mut self, timeout: Option<Duration>) {
+        if self.quit_requested() {
+            return;
+        }
         // Without a deadline, wake periodically: a closed console never
         // unparks this thread.
         let limit = Duration::from_millis(100);
@@ -176,7 +206,11 @@ mod tests {
     #[test]
     fn console_round_trip_and_interrupt() {
         let (tx, rx) = mpsc::channel();
-        let mut board = Board::new(Ram::new(RAM_BASE, 4096).unwrap(), Some(rx)).unwrap();
+        let console = Console {
+            input: rx,
+            quit: Arc::new(AtomicBool::new(false)),
+        };
+        let mut board = Board::new(Ram::new(RAM_BASE, 4096).unwrap(), Some(console)).unwrap();
         let captured = Arc::new(Mutex::new(Vec::new()));
         board.set_output(Box::new(Capture(captured.clone())));
         board.write(UART_BASE, 1, b'x' as u64).unwrap();
@@ -192,7 +226,7 @@ mod tests {
         assert_eq!(*captured.lock().unwrap(), b"x");
         assert!(board.gic.pending());
         assert_eq!(board.read(UART_BASE, 1), Some(b'y' as u64));
-        board.poll();
+        // Reading the last RX byte drops the UART interrupt line immediately.
         assert!(!board.gic.pending());
         drop(tx);
         board.poll();
@@ -205,14 +239,13 @@ mod tests {
         let before = wall_seconds();
         let guest = board.read(RTC_BASE, 4).unwrap();
         assert!((before..=before + 2).contains(&guest));
-        // An alarm in the past raises the RTC interrupt at the next poll.
+        // An alarm in the past raises the RTC interrupt immediately on write.
         board.write(RTC_BASE + 0x10, 4, 1).unwrap();
         board.write(RTC_BASE + 4, 4, guest - 1).unwrap();
         board.write(GIC_BASE, 4, 1).unwrap();
         board.write(GIC_BASE + 0x1_0000, 4, 1).unwrap();
         board.write(GIC_BASE + 0x1_0004, 4, 0xff).unwrap();
         board.write(GIC_BASE + 0x104, 4, 1 << RTC_SPI).unwrap();
-        board.poll();
         assert!(board.gic.pending());
     }
 

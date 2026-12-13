@@ -57,6 +57,8 @@ pub struct VirtioBlock {
     interrupts: u32,
     queue_select: u32,
     queue: Queue,
+    /// Reusable descriptor-chain buffer to avoid per-request heap allocation.
+    segments: Vec<(u64, usize, bool)>,
 }
 
 fn low_high(value: &mut u64, high: bool, half: u32) {
@@ -84,6 +86,7 @@ impl VirtioBlock {
             interrupts: 0,
             queue_select: 0,
             queue: Queue::default(),
+            segments: Vec::new(),
         })
     }
 
@@ -216,24 +219,28 @@ impl VirtioBlock {
     /// Performs one request and returns the bytes written to the guest.
     fn request(&mut self, ram: &mut Ram, head: u16) -> Option<u32> {
         // Collect the chain: address, length, device-writable.
-        let mut segments = Vec::new();
+        self.segments.clear();
         let mut index = head;
         loop {
-            if index as u32 >= self.queue.size || segments.len() as u32 >= self.queue.size {
+            if index as u32 >= self.queue.size || self.segments.len() as u32 >= self.queue.size {
                 return None;
             }
             let entry = ram.slice(self.queue.descriptors.checked_add(16 * index as u64)?, 16)?;
             let address = u64::from_le_bytes(entry[..8].try_into().unwrap());
             let length = u32::from_le_bytes(entry[8..12].try_into().unwrap());
             let flags = u16::from_le_bytes(entry[12..14].try_into().unwrap());
-            segments.push((address, length as usize, flags & DESC_WRITE != 0));
+            self.segments
+                .push((address, length as usize, flags & DESC_WRITE != 0));
             if flags & DESC_NEXT == 0 {
                 break;
             }
             index = u16::from_le_bytes(entry[14..].try_into().unwrap());
         }
-        let (&(header, header_len, header_writable), rest) = segments.split_first()?;
-        let (&(status, status_len, status_writable), data) = rest.split_last()?;
+        if self.segments.len() < 2 {
+            return None;
+        }
+        let (header, header_len, header_writable) = self.segments[0];
+        let (status, status_len, status_writable) = *self.segments.last().unwrap();
         if header_len < 16 || header_writable || status_len < 1 || !status_writable {
             return None;
         }
@@ -242,49 +249,51 @@ impl VirtioBlock {
         let sector = u64::from_le_bytes(header[8..].try_into().unwrap());
 
         let mut written = 0u64;
-        let mut offset = sector.checked_mul(SECTOR);
-        let limit = self.sectors * SECTOR;
-        let mut result = OK;
-        for &(address, length, writable) in data {
-            let buffer = ram.slice_mut(address, length)?;
-            let in_range =
-                offset.filter(|o| o.checked_add(length as u64).is_some_and(|end| end <= limit));
-            let done = match (kind, writable, in_range) {
-                (REQUEST_IN, true, Some(at)) => self.disk.read_exact_at(buffer, at).is_ok(),
-                (REQUEST_OUT, false, Some(at)) if !self.read_only => {
-                    self.disk.write_all_at(buffer, at).is_ok()
+        let mut data_range = 1..self.segments.len() - 1;
+        let result = match kind {
+            REQUEST_FLUSH => {
+                if data_range.all(|i| self.segments[i].1 == 0) && self.disk.sync_data().is_ok() {
+                    OK
+                } else {
+                    IO_ERROR
                 }
-                (REQUEST_GET_ID, true, _) => {
-                    let id = b"armemu";
-                    buffer.fill(0);
-                    let n = id.len().min(length);
-                    buffer[..n].copy_from_slice(&id[..n]);
-                    true
-                }
-                (REQUEST_IN | REQUEST_OUT | REQUEST_GET_ID, ..) => false,
-                _ => {
-                    result = UNSUPPORTED;
-                    break;
-                }
-            };
-            if !done {
-                result = IO_ERROR;
-                break;
             }
-            if writable {
-                written += length as u64;
+            REQUEST_IN | REQUEST_OUT | REQUEST_GET_ID => {
+                let mut offset = sector.checked_mul(SECTOR);
+                let limit = self.sectors * SECTOR;
+                let mut status_code = OK;
+                for i in data_range {
+                    let (address, length, writable) = self.segments[i];
+                    let buffer = ram.slice_mut(address, length)?;
+                    let in_range = offset
+                        .filter(|o| o.checked_add(length as u64).is_some_and(|end| end <= limit));
+                    let done = match (kind, writable, in_range) {
+                        (REQUEST_IN, true, Some(at)) => self.disk.read_exact_at(buffer, at).is_ok(),
+                        (REQUEST_OUT, false, Some(at)) if !self.read_only => {
+                            self.disk.write_all_at(buffer, at).is_ok()
+                        }
+                        (REQUEST_GET_ID, true, _) => {
+                            let id = b"armemu";
+                            buffer.fill(0);
+                            let n = id.len().min(length);
+                            buffer[..n].copy_from_slice(&id[..n]);
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !done {
+                        status_code = IO_ERROR;
+                        break;
+                    }
+                    if writable {
+                        written += length as u64;
+                    }
+                    offset = offset.and_then(|o| o.checked_add(length as u64));
+                }
+                status_code
             }
-            offset = offset.and_then(|o| o.checked_add(length as u64));
-        }
-        if kind == REQUEST_FLUSH {
-            result = if self.disk.sync_data().is_ok() {
-                OK
-            } else {
-                IO_ERROR
-            };
-        } else if !matches!(kind, REQUEST_IN | REQUEST_OUT | REQUEST_GET_ID) {
-            result = UNSUPPORTED;
-        }
+            _ => UNSUPPORTED,
+        };
         ram.slice_mut(status, 1)?[0] = result;
         // Buffers lie in RAM, so the total fits unless the driver repeats
         // one; a count the used ring cannot carry is a broken request.
@@ -414,6 +423,10 @@ mod tests {
             IO_ERROR
         );
         assert_eq!(submit(&mut device, &mut ram, 99, 0, 512), UNSUPPORTED);
+        assert_eq!(
+            submit(&mut device, &mut ram, REQUEST_FLUSH, 0, 512),
+            IO_ERROR
+        );
         assert_eq!(submit(&mut device, &mut ram, REQUEST_IN, 7, 512), OK);
     }
 

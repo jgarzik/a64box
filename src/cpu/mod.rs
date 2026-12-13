@@ -326,7 +326,7 @@ impl Cpu {
         self.waits += 1;
         loop {
             self.poll(board);
-            if self.irq {
+            if self.irq || board.quit_requested() {
                 return;
             }
             let now = board.clock.now();
@@ -396,6 +396,9 @@ impl Cpu {
             self.countdown -= 1;
             if self.countdown == 0 {
                 self.poll(board);
+                if board.quit_requested() {
+                    return Stop::PowerOff;
+                }
             }
             if self.irq && self.daif & MASK_I == 0 {
                 if board.gic.pending() {

@@ -26,6 +26,11 @@ impl Pl031 {
         (host_seconds as u32).wrapping_add(self.offset)
     }
 
+    /// Whether an alarm is armed and waiting for host time to advance.
+    pub fn is_armed(&self) -> bool {
+        self.armed
+    }
+
     /// Latches the alarm interrupt once guest time reaches the match value.
     pub fn poll(&mut self, host_seconds: u64) {
         if self.armed && self.time(host_seconds).wrapping_sub(self.alarm) < 0x8000_0000 {

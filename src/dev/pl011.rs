@@ -37,9 +37,13 @@ impl Pl011 {
         self.input.len() < FIFO
     }
 
-    /// Bytes transmitted since the last call.
-    pub fn take_output(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.output)
+    /// Bytes transmitted since the last clear, without reallocating.
+    pub fn output(&self) -> &[u8] {
+        &self.output
+    }
+
+    pub fn clear_output(&mut self) {
+        self.output.clear();
     }
 
     fn raw_status(&self) -> u32 {
@@ -100,8 +104,9 @@ mod tests {
         let mut uart = Pl011::default();
         uart.write(0, b'h' as u64);
         uart.write(0, b'i' as u64);
-        assert_eq!(uart.take_output(), b"hi");
-        assert!(uart.take_output().is_empty());
+        assert_eq!(uart.output(), b"hi");
+        uart.clear_output();
+        assert!(uart.output().is_empty());
         assert!(!uart.interrupt());
         uart.write(0x38, TX as u64);
         assert!(uart.interrupt());
