@@ -216,7 +216,7 @@ fn crc_sw(mut value: u32, data: u64, bytes: u32, castagnoli: bool) -> u32 {
 }
 
 #[inline]
-fn crc(value: u32, data: u64, bytes: u32, castagnoli: bool) -> u32 {
+pub(super) fn crc(value: u32, data: u64, bytes: u32, castagnoli: bool) -> u32 {
     if castagnoli && std::arch::is_x86_feature_detected!("sse4.2") {
         // SAFETY: SSE4.2 support is checked at runtime above.
         return unsafe { crc32c_hw(value, data, bytes) };

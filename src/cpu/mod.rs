@@ -8,6 +8,7 @@ mod cache;
 pub mod decode;
 mod exec;
 mod fp;
+pub mod jit;
 pub mod mmu;
 mod simd;
 mod stats;
@@ -91,7 +92,7 @@ pub enum Stop {
 /// Counter frequency reported in CNTFRQ_EL0.
 pub const TIMER_HZ: u64 = 62_500_000;
 /// Instructions between interrupt and timer polls.
-const POLL_INTERVAL: u32 = 1024;
+const POLL_INTERVAL: u32 = 4096;
 
 /// Hot architectural core state, laid out for a pinned JIT state pointer
 /// and tight L1 cache residency.
@@ -135,6 +136,12 @@ struct Diagnostics {
     /// Exceptions taken, by ESR class; class 64 counts interrupts.
     taken: [u64; 65],
     waits: u64,
+    jit_execs: u64,
+    jit_l1_misses: u64,
+    jit_fallbacks: u64,
+    t0_steps: u64,
+    /// Fallback histogram: [vec_ldst, fp, simd, excl, lse, barrier, sys, msr, svc_hvc_eret, wfi, hint, other].
+    fb_kinds: [u64; 12],
 }
 
 impl Default for Diagnostics {
@@ -143,6 +150,11 @@ impl Default for Diagnostics {
             stats: None,
             taken: [0; 65],
             waits: 0,
+            jit_execs: 0,
+            jit_l1_misses: 0,
+            jit_fallbacks: 0,
+            t0_steps: 0,
+            fb_kinds: [0; 12],
         }
     }
 }
@@ -179,30 +191,42 @@ pub(super) struct Exclusive {
     pub value: u128,
 }
 
+enum JitLookup {
+    Hit(jit::JitFn),
+    Cold,
+    Unlifted,
+}
+
+#[repr(C)]
 pub struct Cpu {
     pub arch: ArchState,
+    pub tlb: Tlb,
+    pub(super) countdown: u32,
+    pub instructions: u64,
     /// Current decoded fetch page for the hot run loop.
     pub(super) fetch_page: FetchPage,
     /// Stack pointers of the banks not currently selected.
-    banked_sp: [u64; 2],
+    pub(super) banked_sp: [u64; 2],
     pub regime: Regime,
     pub sys: Sys,
-    pub tlb: Tlb,
     /// Bounded physical-page cache of decoded A64 instructions.
     pub(super) decode_cache: DecodeCache,
+    /// Per-vCPU JIT L1 cache, hotness counters, and reusable Cranelift compiler.
+    pub(super) jit: jit::JitState,
     /// Shared guest RAM owned alongside the TLB so cached host pointers
     /// can never outlive the underlying mapping.
     ram: Arc<Ram>,
     /// Reservation marked by the last exclusive load.
-    exclusive: Option<Exclusive>,
+    pub(super) exclusive: Option<Exclusive>,
+    /// Deferred synchronous fault recorded by a JIT slow-memory helper.
+    pub(super) pending_fault: Option<Fault>,
     /// Last cross-vCPU TLB/IC shootdown epoch applied to this vCPU.
-    tlb_epoch: u64,
+    pub(super) tlb_epoch: u64,
     /// An interrupt was pending at the last poll.
-    irq: bool,
+    pub(super) irq: bool,
     /// Last virtual/physical timer output levels pushed to the GIC, so steady-state
     /// polls skip the GIC mutex unless a timer line changes.
     timer_state: [bool; 2],
-    countdown: u32,
     /// Virtual CPU feature profile (`-cpu`).
     pub profile: Profile,
     /// Report armemu gaps to the guest as undefined instructions. Tests
@@ -210,9 +234,13 @@ pub struct Cpu {
     pub lenient: bool,
     /// Log every instruction and the state it starts from to stderr.
     pub trace: bool,
-    pub instructions: u64,
     diag: Box<Diagnostics>,
 }
+
+const _: () = {
+    assert!(std::mem::offset_of!(Cpu, arch) == 0);
+    assert!(std::mem::offset_of!(Cpu, tlb) == 800);
+};
 
 impl Deref for Cpu {
     type Target = ArchState;
@@ -259,8 +287,10 @@ impl Cpu {
             sys: Sys::default(),
             tlb: Tlb::default(),
             decode_cache: DecodeCache::default(),
+            jit: jit::JitState::default(),
             ram,
             exclusive: None,
+            pending_fault: None,
             tlb_epoch: 0,
             irq: false,
             timer_state: [false; 2],
@@ -276,6 +306,25 @@ impl Cpu {
     #[inline]
     pub(super) fn invalidate_fetch(&mut self) {
         self.fetch_page.va = EMPTY_FETCH;
+        self.jit.l1.invalidate();
+    }
+
+    /// Invalidates fetch/JIT L1 entries affected by a page-scoped `TLBI VAE1`.
+    /// When `wide` is false (a single 4 KiB page) and no cached JIT entry lies on
+    /// `va`'s 4 KiB page, `JitL1` stays completely warm across data-page TLBIs.
+    #[inline]
+    pub(super) fn invalidate_fetch_page(&mut self, va: u64, wide: bool) {
+        if wide {
+            self.invalidate_fetch();
+            return;
+        }
+        let masked = va & 0x00ff_ffff_ffff_f000;
+        if (self.fetch_page.va & 0x00ff_ffff_ffff_f000) == masked {
+            self.fetch_page.va = EMPTY_FETCH;
+        }
+        if self.jit.l1.may_contain_page(va) {
+            self.jit.l1.invalidate();
+        }
     }
 
     pub fn set_stats(&mut self, stats: Stats) {
@@ -328,7 +377,7 @@ impl Cpu {
             self.arch.sp = self.banked_sp[new];
         }
         if self.arch.el != el {
-            self.invalidate_fetch();
+            self.fetch_page.va = EMPTY_FETCH;
         }
         (self.arch.el, self.arch.sp_sel) = (el, sp_sel);
     }
@@ -456,15 +505,29 @@ impl Cpu {
                 self.invalidate_fetch();
             }
             Some(n) => {
+                let mut flush_all = false;
                 for &op in &ops[..n] {
                     match op {
-                        TlbOp::All => self.tlb.flush(),
-                        TlbOp::Asid(asid) => self.tlb.flush_asid(asid),
-                        TlbOp::Page { va, asid } => self.tlb.flush_page(va, asid),
-                        TlbOp::CodeSync => (),
+                        TlbOp::All => {
+                            self.tlb.flush();
+                            flush_all = true;
+                        }
+                        TlbOp::Asid(asid) => {
+                            self.tlb.flush_asid(asid);
+                            flush_all = true;
+                        }
+                        TlbOp::Page { va, asid } => {
+                            let wide = self.tlb.flush_page(va, asid);
+                            if wide {
+                                flush_all = true;
+                            } else {
+                                self.invalidate_fetch_page(va, false);
+                            }
+                        }
+                        TlbOp::CodeSync => flush_all = true,
                     }
                 }
-                if n > 0 {
+                if flush_all {
                     self.invalidate_fetch();
                 }
             }
@@ -512,7 +575,7 @@ impl Cpu {
             .as_mut()
             .is_some_and(|stats| stats.sample(now, el, pc))
         {
-            self.report(now);
+            self.report(board, now);
         }
         let vcpu = self.vcpu_index();
         let lines = self.timer_lines(now);
@@ -522,24 +585,44 @@ impl Cpu {
         }
         board.poll();
         self.irq = board.irq_pending(vcpu);
-        if self.fetch_page.code_epoch != self.ram.code_epoch() {
+        let epoch = self.ram.code_epoch();
+        if self.fetch_page.code_epoch != epoch || self.jit.code_epoch != epoch {
             self.invalidate_fetch();
+            self.jit.code_epoch = epoch;
         }
     }
 
     /// Writes the counters to the statistics log: instructions, waits,
     /// interrupts, TLB slow paths, then exceptions by class.
     #[cold]
-    fn report(&mut self, now: u64) {
+    fn report(&mut self, board: &Board, now: u64) {
         let classes: Vec<String> = (0..64)
             .filter(|&class| self.diag.taken[class] != 0)
             .map(|class| format!("ec{class:02x}={}", self.diag.taken[class]))
             .collect();
+        let (jit_n, jit_ms, jit_kb) = board.jit.stats();
+        let fb = &self.diag.fb_kinds;
         let counters = format!(
-            "insns={} waits={} irqs={} {:?} {}",
+            "insns={} waits={} irqs={} jit={jit_n}({jit_ms}ms,{jit_kb}KiB) jex={} jl1m={} jfb={} t0={} fb=[vld={},fp={},simd={},excl={},lse={},bar={},sys={},msr={},exc={},wfi={},hnt={},oth={}] {:?} {}",
             self.instructions,
             self.diag.waits,
             self.diag.taken[64],
+            self.diag.jit_execs,
+            self.diag.jit_l1_misses,
+            self.diag.jit_fallbacks,
+            self.diag.t0_steps,
+            fb[0],
+            fb[1],
+            fb[2],
+            fb[3],
+            fb[4],
+            fb[5],
+            fb[6],
+            fb[7],
+            fb[8],
+            fb[9],
+            fb[10],
+            fb[11],
             self.tlb.counts,
             classes.join(" ")
         );
@@ -670,6 +753,194 @@ impl Cpu {
         stop
     }
 
+    #[inline]
+    fn jit_flags(&self) -> u8 {
+        let user = self.arch.el == 0;
+        let sp_align = (self.regime.sctlr >> if user { 4 } else { 3 }) & 1 != 0;
+        let fp_ok = matches!(((self.sys.cpacr >> 20) & 3, self.arch.el), (3, _) | (1, 1));
+        let dze = self.regime.sctlr & sysreg::SCTLR_DZE != 0;
+        (u8::from(user) * jit::FLAG_USER)
+            | (u8::from(sp_align) * jit::FLAG_SP_ALIGN)
+            | (u8::from(fp_ok) * jit::FLAG_FP_ENABLED)
+            | (u8::from(self.arch.sp_sel) * jit::FLAG_SP_SEL)
+            | (u8::from(self.profile.has_lse()) * jit::FLAG_LSE)
+            | (u8::from(dze) * jit::FLAG_DZE)
+    }
+
+    /// Resolves a JIT L1 miss against the shared `board.jit` cache or compiles
+    /// the intra-page region once `pc` crosses the hotness threshold.
+    #[cold]
+    fn jit_lookup_or_compile(&mut self, board: &Board, pc: u64) -> JitLookup {
+        let user = self.arch.el == 0;
+        let flags = self.jit_flags();
+        let page_va = pc & !4095;
+        let start_idx = ((pc & 4095) >> 2) as usize;
+
+        // Fast skip for unlifted instructions when the decoded page is already active.
+        if page_va == self.fetch_page.va
+            && self.fetch_page.user == user
+            && self.fetch_page.code_epoch == self.ram.code_epoch()
+        {
+            // SAFETY: `fetch_page.insns` points to 1024 decoded entries in `decode_cache`.
+            let insn = unsafe { *self.fetch_page.insns.add(start_idx) };
+            if !jit::is_lifted(insn, flags) {
+                return JitLookup::Unlifted;
+            }
+        }
+
+        let page = if let Some(host) = self.tlb.lookup(page_va, Access::Fetch, user) {
+            host
+        } else {
+            match self.resolve(pc, Access::Fetch, user) {
+                Ok(Ok(host)) => host.wrapping_sub((pc & 4095) as usize),
+                _ => return JitLookup::Unlifted,
+            }
+        };
+        let pfn = self.ram.pfn_of_host_ptr(page);
+        let pa = self.ram.pa_of_host_ptr(page) + (pc & 4095);
+        if let Some((func, epoch)) = board.jit.lookup(&self.ram, pa, flags) {
+            self.tlb.evict_write_host_page(page, pfn);
+            if self.jit.code_epoch != epoch {
+                self.jit.l1.invalidate();
+                self.jit.code_epoch = epoch;
+            }
+            self.jit.l1.insert(pc, flags, board.jit.rx_base(), func);
+            return JitLookup::Hit(func);
+        }
+        if !self.jit.bump_hot(pc) {
+            return JitLookup::Cold;
+        }
+        // SAFETY: `page` is a valid 4 KiB page inside `self.ram`.
+        let (insns_arc, code_epoch, page_epoch, ic_all) = unsafe {
+            self.decode_cache
+                .get_or_decode_arc(&self.ram, &mut self.tlb, page)
+        };
+        self.fetch_page = FetchPage {
+            va: page_va,
+            user,
+            code_epoch,
+            insns: insns_arc.as_ptr(),
+        };
+        if !jit::is_lifted(insns_arc[start_idx], flags) {
+            return JitLookup::Unlifted;
+        }
+        if !self.jit.sync {
+            board.jit.enqueue(jit::CompileJob {
+                phys_addr: pa,
+                flags,
+                pfn,
+                page_epoch,
+                ic_all_epoch: ic_all,
+                start_idx,
+                insns: insns_arc,
+            });
+            return JitLookup::Cold;
+        }
+        let t0 = std::time::Instant::now();
+        let Some(code) = self
+            .jit
+            .compiler()
+            .compile_region(&insns_arc, start_idx, flags)
+        else {
+            return JitLookup::Unlifted;
+        };
+        board.jit.record_compile_ns(t0.elapsed().as_nanos() as u64);
+        if !self.ram.is_code_page(pfn)
+            || self.ram.page_epoch(pfn) != page_epoch
+            || self.ram.ic_all_epoch() != ic_all
+        {
+            return JitLookup::Cold;
+        }
+        let Some(func) = board.jit.publish(pa, flags, pfn, page_epoch, ic_all, &code) else {
+            return JitLookup::Cold;
+        };
+        if self.jit.code_epoch != code_epoch {
+            self.jit.l1.invalidate();
+            self.jit.code_epoch = code_epoch;
+        }
+        self.jit.l1.insert(pc, flags, board.jit.rx_base(), func);
+        JitLookup::Hit(func)
+    }
+
+    #[inline]
+    fn record_fallback_kind(&mut self, insn: decode::Insn) {
+        if self.diag.stats.is_none() {
+            return;
+        }
+        let idx = match insn {
+            decode::Insn::Load { .. }
+            | decode::Insn::Store { .. }
+            | decode::Insn::LoadPair { .. }
+            | decode::Insn::StorePair { .. } => 0,
+            decode::Insn::FpUnary { .. }
+            | decode::Insn::FpBinary { .. }
+            | decode::Insn::FpMulAdd { .. }
+            | decode::Insn::FpCompare { .. }
+            | decode::Insn::FpCondCompare { .. }
+            | decode::Insn::FpCondSelect { .. }
+            | decode::Insn::FpImm { .. }
+            | decode::Insn::FpConvert { .. }
+            | decode::Insn::FpToInt { .. }
+            | decode::Insn::IntToFp { .. }
+            | decode::Insn::FpMoveGeneral { .. } => 1,
+            decode::Insn::Simd(_) => 2,
+            decode::Insn::LoadExclusive { .. }
+            | decode::Insn::StoreExclusive { .. }
+            | decode::Insn::Clrex => 3,
+            decode::Insn::Cas { .. } | decode::Insn::Atomic { .. } => 4,
+            decode::Insn::Barrier => 5,
+            decode::Insn::System { .. } => 6,
+            decode::Insn::MsrImm { .. } => 7,
+            decode::Insn::Svc(_)
+            | decode::Insn::Hvc(_)
+            | decode::Insn::Smc(_)
+            | decode::Insn::Brk(_)
+            | decode::Insn::Eret => 8,
+            decode::Insn::Wfi => 9,
+            decode::Insn::Hint(_) => 10,
+            _ => 11,
+        };
+        self.diag.fb_kinds[idx] += 1;
+    }
+
+    #[inline]
+    fn step_t0(&mut self, board: &Board) -> Result<(), Stop> {
+        self.countdown -= 1;
+        self.instructions += 1;
+        self.diag.t0_steps += 1;
+        let pc = self.arch.pc;
+        let result = if !self.arch.illegal && (pc & 3) == 0 {
+            let user = self.arch.el == 0;
+            let insn = if (pc & !4095) == self.fetch_page.va && self.fetch_page.user == user {
+                // SAFETY: `fetch_page.insns` points to 1024 decoded entries in `decode_cache`.
+                Ok(unsafe { *self.fetch_page.insns.add(((pc & 4095) >> 2) as usize) })
+            } else {
+                self.fetch_insn_slow(board)
+            };
+            match insn {
+                Ok(insn) => {
+                    if self.diag.stats.is_some()
+                        && self.jit.enabled
+                        && !jit::is_lifted(insn, self.jit_flags())
+                    {
+                        self.record_fallback_kind(insn);
+                    }
+                    self.execute(board, insn)
+                }
+                Err(fault) => Err(fault),
+            }
+        } else if self.arch.illegal {
+            Err(Fault::IllegalState)
+        } else {
+            Err(Fault::PcAlignment)
+        };
+        if let Err(fault) = result {
+            self.handle_fault(board, fault)
+        } else {
+            Ok(())
+        }
+    }
+
     fn run_loop(&mut self, board: &Board) -> Stop {
         loop {
             self.poll(board);
@@ -697,33 +968,98 @@ impl Cpu {
                 }
                 continue;
             }
-            // Hot batch loop: stays on the decoded current page with zero TLB
-            // lookup and zero instruction decode until a page exit or poll.
-            while self.countdown > 0 {
-                self.countdown -= 1;
-                self.instructions += 1;
-                let pc = self.arch.pc;
-                let result = if !self.arch.illegal && (pc & 3) == 0 {
-                    let user = self.arch.el == 0;
-                    let insn = if (pc & !4095) == self.fetch_page.va && self.fetch_page.user == user
-                    {
-                        // SAFETY: `fetch_page.insns` points to 1024 decoded entries in `decode_cache`.
-                        Ok(unsafe { *self.fetch_page.insns.add(((pc & 4095) >> 2) as usize) })
-                    } else {
-                        self.fetch_insn_slow(board)
-                    };
-                    match insn {
-                        Ok(insn) => self.execute(board, insn),
-                        Err(fault) => Err(fault),
+            if self.jit.enabled {
+                while self.countdown > 0 {
+                    let pc = self.arch.pc;
+                    if !self.arch.illegal && (pc & 3) == 0 {
+                        let flags = self.jit_flags();
+                        let lookup = if let Some(f) = self.jit.l1.lookup(pc, flags) {
+                            JitLookup::Hit(f)
+                        } else {
+                            self.diag.jit_l1_misses += 1;
+                            self.jit_lookup_or_compile(board, pc)
+                        };
+                        match lookup {
+                            JitLookup::Hit(f) => {
+                                self.diag.jit_execs += 1;
+                                // SAFETY: `f` lives in `board.jit`'s RX arena and obeys `JitFn`.
+                                let status = unsafe { f(self as *mut Cpu, board as *const Board) };
+                                match status {
+                                    jit::EXIT_CONTINUE => {
+                                        if board.is_stopped() {
+                                            return Stop::PowerOff;
+                                        }
+                                        continue;
+                                    }
+                                    jit::EXIT_FAULT | jit::EXIT_SP_ALIGN => {
+                                        let fault = if status == jit::EXIT_SP_ALIGN {
+                                            Fault::SpAlignment
+                                        } else {
+                                            self.pending_fault
+                                                .take()
+                                                .expect("JIT fault exit without pending fault")
+                                        };
+                                        if let Err(stop) = self.handle_fault(board, fault) {
+                                            if stop != Stop::CpuOff {
+                                                board.request_stop(stop);
+                                                return Stop::PowerOff;
+                                            }
+                                            return Stop::CpuOff;
+                                        }
+                                        if board.is_stopped() {
+                                            return Stop::PowerOff;
+                                        }
+                                        continue;
+                                    }
+                                    _ => {
+                                        // `EXIT_FALLBACK`: execute the non-lifted instruction in T0.
+                                        self.diag.jit_fallbacks += 1;
+                                        if self.countdown == 0 {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            JitLookup::Cold => {
+                                // Run the cold basic block in T0 until the next control-flow
+                                // change or page boundary so straight-line instructions never
+                                // probe the shared JIT cache or trigger overlapping compiles.
+                                let page = pc & !4095;
+                                loop {
+                                    let prev_pc = self.arch.pc;
+                                    if let Err(stop) = self.step_t0(board) {
+                                        if stop != Stop::CpuOff {
+                                            board.request_stop(stop);
+                                            return Stop::PowerOff;
+                                        }
+                                        return Stop::CpuOff;
+                                    }
+                                    let next_pc = self.arch.pc;
+                                    if self.countdown == 0
+                                        || next_pc != prev_pc.wrapping_add(4)
+                                        || (next_pc & !4095) != page
+                                    {
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
+                            JitLookup::Unlifted => (),
+                        }
                     }
-                } else if self.arch.illegal {
-                    Err(Fault::IllegalState)
-                } else {
-                    Err(Fault::PcAlignment)
-                };
-                if let Err(fault) = result
-                    && let Err(stop) = self.handle_fault(board, fault)
-                {
+                    if let Err(stop) = self.step_t0(board) {
+                        if stop != Stop::CpuOff {
+                            board.request_stop(stop);
+                            return Stop::PowerOff;
+                        }
+                        return Stop::CpuOff;
+                    }
+                }
+                continue;
+            }
+            // T0-only fallback loop (`ARMEMU_JIT=0`).
+            while self.countdown > 0 {
+                if let Err(stop) = self.step_t0(board) {
                     if stop != Stop::CpuOff {
                         board.request_stop(stop);
                         return Stop::PowerOff;

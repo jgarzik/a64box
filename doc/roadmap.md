@@ -28,21 +28,29 @@ Remaining work in this milestone:
 
 ### Native translation
 
-- Emit x86-64 for decoded blocks with a bounded code cache, block linking
-  and precise fault recovery.
-- Invalidate translations on guest writes to executable pages.
-- Measure Cranelift hot regions and software TLB costs in the system engine
-  with the Ubuntu workload.
+A Cranelift JIT (`T2`) with a 128 MiB dual-mapped W^X shared code cache,
+64-shard physical-address cache, multi-block intra-page region lifting,
+inline single-branch software TLB, tail-call `JitL1` block chaining,
+deferred-fault precise recovery, per-PFN `page_epochs` SMC/DMA coherence
+and an async background compiler pool is in place and beats QEMU 8.2.2
+TCG/MTTCG across SMP 1/4/8 workloads. Remaining translation work:
+
+- Lift hot AdvSIMD and floating-point sequences (with exact `FPCR`/`FPSR`
+  and NaN semantics).
+- Add epoch-quiescent code-cache reclamation when the 128 MiB arena fills
+  on multi-month runs.
+- Evaluate whether cold-heavy workloads still benefit from a direct T1
+  emitter.
 
 ### SMP
 
 Multi-threaded SMP (1–8 vCPUs on GICv2, PSCI `CPU_ON`/`CPU_OFF`, real
-barriers, atomic LL/SC + LSE, and deadlock-free `TLBI *IS`/`IC IALLUIS`
-shootdowns) is in place. Remaining SMP work:
+barriers, atomic LL/SC + LSE, deadlock-free `TLBI *IS`/`IC IALLUIS`
+shootdowns, and concurrent shared JIT publication/invalidation) is in
+place. Remaining SMP work:
 
 - Add GICv3 (for >8 vCPUs) and the 16 KiB and 64 KiB translation granules.
-- Validate concurrent JIT code-cache publication and reclamation across
-  vCPUs as native translation lands.
+- Soak concurrent JIT code-cache reclamation under high SMC/shootdown churn.
 
 ### Usable virtual machine
 

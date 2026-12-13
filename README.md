@@ -34,17 +34,20 @@ under mixed load for months.
 
 ## Status
 
-armemu is an early prototype. A Rust interpreter executes 1–8 vCPUs (SMP)
-at EL0 and EL1 on a minimal `virt` board with a GICv2, generic timers,
-PL011 console, PL031 RTC and PSCI, supporting both `cortex-a57` (default)
-and `neoverse-n1` (ARMv8.1 LSE atomics) profiles. It boots the Ubuntu
-Server 26.04.1 live ISO through systemd to the installer on the serial
-console, with no failed unit, in about 43 minutes (1 vCPU, pre-cache);
-QEMU takes 7. Differential tests check every implemented instruction class
-(including LSE atomics) against QEMU. A VirtIO block device attaches one
-raw disk image. The guest has no network device yet, and native
-translation does not exist. The [roadmap](doc/roadmap.md) lists what
-remains.
+armemu is an early prototype. A Cranelift x86-64 JIT (`T2`, dual-mapped W^X
+code cache, inline software TLB, tail-call block chaining and async
+background compilation) backed by a Rust reference interpreter (`T0`)
+executes 1–8 vCPUs (SMP) at EL0 and EL1 on a minimal `virt` board with a
+GICv2, generic timers, PL011 console, PL031 RTC and PSCI, supporting both
+`cortex-a57` (default) and `neoverse-n1` (ARMv8.1 LSE atomics) profiles.
+On matched Ubuntu 26.04.1 initramfs benchmarks against QEMU 8.2.2
+TCG/MTTCG (Intel Core Ultra 9 285K, 3-run medians), armemu runs at
+1.02–1.08× on SMP boot, 1.52–2.30× on SHA-512 and 1.14–2.85× on gzip while
+using ~240–305 MiB less peak RSS. Differential tests check every
+implemented instruction class (including LSE atomics) against QEMU. A
+VirtIO block device attaches one raw disk image. The guest has no network
+device yet, and hardware-assisted memory (KVM shadow tables) is planned
+next. The [roadmap](doc/roadmap.md) lists what remains.
 
 ## Quick start
 

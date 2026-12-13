@@ -11,6 +11,7 @@
 
 use crate::console::Console;
 use crate::cpu::Stop;
+use crate::cpu::jit::JitCache;
 use crate::dev::{gic::Gic, pl011::Pl011, pl031::Pl031, virtio::VirtioBlock};
 use crate::ram::Ram;
 use std::io::Write;
@@ -150,6 +151,7 @@ impl UartState {
 pub struct Board {
     pub ram: Arc<Ram>,
     pub clock: Clock,
+    pub jit: JitCache,
     gic: Mutex<Gic>,
     uart: Mutex<UartState>,
     rtc: Mutex<Pl031>,
@@ -161,7 +163,7 @@ pub struct Board {
     /// Per-vCPU IRQ-pending flags and thread handles for lock-free polls and wakes.
     wakes: Box<[VcpuWake]>,
     /// Monotonic counter and bounded ring of inner-shareable TLB/IC broadcasts.
-    tlb_epoch: AtomicU64,
+    pub(crate) tlb_epoch: AtomicU64,
     tlb_log: Mutex<[TlbOp; TLB_LOG]>,
     quit: OnceLock<Arc<AtomicBool>>,
     stopped: AtomicBool,
@@ -171,11 +173,13 @@ pub struct Board {
 impl Board {
     pub fn new(ram: Arc<Ram>, vcpus: usize, disk: Option<VirtioBlock>) -> Self {
         assert!((1..=8).contains(&vcpus), "GICv2 supports 1..=8 vCPUs");
+        let jit = JitCache::new(Arc::clone(&ram)).expect("failed to allocate W^X JIT code cache");
         Self {
             ram,
             clock: Clock {
                 start: Instant::now(),
             },
+            jit,
             gic: Mutex::new(Gic::new(vcpus)),
             uart: Mutex::new(UartState {
                 dev: Pl011::default(),

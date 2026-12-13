@@ -11,6 +11,7 @@
 use super::decode::{self, Insn};
 use super::mmu::Tlb;
 use crate::ram::Ram;
+use std::sync::Arc;
 
 /// 1024 sets * 2 ways = 2048 4 KiB pages (8 MiB of guest code, 32 MiB hard
 /// host-memory cap, allocated lazily).
@@ -20,16 +21,16 @@ const INSNS_PER_PAGE: usize = 1024;
 
 struct Slot {
     pfn: usize,
-    code_epoch: u64,
+    page_epoch: u64,
     ic_all_epoch: u64,
-    insns: Option<Box<[Insn; INSNS_PER_PAGE]>>,
+    insns: Option<Arc<[Insn; INSNS_PER_PAGE]>>,
 }
 
 impl Slot {
     fn empty() -> Self {
         Self {
             pfn: INVALID_PFN,
-            code_epoch: 0,
+            page_epoch: 0,
             ic_all_epoch: 0,
             insns: None,
         }
@@ -70,7 +71,7 @@ fn set_index(pfn: usize) -> usize {
 
 impl DecodeCache {
     /// Returns a pointer to the 1024 decoded instructions for the 4 KiB RAM page
-    /// at `host_page` together with the [`Ram::code_epoch`] observed before
+    /// at `host_page` together with `(code_epoch, page_epoch)` observed before
     /// reading guest instructions, decoding on a miss or invalidation.
     ///
     /// # Safety
@@ -81,26 +82,62 @@ impl DecodeCache {
         ram: &Ram,
         tlb: &mut Tlb,
         host_page: *const u8,
-    ) -> (*const Insn, u64) {
+    ) -> (*const Insn, u64, u64) {
         let pfn = ram.pfn_of_host_ptr(host_page);
         let idx = set_index(pfn);
         let cur_code = ram.code_epoch();
+        let cur_page = ram.page_epoch(pfn);
         let cur_ic = ram.ic_all_epoch();
         let set = &mut self.sets[idx];
         for way in 0..2 {
             let slot = &mut set.ways[way];
-            if slot.pfn == pfn && slot.ic_all_epoch == cur_ic {
-                if slot.code_epoch == cur_code {
-                    set.victim = (way ^ 1) as u8;
-                    return (slot.insns.as_ref().unwrap().as_ptr(), cur_code);
-                }
-                // Another page was invalidated; if this page's code bit is
-                // still set, its decoded instructions remain valid.
-                if ram.is_code_page(pfn) {
-                    slot.code_epoch = cur_code;
-                    set.victim = (way ^ 1) as u8;
-                    return (slot.insns.as_ref().unwrap().as_ptr(), cur_code);
-                }
+            if slot.pfn == pfn
+                && slot.page_epoch == cur_page
+                && slot.ic_all_epoch == cur_ic
+                && ram.is_code_page(pfn)
+            {
+                set.victim = (way ^ 1) as u8;
+                return (slot.insns.as_ref().unwrap().as_ptr(), cur_code, cur_page);
+            }
+        }
+        // SAFETY: forwarded from caller.
+        let (arc, code_epoch, page_epoch, _) =
+            unsafe { self.refill(ram, tlb, host_page, pfn, idx) };
+        (arc.as_ptr(), code_epoch, page_epoch)
+    }
+
+    /// Like [`Self::get_or_decode`], returning an [`Arc`] clone of the decoded
+    /// page together with `(code_epoch, page_epoch, ic_all_epoch)` suitable for
+    /// zero-copy handoff to background JIT compiler threads.
+    ///
+    /// # Safety
+    /// `host_page` must point to a valid 4 KiB page inside `ram`.
+    pub unsafe fn get_or_decode_arc(
+        &mut self,
+        ram: &Ram,
+        tlb: &mut Tlb,
+        host_page: *const u8,
+    ) -> (Arc<[Insn; INSNS_PER_PAGE]>, u64, u64, u64) {
+        let pfn = ram.pfn_of_host_ptr(host_page);
+        let idx = set_index(pfn);
+        let cur_code = ram.code_epoch();
+        let cur_page = ram.page_epoch(pfn);
+        let cur_ic = ram.ic_all_epoch();
+        let set = &mut self.sets[idx];
+        for way in 0..2 {
+            let slot = &mut set.ways[way];
+            if slot.pfn == pfn
+                && slot.page_epoch == cur_page
+                && slot.ic_all_epoch == cur_ic
+                && ram.is_code_page(pfn)
+            {
+                set.victim = (way ^ 1) as u8;
+                return (
+                    Arc::clone(slot.insns.as_ref().unwrap()),
+                    cur_code,
+                    cur_page,
+                    cur_ic,
+                );
             }
         }
         // SAFETY: forwarded from caller.
@@ -115,13 +152,14 @@ impl DecodeCache {
         host_page: *const u8,
         pfn: usize,
         idx: usize,
-    ) -> (*const Insn, u64) {
+    ) -> (Arc<[Insn; INSNS_PER_PAGE]>, u64, u64, u64) {
         // Mark the page and evict any local Write-TLB entry BEFORE sampling the
         // epochs and reading instructions so any concurrent write racing with
-        // decode clears the bit and advances `code_epoch` past `decode_code`.
+        // decode clears the bit and advances `page_epoch` and `code_epoch`.
         ram.mark_code_page(pfn);
-        tlb.evict_write_host_page(host_page as *mut u8);
+        tlb.evict_write_host_page(host_page as *mut u8, pfn);
         let decode_code = ram.code_epoch();
+        let decode_page = ram.page_epoch(pfn);
         let decode_ic = ram.ic_all_epoch();
         let set = &mut self.sets[idx];
         // Prefer overwriting an already-matching stale way or an empty way.
@@ -134,9 +172,12 @@ impl DecodeCache {
         };
         set.victim = (way ^ 1) as u8;
         let slot = &mut set.ways[way];
-        let buf = slot
-            .insns
-            .get_or_insert_with(|| Box::new([Insn::Undefined; INSNS_PER_PAGE]));
+        let need_new = slot.insns.as_mut().and_then(Arc::get_mut).is_none();
+        if need_new {
+            slot.insns = Some(Arc::new([Insn::Undefined; INSNS_PER_PAGE]));
+        }
+        let arc = slot.insns.as_mut().unwrap();
+        let buf = Arc::get_mut(arc).expect("unique decoded page buffer");
         let words = host_page.cast::<u32>();
         for (i, dst) in buf.iter_mut().enumerate() {
             // SAFETY: `host_page` covers 4096 bytes = 1024 u32 instruction words.
@@ -144,9 +185,9 @@ impl DecodeCache {
             *dst = decode::decode(word);
         }
         slot.pfn = pfn;
-        slot.code_epoch = decode_code;
+        slot.page_epoch = decode_page;
         slot.ic_all_epoch = decode_ic;
-        (buf.as_ptr(), decode_code)
+        (Arc::clone(arc), decode_code, decode_page, decode_ic)
     }
 
     /// Drops the cached decoded page for `pfn`, if present.
