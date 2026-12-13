@@ -293,6 +293,10 @@ impl RawDisk {
             ring: IoRing::new(64),
         })
     }
+
+    pub(crate) fn read_host_bytes(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.ring.read_exact_at(self.file.as_raw_fd(), offset, buf)
+    }
 }
 
 impl BlockBackend for RawDisk {

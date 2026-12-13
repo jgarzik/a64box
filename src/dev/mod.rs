@@ -3,6 +3,7 @@
 pub mod gic;
 pub mod pl011;
 pub mod pl031;
+pub mod qcow2;
 pub mod virtio;
 pub mod virtio_rng;
 

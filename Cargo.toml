@@ -11,6 +11,7 @@ cranelift-frontend = "=0.136.7"
 cranelift-native = "=0.136.7"
 libc = "0.2"
 memmap2 = "0.9"
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 vm-fdt = "0.3"
 
 [profile.release]

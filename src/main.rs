@@ -22,7 +22,7 @@ use std::sync::Arc;
 compile_error!("armemu requires x86-64 Linux");
 
 const USAGE: &str = "armemu -kernel Image [-initrd FILE] [-append CMDLINE] [-m MiB] \
-[-drive file=FILE,format=raw,if=virtio|none[,id=ID][,readonly=on]] \
+[-drive file=FILE,format=raw|qcow2,if=virtio|none[,id=ID][,readonly=on]] \
 [-device virtio-blk-device,drive=ID|virtio-rng-device] \
 [-machine virt] [-cpu cortex-a57|neoverse-n1] [-smp 1..=8] [-nographic]";
 const MAX_MIB: u64 = 64 << 10;
@@ -42,10 +42,17 @@ struct Config {
     lenient: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DriveFormat {
+    Raw,
+    Qcow2,
+}
+
 /// A disk image attached to a VirtIO block device.
 #[derive(Debug, PartialEq, Eq)]
 struct Drive {
     path: PathBuf,
+    format: DriveFormat,
     read_only: bool,
     /// `if=none`: attached by a `-device` naming this identifier.
     detached: Option<String>,
@@ -54,11 +61,14 @@ struct Drive {
 /// Parses a QEMU `-drive` option list.
 fn parse_drive(text: &str) -> Result<Drive, String> {
     let mut path = None;
+    let mut format = DriveFormat::Raw;
     let (mut read_only, mut detached, mut id) = (false, false, String::new());
     for item in text.split(',') {
         match item.split_once('=') {
             Some(("file", value)) if !value.is_empty() => path = Some(PathBuf::from(value)),
-            Some(("format", "raw")) | Some(("if", "virtio")) | Some(("media", "disk")) => (),
+            Some(("format", "raw")) => format = DriveFormat::Raw,
+            Some(("format", "qcow2")) => format = DriveFormat::Qcow2,
+            Some(("if", "virtio")) | Some(("media", "disk")) => (),
             Some(("readonly", "off")) => read_only = false,
             Some(("readonly", "on")) | Some(("media", "cdrom")) => read_only = true,
             Some(("if", "none")) => detached = true,
@@ -69,6 +79,7 @@ fn parse_drive(text: &str) -> Result<Drive, String> {
     let path = path.ok_or("a drive needs file=FILE")?;
     Ok(Drive {
         path,
+        format,
         read_only,
         detached: detached.then_some(id),
     })
@@ -201,12 +212,21 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, Str
 }
 
 fn open_drive(drive: &Drive) -> Result<VirtioBlock, Box<dyn Error>> {
-    let file = std::fs::File::options()
-        .read(true)
-        .write(!drive.read_only)
-        .open(&drive.path)
-        .map_err(|e| format!("{}: {e}", drive.path.display()))?;
-    Ok(VirtioBlock::new(file, drive.read_only)?)
+    match drive.format {
+        DriveFormat::Raw => {
+            let file = std::fs::File::options()
+                .read(true)
+                .write(!drive.read_only)
+                .open(&drive.path)
+                .map_err(|e| format!("{}: {e}", drive.path.display()))?;
+            Ok(VirtioBlock::new(file, drive.read_only)?)
+        }
+        DriveFormat::Qcow2 => {
+            let disk = dev::qcow2::Qcow2Disk::open(&drive.path, drive.read_only)
+                .map_err(|e| format!("{}: {e}", drive.path.display()))?;
+            Ok(VirtioBlock::from_backend(Box::new(disk), drive.read_only))
+        }
+    }
 }
 
 fn run(config: Config) -> Result<(), Box<dyn Error>> {
@@ -339,6 +359,16 @@ mod tests {
             drive("file=disk.img,format=raw,if=virtio"),
             Ok(Drive {
                 path: "disk.img".into(),
+                format: DriveFormat::Raw,
+                read_only: false,
+                detached: None
+            })
+        );
+        assert_eq!(
+            drive("file=cloud.qcow2,format=qcow2"),
+            Ok(Drive {
+                path: "cloud.qcow2".into(),
+                format: DriveFormat::Qcow2,
                 read_only: false,
                 detached: None
             })
@@ -346,7 +376,7 @@ mod tests {
         assert!(drive("file=a.iso,media=cdrom").unwrap().read_only);
         assert!(drive("file=a.img,readonly=on").unwrap().read_only);
         assert!(drive("format=raw").is_err());
-        assert!(drive("file=a.qcow2,format=qcow2").is_err());
+        assert!(drive("file=a.vmdk,format=vmdk").is_err());
         assert!(drive("file=a.img,if=ide").is_err());
         assert!(drive("file=a.img,cache=none").is_err());
         // A detached drive needs its device, and the names must agree.

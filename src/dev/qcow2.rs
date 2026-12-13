@@ -1,0 +1,868 @@
+//! Pure-Rust QCOW2 v2/v3 block backend using Linux `io_uring` and `miniz_oxide`.
+//!
+//! Supports standard, unallocated, zero, and zlib-compressed clusters, plus
+//! read-only backing file chains (copy-on-write overlays) and refcount-tracked
+//! cluster allocation on writes so `qemu-img check` validates modified images
+//! cleanly. Unsupported features (encryption, external data files, zstd,
+//! extended L2, writable snapshots) are rejected with an explicit error.
+
+use crate::dev::virtio::{BlockBackend, RawDisk, SECTOR};
+use crate::io_uring::IoRing;
+use crate::ram::Ram;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, Error, ErrorKind};
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+
+const QCOW_MAGIC: u32 = 0x5146_49fb;
+const QCOW_OFLAG_COPIED: u64 = 1 << 63;
+const QCOW_OFLAG_COMPRESSED: u64 = 1 << 62;
+const QCOW_L2_ZERO: u64 = 1;
+const L1_OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
+const L2_OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
+const EXT_BACKING_FORMAT: u32 = 0xe279_2aca;
+const MAX_BACKING_DEPTH: usize = 16;
+const L2_CACHE_MAX: usize = 64;
+
+enum BackingDisk {
+    Raw(RawDisk),
+    Qcow2(Box<Qcow2Disk>),
+}
+
+impl BackingDisk {
+    fn read_exact_bytes(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        match self {
+            Self::Raw(raw) => raw.read_exact_bytes(offset, buf),
+            Self::Qcow2(qcow) => qcow.read_exact_bytes(offset, buf),
+        }
+    }
+}
+
+impl RawDisk {
+    /// Reads `buf.len()` bytes at `offset` (zero-filling past EOF for shorter backing files).
+    pub(crate) fn read_exact_bytes(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let limit = self.sectors() * SECTOR;
+        if offset >= limit {
+            buf.fill(0);
+            return Ok(());
+        }
+        let avail = ((limit - offset) as usize).min(buf.len());
+        self.read_host_bytes(offset, &mut buf[..avail])?;
+        if avail < buf.len() {
+            buf[avail..].fill(0);
+        }
+        Ok(())
+    }
+}
+
+/// Pure-Rust QCOW2 v2/v3 image backend.
+pub struct Qcow2Disk {
+    file: File,
+    ring: IoRing,
+    read_only: bool,
+    version: u32,
+    cluster_bits: u32,
+    cluster_size: usize,
+    virtual_size: u64,
+    l1_table_offset: u64,
+    l1_table: Vec<u64>,
+    l2_entries: usize,
+    /// Bounded cache of L2 tables keyed by cluster-aligned file offset.
+    l2_cache: HashMap<u64, Vec<u64>>,
+    refcount_table_offset: u64,
+    refcount_table: Vec<u64>,
+    refcount_bits: u32,
+    refcounts_per_block: u64,
+    /// Next free cluster index in the image file (monotonically grows on allocation).
+    next_cluster: u64,
+    backing: Option<BackingDisk>,
+}
+
+impl Qcow2Disk {
+    pub fn open(path: &Path, read_only: bool) -> io::Result<Self> {
+        Self::open_depth(path, read_only, 0)
+    }
+
+    fn open_depth(path: &Path, read_only: bool, depth: usize) -> io::Result<Self> {
+        if depth > MAX_BACKING_DEPTH {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "qcow2 backing file chain exceeds maximum depth",
+            ));
+        }
+        let file = File::options().read(true).write(!read_only).open(path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < 72 {
+            return Err(Error::new(ErrorKind::InvalidData, "qcow2 image too short"));
+        }
+        let mut ring = IoRing::new(64);
+        let fd = file.as_raw_fd();
+        let header_read = (file_len as usize).min(104);
+        let mut hdr = [0u8; 104];
+        ring.read_exact_at(fd, 0, &mut hdr[..header_read])?;
+
+        let magic = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
+        if magic != QCOW_MAGIC {
+            return Err(Error::new(ErrorKind::InvalidData, "invalid qcow2 magic"));
+        }
+        let version = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
+        if version != 2 && version != 3 {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                format!("unsupported qcow2 version {version}"),
+            ));
+        }
+        let backing_offset = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+        let backing_size = u32::from_be_bytes(hdr[16..20].try_into().unwrap());
+        let cluster_bits = u32::from_be_bytes(hdr[20..24].try_into().unwrap());
+        if !(9..=21).contains(&cluster_bits) {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("invalid qcow2 cluster_bits {cluster_bits}"),
+            ));
+        }
+        let cluster_size = 1usize << cluster_bits;
+        let virtual_size = u64::from_be_bytes(hdr[24..32].try_into().unwrap());
+        let crypt_method = u32::from_be_bytes(hdr[32..36].try_into().unwrap());
+        if crypt_method != 0 {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "encrypted qcow2 images are not supported",
+            ));
+        }
+        let l1_size = u32::from_be_bytes(hdr[36..40].try_into().unwrap()) as usize;
+        let l1_table_offset = u64::from_be_bytes(hdr[40..48].try_into().unwrap());
+        let refcount_table_offset = u64::from_be_bytes(hdr[48..56].try_into().unwrap());
+        let refcount_table_clusters = u32::from_be_bytes(hdr[56..60].try_into().unwrap()) as usize;
+        let nb_snapshots = u32::from_be_bytes(hdr[60..64].try_into().unwrap());
+        if !read_only && nb_snapshots != 0 {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "writable qcow2 images with internal snapshots are not supported",
+            ));
+        }
+
+        let (refcount_order, header_length, autoclear) = if version == 3 {
+            if header_read < 104 {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "truncated qcow2 v3 header",
+                ));
+            }
+            let incompat = u64::from_be_bytes(hdr[72..80].try_into().unwrap());
+            // Bit 0 is dirty bit; bits 1+ (corrupt, external data, zstd, extended L2) unsupported.
+            if incompat & !1 != 0 {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    format!("unsupported qcow2 incompatible_features {incompat:#x}"),
+                ));
+            }
+            let autoclear = u64::from_be_bytes(hdr[88..96].try_into().unwrap());
+            let refcount_order = u32::from_be_bytes(hdr[96..100].try_into().unwrap());
+            let header_length = u32::from_be_bytes(hdr[100..104].try_into().unwrap());
+            if refcount_order > 6 || header_length < 104 || (header_length as u64) > file_len {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "invalid qcow2 v3 refcount_order or header_length",
+                ));
+            }
+            (refcount_order, header_length as u64, autoclear)
+        } else {
+            (4, 72, 0)
+        };
+
+        let refcount_bits = 1u32 << refcount_order;
+        let refcounts_per_block = ((cluster_size as u64) * 8) / (refcount_bits as u64);
+        let l2_entries = cluster_size / 8;
+        let cluster_mask = (cluster_size as u64) - 1;
+        if (l1_table_offset & cluster_mask) != 0 || (refcount_table_offset & cluster_mask) != 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "unaligned qcow2 L1 or refcount table offset",
+            ));
+        }
+
+        // Validate L1 table size against virtual_size and image bounds.
+        let max_l1_entries = 4 * 1024 * 1024; // 32 MiB cap against hostile headers
+        if l1_size > max_l1_entries {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "qcow2 l1_size exceeds limit",
+            ));
+        }
+        let l1_bytes = l1_size
+            .checked_mul(8)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "qcow2 l1_size overflow"))?;
+        if l1_bytes > 0
+            && l1_table_offset
+                .checked_add(l1_bytes as u64)
+                .is_none_or(|end| end > file_len)
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "qcow2 L1 table exceeds file length",
+            ));
+        }
+        let mut l1_raw = vec![0u8; l1_bytes];
+        if !l1_raw.is_empty() {
+            ring.read_exact_at(fd, l1_table_offset, &mut l1_raw)?;
+        }
+        let l1_table: Vec<u64> = l1_raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_be_bytes(*c))
+            .collect();
+
+        // Read refcount table.
+        let rt_bytes = refcount_table_clusters
+            .checked_mul(cluster_size)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "qcow2 refcount table overflow"))?;
+        if rt_bytes > 32 * 1024 * 1024 {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "qcow2 refcount table exceeds limit",
+            ));
+        }
+        if rt_bytes > 0
+            && refcount_table_offset
+                .checked_add(rt_bytes as u64)
+                .is_none_or(|end| end > file_len)
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "qcow2 refcount table exceeds file length",
+            ));
+        }
+        let mut rt_raw = vec![0u8; rt_bytes];
+        if !rt_raw.is_empty() {
+            ring.read_exact_at(fd, refcount_table_offset, &mut rt_raw)?;
+        }
+        let refcount_table: Vec<u64> = rt_raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_be_bytes(*c))
+            .collect();
+
+        // Parse optional header extensions (for backing_file format).
+        let backing_fmt =
+            parse_backing_format(&mut ring, fd, header_length, backing_offset, file_len)?;
+
+        // Open read-only backing file if present.
+        let backing = if backing_offset != 0 && backing_size != 0 {
+            if backing_size > 1023
+                || backing_offset
+                    .checked_add(backing_size as u64)
+                    .is_none_or(|end| end > file_len)
+            {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "invalid qcow2 backing file name range",
+                ));
+            }
+            let mut name_bytes = vec![0u8; backing_size as usize];
+            ring.read_exact_at(fd, backing_offset, &mut name_bytes)?;
+            let name = String::from_utf8(name_bytes).map_err(|_| {
+                Error::new(ErrorKind::InvalidData, "non-UTF8 qcow2 backing file path")
+            })?;
+            let backing_path = resolve_backing_path(path, &name);
+            Some(open_backing(
+                &backing_path,
+                backing_fmt.as_deref(),
+                depth + 1,
+            )?)
+        } else {
+            None
+        };
+
+        // Per QCOW2 v3 spec, clear unknown autoclear features when opening R/W.
+        if !read_only && version == 3 && autoclear != 0 {
+            ring.write_all_at(fd, 88, &0u64.to_be_bytes())?;
+        }
+
+        let next_cluster = file_len.div_ceil(cluster_size as u64).max(1);
+        Ok(Self {
+            file,
+            ring,
+            read_only,
+            version,
+            cluster_bits,
+            cluster_size,
+            virtual_size,
+            l1_table_offset,
+            l1_table,
+            l2_entries,
+            l2_cache: HashMap::with_capacity(L2_CACHE_MAX),
+            refcount_table_offset,
+            refcount_table,
+            refcount_bits,
+            refcounts_per_block,
+            next_cluster,
+            backing,
+        })
+    }
+
+    fn load_l2(&mut self, l2_offset: u64) -> io::Result<&[u64]> {
+        if !self.l2_cache.contains_key(&l2_offset) {
+            if self.l2_cache.len() >= L2_CACHE_MAX {
+                self.l2_cache.clear();
+            }
+            let mut raw = vec![0u8; self.cluster_size];
+            self.ring
+                .read_exact_at(self.file.as_raw_fd(), l2_offset, &mut raw)?;
+            let entries: Vec<u64> = raw
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| u64::from_be_bytes(*c))
+                .collect();
+            self.l2_cache.insert(l2_offset, entries);
+        }
+        Ok(self.l2_cache.get(&l2_offset).unwrap())
+    }
+
+    fn l2_entry(&mut self, guest_cluster: u64) -> io::Result<u64> {
+        let l1_idx = (guest_cluster / self.l2_entries as u64) as usize;
+        let l2_idx = (guest_cluster % self.l2_entries as u64) as usize;
+        let l1_entry = self.l1_table.get(l1_idx).copied().unwrap_or(0);
+        let l2_offset = l1_entry & L1_OFFSET_MASK;
+        if l2_offset == 0 {
+            return Ok(0);
+        }
+        let l2 = self.load_l2(l2_offset)?;
+        Ok(l2[l2_idx])
+    }
+
+    fn read_compressed_cluster(&mut self, l2_entry: u64) -> io::Result<Vec<u8>> {
+        let csize_shift = 62 - (self.cluster_bits - 8);
+        let coffset = l2_entry & ((1u64 << csize_shift) - 1);
+        let nb_csectors = ((l2_entry >> csize_shift) & ((1u64 << (self.cluster_bits - 8)) - 1)) + 1;
+        let csize = (nb_csectors * 512).saturating_sub(coffset & 511) as usize;
+        let file_len = self.file.metadata()?.len();
+        if coffset >= file_len || csize == 0 || csize > self.cluster_size * 2 {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "invalid qcow2 compressed cluster descriptor",
+            ));
+        }
+        let to_read = csize.min((file_len - coffset) as usize);
+        let mut compressed = vec![0u8; to_read];
+        self.ring
+            .read_exact_at(self.file.as_raw_fd(), coffset, &mut compressed)?;
+        let mut out =
+            miniz_oxide::inflate::decompress_to_vec_with_limit(&compressed, self.cluster_size)
+                .map_err(|_| {
+                    Error::new(ErrorKind::InvalidData, "qcow2 deflate decompression failed")
+                })?;
+        if out.len() < self.cluster_size {
+            out.resize(self.cluster_size, 0);
+        }
+        Ok(out)
+    }
+
+    fn read_cluster_slice(
+        &mut self,
+        guest_cluster: u64,
+        in_cluster: usize,
+        dst: &mut [u8],
+    ) -> io::Result<()> {
+        let entry = self.l2_entry(guest_cluster)?;
+        if entry & QCOW_OFLAG_COMPRESSED != 0 {
+            let full = self.read_compressed_cluster(entry)?;
+            dst.copy_from_slice(&full[in_cluster..in_cluster + dst.len()]);
+            return Ok(());
+        }
+        // Standard cluster descriptor: bit 0 marks an explicit zero cluster (v3).
+        if self.version >= 3 && (entry & QCOW_L2_ZERO) != 0 {
+            dst.fill(0);
+            return Ok(());
+        }
+        let host_offset = entry & L2_OFFSET_MASK;
+        if host_offset != 0 {
+            let pos = host_offset
+                .checked_add(in_cluster as u64)
+                .ok_or_else(|| Error::new(ErrorKind::InvalidData, "qcow2 host offset overflow"))?;
+            self.ring.read_exact_at(self.file.as_raw_fd(), pos, dst)?;
+            return Ok(());
+        }
+        if let Some(backing) = &mut self.backing {
+            let guest_off = guest_cluster * (self.cluster_size as u64) + (in_cluster as u64);
+            backing.read_exact_bytes(guest_off, dst)?;
+        } else {
+            dst.fill(0);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_exact_bytes(
+        &mut self,
+        mut offset: u64,
+        mut dst: &mut [u8],
+    ) -> io::Result<()> {
+        while !dst.is_empty() {
+            if offset >= self.virtual_size {
+                dst.fill(0);
+                return Ok(());
+            }
+            let guest_cluster = offset >> self.cluster_bits;
+            let in_cluster = (offset as usize) & (self.cluster_size - 1);
+            let max_rem = (self.virtual_size - offset) as usize;
+            let take = dst.len().min(self.cluster_size - in_cluster).min(max_rem);
+            self.read_cluster_slice(guest_cluster, in_cluster, &mut dst[..take])?;
+            offset += take as u64;
+            dst = &mut dst[take..];
+        }
+        Ok(())
+    }
+
+    fn set_refcount_one(&mut self, cluster_idx: u64) -> io::Result<()> {
+        let rt_idx = (cluster_idx / self.refcounts_per_block) as usize;
+        let rb_idx = cluster_idx % self.refcounts_per_block;
+        if rt_idx >= self.refcount_table.len() {
+            return Err(Error::new(
+                ErrorKind::OutOfMemory,
+                "qcow2 refcount table full",
+            ));
+        }
+        let mut rb_offset = self.refcount_table[rt_idx] & L1_OFFSET_MASK;
+        if rb_offset == 0 {
+            // Allocate a new refcount block cluster and record its own refcount = 1.
+            let rb_cluster = self.next_cluster;
+            self.next_cluster += 1;
+            rb_offset = rb_cluster << self.cluster_bits;
+            let mut zero_block = vec![0u8; self.cluster_size];
+            if rb_cluster / self.refcounts_per_block == rt_idx as u64 {
+                set_refcount_in_buf(
+                    &mut zero_block,
+                    rb_cluster % self.refcounts_per_block,
+                    self.refcount_bits,
+                    1,
+                );
+            }
+            let fd = self.file.as_raw_fd();
+            self.ring.write_all_at(fd, rb_offset, &zero_block)?;
+            self.refcount_table[rt_idx] = rb_offset;
+            self.ring.write_all_at(
+                fd,
+                self.refcount_table_offset + (rt_idx as u64) * 8,
+                &rb_offset.to_be_bytes(),
+            )?;
+            if rb_cluster / self.refcounts_per_block != rt_idx as u64 {
+                self.set_refcount_one(rb_cluster)?;
+            }
+        }
+        // Update the entry for `cluster_idx` inside the refcount block.
+        let fd = self.file.as_raw_fd();
+        if self.refcount_bits >= 8 {
+            let bytes = (self.refcount_bits / 8) as usize;
+            let pos = rb_offset + rb_idx * (bytes as u64);
+            let mut val = [0u8; 8];
+            val[bytes - 1] = 1;
+            self.ring.write_all_at(fd, pos, &val[..bytes])?;
+        } else {
+            let per_byte = (8 / self.refcount_bits) as u64;
+            let byte_off = rb_idx / per_byte;
+            let shift = (rb_idx % per_byte) as u32 * self.refcount_bits;
+            let mask = ((1u8 << self.refcount_bits) - 1) << shift;
+            let mut b = [0u8; 1];
+            self.ring.read_exact_at(fd, rb_offset + byte_off, &mut b)?;
+            b[0] = (b[0] & !mask) | (1u8 << shift);
+            self.ring.write_all_at(fd, rb_offset + byte_off, &b)?;
+        }
+        Ok(())
+    }
+
+    fn alloc_zero_cluster(&mut self) -> io::Result<u64> {
+        let cluster = self.next_cluster;
+        self.next_cluster += 1;
+        let offset = cluster << self.cluster_bits;
+        let zeros = vec![0u8; self.cluster_size];
+        self.ring
+            .write_all_at(self.file.as_raw_fd(), offset, &zeros)?;
+        self.set_refcount_one(cluster)?;
+        Ok(offset)
+    }
+
+    fn ensure_l2_for_write(&mut self, l1_idx: usize) -> io::Result<u64> {
+        if l1_idx >= self.l1_table.len() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "qcow2 write beyond L1 table",
+            ));
+        }
+        let l1_entry = self.l1_table[l1_idx];
+        let cur_offset = l1_entry & L1_OFFSET_MASK;
+        if cur_offset != 0 && (l1_entry & QCOW_OFLAG_COPIED) != 0 {
+            return Ok(cur_offset);
+        }
+        // Allocate a fresh L2 table (copying existing L2 if shared/non-COPIED).
+        let new_l2_offset = self.alloc_zero_cluster()?;
+        let mut l2_entries = vec![0u64; self.l2_entries];
+        if cur_offset != 0 {
+            let existing = self.load_l2(cur_offset)?.to_vec();
+            let mut raw = vec![0u8; self.cluster_size];
+            for (i, &e) in existing.iter().enumerate() {
+                // Cleared COPIED flag on shared child clusters.
+                let shared = e & !QCOW_OFLAG_COPIED;
+                l2_entries[i] = shared;
+                raw[i * 8..(i + 1) * 8].copy_from_slice(&shared.to_be_bytes());
+            }
+            self.ring
+                .write_all_at(self.file.as_raw_fd(), new_l2_offset, &raw)?;
+        }
+        let new_l1 = new_l2_offset | QCOW_OFLAG_COPIED;
+        self.l1_table[l1_idx] = new_l1;
+        self.ring.write_all_at(
+            self.file.as_raw_fd(),
+            self.l1_table_offset + (l1_idx as u64) * 8,
+            &new_l1.to_be_bytes(),
+        )?;
+        if self.l2_cache.len() >= L2_CACHE_MAX {
+            self.l2_cache.clear();
+        }
+        self.l2_cache.insert(new_l2_offset, l2_entries);
+        Ok(new_l2_offset)
+    }
+
+    fn write_cluster_slice(
+        &mut self,
+        guest_cluster: u64,
+        in_cluster: usize,
+        src: &[u8],
+    ) -> io::Result<()> {
+        if self.read_only {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "qcow2 image is read-only",
+            ));
+        }
+        let l1_idx = (guest_cluster / self.l2_entries as u64) as usize;
+        let l2_idx = (guest_cluster % self.l2_entries as u64) as usize;
+        let l2_offset = self.ensure_l2_for_write(l1_idx)?;
+        let cur_l2 = self.load_l2(l2_offset)?[l2_idx];
+
+        let is_writable_in_place = (cur_l2 & QCOW_OFLAG_COMPRESSED) == 0
+            && (cur_l2 & QCOW_OFLAG_COPIED) != 0
+            && (cur_l2 & L2_OFFSET_MASK) != 0
+            && !(self.version >= 3 && (cur_l2 & QCOW_L2_ZERO) != 0);
+
+        let host_offset = if is_writable_in_place {
+            cur_l2 & L2_OFFSET_MASK
+        } else {
+            // Copy-on-write: read full cluster if partial write, then allocate new cluster.
+            let mut full = if in_cluster == 0 && src.len() == self.cluster_size {
+                vec![0u8; self.cluster_size]
+            } else {
+                let mut buf = vec![0u8; self.cluster_size];
+                self.read_cluster_slice(guest_cluster, 0, &mut buf)?;
+                buf
+            };
+            full[in_cluster..in_cluster + src.len()].copy_from_slice(src);
+            let cluster = self.next_cluster;
+            self.next_cluster += 1;
+            let new_offset = cluster << self.cluster_bits;
+            let fd = self.file.as_raw_fd();
+            self.ring.write_all_at(fd, new_offset, &full)?;
+            self.set_refcount_one(cluster)?;
+            let new_l2 = new_offset | QCOW_OFLAG_COPIED;
+            if let Some(entries) = self.l2_cache.get_mut(&l2_offset) {
+                entries[l2_idx] = new_l2;
+            }
+            self.ring
+                .write_all_at(fd, l2_offset + (l2_idx as u64) * 8, &new_l2.to_be_bytes())?;
+            return Ok(());
+        };
+
+        self.ring.write_all_at(
+            self.file.as_raw_fd(),
+            host_offset + (in_cluster as u64),
+            src,
+        )?;
+        Ok(())
+    }
+
+    fn write_all_bytes(&mut self, mut offset: u64, mut src: &[u8]) -> io::Result<()> {
+        while !src.is_empty() {
+            let guest_cluster = offset >> self.cluster_bits;
+            let in_cluster = (offset as usize) & (self.cluster_size - 1);
+            let take = src.len().min(self.cluster_size - in_cluster);
+            self.write_cluster_slice(guest_cluster, in_cluster, &src[..take])?;
+            offset += take as u64;
+            src = &src[take..];
+        }
+        Ok(())
+    }
+}
+
+impl BlockBackend for Qcow2Disk {
+    fn sectors(&self) -> u64 {
+        self.virtual_size / SECTOR
+    }
+
+    fn read_segments(&mut self, ram: &Ram, segs: &[(u64, usize, u64)]) -> Option<bool> {
+        let mut buf = Vec::new();
+        for &(pa, len, file_offset) in segs {
+            ram.host_range(pa, len)?;
+            if len == 0 {
+                continue;
+            }
+            buf.resize(len, 0);
+            if self.read_exact_bytes(file_offset, &mut buf).is_err() {
+                return Some(false);
+            }
+            ram.write_bytes(pa, &buf)?;
+        }
+        Some(true)
+    }
+
+    fn write_segments(&mut self, ram: &Ram, segs: &[(u64, usize, u64)]) -> Option<bool> {
+        let mut buf = Vec::new();
+        for &(pa, len, file_offset) in segs {
+            ram.host_range(pa, len)?;
+            if len == 0 {
+                continue;
+            }
+            buf.resize(len, 0);
+            ram.read_bytes(pa, &mut buf)?;
+            if self.write_all_bytes(file_offset, &buf).is_err() {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
+    fn flush(&mut self) -> bool {
+        self.ring.fdatasync(self.file.as_raw_fd()).is_ok()
+    }
+}
+
+fn set_refcount_in_buf(buf: &mut [u8], idx: u64, refcount_bits: u32, val: u8) {
+    if refcount_bits >= 8 {
+        let bytes = (refcount_bits / 8) as usize;
+        let pos = (idx as usize) * bytes;
+        if pos + bytes <= buf.len() {
+            buf[pos + bytes - 1] = val;
+        }
+    } else {
+        let per_byte = (8 / refcount_bits) as u64;
+        let byte_off = (idx / per_byte) as usize;
+        let shift = (idx % per_byte) as u32 * refcount_bits;
+        let mask = ((1u8 << refcount_bits) - 1) << shift;
+        if byte_off < buf.len() {
+            buf[byte_off] = (buf[byte_off] & !mask) | ((val << shift) & mask);
+        }
+    }
+}
+
+fn parse_backing_format(
+    ring: &mut IoRing,
+    fd: std::os::fd::RawFd,
+    start: u64,
+    backing_offset: u64,
+    file_len: u64,
+) -> io::Result<Option<String>> {
+    let mut pos = start;
+    let limit = if backing_offset > start {
+        backing_offset.min(file_len)
+    } else {
+        file_len
+    };
+    let mut ext_hdr = [0u8; 8];
+    let mut count = 0usize;
+    while pos + 8 <= limit && count < 64 {
+        count += 1;
+        ring.read_exact_at(fd, pos, &mut ext_hdr)?;
+        let ext_type = u32::from_be_bytes(ext_hdr[0..4].try_into().unwrap());
+        let ext_len = u32::from_be_bytes(ext_hdr[4..8].try_into().unwrap()) as u64;
+        pos += 8;
+        if ext_type == 0 {
+            break;
+        }
+        let padded = ext_len
+            .checked_next_multiple_of(8)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "qcow2 extension overflow"))?;
+        if pos.checked_add(padded).is_none_or(|end| end > limit) {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "qcow2 header extension out of bounds",
+            ));
+        }
+        if ext_type == EXT_BACKING_FORMAT && ext_len <= 64 {
+            let mut fmt_bytes = vec![0u8; ext_len as usize];
+            ring.read_exact_at(fd, pos, &mut fmt_bytes)?;
+            let fmt = String::from_utf8(fmt_bytes)
+                .map_err(|_| Error::new(ErrorKind::InvalidData, "non-UTF8 backing format"))?;
+            return Ok(Some(fmt));
+        }
+        pos += padded;
+    }
+    Ok(None)
+}
+
+fn resolve_backing_path(image: &Path, backing: &str) -> PathBuf {
+    let bp = Path::new(backing);
+    if bp.is_absolute() {
+        bp.to_path_buf()
+    } else {
+        image.parent().unwrap_or_else(|| Path::new(".")).join(bp)
+    }
+}
+
+fn open_backing(path: &Path, format: Option<&str>, depth: usize) -> io::Result<BackingDisk> {
+    let is_qcow2 = match format {
+        Some("qcow2") => true,
+        Some("raw") => false,
+        Some(other) => {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                format!("unsupported qcow2 backing format {other:?}"),
+            ));
+        }
+        None => {
+            // Auto-detect magic when backing format extension is absent.
+            let file = File::open(path)?;
+            let mut ring = IoRing::new(8);
+            let mut magic = [0u8; 4];
+            file.metadata()?.len() >= 4
+                && ring.read_exact_at(file.as_raw_fd(), 0, &mut magic).is_ok()
+                && u32::from_be_bytes(magic) == QCOW_MAGIC
+        }
+    };
+    if is_qcow2 {
+        Ok(BackingDisk::Qcow2(Box::new(Qcow2Disk::open_depth(
+            path, true, depth,
+        )?)))
+    } else {
+        let file = File::open(path)?;
+        Ok(BackingDisk::Raw(RawDisk::new(file)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("armemu-qcow2-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn qcow2_rw_compressed_and_backing_cow_match_qemu_img() {
+        if Command::new("qemu-img").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = temp_dir("interop");
+        let raw_base = dir.join("base.raw");
+        let comp_qcow = dir.join("base-compressed.qcow2");
+        let overlay = dir.join("overlay.qcow2");
+
+        // Build a 1 MiB raw image with deterministic pattern spanning 16 clusters.
+        let mut raw_data = vec![0u8; 1024 * 1024];
+        for (i, b) in raw_data.iter_mut().enumerate() {
+            // Mix compressible runs and varied bytes across clusters.
+            *b = if (i / 65536) % 2 == 0 {
+                ((i / 512) & 0xff) as u8
+            } else {
+                0x42
+            };
+        }
+        std::fs::write(&raw_base, &raw_data).unwrap();
+
+        // Convert to zlib-compressed QCOW2 v3.
+        assert!(
+            Command::new("qemu-img")
+                .args(["convert", "-c", "-f", "raw", "-O", "qcow2"])
+                .args([raw_base.to_str().unwrap(), comp_qcow.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // Read back the compressed image via Qcow2Disk and verify byte-for-byte.
+        let mut base_disk = Qcow2Disk::open(&comp_qcow, true).unwrap();
+        assert_eq!(base_disk.sectors(), 2048);
+        let mut got = vec![0u8; raw_data.len()];
+        base_disk.read_exact_bytes(0, &mut got).unwrap();
+        assert_eq!(got, raw_data);
+
+        // Create a CoW overlay backed by the compressed QCOW2 image.
+        assert!(
+            Command::new("qemu-img")
+                .args(["create", "-f", "qcow2", "-F", "qcow2", "-b"])
+                .arg(&comp_qcow)
+                .arg(&overlay)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let ram = Ram::new(0x4000_0000, 2 << 20).unwrap();
+        let mut ov = Qcow2Disk::open(&overlay, false).unwrap();
+        // Partial write inside cluster 0 + full cluster write at cluster 3.
+        let patch = [0xa5u8; 4096];
+        ram.write_bytes(0x4000_0000, &patch).unwrap();
+        let full_c3 = [0x3cu8; 65536];
+        ram.write_bytes(0x4001_0000, &full_c3).unwrap();
+        assert_eq!(
+            ov.write_segments(
+                &ram,
+                &[(0x4000_0000, 4096, 512), (0x4001_0000, 65536, 3 * 65536)]
+            ),
+            Some(true)
+        );
+        assert!(ov.flush());
+        drop(ov);
+
+        // Verify `qemu-img check` accepts our modified QCOW2 image cleanly!
+        let check = Command::new("qemu-img")
+            .args(["check", overlay.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            check.status.success(),
+            "qemu-img check failed: {}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+
+        // Re-open and verify patched + unpatched bytes match expected ground truth.
+        let mut expected = raw_data;
+        expected[512..512 + 4096].copy_from_slice(&patch);
+        expected[3 * 65536..4 * 65536].copy_from_slice(&full_c3);
+        let mut ov2 = Qcow2Disk::open(&overlay, true).unwrap();
+        let mut verify = vec![0u8; expected.len()];
+        ov2.read_exact_bytes(0, &mut verify).unwrap();
+        assert_eq!(verify, expected);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_corrupt_and_unsupported_qcow2_headers() {
+        let dir = temp_dir("corrupt");
+        let p = dir.join("bad.qcow2");
+        // Too short.
+        std::fs::write(&p, b"QFI\xfb").unwrap();
+        assert!(Qcow2Disk::open(&p, true).is_err());
+        // Bad magic.
+        std::fs::write(&p, vec![0u8; 128]).unwrap();
+        assert!(Qcow2Disk::open(&p, true).is_err());
+        // Unsupported incompatible feature (zstd bit 3).
+        let mut hdr = vec![0u8; 128];
+        hdr[0..4].copy_from_slice(&QCOW_MAGIC.to_be_bytes());
+        hdr[4..8].copy_from_slice(&3u32.to_be_bytes());
+        hdr[20..24].copy_from_slice(&16u32.to_be_bytes());
+        hdr[72..80].copy_from_slice(&(1u64 << 3).to_be_bytes());
+        hdr[96..100].copy_from_slice(&4u32.to_be_bytes());
+        hdr[100..104].copy_from_slice(&104u32.to_be_bytes());
+        std::fs::write(&p, &hdr).unwrap();
+        assert!(Qcow2Disk::open(&p, true).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
