@@ -16,10 +16,19 @@ const C: u8 = 2;
 const V: u8 = 1;
 
 const PSCI_VERSION: u32 = 0x8400_0000;
+const PSCI_CPU_OFF: u32 = 0x8400_0002;
+const PSCI_CPU_ON_32: u32 = 0x8400_0003;
+const PSCI_CPU_ON_64: u32 = 0xc400_0003;
+const PSCI_AFFINITY_INFO_32: u32 = 0x8400_0004;
+const PSCI_AFFINITY_INFO_64: u32 = 0xc400_0004;
 const PSCI_MIGRATE_INFO_TYPE: u32 = 0x8400_0006;
 const PSCI_SYSTEM_OFF: u32 = 0x8400_0008;
 const PSCI_SYSTEM_RESET: u32 = 0x8400_0009;
+const PSCI_FEATURES: u32 = 0x8400_000a;
+const PSCI_SUCCESS: u64 = 0;
 const PSCI_NOT_SUPPORTED: u64 = -1i64 as u64;
+const PSCI_INVALID_PARAMETERS: u64 = -2i64 as u64;
+const PSCI_ALREADY_ON: u64 = -4i64 as u64;
 /// Fault status code for an alignment fault.
 const ALIGNMENT: u8 = 0x21;
 
@@ -263,12 +272,53 @@ impl Cpu {
         }
     }
 
-    fn firmware_call(&mut self) -> Result<(), Fault> {
-        self.x[0] = match self.x[0] as u32 {
+    /// PSCI over HVC, supporting SMP bring-up, hotplug and system shutdown.
+    fn firmware_call(&mut self, board: &Board) -> Result<(), Fault> {
+        let function = self.x[0] as u32;
+        self.x[0] = match function {
             PSCI_VERSION => 2,
+            PSCI_CPU_OFF => return Err(Fault::CpuOff),
+            PSCI_CPU_ON_32 | PSCI_CPU_ON_64 => {
+                let target = self.x[1];
+                let entry = self.x[2];
+                let context = self.x[3];
+                if let Ok(id) = usize::try_from(target) {
+                    match board.cpu_on(id, entry, context) {
+                        Ok(()) => PSCI_SUCCESS,
+                        Err(true) => PSCI_ALREADY_ON,
+                        Err(false) => PSCI_INVALID_PARAMETERS,
+                    }
+                } else {
+                    PSCI_INVALID_PARAMETERS
+                }
+            }
+            PSCI_AFFINITY_INFO_32 | PSCI_AFFINITY_INFO_64 => {
+                let target = self.x[1];
+                match usize::try_from(target)
+                    .ok()
+                    .and_then(|id| board.cpu_is_on(id))
+                {
+                    Some(true) => 0,  // ON
+                    Some(false) => 1, // OFF
+                    None => PSCI_INVALID_PARAMETERS,
+                }
+            }
             PSCI_MIGRATE_INFO_TYPE => 2,
             PSCI_SYSTEM_OFF => return Err(Fault::PowerOff),
             PSCI_SYSTEM_RESET => return Err(Fault::Reset),
+            PSCI_FEATURES => match self.x[1] as u32 {
+                PSCI_VERSION
+                | PSCI_CPU_OFF
+                | PSCI_CPU_ON_32
+                | PSCI_CPU_ON_64
+                | PSCI_AFFINITY_INFO_32
+                | PSCI_AFFINITY_INFO_64
+                | PSCI_MIGRATE_INFO_TYPE
+                | PSCI_SYSTEM_OFF
+                | PSCI_SYSTEM_RESET
+                | PSCI_FEATURES => PSCI_SUCCESS,
+                _ => PSCI_NOT_SUPPORTED,
+            },
             _ => PSCI_NOT_SUPPORTED,
         };
         Ok(())
@@ -616,7 +666,7 @@ impl Cpu {
             Insn::Svc(imm) => return Err(Fault::Svc(imm)),
             Insn::Brk(imm) => return Err(Fault::Brk(imm)),
             // PSCI uses the HVC conduit. No EL2 or EL3 exists otherwise.
-            Insn::Hvc(_) if self.el == 1 => self.firmware_call()?,
+            Insn::Hvc(_) if self.el == 1 => self.firmware_call(board)?,
             Insn::Hvc(_) | Insn::Smc(_) => return Err(Fault::Undefined),
             Insn::Eret => {
                 if self.el == 0 {
@@ -624,6 +674,10 @@ impl Cpu {
                 }
                 self.exception_return();
                 return Ok(());
+            }
+            Insn::Hint(1 | 2) => {
+                std::hint::spin_loop();
+                self.sync_tlb(board);
             }
             Insn::Hint(_) | Insn::Prefetch => (),
             Insn::Barrier => {

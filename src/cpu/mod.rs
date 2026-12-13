@@ -52,13 +52,15 @@ pub enum Fault {
     PcAlignment,
     SpAlignment,
     IllegalState,
+    CpuOff,
     PowerOff,
     Reset,
 }
 
-/// Why the machine stopped.
+/// Why the machine or a vCPU stopped.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Stop {
+    CpuOff,
     PowerOff,
     Reset,
     /// The guest executed something armemu lacks.
@@ -402,7 +404,7 @@ impl Cpu {
             }
             Fault::SpAlignment => (0x26, 0),
             Fault::IllegalState => (0x0e, 0),
-            Fault::PowerOff | Fault::Reset => unreachable!(),
+            Fault::CpuOff | Fault::PowerOff | Fault::Reset => unreachable!(),
         };
         self.sys.esr = class << 26 | 1 << 25 | iss;
         self.diag.taken[class as usize] += 1;
@@ -579,6 +581,7 @@ impl Cpu {
     #[cold]
     fn handle_fault(&mut self, board: &Board, fault: Fault) -> Result<(), Stop> {
         match fault {
+            Fault::CpuOff => Err(Stop::CpuOff),
             Fault::PowerOff => Err(Stop::PowerOff),
             Fault::Reset => Err(Stop::Reset),
             Fault::Unimplemented if !self.lenient => {
@@ -629,12 +632,16 @@ impl Cpu {
         }
     }
 
-    /// Runs until the guest powers off or hits an unimplemented instruction.
+    /// Runs until the guest powers off, turns off this vCPU, or hits an
+    /// unimplemented instruction.
     pub fn run(&mut self, board: &Board) -> Stop {
         let vcpu = self.vcpu_index();
         self.tlb_epoch = board.register_vcpu(vcpu);
         let stop = self.run_loop(board);
         board.unregister_vcpu(vcpu);
+        if stop == Stop::CpuOff {
+            board.cpu_off(vcpu);
+        }
         stop
     }
 
@@ -642,7 +649,7 @@ impl Cpu {
         loop {
             self.poll(board);
             if board.is_stopped() {
-                return board.take_stop().unwrap_or(Stop::PowerOff);
+                return Stop::PowerOff;
             }
             if self.irq && self.daif & MASK_I == 0 {
                 if board.irq_pending(self.vcpu_index()) {
@@ -656,8 +663,11 @@ impl Cpu {
                     self.countdown -= 1;
                     self.instructions += 1;
                     if let Err(stop) = self.step(board) {
-                        board.request_stop(stop);
-                        return board.take_stop().unwrap_or(Stop::PowerOff);
+                        if stop != Stop::CpuOff {
+                            board.request_stop(stop);
+                            return Stop::PowerOff;
+                        }
+                        return Stop::CpuOff;
                     }
                 }
                 continue;
@@ -689,12 +699,63 @@ impl Cpu {
                 if let Err(fault) = result
                     && let Err(stop) = self.handle_fault(board, fault)
                 {
-                    board.request_stop(stop);
-                    return board.take_stop().unwrap_or(Stop::PowerOff);
+                    if stop != Stop::CpuOff {
+                        board.request_stop(stop);
+                        return Stop::PowerOff;
+                    }
+                    return Stop::CpuOff;
                 }
             }
         }
     }
+}
+
+/// Runs vCPU 0 on the calling thread and manages secondary vCPU threads
+/// (`1..board.vcpus()`) powered on/off via PSCI until the machine stops.
+/// Returns `(stop_reason, total_instructions_across_vcpus)`.
+pub fn run_machine(
+    board: &Arc<Board>,
+    entry: u64,
+    tree: u64,
+    lenient: bool,
+    trace: bool,
+    stats: Option<Stats>,
+) -> (Stop, u64) {
+    let vcpus = board.vcpus();
+    let total = std::sync::atomic::AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for id in 1..vcpus {
+            let b = Arc::clone(board);
+            let total_ref = &total;
+            scope.spawn(move || {
+                while let Some(start) = b.wait_for_cpu_on(id) {
+                    let mut cpu = Cpu::new(Arc::clone(&b.ram), start.entry, start.context);
+                    cpu.arch.vcpu_id = id as u64;
+                    cpu.lenient = lenient;
+                    cpu.trace = trace;
+                    let stop = cpu.run(&b);
+                    total_ref.fetch_add(cpu.instructions, std::sync::atomic::Ordering::Relaxed);
+                    if stop != Stop::CpuOff || b.is_stopped() {
+                        break;
+                    }
+                }
+            });
+        }
+
+        let mut cpu0 = Cpu::new(Arc::clone(&board.ram), entry, tree);
+        cpu0.lenient = lenient;
+        cpu0.trace = trace;
+        if let Some(s) = stats {
+            cpu0.set_stats(s);
+        }
+        cpu0.run(board);
+        total.fetch_add(cpu0.instructions, std::sync::atomic::Ordering::Relaxed);
+        if !board.is_stopped() {
+            board.request_stop(Stop::PowerOff);
+        }
+    });
+    let stop = board.take_stop().unwrap_or(Stop::PowerOff);
+    (stop, total.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 #[cfg(test)]
@@ -953,5 +1014,51 @@ pub mod tests {
 
         t0.join().unwrap();
         t1.join().unwrap();
+    }
+
+    #[test]
+    fn psci_cpu_on_brings_up_secondary_vcpu() {
+        let ram = Arc::new(Ram::new(0x4000_0000, 1 << 20).unwrap());
+        let board = Arc::new(Board::new(Arc::clone(&ram), 2, None));
+        // CPU 0: PSCI_CPU_ON_64(target=1, entry=0x4000_0100, context=0x4000_2000),
+        // spin-wait on LDAR [0x4000_2000], then PSCI_SYSTEM_OFF.
+        let cpu0: [u32; 13] = [
+            0xd2b8_8000, // movz x0, #0xc400, lsl #16
+            0xf280_0060, // movk x0, #0x0003
+            0xd280_0021, // movz x1, #1
+            0xd2a8_0002, // movz x2, #0x4000, lsl #16
+            0xf280_2002, // movk x2, #0x0100
+            0xd2a8_0003, // movz x3, #0x4000, lsl #16
+            0xf284_0003, // movk x3, #0x2000
+            0xd400_0002, // hvc  #0
+            0xc8df_fc64, // ldar x4, [x3]
+            0xb4ff_ffe4, // cbz  x4, -4
+            0xd2b0_8000, // movz x0, #0x8400, lsl #16
+            0xf280_0100, // movk x0, #0x0008
+            0xd400_0002, // hvc  #0
+        ];
+        // CPU 1 at 0x4000_0100: read MPIDR_EL1, store (Aff0 + 0x550) via STLR [x0],
+        // then PSCI_CPU_OFF.
+        let cpu1: [u32; 7] = [
+            0xd538_00a1, // mrs  x1, mpidr_el1
+            0x9240_1c21, // and  x1, x1, #0xff
+            0x9115_4021, // add  x1, x1, #0x550
+            0xc89f_fc01, // stlr x1, [x0]
+            0xd2b0_8000, // movz x0, #0x8400, lsl #16
+            0xf280_0040, // movk x0, #0x0002
+            0xd400_0002, // hvc  #0
+        ];
+        for (i, w) in cpu0.iter().enumerate() {
+            ram.write_bytes(0x4000_0000 + 4 * i as u64, &w.to_le_bytes())
+                .unwrap();
+        }
+        for (i, w) in cpu1.iter().enumerate() {
+            ram.write_bytes(0x4000_0100 + 4 * i as u64, &w.to_le_bytes())
+                .unwrap();
+        }
+        let (stop, insns) = run_machine(&board, 0x4000_0000, 0, false, false, None);
+        assert_eq!(stop, Stop::PowerOff);
+        assert!(insns > 13);
+        assert_eq!(ram.read_u64(0x4000_2000), Some(0x551));
     }
 }

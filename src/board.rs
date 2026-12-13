@@ -15,7 +15,7 @@ use crate::ram::Ram;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::Thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -67,7 +67,22 @@ pub enum TlbOp {
 
 const TLB_LOG: usize = 64;
 
-/// Cache-line-isolated per-vCPU IRQ hint, shootdown ack and `WFI` wake handle.
+/// Entry point and context passed by `PSCI_CPU_ON` to a secondary vCPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuStart {
+    pub entry: u64,
+    pub context: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CpuPower {
+    Off,
+    Pending(CpuStart),
+    On,
+}
+
+/// Cache-line-isolated per-vCPU IRQ hint, shootdown ack, PSCI power state
+/// and `WFI` wake handle.
 #[repr(align(64))]
 struct VcpuWake {
     irq_pending: AtomicBool,
@@ -75,16 +90,24 @@ struct VcpuWake {
     sleeping: AtomicBool,
     tlb_seen: AtomicU64,
     thread: Mutex<Option<Thread>>,
+    power: Mutex<CpuPower>,
+    power_cv: Condvar,
 }
 
 impl VcpuWake {
-    fn new() -> Self {
+    fn new(initially_on: bool) -> Self {
         Self {
             irq_pending: AtomicBool::new(false),
             online: AtomicBool::new(false),
             sleeping: AtomicBool::new(false),
             tlb_seen: AtomicU64::new(0),
             thread: Mutex::new(None),
+            power: Mutex::new(if initially_on {
+                CpuPower::On
+            } else {
+                CpuPower::Off
+            }),
+            power_cv: Condvar::new(),
         }
     }
 
@@ -163,7 +186,7 @@ impl Board {
             uart_dirty: AtomicBool::new(false),
             console_rx_pending: AtomicBool::new(false),
             rtc_armed: AtomicBool::new(false),
-            wakes: (0..vcpus).map(|_| VcpuWake::new()).collect(),
+            wakes: (0..vcpus).map(|id| VcpuWake::new(id == 0)).collect(),
             tlb_epoch: AtomicU64::new(0),
             tlb_log: Mutex::new([TlbOp::All; TLB_LOG]),
             quit: OnceLock::new(),
@@ -201,6 +224,54 @@ impl Board {
         if let Some(wake) = self.wakes.get(vcpu) {
             wake.online.store(false, Ordering::Release);
             *wake.thread.lock().unwrap() = None;
+        }
+    }
+
+    /// Powers on a secondary vCPU via `PSCI_CPU_ON`.
+    /// Returns `Ok(())` on success, `Err(true)` if already on, `Err(false)` if invalid ID.
+    pub fn cpu_on(&self, target: usize, entry: u64, context: u64) -> Result<(), bool> {
+        let Some(wake) = self.wakes.get(target) else {
+            return Err(false);
+        };
+        let mut power = wake.power.lock().unwrap();
+        if *power != CpuPower::Off {
+            return Err(true);
+        }
+        *power = CpuPower::Pending(CpuStart { entry, context });
+        wake.power_cv.notify_one();
+        Ok(())
+    }
+
+    /// Marks `vcpu` powered off via `PSCI_CPU_OFF`.
+    pub fn cpu_off(&self, vcpu: usize) {
+        if let Some(wake) = self.wakes.get(vcpu) {
+            let mut power = wake.power.lock().unwrap();
+            *power = CpuPower::Off;
+            wake.power_cv.notify_all();
+        }
+    }
+
+    /// Returns `Some(true)` if `target` is ON (or pending ON), `Some(false)` if OFF,
+    /// or `None` if `target` is out of range.
+    pub fn cpu_is_on(&self, target: usize) -> Option<bool> {
+        let wake = self.wakes.get(target)?;
+        Some(*wake.power.lock().unwrap() != CpuPower::Off)
+    }
+
+    /// Blocks a secondary vCPU worker thread until `PSCI_CPU_ON` starts it or
+    /// the machine stops.
+    pub fn wait_for_cpu_on(&self, vcpu: usize) -> Option<CpuStart> {
+        let wake = self.wakes.get(vcpu)?;
+        let mut power = wake.power.lock().unwrap();
+        loop {
+            if self.is_stopped() {
+                return None;
+            }
+            if let CpuPower::Pending(start) = *power {
+                *power = CpuPower::On;
+                return Some(start);
+            }
+            power = wake.power_cv.wait(power).unwrap();
         }
     }
 
@@ -289,6 +360,10 @@ impl Board {
         }
         drop(slot);
         self.stopped.store(true, Ordering::Release);
+        for wake in &self.wakes {
+            let _guard = wake.power.lock().unwrap();
+            wake.power_cv.notify_all();
+        }
         self.wake_all();
     }
 

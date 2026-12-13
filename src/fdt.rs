@@ -1,4 +1,4 @@
-//! Device tree for the single-core virt board.
+//! Device tree for the virt board (1..=8 vCPUs, GICv2).
 use crate::board::{
     GIC_BASE, RAM_BASE, RTC_BASE, RTC_SIZE, RTC_SPI, UART_BASE, UART_SIZE, UART_SPI, VIRTIO_BASE,
     VIRTIO_SIZE, VIRTIO_SPI,
@@ -11,7 +11,9 @@ pub fn build(
     args: &str,
     seed: &[u8; 40],
     disk: bool,
+    vcpus: usize,
 ) -> Result<Vec<u8>, Error> {
+    assert!((1..=8).contains(&vcpus), "GICv2 supports 1..=8 vCPUs");
     let mut fdt = FdtWriter::new()?;
     let root = fdt.begin_node("")?;
     fdt.property_string("compatible", "linux,dummy-virt")?;
@@ -38,11 +40,15 @@ pub fn build(
     let cpus = fdt.begin_node("cpus")?;
     fdt.property_u32("#address-cells", 1)?;
     fdt.property_u32("#size-cells", 0)?;
-    let node = fdt.begin_node("cpu@0")?;
-    fdt.property_string("device_type", "cpu")?;
-    fdt.property_string("compatible", "arm,armv8")?;
-    fdt.property_u32("reg", 0)?;
-    fdt.end_node(node)?;
+    for cpu in 0..vcpus {
+        let name = format!("cpu@{cpu}");
+        let node = fdt.begin_node(&name)?;
+        fdt.property_string("device_type", "cpu")?;
+        fdt.property_string("compatible", "arm,armv8")?;
+        fdt.property_u32("reg", cpu as u32)?;
+        fdt.property_string("enable-method", "psci")?;
+        fdt.end_node(node)?;
+    }
     fdt.end_node(cpus)?;
 
     let node = fdt.begin_node("psci")?;
@@ -62,9 +68,12 @@ pub fn build(
     let node = fdt.begin_node("timer")?;
     fdt.property_string("compatible", "arm,armv8-timer")?;
     fdt.property_null("always-on")?;
+    let ppi_flags = (((1u32 << vcpus) - 1) << 8) | 4;
     fdt.property_array_u32(
         "interrupts",
-        &[1, 13, 0x104, 1, 14, 0x104, 1, 11, 0x104, 1, 10, 0x104],
+        &[
+            1, 13, ppi_flags, 1, 14, ppi_flags, 1, 11, ppi_flags, 1, 10, ppi_flags,
+        ],
     )?;
     fdt.end_node(node)?;
 
@@ -115,20 +124,23 @@ mod tests {
     fn describes_the_configured_machine() {
         let seed = [7; 40];
         let initrd = Some(0x4800_0000..0x4900_0000);
-        let tree = build(1 << 30, initrd, "quiet", &seed, false).unwrap();
+        let tree = build(1 << 30, initrd, "quiet", &seed, false, 4).unwrap();
         assert_eq!(tree[..4], [0xd0, 0x0d, 0xfe, 0xed]);
-        let expected: [&[u8]; 5] = [
+        let expected: [&[u8]; 7] = [
             b"arm,pl011",
             b"arm,pl031",
             b"arm,psci-0.2",
+            b"cpu@3",
+            b"enable-method",
             b"quiet",
             b"linux,initrd-end",
         ];
         assert!(expected.iter().all(|text| contains(&tree, text)));
         assert!(!contains(&tree, b"virtio,mmio"));
         // Without an initramfs the properties are absent; a disk adds a node.
-        let tree = build(1 << 30, None, "", &seed, true).unwrap();
+        let tree = build(1 << 30, None, "", &seed, true, 1).unwrap();
         assert!(!contains(&tree, b"linux,initrd-end"));
+        assert!(!contains(&tree, b"cpu@1"));
         assert!(contains(&tree, b"virtio,mmio"));
     }
 }

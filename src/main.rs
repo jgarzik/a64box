@@ -9,7 +9,7 @@ mod loader;
 mod ram;
 
 use board::{Board, RAM_BASE};
-use cpu::{Cpu, Stop};
+use cpu::Stop;
 use std::error::Error;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -20,8 +20,9 @@ use std::sync::Arc;
 compile_error!("armemu requires x86-64 Linux");
 
 const USAGE: &str = "armemu -kernel Image [-initrd FILE] [-append CMDLINE] [-m MiB] \
-[-drive file=FILE,format=raw,if=virtio[,readonly=on]] [-machine virt] [-smp 1] [-nographic]";
+[-drive file=FILE,format=raw,if=virtio[,readonly=on]] [-machine virt] [-smp 1..=8] [-nographic]";
 const MAX_MIB: u64 = 64 << 10;
+const MAX_SMP: usize = 8;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Config {
@@ -29,6 +30,7 @@ struct Config {
     initrd: Option<PathBuf>,
     cmdline: String,
     mib: u64,
+    smp: usize,
     drive: Option<Drive>,
     /// Report unimplemented instructions to the guest as undefined.
     lenient: bool,
@@ -72,6 +74,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, Str
     let mut kernel = None;
     let mut initrd = None;
     let mut mib = 2048;
+    let mut smp = 1;
     let mut cmdline = "console=ttyAMA0".to_owned();
     let mut lenient = false;
     let (mut drive, mut device) = (None, None);
@@ -97,7 +100,13 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, Str
                 device = Some(id.ok_or(format!("unsupported device {text:?}"))?.to_owned());
             }
             Some("-machine") if value()? == "virt" => (),
-            Some("-smp") if value()? == "1" => (),
+            Some("-smp") => {
+                smp = value()?
+                    .to_str()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&n| (1..=MAX_SMP).contains(&n))
+                    .ok_or_else(|| format!("expected -smp 1..={MAX_SMP}"))?
+            }
             Some("-nographic") => (),
             Some("--lenient") => lenient = true,
             Some("--help") => return Ok(None),
@@ -124,6 +133,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, Str
         initrd,
         cmdline,
         mib,
+        smp,
         drive,
         lenient,
     }))
@@ -150,25 +160,25 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
         config.initrd.as_deref(),
         &config.cmdline,
         disk.is_some(),
+        config.smp,
     )?;
-    let board = Arc::new(Board::new(Arc::clone(&ram), 1, disk));
+    let board = Arc::new(Board::new(Arc::clone(&ram), config.smp, disk));
     let wake = Arc::clone(&board);
     board.attach_console(console::start(move || wake.notify_console()));
-    let mut cpu = Cpu::new(ram, entry, tree);
-    cpu.lenient = config.lenient;
-    cpu.trace = std::env::var_os("ARMEMU_TRACE").is_some_and(|value| value == "1");
-    if let Some(path) = std::env::var_os("ARMEMU_STATS") {
+    let trace = std::env::var_os("ARMEMU_TRACE").is_some_and(|value| value == "1");
+    let stats = if let Some(path) = std::env::var_os("ARMEMU_STATS") {
         let log = std::fs::File::create(&path)
             .map_err(|error| format!("{}: {error}", std::path::Path::new(&path).display()))?;
-        cpu.set_stats(cpu::Stats::new(Box::new(log)));
-    }
-    let stop = cpu.run(&board);
+        Some(cpu::Stats::new(Box::new(log)))
+    } else {
+        None
+    };
+    let (stop, instructions) = cpu::run_machine(&board, entry, tree, config.lenient, trace, stats);
     board.poll();
     match stop {
-        Stop::PowerOff | Stop::Reset => Ok(()),
+        Stop::PowerOff | Stop::Reset | Stop::CpuOff => Ok(()),
         Stop::Unimplemented { word, pc } => Err(format!(
-            "unimplemented instruction {word:08x} at {pc:x} after {} instructions",
-            cpu.instructions
+            "unimplemented instruction {word:08x} at {pc:x} after {instructions} instructions",
         )
         .into()),
     }
@@ -206,7 +216,7 @@ mod tests {
             "-machine",
             "virt",
             "-smp",
-            "1",
+            "4",
             "-nographic",
             "-m",
             "512",
@@ -226,12 +236,13 @@ mod tests {
                 initrd: Some("rd".into()),
                 cmdline: "quiet".into(),
                 mib: 512,
+                smp: 4,
                 drive: None,
                 lenient: false,
             }
         );
         let minimal = args(&["-kernel", "Image"]).unwrap().unwrap();
-        assert_eq!((minimal.initrd, minimal.mib), (None, 2048));
+        assert_eq!((minimal.initrd, minimal.mib, minimal.smp), (None, 2048, 1));
         assert_eq!(args(&["--help"]), Ok(None));
     }
 
@@ -277,7 +288,8 @@ mod tests {
     fn rejects_what_it_cannot_honour() {
         assert!(args(&[]).is_err());
         assert!(args(&["-kernel"]).is_err());
-        assert!(args(&["-kernel", "Image", "-smp", "2"]).is_err());
+        assert!(args(&["-kernel", "Image", "-smp", "0"]).is_err());
+        assert!(args(&["-kernel", "Image", "-smp", "9"]).is_err());
         assert!(args(&["-kernel", "Image", "-machine", "raspi3b"]).is_err());
         assert!(args(&["-kernel", "Image", "-m", "64"]).is_err());
         assert!(args(&["-kernel", "Image", "-m", "lots"]).is_err());
