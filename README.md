@@ -1,7 +1,85 @@
 # armemu
 
-armemu targets full-system AArch64 emulation on x86-64 Linux. The runtime
-uses Rust and generates native x86-64 code. Original code uses GPL-3.0-only.
+armemu is a full-system AArch64 emulator for x86-64 Linux hosts. It aims to
+replace `qemu-system-aarch64` for common ARM guest, kernel development,
+server and CI runner workloads, and to run them substantially faster than
+QEMU's TCG.
 
-Run `cargo test` for loader checks. See [design](DESIGN.md), the
-[research notes](doc/research.md) and the [roadmap](doc/roadmap.md).
+QEMU pays for host portability. armemu supports one host ISA, so every x86-64
+instruction, CPU feature and MMU technique is available to it:
+
+- Dynamic translation specialized for the AArch64-to-x86-64 pair.
+- Guest address translation on the x86 MMU, optionally inside KVM.
+- Adaptive compilation with guest registers held across blocks.
+- Scalable guest SMP and modern VirtIO devices.
+
+The yardstick is an unmodified Ubuntu AArch64 server running PostgreSQL
+under mixed load for months.
+
+## Goals
+
+- Run unmodified AArch64 operating systems and their applications under
+  sustained, parallel load for weeks.
+- Stay architecturally correct: precise exceptions, SMP memory ordering and
+  floating-point semantics come before speed.
+- Accept common QEMU `virt` command lines and boot flows.
+- Beat contemporary QEMU on matched, reproducible end-to-end workloads.
+
+## Non-goals
+
+- Hosts other than x86-64, and guests other than AArch64. The first
+  supported host is Ubuntu on Intel and AMD CPUs.
+- User-mode emulation in the style of `qemu-user`.
+- A kernel-boot demo. Booting Linux is a milestone, not the product.
+
+## Status
+
+armemu is an early prototype. A Rust interpreter executes one vCPU at EL0 and
+EL1 on a minimal `virt` board with a GICv2, generic timer and PL011 console.
+It boots the Ubuntu Server 26.04.1 kernel and starts `/init` from the
+initramfs. Scalar floating point is unimplemented, so the rescue shell stops
+before its prompt. Native translation does not exist yet. The
+[roadmap](doc/roadmap.md) lists what remains.
+
+## Quick start
+
+Install a stable Rust toolchain, then build and boot an uncompressed arm64
+`Image` with an initramfs.
+
+```bash
+cargo build --release
+target/release/armemu -kernel Image -initrd initrd \
+    -append "console=ttyAMA0" -m 2048
+```
+
+The serial console uses stdin and stdout. The
+[user guide](doc/user-guide.md) covers every option and shows how to
+extract Ubuntu boot files with `tools/ubuntu`.
+
+## Development
+
+```bash
+cargo fmt --check
+cargo test --release --locked
+tools/check-entry
+```
+
+`tools/check-entry` runs the same bare-metal guest on QEMU and armemu. Set
+`ARMEMU_TRACE=1` to log every executed instruction with register state.
+[CONTRIBUTING.md](CONTRIBUTING.md) covers setup and debugging in full.
+
+## Documentation
+
+| Reader | Start here |
+|---|---|
+| Users | [doc/user-guide.md](doc/user-guide.md): options, boot files, limits |
+| Admins | [doc/admin-guide.md](doc/admin-guide.md): install, resources, security |
+| Developers and agents | [CONTRIBUTING.md](CONTRIBUTING.md): setup, checks, debugging |
+| Architects | [DESIGN.md](DESIGN.md): layers, invariants, trade-offs |
+
+[doc/roadmap.md](doc/roadmap.md) lists milestones and open research.
+[doc/benchmark.md](doc/benchmark.md) covers measurement against QEMU.
+
+## License
+
+Original armemu code uses [GPL-3.0-only](LICENSE).

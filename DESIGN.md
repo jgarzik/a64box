@@ -1,22 +1,268 @@
-# Execution design
+# Design
 
-Target x86-64 Linux exclusively. Implement architectural semantics, devices
-and native translation in Rust. Use Python 3 for host tooling and AArch64
-assembly for independent guest probes.
+armemu emulates a complete AArch64 machine on x86-64 Linux. This document
+gives the architecture top-down: the constraints, the layers, and for each
+layer what exists and what it is designed to become.
+[doc/roadmap.md](doc/roadmap.md) orders the remaining work.
 
-The loader owns a private, page-aligned RAM mapping. Place the Linux Image,
-initramfs and device tree in disjoint validated ranges. Supply entropy and
-a KASLR seed on every launch. The board follows the
-[arm64 boot protocol](https://docs.kernel.org/arch/arm64/booting.html).
+## Constraints
 
-## Compiler choice
+- **One host.** x86-64 Linux is the only host, permanently. The build fails
+  elsewhere. Host-specific techniques need no portability layer.
+- **Unmodified guests.** Stock kernels, firmware and distributions run
+  without patches. The board follows QEMU's `virt` machine.
+- **Correctness first.** No optimization drops a semantic obligation. A
+  fast path that is unsafe or architecturally wrong is rejected even when
+  it wins a benchmark.
+- **SMP-shaped.** One vCPU runs today, but state ownership and invalidation
+  are designed for concurrent vCPUs.
+- **Bounded resources.** Guests run for months. Every cache and queue has
+  a hard limit.
+- **Rust runtime.** Semantics, devices and translation use Rust. CI
+  rejects C and C++ sources and native-build crates. Host tooling uses
+  Python 3. Guest probes use AArch64 assembly.
+- **Cohesive modules.** The crate splits only where an interface proves
+  useful.
 
-Use direct emission for first execution. On a Core Ultra 9 285K, run
-`cargo run --release --offline` in experiments/ after fetching dependencies.
-For 10,000 short add, rotate and XOR blocks, direct emission took 37 ns
-median versus 10,965 ns for Cranelift without optimization and 14,047 ns
-with speed optimization. Each emitter wrote into a reserved buffer. The
-test then ran each block once and checked the destination, source and PC.
-The native template uses 26 bytes per block. It measures a lower bound on
-compilation cost. It excludes decode, address translation, links and faults.
-Evaluate those costs in the system engine with the Ubuntu workload.
+## Layers
+
+```text
+        unmodified AArch64 OS and applications
+                        |
+  CPU core: decode, state, exceptions, system registers    [exists]
+                        |
+         +--------------+---------------+
+         |                              |
+  interpreter [exists]         native translation [planned]
+         |                     code cache, linker, recovery
+         +--------------+---------------+
+                        |
+  guest memory: software TLB [exists]
+                fastmem, KVM shadow tables [planned]
+                        |
+  board: GICv2, timers, PL011, PSCI [exists]
+         GICv3, VirtIO, UEFI [planned]
+                        |
+                x86-64 Linux host
+```
+
+The CPU core and device model are shared by every execution path. A second
+execution environment inside KVM is planned; it runs the same core.
+
+## Boot
+
+The loader owns one private, anonymous mapping for guest RAM at
+`0x4000_0000`. It validates the Image header and places the kernel,
+initramfs and device tree in disjoint ranges: the kernel at its requested
+offset, the initramfs at the next 2 MiB boundary and the tree in the last
+2 MiB. Range arithmetic is checked, so oversized or wrapping inputs fail
+before any guest byte runs.
+
+Every launch reads fresh host entropy for `rng-seed` and `kaslr-seed`.
+Execution follows the
+[arm64 boot protocol](https://docs.kernel.org/arch/arm64/booting.html):
+EL1, MMU off, tree address in `x0`.
+
+## CPU core
+
+The core implements A64 at EL0 and EL1 for one processing element and
+reports a Cortex-A57 identity.
+
+- **Precise exceptions.** An instruction commits the PC and its register
+  writeback only after every faultable operation succeeds. An access that
+  crosses a page translates both pages before it writes either.
+- **Shared decode.** The integer decoder produces a compact operation form
+  and resolves `XZR` versus `SP` at decode time. The interpreter consumes
+  it today; the native emitter is its second intended consumer.
+- **Loud gaps.** An unimplemented encoding stops the machine with the
+  instruction, PC and register state. It never executes as a no-op.
+- **Exclusive monitor.** One address is tracked. Exceptions and `CLREX`
+  clear it.
+
+### CPU profiles
+
+The target is a set of stable virtual CPU profiles tuned for emulation, not
+models of physical cores. A profile is identical on every host; host
+features change speed only. The profile is part of translation-cache
+identity. Guests select code paths from the ID registers, so a feature is
+advertised only when complete.
+
+| Feature | Priority |
+|---|---|
+| A64 integer, FP and NEON; EL0/EL1; generic timer | Essential |
+| LSE, CRC32, AES, SHA | Early |
+| 16 and 64 KiB granules; FP16; dot product | Product target |
+| Pointer authentication, SVE/SVE2, MTE | Later |
+| AArch32, EL2 nested virtualization | Not planned |
+
+## Memory
+
+Stage-one translation walks the guest's tables on a miss and fills a
+direct-mapped software TLB. Separate tables per access kind and exception
+level make a hit a single tag compare with no permission check.
+
+Only RAM pages enter the TLB. Device addresses always miss, which routes
+every MMIO access through the board. Writes to translation control
+registers and every invalidation instruction flush the whole TLB. This
+trades flush cost for an invalidation path with no partial-coverage bugs.
+
+### Hardware-assisted translation
+
+QEMU pays a software TLB check on every guest access. Letting the x86 MMU
+do that work for stable mappings is armemu's main structural opportunity.
+The design keeps several modes and selects per address space:
+
+1. **Software MMU.** Authoritative, and the fallback for high-churn cases.
+2. **Userspace fastmem.** Host virtual-memory mappings in an ordinary
+   process, for hosts without `/dev/kvm`.
+3. **KVM shadow tables.** An internal x86-64 VM holds the runtime and
+   translated code. armemu maintains x86 page tables that cache the ARM
+   tables' effect, so a guest load is a plain x86 load.
+
+```text
+ARM virtual address -> shadow x86 page tables -> EPT/NPT -> host RAM
+```
+
+KVM executes no ARM instructions and accelerates nothing by itself. VM
+exits, nested walks and mapping churn can erase the gain, so each mode must
+win by measurement. Generated code specializes on its mode and is
+invalidated when the mode changes.
+
+Invariants for every mode:
+
+- The ARM tables stay authoritative. ARM rules govern permissions, PAN,
+  ASIDs, `TLBI` scope, access flags, granules and cross-vCPU coherence.
+- No guest address reaches runtime state, code or privileged x86 memory.
+  ARM and x86 canonical-address rules differ; tagged addresses and
+  address-size faults are handled explicitly.
+- A shadow miss populates and resumes. A genuine abort delivers precise
+  state, `FAR` and `ESR`.
+- Shadow tables are bounded and reclaimable.
+
+## Translation
+
+No native code is generated yet. The interpreter is the reference for
+semantics and stays as the fallback tier.
+
+| Tier | Implementation |
+|---|---|
+| T0 | Interpreter: rare instructions, fallback, diagnostics. Exists. |
+| T1 | Direct x86-64 emission for small blocks, tuned for latency. |
+| T2 | Cranelift multi-block hot regions on background workers. |
+
+T1 emits x86-64 directly rather than through
+[Cranelift](https://cranelift.dev/). The experiment in `experiments/`
+compiles short register-only blocks both ways; direct emission costs about
+300 times less per block. Cold-start latency dominates boot and short CI
+jobs. That figure is a lower bound: it excludes decode, address
+translation, linking and fault recovery.
+
+Cranelift supplies register allocation, instruction selection and
+optimization for T2. It does not supply ARM semantics, precise exceptions,
+the MMU, exclusive monitors or a code-cache lifecycle. armemu owns those
+and uses Cranelift as a compiler library, not as a JIT runtime.
+
+The hard problems, in risk order:
+
+- **Precise fault recovery.** At a guest abort, every earlier instruction
+  in the block has taken effect and no later one has. A compiler keeps
+  those values in registers, folds them or deletes them. Start with
+  explicit state commits at fault-capable boundaries, then add recovery
+  metadata indexed by native PC. Never replay MMIO, completed stores or
+  atomics.
+- **Register residency.** Flushing guest registers at each block boundary
+  wastes the translation. Blocks share a fixed ABI with a pinned vCPU
+  pointer, direct links, indirect target caches and a guarded return
+  predictor. Hot regions compile as one function.
+- **Floating point.** Host FP does not model `FPCR`, `FPSR`, default NaNs
+  or flush-to-zero. Use native SIMD where semantics are proven, helpers
+  with explicit status elsewhere, and software FP for the rest.
+- **Code-cache lifecycle.** W^X publication, bounded size, concurrent
+  invalidation and reclamation that is safe while another vCPU is inside a
+  block.
+
+Host features change performance, never guest-visible behaviour. Detect
+them at run time and test each fallback on Intel and AMD. BMI2, LZCNT,
+AVX2, FMA, AES-NI, SHA and `CMPXCHG16B` map directly onto A64 operations.
+AVX-512 and APX double the register files, which matters because AArch64
+has 31 general and 32 vector registers against 16 and 16.
+
+A persistent translation cache keys on everything that shapes the code:
+guest bytes, CPU profile, translation context, memory mode, compiler
+version and host features. Cached entries are native code and need a trust
+model beyond a hash.
+
+## SMP
+
+Each vCPU gets a host thread, with its own architectural state, MMU
+context, software TLB and exclusive monitor. The code cache is shared. No
+global lock covers RAM access or native execution. Compiler and I/O workers
+run asynchronously on bounded queues.
+
+x86 TSO is stronger than the ARM memory model, so a plain `MOV` satisfies
+most ARM accesses to ordinary RAM. The compiler may still reorder them, so
+lowering uses real barriers. RAM ordering rules never extend to devices.
+
+LSE atomics map onto locked x86 instructions: `CAS` to `LOCK CMPXCHG`,
+`CASP` to `CMPXCHG16B`, `LDADD` to `LOCK XADD`, `SWP` to `XCHG`. Exclusive
+monitors have no x86 equivalent. A value-only compare-and-swap misses an
+intervening write that restores the old value, so the monitor needs a
+design that honours ARM's invalidation rules without instrumenting every
+store.
+
+TLB and code invalidation are coordinated across vCPUs. A block never runs
+once ARM rules make it invalid.
+
+## Board
+
+The board exposes a GICv2, the generic timers, a PL011 console and PSCI
+over `HVC` for power-off and reset. The device tree describes exactly these
+devices.
+
+Timers derive from the host monotonic clock rather than an instruction
+count, so guest time tracks wall time. The CPU loop polls for interrupts at
+a fixed instruction interval. `WFI` sleeps the host thread until an
+interrupt is pending. A helper thread reads stdin into a bounded queue so
+console input never blocks the CPU loop.
+
+The target is a versioned QEMU `virt` baseline: GICv3, VirtIO block and
+network over MMIO and PCI, raw and QCOW2 images, UEFI firmware, user-mode
+networking and TAP. Supported QEMU command lines work after substituting
+the executable; unsupported options fail with a clear error. Device
+infrastructure comes from the [rust-vmm](https://github.com/rust-vmm)
+crates where they fit an emulated ARM machine.
+
+## Correctness
+
+A kernel boot shows little. Correctness comes from comparison with
+independent oracles: pinned QEMU, physical AArch64 hardware and the ARM
+specification. The interpreter checks translated code, but logic shared
+between them is not independent.
+
+Differential tests generate random instructions and sequences, compare
+registers, memory and exceptions, and keep each minimized failure as a
+regression test. Concurrent tests accept every outcome ARM permits.
+
+## Security
+
+armemu is a security boundary. Guest instructions, memory, addresses,
+firmware, device inputs and disk images are untrusted. The loader
+validates every range. Guest addresses resolve only to guest RAM or device
+dispatch. Generated code obeys W^X with validated entry targets. KVM
+isolation is an extra layer, not proof of safety. No security review has
+taken place.
+
+## Prior art
+
+Published speedups predate current QEMU and show feasibility only.
+
+- [QEMU TCG](https://www.qemu.org/docs/master/devel/tcg.html): the baseline.
+  It already chains blocks and optimizes its IR.
+- [Captive](https://www.usenix.org/conference/atc19/presentation/spink):
+  AArch64 on x86-64 with hardware-assisted translation, single core.
+- [Poletaev et al.](https://www.mathnet.ru/eng/tisp1089): QEMU's MMU on host
+  mappings. Steady-state gains, slower boot.
+- [Dynarmic](https://github.com/azahar-emu/dynarmic): ARM recompilation,
+  fastmem and flag handling.
+- [Microlift](https://github.com/microlift/microlift): machine-code lifting
+  through a modified Cranelift ABI.

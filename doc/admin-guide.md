@@ -1,0 +1,60 @@
+# Admin guide
+
+How to build, install and operate armemu on a host. For guest options, see
+the [user guide](user-guide.md).
+
+## Host requirements
+
+- x86-64 Linux. No other host builds. Ubuntu on Intel and AMD CPUs is the
+  tested configuration.
+- A stable Rust toolchain with 2024 edition support.
+- No privileges, kernel modules or `/dev/kvm` access.
+
+## Build and install
+
+armemu is a single binary that links only the system C libraries and needs no
+runtime files.
+
+```bash
+cargo build --release --locked
+install -m 755 target/release/armemu /usr/local/bin/
+```
+
+## Resource use
+
+- **Memory.** Guest RAM is one private anonymous mapping of the `-m` size,
+  populated on first touch. Budget the full size plus a small fixed
+  overhead per guest.
+- **CPU.** One thread runs the guest and consumes a full core while the
+  guest is busy. An idle guest sleeps in `WFI`. A second thread blocks on
+  stdin.
+- **Files.** The kernel and initramfs are read once at start and closed.
+  armemu writes no files.
+- **Entropy.** Each launch reads 40 bytes from `/dev/urandom`.
+
+## Process control
+
+The exit status is zero after a guest power-off or reset and non-zero on a
+usage error, a boot-file error or an emulation stop. armemu installs no
+signal handlers; `SIGTERM` and `SIGINT` end the process at once with no
+guest shutdown.
+
+Run guests under a supervisor that captures stdout as the console log and
+stderr as diagnostics.
+
+## Security
+
+Treat a guest as untrusted code that armemu has **not** been reviewed to
+contain. Until a security review exists:
+
+- Run each guest as an unprivileged user with no access to sensitive files.
+- Apply cgroup memory and CPU limits; armemu sets none itself.
+- Do not boot kernels or initramfs images from untrusted sources on hosts
+  that hold secrets.
+
+[DESIGN.md](../DESIGN.md) states the security model armemu is built toward.
+
+## Performance comparison
+
+[benchmark.md](benchmark.md) describes how to time armemu against QEMU on
+the same host.
