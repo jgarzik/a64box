@@ -5,6 +5,8 @@ mod console;
 mod cpu;
 mod dev;
 mod fdt;
+#[allow(dead_code)]
+mod io_uring;
 mod loader;
 mod ram;
 
