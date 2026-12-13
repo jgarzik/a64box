@@ -14,8 +14,9 @@ layer what exists and what it is designed to become.
 - **Correctness first.** No optimization drops a semantic obligation. A
   fast path that is unsafe or architecturally wrong is rejected even when
   it wins a benchmark.
-- **SMP-shaped.** One vCPU runs today, but state ownership and invalidation
-  are designed for concurrent vCPUs.
+- **SMP.** Runs 1 to 8 concurrent vCPUs on GICv2 (one host thread per vCPU)
+  with lock-free shared guest RAM, fine-grained device locks and
+  coordinated cross-vCPU invalidation.
 - **Bounded resources.** Guests run for months. Every cache and queue has
   a hard limit.
 - **Rust runtime.** Semantics, devices and translation use Rust. CI
@@ -65,8 +66,10 @@ EL1, MMU off, tree address in `x0`.
 
 ## CPU core
 
-The core implements A64 at EL0 and EL1 for one processing element and
-reports a Cortex-A57 identity.
+The core implements A64 at EL0 and EL1 for 1 to 8 processing elements and
+supports two selectable virtual CPU profiles: `cortex-a57` (default,
+ARMv8.0 with FP, AdvSIMD and CRC32) and `neoverse-n1` (adds ARMv8.1 LSE
+atomics).
 
 - **Precise exceptions.** An instruction commits the PC and its register
   writeback only after every faultable operation succeeds. An access that
@@ -105,8 +108,15 @@ reports a Cortex-A57 identity.
   NaN selection and the positive default NaN, underflow detected before
   rounding, and flush-to-zero flags. Conversions, rounding, comparisons and
   estimates use integer arithmetic. The host must support FMA.
-- **Exclusive monitor.** One address is tracked. Exceptions and `CLREX`
-  clear it.
+- **Host features.** Floating-point execution requires host FMA and
+  128-bit atomics (`LDXP`/`STXP`/`CASP`) require `CMPXCHG16B`; both are
+  checked at startup.
+- **Exclusive monitor and LSE atomics.** Each vCPU tracks `(va, pa, size,
+  value)` for `LDXR`/`LDXP` and validates `STXR`/`STXP` with real x86
+  `LOCK CMPXCHG` / `LOCK CMPXCHG16B` (zero instrumentation on ordinary
+  stores). Exceptions, `ERET` and `CLREX` clear the reservation. Under
+  `neoverse-n1`, ARMv8.1 LSE `CAS`/`CASP`/`SWP`/`LD<op>`/`ST<op>` lower
+  directly to native x86 atomic RMW instructions.
 
 ### CPU profiles
 
@@ -247,24 +257,26 @@ model beyond a hash.
 
 ## SMP
 
-Each vCPU gets a host thread, with its own architectural state, MMU
-context, software TLB and exclusive monitor. The code cache is shared. No
-global lock covers RAM access or native execution. Compiler and I/O workers
-run asynchronously on bounded queues.
+Each vCPU runs on its own host OS thread (1 to 8 vCPUs on GICv2, brought
+up and offlined via PSCI `CPU_ON`/`CPU_OFF`), with its own architectural
+state, MMU context, software TLB, decode cache and exclusive reservation.
+`Board` is `Send + Sync` with lock-free guest RAM (`Arc<Ram>`), monotonic
+clock, cache-line-isolated per-vCPU IRQ-pending hints and atomic dirty
+flags so steady-state polling and RAM execution take no locks. Device
+registers use fine-grained per-device mutexes (always released before
+acquiring the GIC mutex).
 
-x86 TSO is stronger than the ARM memory model, so a plain `MOV` satisfies
-most ARM accesses to ordinary RAM. The compiler may still reorder them, so
-lowering uses real barriers. RAM ordering rules never extend to devices.
+x86 TSO is stronger than the ARM memory model, and `DMB`/`DSB`/`ISB` emit
+host `SeqCst` fences while draining pending shootdowns. LSE atomics map
+onto locked x86 instructions (`LOCK CMPXCHG`, `LOCK CMPXCHG16B`,
+`LOCK XADD`, `XCHG`), and LL/SC exclusives validate their captured
+`(pa, value)` with `LOCK CMPXCHG`/`LOCK CMPXCHG16B` (matching QEMU MTTCG).
 
-LSE atomics map onto locked x86 instructions: `CAS` to `LOCK CMPXCHG`,
-`CASP` to `CMPXCHG16B`, `LDADD` to `LOCK XADD`, `SWP` to `XCHG`. Exclusive
-monitors have no x86 equivalent. A value-only compare-and-swap misses an
-intervening write that restores the old value, so the monitor needs a
-design that honours ARM's invalidation rules without instrumenting every
-store.
-
-TLB and code invalidation are coordinated across vCPUs. A block never runs
-once ARM rules make it invalid.
+Inner-shareable `TLBI *IS` and `IC IALLUIS`/`IC IVAU` broadcasts push into
+a bounded 64-entry shootdown ring with a monotonic `tlb_epoch`; running
+vCPUs check the epoch lock-free at poll/barrier boundaries, sleeping `WFI`
+vCPUs re-sync on wake, and senders drain incoming shootdowns while waiting
+for acknowledgements so concurrent shootdowns never deadlock.
 
 ## Board
 

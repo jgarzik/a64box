@@ -21,8 +21,8 @@ Remaining work in this milestone:
   entry and return, system registers, translation faults and sequences.
 - Model software step, hardware breakpoints and watchpoints, so `gdb` and
   `perf` breakpoints inside the guest work instead of stopping the machine.
-- Add the cryptographic extension, then LSE atomics, and advertise each
-  once it passes.
+- Add the cryptographic extension (ARMv8.1 LSE atomics are implemented
+  under `-cpu neoverse-n1`), and advertise each feature once it passes.
 - Validate exclusive monitors and code invalidation against independent
   oracles.
 
@@ -36,10 +36,13 @@ Remaining work in this milestone:
 
 ### SMP
 
-- Move global CPU caches into explicit execution contexts.
-- Validate concurrent invalidation, interrupt delivery, atomics and memory
-  ordering before enabling more than one vCPU.
-- Add GICv3 and the 16 KiB and 64 KiB translation granules.
+Multi-threaded SMP (1–8 vCPUs on GICv2, PSCI `CPU_ON`/`CPU_OFF`, real
+barriers, atomic LL/SC + LSE, and deadlock-free `TLBI *IS`/`IC IALLUIS`
+shootdowns) is in place. Remaining SMP work:
+
+- Add GICv3 (for >8 vCPUs) and the 16 KiB and 64 KiB translation granules.
+- Validate concurrent JIT code-cache publication and reclamation across
+  vCPUs as native translation lands.
 
 ### Usable virtual machine
 

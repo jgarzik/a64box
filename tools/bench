@@ -37,7 +37,7 @@ def prompt(vm, command=None):
     return data.replace(b"\r", b"")
 
 
-def measure(command):
+def measure(command, smp):
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     started = time.monotonic()
     vm = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -47,18 +47,27 @@ def measure(command):
         times = {"boot": time.monotonic() - started}
         if b"BusyBox" not in banner or b"Ubuntu" not in banner:
             raise RuntimeError(banner)
-        result = prompt(vm, b"uname -a; cat /proc/1/comm")
-        if not re.search(rb"Linux .*7\.0\.0-30-generic .*aarch64 GNU/Linux\ninit\n", result):
+        result = prompt(vm, b"uname -a; cat /proc/1/comm; grep -c ^processor /proc/cpuinfo")
+        if not re.search(
+            rb"Linux .*7\.0\.0-30-generic .*aarch64 GNU/Linux\ninit\n" + f"{smp}\n".encode(),
+            result,
+        ):
             raise RuntimeError(result)
         print((banner + result).decode(errors="replace"), file=sys.stderr)
+        jobs = max(4, smp)
+        seq = " ".join(str(i) for i in range(1, jobs + 1)).encode()
         for name, task, digest in [
             ("sha512", b"sha512sum /usr/bin/sha512sum", HASH),
             ("gzip", b"gzip -c /usr/bin/busybox | gzip -dc | sha512sum", ROUNDTRIP),
         ]:
             started = time.monotonic()
-            output = prompt(vm, b"for i in 1 2 3 4; do " + task + b"; done")
+            if smp == 1:
+                cmd = b"for i in " + seq + b"; do " + task + b"; done"
+            else:
+                cmd = b"for i in " + seq + b"; do (" + task + b") & done; wait"
+            output = prompt(vm, cmd)
             times[name] = time.monotonic() - started
-            if output.count(digest) != 4:
+            if output.count(digest) != jobs:
                 raise RuntimeError(output)
         status = Path(f"/proc/{vm.pid}/status").read_text()
         peak_kib = int(re.search(r"VmHWM:\s+(\d+)", status)[1])
@@ -80,15 +89,21 @@ def main():
     parser.add_argument("--qemu", default="qemu-system-aarch64")
     parser.add_argument("--armemu", default="target/release/armemu")
     parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--smp", type=int, default=1)
+    parser.add_argument("--cpu", default="cortex-a57",
+                        choices=["cortex-a57", "neoverse-n1"])
     parser.add_argument("--only", choices=["qemu", "armemu"])
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
-    common = ["-m", "2048", "-smp", "1", "-kernel", str(args.boot / "Image"),
+    if not 1 <= args.smp <= 8:
+        parser.error("--smp must be between 1 and 8")
+    common = ["-m", "2048", "-smp", str(args.smp), "-cpu", args.cpu,
+              "-kernel", str(args.boot / "Image"),
               "-initrd", str(args.boot / "initrd"), "-append", CMDLINE]
     commands = {
         "qemu": [args.qemu, "-accel", "tcg", "-machine", "virt-8.2,gic-version=2",
-                 "-cpu", "cortex-a57", "-nodefaults", "-display", "none",
+                 "-nodefaults", "-display", "none",
                  "-serial", "stdio"] + common,
         "armemu": [args.armemu, "-machine", "virt", "-nographic"] + common,
     }
@@ -96,7 +111,7 @@ def main():
     results = {name: [] for name in order}
     for _ in range(args.runs):
         for name in order:
-            sample = measure(commands[name])
+            sample = measure(commands[name], args.smp)
             results[name].append(sample["seconds"])
             print(json.dumps({"engine": name, **sample}), flush=True)
         order.reverse()

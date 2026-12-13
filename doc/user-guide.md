@@ -8,7 +8,7 @@ How to boot a guest with armemu. For installation and host setup, see the
 ```bash
 armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB]
        [-drive file=FILE,format=raw,if=virtio[,readonly=on]]
-       [-machine virt] [-smp 1] [-nographic]
+       [-machine virt] [-cpu cortex-a57|neoverse-n1] [-smp 1..=8] [-nographic]
 ```
 
 | Option | Meaning |
@@ -19,7 +19,9 @@ armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB]
 | `-m MiB` | Guest RAM, 128–65536. Default 2048. |
 | `-drive OPTIONS` | One raw disk image on a VirtIO block device. |
 | `-device virtio-blk-device,drive=ID` | Attaches a drive declared with `if=none,id=ID`. |
-| `-machine virt`, `-smp 1`, `-nographic` | Accepted for QEMU compatibility. |
+| `-cpu MODEL` | `cortex-a57` (default, ARMv8.0) or `neoverse-n1` (adds LSE atomics). |
+| `-smp N` | Number of vCPUs, 1–8 (GICv2). Default 1. |
+| `-machine virt`, `-nographic` | Accepted for QEMU compatibility. |
 
 Option names match `qemu-system-aarch64`. Any other option or value is an
 error; armemu never ignores an argument.
@@ -28,13 +30,13 @@ error; armemu never ignores an argument.
 
 | Component | Provided |
 |---|---|
-| CPU | One ARMv8.0 core with FP, AdvSIMD and CRC32; EL0 and EL1; 4 KiB pages |
+| CPU | 1–8 cores (`cortex-a57` ARMv8.0 or `neoverse-n1` + LSE atomics); FP, AdvSIMD, CRC32; EL0/EL1; 4 KiB pages |
 | Interrupts | GICv2 |
 | Timers | ARM generic timers on host wall-clock time |
 | Console | PL011 at `ttyAMA0` |
 | Clock | PL031 real-time clock that follows host time |
 | Storage | One VirtIO block device over MMIO, when `-drive` is given |
-| Power | PSCI power-off and reset; both end the process |
+| Power | PSCI `CPU_ON`/`CPU_OFF`/`AFFINITY_INFO` for SMP, plus power-off and reset |
 
 The guest has no network device.
 
@@ -107,7 +109,7 @@ unchanged. A guest `poweroff -f` also ends the process.
 - The CPU has no cryptographic extension. Its ID registers say so, and
   guests fall back to generic code.
 - Execution is interpreted. Expect it to be slower than QEMU.
-- One vCPU, one raw disk, no network, no UEFI.
+- Up to 8 vCPUs (GICv2), one raw disk, no network, no UEFI.
 
 The [roadmap](roadmap.md) tracks each of these.
 
