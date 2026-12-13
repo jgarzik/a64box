@@ -229,7 +229,31 @@ impl Cpu {
         }
     }
 
+    /// What a gap means depends on who hit it. Every ARMv8.0 register and
+    /// system instruction that EL0 can reach is modelled, so anything else
+    /// from EL0 is undefined by the architecture, and a guest process must
+    /// not be able to stop the machine. From EL1 a gap stays loud.
+    fn gap(user: bool, fault: Fault) -> Fault {
+        if user && fault == Fault::Unimplemented {
+            Fault::Undefined
+        } else {
+            fault
+        }
+    }
+
     pub fn system_read(&mut self, board: &mut Board, k: u16, rt: u8) -> Result<u64, Fault> {
+        let user = self.el == 0;
+        self.read_register(board, k, rt)
+            .map_err(|fault| Self::gap(user, fault))
+    }
+
+    pub fn system_write(&mut self, board: &mut Board, k: u16, rt: u8) -> Result<(), Fault> {
+        let user = self.el == 0;
+        self.write_register(board, k, rt)
+            .map_err(|fault| Self::gap(user, fault))
+    }
+
+    fn read_register(&mut self, board: &mut Board, k: u16, rt: u8) -> Result<u64, Fault> {
         self.check_level(k)?;
         if self.el == 0 {
             self.check_el0(k, rt, true)?;
@@ -318,7 +342,7 @@ impl Cpu {
         })
     }
 
-    pub fn system_write(&mut self, board: &mut Board, k: u16, rt: u8) -> Result<(), Fault> {
+    fn write_register(&mut self, board: &mut Board, k: u16, rt: u8) -> Result<(), Fault> {
         self.check_level(k)?;
         if self.el == 0 {
             self.check_el0(k, rt, false)?;
@@ -751,6 +775,34 @@ mod tests {
         );
         assert_eq!(
             cpu.system_write(&mut board, CTR_EL0, 0),
+            Err(Fault::Undefined)
+        );
+    }
+
+    #[test]
+    fn user_code_cannot_stop_the_machine() {
+        let (mut cpu, mut board) = machine();
+        // Implementation-defined and debug-channel registers, and a
+        // system instruction with no model, all in the EL0 encoding space.
+        let unmodelled = [key(3, 3, 15, 0, 0), key(3, 3, 11, 0, 0), key(2, 3, 0, 1, 0)];
+        for k in unmodelled {
+            assert_eq!(cpu.system_read(&mut board, k, 0), Err(Fault::Unimplemented));
+        }
+        cpu.set_mode(0, false);
+        for k in unmodelled {
+            assert_eq!(
+                cpu.system_read(&mut board, k, 0),
+                Err(Fault::Undefined),
+                "{k:#x}"
+            );
+            assert_eq!(
+                cpu.system_write(&mut board, k, 0),
+                Err(Fault::Undefined),
+                "{k:#x}"
+            );
+        }
+        assert_eq!(
+            cpu.system_write(&mut board, key(1, 3, 7, 15, 1), 0),
             Err(Fault::Undefined)
         );
     }

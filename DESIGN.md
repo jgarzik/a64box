@@ -78,7 +78,10 @@ reports a Cortex-A57 identity.
   executor, by encoding class.
 - **Three outcomes.** An unallocated encoding raises the guest's undefined
   instruction exception. An allocated encoding armemu lacks stops the
-  machine with the instruction and PC. Nothing executes as a no-op.
+  machine with the instruction and PC. Nothing executes as a no-op. Only
+  EL1 can hit such a gap: everything EL0 can reach in this profile is
+  modelled, so an unknown system register access from EL0 is undefined, and
+  a guest process cannot stop the machine.
 - **System registers.** Registers are keyed by their packed encoding. EL0
   access rules and the EL1 trap controls apply before any side effect, and
   registers of absent extensions are undefined, matching the ID registers.
