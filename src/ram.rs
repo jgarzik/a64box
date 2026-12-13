@@ -9,7 +9,7 @@
 //! translated code; any write (CPU slow path or DMA) clears the bit and
 //! increments [`Ram::code_epoch`] so readers invalidate stale translations.
 
-use memmap2::MmapMut;
+use memmap2::{Advice, MmapMut};
 use std::io::{Error, ErrorKind, Result};
 use std::os::fd::RawFd;
 use std::ptr::NonNull;
@@ -43,6 +43,12 @@ unsafe impl Sync for Ram {}
 impl Ram {
     pub fn new(base: u64, len: usize) -> Result<Self> {
         let mut map = MmapMut::map_anon(len)?;
+        if len >= (2 << 20) {
+            // Best-effort transparent huge pages for large guest RAM mappings:
+            // cuts host 4 KiB fault overhead during kernel/initrd load and guest
+            // page zeroing, and lowers host dTLB pressure.
+            let _ = map.advise(Advice::HugePage);
+        }
         let ptr = NonNull::new(map.as_mut_ptr())
             .ok_or_else(|| Error::other("anonymous RAM mapping returned null"))?;
         let pages = len.div_ceil(4096);
@@ -354,6 +360,12 @@ mod tests {
         ram.write_bytes(0x4000_0ff8, &7u64.to_le_bytes()).unwrap();
         assert_eq!(ram.read_u64(0x4000_0ff8), Some(7));
         assert_eq!(ram.read_u16(0x4000_0ff8), Some(7));
+        // Exercise the >= 2 MiB transparent huge-page advice path.
+        let large = Ram::new(0x4000_0000, 2 << 20).unwrap();
+        large
+            .write_bytes(0x4000_0000, &42u64.to_le_bytes())
+            .unwrap();
+        assert_eq!(large.read_u64(0x4000_0000), Some(42));
     }
 
     #[test]
