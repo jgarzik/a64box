@@ -9,6 +9,7 @@ mod exec;
 mod fp;
 pub mod mmu;
 mod simd;
+mod stats;
 mod sysreg;
 
 use crate::board::Board;
@@ -16,6 +17,7 @@ use mmu::{Access, Regime, Tlb};
 use sysreg::Sys;
 
 pub use fp::host_supported;
+pub use stats::Stats;
 
 /// PSTATE.I within DAIF, in SPSR layout shifted down by six.
 pub const MASK_I: u8 = 2;
@@ -98,6 +100,11 @@ pub struct Cpu {
     /// Log every instruction and the state it starts from to stderr.
     pub trace: bool,
     pub instructions: u64,
+    /// Where to append one line of counters each second.
+    pub stats: Option<Stats>,
+    /// Exceptions taken, by ESR class; class 64 counts interrupts.
+    taken: [u64; 65],
+    waits: u64,
 }
 
 impl Cpu {
@@ -129,6 +136,9 @@ impl Cpu {
             lenient: false,
             trace: false,
             instructions: 0,
+            stats: None,
+            taken: [0; 65],
+            waits: 0,
         }
     }
 
@@ -264,6 +274,7 @@ impl Cpu {
             Fault::PowerOff | Fault::Reset => unreachable!(),
         };
         self.sys.esr = class << 26 | 1 << 25 | iss;
+        self.taken[class as usize] += 1;
         self.enter(0, return_pc);
     }
 
@@ -274,15 +285,45 @@ impl Cpu {
 
     fn poll(&mut self, board: &mut Board) {
         self.countdown = POLL_INTERVAL;
-        let [virt, phys] = self.timer_lines(board.clock.now());
+        let now = board.clock.now();
+        if self
+            .stats
+            .as_mut()
+            .is_some_and(|stats| stats.sample(now, self.el, self.pc))
+        {
+            self.report(now);
+        }
+        let [virt, phys] = self.timer_lines(now);
         board.gic.set_private(27, virt);
         board.gic.set_private(30, phys);
         board.poll();
         self.irq = board.gic.pending();
     }
 
+    /// Writes the counters to the statistics log: instructions, waits,
+    /// interrupts, TLB slow paths, then exceptions by class.
+    #[cold]
+    fn report(&mut self, now: u64) {
+        let classes: Vec<String> = (0..64)
+            .filter(|&class| self.taken[class] != 0)
+            .map(|class| format!("ec{class:02x}={}", self.taken[class]))
+            .collect();
+        let counters = format!(
+            "insns={} waits={} irqs={} {:?} {}",
+            self.instructions,
+            self.waits,
+            self.taken[64],
+            self.tlb.counts,
+            classes.join(" ")
+        );
+        if let Some(stats) = &mut self.stats {
+            stats.write(now, &counters);
+        }
+    }
+
     /// Sleeps until an interrupt is pending or a timer can fire.
     fn wait(&mut self, board: &mut Board) {
+        self.waits += 1;
         loop {
             self.poll(board);
             if self.irq {
@@ -358,6 +399,7 @@ impl Cpu {
             }
             if self.irq && self.daif & MASK_I == 0 {
                 if board.gic.pending() {
+                    self.taken[64] += 1;
                     self.enter(0x80, self.pc);
                 }
                 self.irq = false;

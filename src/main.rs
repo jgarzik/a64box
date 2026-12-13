@@ -155,6 +155,11 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
     let mut cpu = Cpu::new(entry, tree);
     cpu.lenient = config.lenient;
     cpu.trace = std::env::var_os("ARMEMU_TRACE").is_some_and(|value| value == "1");
+    if let Some(path) = std::env::var_os("ARMEMU_STATS") {
+        let log = std::fs::File::create(&path)
+            .map_err(|error| format!("{}: {error}", std::path::Path::new(&path).display()))?;
+        cpu.stats = Some(cpu::Stats::new(Box::new(log)));
+    }
     let stop = cpu.run(&mut board);
     board.poll();
     match stop {

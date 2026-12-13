@@ -46,6 +46,18 @@ pub struct Tlb {
     /// wider scan and nothing else.
     medium: [u64; 64],
     large: u64,
+    pub counts: TlbCounts,
+}
+
+/// How often the slow paths ran, for `ARMEMU_STATS`.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct TlbCounts {
+    pub misses: u64,
+    pub recycled_sets: u64,
+    pub full_flushes: u64,
+    pub asid_flushes: u64,
+    pub page_flushes: u64,
+    pub wide_flushes: u64,
 }
 
 /// Address bits a translation depends on: the top byte may be a tag.
@@ -70,6 +82,7 @@ impl Default for Tlb {
             victim: 0,
             medium: [0; 64],
             large: 0,
+            counts: TlbCounts::default(),
         };
         tlb.sets[0].asid = Some(0);
         tlb
@@ -120,6 +133,7 @@ impl Tlb {
             self.victim = (self.victim + 1) % SETS;
         }
         self.current = self.victim;
+        self.counts.recycled_sets += 1;
         self.sets[self.current].entries.fill(Entry {
             tag: EMPTY,
             addend: 0,
@@ -136,9 +150,11 @@ impl Tlb {
         }
         self.medium = [0; 64];
         self.large = 0;
+        self.counts.full_flushes += 1;
     }
 
     pub fn flush_asid(&mut self, asid: u16) {
+        self.counts.asid_flushes += 1;
         for set in &mut self.sets {
             if set.asid == Some(asid) {
                 set.entries.fill(Entry {
@@ -165,6 +181,8 @@ impl Tlb {
             (true, _) => (21, 0..512),
             _ => (12, 0..1),
         };
+        self.counts.page_flushes += 1;
+        self.counts.wide_flushes += (shift > 12) as u64;
         let first = (va >> 12) as usize & !(slots.len() - 1);
         for set in &mut self.sets {
             for kind in 0..KINDS {
@@ -343,6 +361,7 @@ impl Cpu {
             .regime
             .walk_mapping(|pa| board.ram.read_u64(pa), va, access, user)
             .map_err(|code| Self::abort(va, code, access))?;
+        self.tlb.counts.misses += 1;
         Ok(match board.ram.page(pa) {
             Some(page) => {
                 self.tlb.insert(va, access, user, page, shift);

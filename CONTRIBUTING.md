@@ -55,6 +55,20 @@ Prepare Ubuntu boot files as the [user guide](doc/user-guide.md) shows for
 an end-to-end boot. [doc/benchmark.md](doc/benchmark.md) describes the timed
 comparison with QEMU.
 
+`tools/boot-live` is the full-system acceptance test. It boots the Ubuntu
+live ISO as a VirtIO disk through systemd and passes when the installer's
+first screen appears on the serial console with no failed unit. It takes
+about half an hour, too long for CI, so run it before a change to
+translation, exceptions or devices is merged:
+
+```bash
+tools/boot-live target/boot ubuntu-26.04.1-live-server-arm64.iso
+```
+
+Pass `--engine qemu` to run the same boot on the reference emulator. A unit
+that fails on armemu and not on QEMU is an emulation bug, however much it
+looks like a timeout.
+
 The translation experiment lives in its own crate with its own lock file.
 
 ```bash
@@ -71,6 +85,16 @@ cargo run --release --locked --manifest-path experiments/Cargo.toml
 - **Instruction trace.** Set `ARMEMU_TRACE=1` to print the PC, encoding,
   exception level, flags and general registers for every instruction on
   stderr. The trace is large; bound it with a small guest or `head`.
+- **Statistics and profile.** Set `ARMEMU_STATS=FILE` to write one line of
+  counters a second: instructions, idle waits, interrupts, TLB misses and
+  flushes, and exceptions by ESR class. Every 30 lines a `profile` line
+  gives the share of host time spent at EL0, at EL1 and at each EL1
+  address, to 64 bytes. Boot with `nokaslr` and resolve the addresses
+  against the guest's `/proc/kallsyms` to see which kernel functions the
+  time went to.
+- **A shell inside a full boot.** Add `systemd.debug_shell=ttyAMA0` to the
+  kernel command line for a root shell on the console while systemd is
+  still starting, and ask the guest with `top` or `journalctl`.
 - **Reference behaviour.** Run the same guest under QEMU with `-machine
   virt-8.2,gic-version=2 -cpu cortex-a57`, the configuration the checks use.
 

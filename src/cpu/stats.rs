@@ -1,0 +1,132 @@
+//! Run-time statistics for `ARMEMU_STATS`: one line of counters a second
+//! and, at intervals, a profile of where host time went in the guest.
+//!
+//! The profile samples the guest each time the CPU polls the board, which
+//! is every fixed number of instructions, and charges the host time since
+//! the previous sample to the current exception level and, at EL1, to the
+//! current address. Slow instructions therefore weigh what they cost.
+
+use super::TIMER_HZ;
+use std::collections::HashMap;
+use std::io::Write;
+
+/// Seconds between profiles.
+const PROFILE_PERIOD: u32 = 30;
+/// Smallest share of host time, in percent, that lists an address.
+const PROFILE_FLOOR: f64 = 0.02;
+
+pub struct Stats {
+    log: Box<dyn Write>,
+    /// Timer value at which the next line is due, and of the last sample.
+    due: u64,
+    last: u64,
+    lines: u32,
+    /// Host time, in timer ticks, at EL0 and at EL1 since the last profile.
+    levels: [u64; 2],
+    /// The same for each sampled EL1 address, to 64 bytes.
+    kernel: HashMap<u64, u64>,
+}
+
+impl Stats {
+    pub fn new(log: Box<dyn Write>) -> Self {
+        Self {
+            log,
+            due: 0,
+            last: 0,
+            lines: 0,
+            levels: [0; 2],
+            kernel: HashMap::new(),
+        }
+    }
+
+    /// Records where the guest is at timer value `now`. Returns whether a
+    /// line of counters is due.
+    pub fn sample(&mut self, now: u64, el: u8, pc: u64) -> bool {
+        let elapsed = now.saturating_sub(std::mem::replace(&mut self.last, now));
+        self.levels[(el != 0) as usize] += elapsed;
+        if el != 0 {
+            *self.kernel.entry(pc & !63).or_default() += elapsed;
+        }
+        now >= self.due
+    }
+
+    /// Appends `counters` as one line, followed by a profile when due.
+    pub fn write(&mut self, now: u64, counters: &str) {
+        let text = self.render(now, counters);
+        // A full disk must not stop the guest.
+        let _ = self.log.write_all(text.as_bytes());
+    }
+
+    fn render(&mut self, now: u64, counters: &str) -> String {
+        self.due = now + TIMER_HZ;
+        self.lines += 1;
+        let mut text = format!("{counters}\n");
+        if self.lines.is_multiple_of(PROFILE_PERIOD) {
+            text += &self.profile();
+        }
+        text
+    }
+
+    /// Shares of host time as percentages: both levels, then the hottest
+    /// EL1 addresses. Starts the next profile.
+    fn profile(&mut self) -> String {
+        let total = (self.levels[0] + self.levels[1]).max(1) as f64;
+        let share = |time: u64| 100.0 * time as f64 / total;
+        let mut hot: Vec<_> = self.kernel.drain().collect();
+        hot.sort_unstable_by_key(|&(pc, time)| (std::cmp::Reverse(time), pc));
+        let mut text = format!(
+            "profile el0={:.1} el1={:.1}",
+            share(self.levels[0]),
+            share(self.levels[1])
+        );
+        for &(pc, time) in hot
+            .iter()
+            .take_while(|entry| share(entry.1) >= PROFILE_FLOOR)
+        {
+            text += &format!(" {pc:x}={:.2}", share(time));
+        }
+        self.levels = [0; 2];
+        text + "\n"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_come_once_a_second() {
+        let mut stats = Stats::new(Box::new(std::io::sink()));
+        assert!(stats.sample(5, 1, 0));
+        assert_eq!(stats.render(5, "a=1"), "a=1\n");
+        assert!(!stats.sample(5 + TIMER_HZ - 1, 1, 0));
+        assert!(stats.sample(5 + TIMER_HZ, 1, 0));
+    }
+
+    #[test]
+    fn profile_charges_host_time_to_levels_and_addresses() {
+        let mut stats = Stats::new(Box::new(std::io::sink()));
+        stats.sample(100, 0, 0x40_0000);
+        stats.sample(400, 1, 0xffff_8000_8001_0044);
+        stats.sample(500, 1, 0xffff_8000_8001_0078);
+        stats.sample(1000, 1, 0xffff_8000_8002_0000);
+        // 100 ticks at EL0; 400 and 500 in two 64-byte blocks at EL1.
+        assert_eq!(
+            stats.profile(),
+            "profile el0=10.0 el1=90.0 ffff800080020000=50.00 ffff800080010040=40.00\n"
+        );
+        // Each profile starts afresh, and negligible addresses are left out.
+        stats.sample(1001, 1, 0xffff_8000_8003_0000);
+        stats.sample(11_000, 0, 0);
+        assert_eq!(stats.profile(), "profile el0=100.0 el1=0.0\n");
+    }
+
+    #[test]
+    fn profile_follows_every_thirtieth_line() {
+        let mut stats = Stats::new(Box::new(std::io::sink()));
+        let profiles = (0..60)
+            .filter(|&line| stats.render(line, "x").contains("profile"))
+            .count();
+        assert_eq!(profiles, 2);
+    }
+}
