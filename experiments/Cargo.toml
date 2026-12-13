@@ -1,0 +1,11 @@
+[package]
+name = "armemu-experiments"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+cranelift-codegen = "=0.136.7"
+cranelift-frontend = "=0.136.7"
+cranelift-native = "=0.136.7"
