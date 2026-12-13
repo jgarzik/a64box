@@ -139,15 +139,56 @@ fn bitfield(op: Bitfield, dst: u64, src: u64, immr: u32, imms: u32, wide: bool) 
     trim(result, wide)
 }
 
-fn crc(mut value: u32, data: u64, bytes: u32, castagnoli: bool) -> u32 {
-    let polynomial = if castagnoli { 0x82f6_3b78 } else { 0xedb8_8320 };
-    for index in 0..bytes {
-        value ^= (data >> (8 * index)) as u8 as u32;
-        for _ in 0..8 {
+const fn make_crc_table(polynomial: u32) -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut value = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
             value = value >> 1 ^ if value & 1 != 0 { polynomial } else { 0 };
+            bit += 1;
         }
+        table[i] = value;
+        i += 1;
+    }
+    table
+}
+
+const CRC32_TABLE: [u32; 256] = make_crc_table(0xedb8_8320);
+const CRC32C_TABLE: [u32; 256] = make_crc_table(0x82f6_3b78);
+
+#[target_feature(enable = "sse4.2")]
+unsafe fn crc32c_hw(value: u32, data: u64, bytes: u32) -> u32 {
+    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u16, _mm_crc32_u32, _mm_crc32_u64};
+    match bytes {
+        1 => _mm_crc32_u8(value, data as u8),
+        2 => _mm_crc32_u16(value, data as u16),
+        4 => _mm_crc32_u32(value, data as u32),
+        _ => _mm_crc32_u64(value as u64, data) as u32,
+    }
+}
+
+fn crc_sw(mut value: u32, data: u64, bytes: u32, castagnoli: bool) -> u32 {
+    let table = if castagnoli {
+        &CRC32C_TABLE
+    } else {
+        &CRC32_TABLE
+    };
+    for index in 0..bytes {
+        let byte = (data >> (8 * index)) as u8;
+        value = (value >> 8) ^ table[((value as u8) ^ byte) as usize];
     }
     value
+}
+
+#[inline]
+fn crc(value: u32, data: u64, bytes: u32, castagnoli: bool) -> u32 {
+    if castagnoli && std::arch::is_x86_feature_detected!("sse4.2") {
+        // SAFETY: SSE4.2 support is checked at runtime above.
+        return unsafe { crc32c_hw(value, data, bytes) };
+    }
+    crc_sw(value, data, bytes, castagnoli)
 }
 
 impl Cpu {
@@ -209,9 +250,9 @@ impl Cpu {
         Ok(())
     }
 
-    /// Executes one decoded instruction. `word` is its encoding.
+    /// Executes one decoded instruction.
     #[inline]
-    pub fn execute(&mut self, board: &mut Board, insn: Insn, word: u32) -> Result<(), Fault> {
+    pub fn execute(&mut self, board: &mut Board, insn: Insn) -> Result<(), Fault> {
         let pc = self.pc;
         let next = pc.wrapping_add(4);
         let target = |offset: i32| pc.wrapping_add(offset as i64 as u64);
@@ -758,7 +799,7 @@ impl Cpu {
                 self.check_fp()?;
                 self.float(insn);
             }
-            Insn::Simd(_) => simd::execute(self, board, word)?,
+            Insn::Simd(word) => simd::execute(self, board, word)?,
             Insn::Undefined => return Err(Fault::Undefined),
         }
         self.pc = next;
@@ -966,6 +1007,13 @@ mod tests {
             crc(!0, 0x3837_3635_3433_3231, 8, false),
             crc(crc(!0, 0x3433_3231, 4, false), 0x3837_3635, 4, false)
         );
+        // Hardware SSE4.2 CRC32C and the table fallback must agree for every width.
+        for bytes in [1, 2, 4, 8] {
+            assert_eq!(
+                crc(0x1234_5678, 0xdead_beef_cafe_babe, bytes, true),
+                crc_sw(0x1234_5678, 0xdead_beef_cafe_babe, bytes, true)
+            );
+        }
     }
 
     #[test]
@@ -1099,15 +1147,9 @@ mod tests {
         run(&mut cpu, &mut board, &[0xd4000002]);
         assert_eq!(cpu.x[0], u64::MAX);
         cpu.x[0] = PSCI_SYSTEM_OFF as u64;
-        assert_eq!(
-            cpu.execute(&mut board, Insn::Hvc(0), 0),
-            Err(Fault::PowerOff)
-        );
+        assert_eq!(cpu.execute(&mut board, Insn::Hvc(0)), Err(Fault::PowerOff));
         cpu.el = 0;
-        assert_eq!(
-            cpu.execute(&mut board, Insn::Hvc(0), 0),
-            Err(Fault::Undefined)
-        );
+        assert_eq!(cpu.execute(&mut board, Insn::Hvc(0)), Err(Fault::Undefined));
     }
 
     #[test]

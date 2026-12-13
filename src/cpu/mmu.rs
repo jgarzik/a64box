@@ -253,6 +253,32 @@ impl Tlb {
         }
     }
 
+    fn evict_write_in_table(entries: &mut [Entry], host_page: usize) {
+        for user in [false, true] {
+            let base = (Access::Write as usize + 3 * user as usize) * SLOTS;
+            for entry in &mut entries[base..base + SLOTS] {
+                if entry.tag != EMPTY
+                    && (entry.tag as usize).wrapping_add(entry.addend) == host_page
+                {
+                    entry.tag = EMPTY;
+                }
+            }
+        }
+    }
+
+    /// Removes any cached Write-TLB entry targeting `host_page`, forcing future
+    /// guest stores to this code page onto the slow path so the decode cache
+    /// invalidates immediately.
+    pub fn evict_write_host_page(&mut self, host_page: *mut u8) {
+        let target = host_page as usize;
+        Self::evict_write_in_table(&mut self.global, target);
+        for set in &mut self.sets {
+            if set.asid.is_some() {
+                Self::evict_write_in_table(&mut set.entries, target);
+            }
+        }
+    }
+
     /// Drops every cached page whose translation covers `va`. When `asid` is
     /// `Some(a)`, only that ASID's low-half set (or the high-half global table
     /// for high addresses) is scanned; when `None`, every low-half set is scanned.
@@ -483,6 +509,17 @@ impl Cpu {
         self.tlb.counts.misses += 1;
         Ok(match self.ram.page_ptr(mapping.pa) {
             Some(page) => {
+                // Writing to a physical page with cached decoded instructions
+                // clears its code-page bit, bumps code_epoch, and invalidates
+                // the cached decoded page before inserting a Write-TLB entry.
+                if access == Access::Write
+                    && let Some(pfn) = self.ram.pfn(mapping.pa)
+                    && self.ram.is_code_page(pfn)
+                {
+                    self.ram.clear_code_page(pfn);
+                    self.decode_cache.invalidate_pfn(pfn);
+                    self.invalidate_fetch();
+                }
                 self.tlb
                     .insert(va, access, user, page, mapping.shift, mapping.non_global);
                 Ok(page.wrapping_add((va & 4095) as usize))
@@ -556,13 +593,17 @@ impl Cpu {
             }
             Err(pa) => {
                 let vcpu = self.vcpu_index();
-                (0..size)
+                let res = (0..size)
                     .step_by(4)
                     .try_for_each(|done| {
                         let part = (value >> (8 * done)) as u32 as u64;
                         board.write(vcpu, pa + done as u64, (size - done).min(4), part)
                     })
-                    .ok_or(Self::abort(va, EXTERNAL, Access::Write))
+                    .ok_or(Self::abort(va, EXTERNAL, Access::Write));
+                // An MMIO write (such as VirtIO notify) may DMA into RAM and
+                // invalidate code pages; refresh the fetch cursor on next step.
+                self.invalidate_fetch();
+                res
             }
         }
     }
@@ -658,9 +699,10 @@ impl Cpu {
         self.store_slow(board, va, size, value, user)
     }
 
-    /// Fetches the instruction at the PC.
-    #[inline]
-    pub fn fetch(&mut self, board: &mut Board) -> Result<u32, Fault> {
+    /// Fetches the raw 32-bit instruction word at `self.pc` (used on cold
+    /// trace and unimplemented-instruction reporting paths).
+    #[cold]
+    pub fn fetch_word(&mut self, board: &mut Board) -> Result<u32, Fault> {
         let (pc, user) = (self.pc, self.el == 0);
         if let Some(host) = self.tlb.lookup(pc, Access::Fetch, user) {
             // SAFETY: the PC is 4-byte aligned, so the word lies in the page.
@@ -673,6 +715,50 @@ impl Cpu {
                 .read(self.vcpu_index(), pa, 4)
                 .map(|word| word as u32)
                 .ok_or(Self::abort(pc, EXTERNAL, Access::Fetch)),
+        }
+    }
+
+    /// Resolves the fetch page for `self.pc`, populating the decode cache and
+    /// `self.fetch_page` cursor for RAM pages or returning a directly decoded
+    /// instruction for rare non-RAM fetches.
+    #[cold]
+    pub(super) fn fetch_insn_slow(
+        &mut self,
+        board: &mut Board,
+    ) -> Result<super::decode::Insn, Fault> {
+        let (pc, user) = (self.pc, self.el == 0);
+        let page_va = pc & !4095;
+        let host_page = if let Some(host) = self.tlb.lookup(page_va, Access::Fetch, user) {
+            Ok(host)
+        } else {
+            match self.resolve(pc, Access::Fetch, user)? {
+                Ok(host) => Ok(host.wrapping_sub((pc & 4095) as usize)),
+                Err(pa) => Err(pa),
+            }
+        };
+        match host_page {
+            Ok(page) => {
+                // SAFETY: `page` is a 4 KiB page pointer inside `self.ram`.
+                let insns = unsafe {
+                    self.decode_cache
+                        .get_or_decode(&self.ram, &mut self.tlb, page)
+                };
+                self.fetch_page = super::FetchPage {
+                    va: page_va,
+                    user,
+                    code_epoch: self.ram.code_epoch(),
+                    insns,
+                };
+                // SAFETY: `insns` holds 1024 decoded instructions for this 4 KiB page.
+                Ok(unsafe { *insns.add(((pc & 4095) >> 2) as usize) })
+            }
+            Err(pa) => {
+                let word = board
+                    .read(self.vcpu_index(), pa, 4)
+                    .map(|word| word as u32)
+                    .ok_or(Self::abort(pc, EXTERNAL, Access::Fetch))?;
+                Ok(super::decode::decode(word))
+            }
         }
     }
 }

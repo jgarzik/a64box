@@ -384,17 +384,20 @@ impl Cpu {
             SCTLR_EL1 => {
                 self.regime.sctlr = value;
                 self.tlb.flush();
+                self.invalidate_fetch();
             }
             ACTLR_EL1 => self.sys.actlr = value,
             CPACR_EL1 => self.sys.cpacr = value & 3 << 20,
             TTBR0_EL1 | TTBR1_EL1 => {
                 self.regime.ttbr[(k & 1) as usize] = value;
                 self.tlb.switch(self.regime.asid());
+                self.invalidate_fetch();
             }
             TCR_EL1 => {
                 self.regime.tcr = value;
                 self.tlb.flush();
                 self.tlb.switch(self.regime.asid());
+                self.invalidate_fetch();
             }
             SPSR_EL1 => self.sys.spsr = value,
             ELR_EL1 => self.sys.elr = value,
@@ -402,7 +405,12 @@ impl Cpu {
             SP_EL0 => return Err(Fault::Undefined),
             SPSEL => self.set_mode(self.el, value & 1 != 0),
             NZCV => self.nzcv = (value >> 28) as u8 & 15,
-            DAIF => self.daif = (value >> 6) as u8 & 15,
+            DAIF => {
+                self.daif = (value >> 6) as u8 & 15;
+                if self.irq && self.daif & super::MASK_I == 0 {
+                    self.countdown = 0;
+                }
+            }
             FPCR => {
                 self.check_fp()?;
                 self.fpcr = (value & FPCR_MASK) as u32
@@ -443,7 +451,7 @@ impl Cpu {
                         1 => timer.control = value & 3,
                         _ => timer.compare = value,
                     }
-                    self.countdown = 1;
+                    self.countdown = 0;
                 } else if (op0, op1, crn) == (2, 0, 0) && op2 >= 4 {
                     // An enabled breakpoint or watchpoint would never fire.
                     if op2 & 1 != 0 && value & 1 != 0 {
@@ -509,11 +517,18 @@ impl Cpu {
             }
             // Instruction cache maintenance bumps the code-page epoch so
             // cached decoded or translated pages refresh.
-            (0, 7, 1 | 5, 0) => self.ram.bump_code_epoch(),
+            (0, 7, 1 | 5, 0) => {
+                self.ram.bump_ic_all_epoch();
+                self.invalidate_fetch();
+            }
             (3, 7, 5, 1) => {
                 if let Ok(pa) = self.walk(value, Access::Read, self.el == 0) {
+                    if let Some(pfn) = self.ram.pfn(pa) {
+                        self.decode_cache.invalidate_pfn(pfn);
+                    }
                     self.ram.invalidate_code_range(pa & !4095, 4096);
                 }
+                self.invalidate_fetch();
             }
             // Data cache maintenance needs no action on coherent host RAM.
             (0, 7, 6 | 10 | 14, 1 | 2) | (3, 7, 10 | 11 | 14, 1) => (),
@@ -528,15 +543,25 @@ impl Cpu {
                     Err(code) => 1 | (code as u64) << 1 | 1 << 11,
                 };
             }
-            (0, 8, 3 | 7, 0) => self.tlb.flush(),
-            (0, 8, 3 | 7, 2) => self
-                .tlb
-                .flush_asid(self.regime.mask_asid((value >> 48) as u16)),
+            (0, 8, 3 | 7, 0) => {
+                self.tlb.flush();
+                self.invalidate_fetch();
+            }
+            (0, 8, 3 | 7, 2) => {
+                self.tlb
+                    .flush_asid(self.regime.mask_asid((value >> 48) as u16));
+                self.invalidate_fetch();
+            }
             // VAE1/VALE1 carry an ASID in bits 63:48; VAAE1/VAALE1 match all ASIDs.
-            (0, 8, 3 | 7, 1 | 5) => self
-                .tlb
-                .flush_page(page, Some(self.regime.mask_asid((value >> 48) as u16))),
-            (0, 8, 3 | 7, 3 | 7) => self.tlb.flush_page(page, None),
+            (0, 8, 3 | 7, 1 | 5) => {
+                self.tlb
+                    .flush_page(page, Some(self.regime.mask_asid((value >> 48) as u16)));
+                self.invalidate_fetch();
+            }
+            (0, 8, 3 | 7, 3 | 7) => {
+                self.tlb.flush_page(page, None);
+                self.invalidate_fetch();
+            }
             (0..=3, 7 | 8, ..) => return Err(Fault::Undefined),
             _ => return Err(Fault::Unimplemented),
         }
@@ -558,7 +583,10 @@ impl Cpu {
                 if op2 == 6 {
                     self.daif |= crm
                 } else {
-                    self.daif &= !crm
+                    self.daif &= !crm;
+                    if self.irq && self.daif & super::MASK_I == 0 {
+                        self.countdown = 0;
+                    }
                 }
             }
             _ => return Err(Fault::Undefined),

@@ -25,6 +25,8 @@ pub struct Ram {
     code_pages: Box<[AtomicU64]>,
     /// Incremented whenever any tracked code page is invalidated.
     code_epoch: AtomicU64,
+    /// Incremented on global instruction-cache invalidation (`IC IALLU`).
+    ic_all_epoch: AtomicU64,
 }
 
 // SAFETY: `Ram` represents guest physical memory accessed only through
@@ -48,6 +50,7 @@ impl Ram {
             base,
             code_pages,
             code_epoch: AtomicU64::new(1),
+            ic_all_epoch: AtomicU64::new(1),
         })
     }
 
@@ -65,7 +68,6 @@ impl Ram {
     }
 
     /// Page frame number (0-based from RAM base) of the 4 KiB page at `pa`.
-    #[allow(dead_code)] // Consumed by the physical-page decode cache.
     #[inline]
     pub fn pfn(&self, pa: u64) -> Option<usize> {
         let offset = pa.wrapping_sub(self.base);
@@ -80,7 +82,14 @@ impl Ram {
         Some(unsafe { self.ptr.as_ptr().add(offset) })
     }
 
-    #[allow(dead_code)] // Consumed by the physical-page decode cache.
+    /// Page frame number for a host pointer returned by [`Self::page_ptr`].
+    #[inline]
+    pub fn pfn_of_host_ptr(&self, host: *const u8) -> usize {
+        let offset = (host as usize).wrapping_sub(self.ptr.as_ptr() as usize);
+        debug_assert!(offset < self.len);
+        offset >> 12
+    }
+
     #[inline]
     pub fn is_code_page(&self, pfn: usize) -> bool {
         self.code_pages
@@ -89,7 +98,6 @@ impl Ram {
     }
 
     /// Marks `pfn` as holding cached code. Returns whether it was already set.
-    #[allow(dead_code)] // Consumed by the physical-page decode cache.
     pub fn mark_code_page(&self, pfn: usize) -> bool {
         let Some(word) = self.code_pages.get(pfn >> 6) else {
             return false;
@@ -99,7 +107,6 @@ impl Ram {
     }
 
     /// Clears the code-page bit for `pfn`, bumping [`Self::code_epoch`] if it was set.
-    #[allow(dead_code)] // Consumed by the physical-page decode cache.
     pub fn clear_code_page(&self, pfn: usize) -> bool {
         let Some(word) = self.code_pages.get(pfn >> 6) else {
             return false;
@@ -143,14 +150,19 @@ impl Ram {
         invalidated
     }
 
-    #[allow(dead_code)] // Consumed by the physical-page decode cache.
     #[inline]
     pub fn code_epoch(&self) -> u64 {
         self.code_epoch.load(Ordering::Acquire)
     }
 
-    /// Bumps [`Self::code_epoch`] unconditionally (e.g. on `IC IALLU`).
-    pub fn bump_code_epoch(&self) {
+    #[inline]
+    pub fn ic_all_epoch(&self) -> u64 {
+        self.ic_all_epoch.load(Ordering::Acquire)
+    }
+
+    /// Bumps [`Self::ic_all_epoch`] and [`Self::code_epoch`] (for `IC IALLU`).
+    pub fn bump_ic_all_epoch(&self) {
+        self.ic_all_epoch.fetch_add(1, Ordering::Release);
         self.code_epoch.fetch_add(1, Ordering::Release);
     }
 
@@ -159,14 +171,6 @@ impl Ram {
         let offset = self.offset(pa, 2)?;
         // SAFETY: bounds checked above; unaligned raw read without aliasing slice refs.
         Some(unsafe { self.ptr.as_ptr().add(offset).cast::<u16>().read_unaligned() }.to_le())
-    }
-
-    #[allow(dead_code)] // Consumed by the physical-page decode cache.
-    #[inline]
-    pub fn read_u32(&self, pa: u64) -> Option<u32> {
-        let offset = self.offset(pa, 4)?;
-        // SAFETY: bounds checked above; unaligned raw read without aliasing slice refs.
-        Some(unsafe { self.ptr.as_ptr().add(offset).cast::<u32>().read_unaligned() }.to_le())
     }
 
     #[inline]
@@ -323,7 +327,6 @@ mod tests {
         assert!(ram.page_ptr(0x4000_2000).is_none());
         ram.write_bytes(0x4000_0ff8, &7u64.to_le_bytes()).unwrap();
         assert_eq!(ram.read_u64(0x4000_0ff8), Some(7));
-        assert_eq!(ram.read_u32(0x4000_0ff8), Some(7));
         assert_eq!(ram.read_u16(0x4000_0ff8), Some(7));
     }
 
