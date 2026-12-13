@@ -34,8 +34,8 @@ layer what exists and what it is designed to become.
                         |
          +--------------+---------------+
          |                              |
-  interpreter [exists]         native translation [planned]
-         |                     code cache, linker, recovery
+  interpreter [exists]         native translation (Cranelift) [exists]
+         |                     W^X code cache, tail chaining, recovery
          +--------------+---------------+
                         |
   guest memory: software TLB [exists]
@@ -88,7 +88,7 @@ atomics).
   through `Ram`'s lock-free atomic code-page bitmap and epoch counters:
   decoding a page marks it and evicts matching Write-TLB entries; CPU
   stores to marked pages, DMA writes and `IC` maintenance clear the bit
-  and bump the epoch. AdvSIMD words remain `Insn::Simd(u32)` and decode
+  and bump the page epoch. AdvSIMD words remain `Insn::Simd(u32)` and decode
   inside their executor so `Insn` stays within 16 bytes.
 - **Three outcomes.** An unallocated encoding raises the guest's undefined
   instruction exception. An allocated encoding armemu lacks stops the
@@ -141,12 +141,17 @@ exclusively via bounds-checked raw pointers (never `&[u8]`/`&mut [u8]`
 references over live guest memory), preventing Rust aliasing UB against
 cached TLB pointers and allowing concurrent vCPU and DMA access. A
 1-bit-per-4 KiB-page atomic bitmap and monotonic epoch counters track pages
-that hold cached decoded or translated code.
+that hold cached decoded or translated code. A 4096-bucket array of
+monotonic `page_epochs` pairs with the bitmap so same-page self-modifying
+code that re-marks a page still invalidates earlier cached decodes and JIT
+blocks.
 
 Stage-one translation walks the guest's tables on a miss and fills a
-direct-mapped software TLB. Separate tables per access kind and exception
-level make a hit a single direct-pointer tag compare with no permission
-check or double indirection.
+direct-mapped software TLB (`#[repr(C)]`, 1024 entries per table) with an
+exact 1-bit-per-PFN `write_pfns` bitmap so code-page Write-TLB evictions
+suffer zero hash-collision false positives. Separate tables per access kind
+and exception level make a hit a single direct-pointer tag compare with no
+permission check or double indirection.
 
 Only RAM pages enter the TLB. Device addresses always miss, which routes
 every MMIO access through the board.
@@ -204,45 +209,74 @@ Invariants for every mode:
 
 ## Translation
 
-No native code is generated yet. The interpreter is the reference for
-semantics and stays as the fallback tier.
+Native x86-64 translation runs alongside the interpreter (`T0`), which stays
+as the semantic reference, cold-block runner and fallback for instructions
+not yet lifted (AdvSIMD/FP, rare system registers and exceptions).
 
 | Tier | Implementation |
 |---|---|
-| T0 | Interpreter: rare instructions, fallback, diagnostics. Exists. |
-| T1 | Direct x86-64 emission for small blocks, tuned for latency. |
-| T2 | Cranelift multi-block hot regions on background workers. |
+| T0 | Interpreter: cold blocks, unlifted instructions, fallback, diagnostics. Exists. |
+| T1 | Direct x86-64 emission for cold blocks if cold-start latency requires it. Optional. |
+| T2 | Cranelift multi-block hot regions on async background workers. Exists. |
 
-T1 emits x86-64 directly rather than through
-[Cranelift](https://cranelift.dev/). The experiment in `experiments/`
-compiles short register-only blocks both ways; direct emission costs about
-300 times less per block. Cold-start latency dominates boot and short CI
-jobs. That figure is a lower bound: it excludes decode, address
-translation, linking and fault recovery.
+Cranelift (`cranelift-codegen` / `cranelift-frontend` / `cranelift-native`,
+pure Rust) supplies register allocation and instruction selection for T2.
+It does not supply ARM semantics, precise exceptions, the MMU, exclusive
+monitors or a code-cache lifecycle. armemu owns those and uses Cranelift
+as a compiler library, not as a JIT runtime.
 
-Cranelift supplies register allocation, instruction selection and
-optimization for T2. It does not supply ARM semantics, precise exceptions,
-the MMU, exclusive monitors or a code-cache lifecycle. armemu owns those
-and uses Cranelift as a compiler library, not as a JIT runtime.
+Current T2 architecture:
 
-The hard problems, in risk order:
+- **Dual-mapped W^X code cache (`WxArena`).** A 128 MiB anonymous
+  `memfd_create` buffer is mapped twice: once `PROT_READ|PROT_WRITE` for
+  publication and once `PROT_READ|PROT_EXEC` for execution, strictly
+  enforcing W^X with no `mprotect` churn. Published code is made visible to
+  all vCPUs with a release fence before storing its entry into the shared
+  cache.
+- **Shared sharded cache & async compiler pool (`JitCache`).** A 64-shard
+  `RwLock` map keys compiled regions by `(phys_addr, context_flags)` where
+  `context_flags` captures EL, `SPSEL`, `PAN`, `UAO`, `TBI0`/`TBI1`,
+  `FPEN`, `DZE` and CPU profile (`LSE`). Entries carry `(page_epoch,
+  ic_all_epoch)` so SMC, DMA writes and `IC IALLU*` invalidate stale code
+  immediately. When a block crosses the hotness threshold (default 64,
+  configurable via `ARMEMU_JIT_THRESHOLD`), the vCPU hands an `Arc` to the
+  decoded page to a lazily-spawned background worker pool (1–8 threads,
+  bounded 512-job queue) and keeps executing without stalling.
+- **Multi-block intra-page regions & tail-call chaining (`lift.rs`).**
+  Regions lift up to 3 basic blocks / 48 instructions within one 4 KiB
+  page using Cranelift `opt_level = "none"` (measured faster end-to-end
+  than `"speed"` due to ~2× lower compile cost and less host spilling) and
+  `CallConv::Tail` (with frame pointers enabled). Each vCPU keeps a compact
+  128 KiB `JitL1` (8192 × 16-byte slots, 4 per cache line, keyed by VA,
+  24-bit epoch and 8-bit context flags) so the single shared epilogue per
+  region probes `JitL1` inline and chains directly via
+  `return_call_indirect` without returning to the Rust dispatch loop.
+  `JitL1` survives EL0/EL1 switches because context flags are part of the
+  slot tag, and a 1024-bit page Bloom filter skips `TLBI VAE1` scans when
+  an address has no cached blocks.
+- **Inline software TLB & precise fault recovery.** Scalar and vector
+  loads/stores probe `Cpu.tlb` inline with a single branch checking page
+  match and end-of-access page-boundary containment, falling back to C-ABI
+  helpers on TLB misses, cross-page accesses, MMIO, code-page writes and
+  atomics. Faulting helpers record `Cpu::pending_fault` and return a fault
+  status to the shared epilogue, which commits exact pre-instruction
+  architectural state before `handle_fault` delivers the exception — never
+  replaying completed stores, MMIO or atomics.
+- **Runtime knobs.** `ARMEMU_JIT=0` disables JIT (pure T0),
+  `ARMEMU_JIT_THRESHOLD=N` tunes the hotness trigger, `ARMEMU_JIT_SYNC=1`
+  forces synchronous compilation (default when `threshold == 1`), and
+  `ARMEMU_JIT_OPT=none|speed` selects Cranelift's optimization level.
 
-- **Precise fault recovery.** At a guest abort, every earlier instruction
-  in the block has taken effect and no later one has. A compiler keeps
-  those values in registers, folds them or deletes them. Start with
-  explicit state commits at fault-capable boundaries, then add recovery
-  metadata indexed by native PC. Never replay MMIO, completed stores or
-  atomics.
-- **Register residency.** Flushing guest registers at each block boundary
-  wastes the translation. Blocks share a fixed ABI with a pinned vCPU
-  pointer, direct links, indirect target caches and a guarded return
-  predictor. Hot regions compile as one function.
-- **Floating point.** Host FP does not model `FPCR`, `FPSR`, default NaNs
-  or flush-to-zero. Use native SIMD where semantics are proven, helpers
-  with explicit status elsewhere, and software FP for the rest.
-- **Code-cache lifecycle.** W^X publication, bounded size, concurrent
-  invalidation and reclamation that is safe while another vCPU is inside a
-  block.
+Remaining translation work:
+
+- **AdvSIMD / floating-point lifting.** Host FP does not model `FPCR`,
+  `FPSR`, default NaNs or flush-to-zero; lift proven-safe vector/FP paths
+  natively and keep helpers with explicit status elsewhere.
+- **Code-cache reclamation.** Add epoch-quiescent arena reclamation once
+  long-running workloads approach the 128 MiB code-cache bound.
+- **Optional direct T1 emitter / persistent cache.** Only if profiling on
+  cold-heavy workloads warrants them; `experiments/` compares direct
+  x86-64 emission against Cranelift on register-only blocks.
 
 Host features change performance, never guest-visible behaviour. Detect
 them at run time and test each fallback on Intel and AMD. BMI2, LZCNT,

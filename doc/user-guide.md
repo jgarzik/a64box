@@ -82,10 +82,9 @@ armemu -m 4096 -kernel target/ubuntu/Image -initrd target/ubuntu/initrd \
     -append "console=ttyAMA0 systemd.default_device_timeout_sec=1800"
 ```
 
-systemd starts, and the installer's first screen appears on the console
-after about 43 minutes. The interpreter is several times slower than QEMU,
-and the `systemd.` argument stops systemd giving up on the serial port
-while udev is still starting.
+systemd starts, and the installer's first screen appears on the console.
+The `systemd.` timeout argument provides extra headroom when running
+without JIT (`ARMEMU_JIT=0`) or on slower hosts.
 
 ## Console
 
@@ -108,7 +107,8 @@ unchanged. A guest `poweroff -f` also ends the process.
 
 - The CPU has no cryptographic extension. Its ID registers say so, and
   guests fall back to generic code.
-- Execution is interpreted. Expect it to be slower than QEMU.
+- AdvSIMD and floating-point instructions currently fall back to the
+  reference interpreter rather than native JIT code.
 - Up to 8 vCPUs (GICv2), one raw disk, no network, no UEFI.
 
 The [roadmap](roadmap.md) tracks each of these.

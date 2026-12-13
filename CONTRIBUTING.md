@@ -87,12 +87,17 @@ cargo run --release --locked --manifest-path experiments/Cargo.toml
   exception level, flags and general registers for every instruction on
   stderr. The trace is large; bound it with a small guest or `head`.
 - **Statistics and profile.** Set `ARMEMU_STATS=FILE` to write one line of
-  counters a second: instructions, idle waits, interrupts, TLB misses and
-  flushes, and exceptions by ESR class. Every 30 lines a `profile` line
-  gives the share of host time spent at EL0, at EL1 and at each EL1
-  address, to 64 bytes. Boot with `nokaslr` and resolve the addresses
-  against the guest's `/proc/kallsyms` to see which kernel functions the
-  time went to.
+  counters a second: instructions, JIT compilations/executions/fallbacks,
+  idle waits, interrupts, TLB misses and flushes, and exceptions by ESR
+  class. Every 30 lines a `profile` line gives the share of host time
+  spent at EL0, at EL1 and at each EL1 address, to 64 bytes. Boot with
+  `nokaslr` and resolve the addresses against the guest's `/proc/kallsyms`
+  to see which kernel functions the time went to.
+- **JIT tuning and debugging.** Set `ARMEMU_JIT=0` to run purely in the T0
+  reference interpreter, `ARMEMU_JIT_THRESHOLD=N` (default `64`; `1`
+  enables synchronous compilation) to control hotness promotion,
+  `ARMEMU_JIT_SYNC=1` to force synchronous compilation, or
+  `ARMEMU_JIT_OPT=none|speed` to switch Cranelift's optimization level.
 - **A shell inside a full boot.** Add `systemd.debug_shell=ttyAMA0` to the
   kernel command line for a root shell on the console while systemd is
   still starting, and ask the guest with `top` or `journalctl`.
