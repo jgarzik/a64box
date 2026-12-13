@@ -4,14 +4,15 @@
 //! - Guest IP (DHCP): `10.0.2.15`
 //! - Gateway / host loopback alias: `10.0.2.2` (`52:55:0a:00:02:02`)
 //! - DNS proxy: `10.0.2.3` (forwards UDP/53 to host `/etc/resolv.conf`)
-//! - Outbound TCP/UDP NAT and inbound `hostfwd=tcp|udp` via `std::net`
+//! - Outbound TCP/UDP NAT and inbound `hostfwd=tcp|udp` driven via `io_uring`
 //!
 //! Every frame parser validates lengths and bounds strictly so arbitrary or
 //! malformed guest packets never panic or exceed connection limits.
 
+use crate::io_uring::IoRing;
 use std::collections::VecDeque;
-use std::io::{self, ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::io::{self, ErrorKind};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::time::{Duration, Instant};
 
@@ -174,14 +175,15 @@ struct UdpFwdListener {
     socket: UdpSocket,
     guest_ip: Ipv4Addr,
     guest_port: u16,
-    last_peer: Option<SocketAddr>,
+    last_peer: Option<SocketAddrV4>,
     local_port: u16,
 }
 
-/// Rootless user-mode network stack.
+/// Rootless user-mode network stack backed by `io_uring`.
 pub struct UserNet {
     guest_mac: [u8; 6],
     host_dns: SocketAddrV4,
+    ring: IoRing,
     ip_id: u16,
     ephemeral_port: u16,
     seq_seed: u32,
@@ -190,10 +192,12 @@ pub struct UserNet {
     udp_flows: Vec<UdpFlow>,
     tcp_fwds: Vec<TcpFwdListener>,
     udp_fwds: Vec<UdpFwdListener>,
+    poll_fds: Vec<(RawFd, i16)>,
 }
 
 impl UserNet {
     pub fn new(guest_mac: [u8; 6], forwards: &[HostFwd]) -> io::Result<Self> {
+        let mut ring = IoRing::new(256);
         let mut tcp_fwds = Vec::new();
         let mut udp_fwds = Vec::new();
         for fwd in forwards {
@@ -222,9 +226,11 @@ impl UserNet {
                 }
             }
         }
+        let host_dns = discover_host_dns(&mut ring);
         Ok(Self {
             guest_mac,
-            host_dns: discover_host_dns(),
+            host_dns,
+            ring,
             ip_id: 1,
             ephemeral_port: 49152,
             seq_seed: 0x1020_3040,
@@ -233,6 +239,7 @@ impl UserNet {
             udp_flows: Vec::new(),
             tcp_fwds,
             udp_fwds,
+            poll_fds: Vec::with_capacity(32),
         })
     }
 
@@ -294,6 +301,71 @@ impl UserNet {
         }
         out[..frame.len()].copy_from_slice(&frame);
         Some(frame.len())
+    }
+
+    pub fn has_queued_rx(&self) -> bool {
+        !self.rx_queue.is_empty()
+    }
+
+    pub fn drain_eventfd(&mut self, efd: RawFd) {
+        let mut buf = [0u8; 8];
+        let _ = self.ring.read_stream(efd, &mut buf);
+    }
+
+    /// Blocks via `io_uring` (`IORING_OP_POLL_ADD` + `IORING_OP_TIMEOUT`) until
+    /// `wake_fd` or any active host socket/listener is ready, or a TCP timer needs service.
+    pub fn wait_ready(&mut self, wake_fd: RawFd, rx_has_space: bool) {
+        self.poll_fds.clear();
+        self.poll_fds.push((wake_fd, libc::POLLIN));
+        let mut need_short_timeout = false;
+        if rx_has_space {
+            for fwd in &self.tcp_fwds {
+                self.poll_fds.push((fwd.listener.as_raw_fd(), libc::POLLIN));
+            }
+            for fwd in &self.udp_fwds {
+                self.poll_fds.push((fwd.socket.as_raw_fd(), libc::POLLIN));
+            }
+            for flow in &self.udp_flows {
+                self.poll_fds.push((flow.socket.as_raw_fd(), libc::POLLIN));
+            }
+        }
+        for conn in &self.tcp_conns {
+            let mut ev = 0i16;
+            match conn.state {
+                TcpState::Connecting => {
+                    ev |= libc::POLLOUT;
+                    need_short_timeout = true;
+                }
+                TcpState::Established => {
+                    if !conn.unacked.is_empty() {
+                        need_short_timeout = true;
+                    }
+                    if rx_has_space && !conn.host_eof {
+                        let in_flight = conn.host_seq.wrapping_sub(conn.guest_ack) as usize;
+                        if (conn.guest_window as usize) > in_flight {
+                            ev |= libc::POLLIN;
+                        }
+                    }
+                    if !conn.to_host.is_empty() {
+                        ev |= libc::POLLOUT;
+                    }
+                }
+                TcpState::SynSent | TcpState::FinWait => {
+                    if !conn.to_host.is_empty() {
+                        ev |= libc::POLLOUT;
+                    }
+                }
+            }
+            if ev != 0 {
+                self.poll_fds.push((conn.stream.as_raw_fd(), ev));
+            }
+        }
+        let timeout = if need_short_timeout {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(250)
+        };
+        let _ = self.ring.wait_ready(&self.poll_fds, timeout);
     }
 
     fn handle_arp(&mut self, arp: &[u8]) {
@@ -447,15 +519,16 @@ impl UserNet {
                 .find(|f| f.guest_port == src_port && f.local_port == dst_port)
             && let Some(peer) = fwd.last_peer
         {
-            let _ = fwd.socket.send_to(payload, peer);
+            let fd = fwd.socket.as_raw_fd();
+            let _ = self.ring.send_to_v4(fd, payload, peer);
             return;
         }
         let target = if dst == DNS_IP && dst_port == 53 {
-            SocketAddr::V4(self.host_dns)
+            self.host_dns
         } else if dst == GATEWAY_IP {
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, dst_port))
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, dst_port)
         } else {
-            SocketAddr::V4(SocketAddrV4::new(dst, dst_port))
+            SocketAddrV4::new(dst, dst_port)
         };
         let now = Instant::now();
         if let Some(flow) = self.udp_flows.iter_mut().find(|f| {
@@ -465,7 +538,8 @@ impl UserNet {
                 && f.remote_port == dst_port
         }) {
             flow.last_active = now;
-            let _ = flow.socket.send_to(payload, target);
+            let fd = flow.socket.as_raw_fd();
+            let _ = self.ring.send_to_v4(fd, payload, target);
             return;
         }
         if self.udp_flows.len() >= MAX_UDP_FLOWS {
@@ -474,7 +548,7 @@ impl UserNet {
         if let Ok(socket) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
             && socket.set_nonblocking(true).is_ok()
         {
-            let _ = socket.send_to(payload, target);
+            let _ = self.ring.send_to_v4(socket.as_raw_fd(), payload, target);
             self.udp_flows.push(UdpFlow {
                 guest_ip: src,
                 guest_port: src_port,
@@ -678,7 +752,7 @@ impl UserNet {
                 need_ack = true;
             }
             // Flush queued bytes to host socket; half-close write direction once drained.
-            flush_to_host(conn);
+            flush_to_host(&mut self.ring, conn);
 
             let (h_seq, g_seq, state, guest_fin) =
                 (conn.host_seq, conn.guest_seq, conn.state, conn.guest_fin);
@@ -804,14 +878,15 @@ impl UserNet {
     fn poll_host(&mut self) {
         let now = Instant::now();
 
-        // 1. Accept inbound `hostfwd=tcp` connections.
+        // 1. Accept inbound `hostfwd=tcp` connections via `io_uring`.
         let mut accepted = Vec::new();
         for fwd in &self.tcp_fwds {
             while self.tcp_conns.len() + accepted.len() < MAX_TCP_CONNS {
-                match fwd.listener.accept() {
-                    Ok((stream, _)) => {
-                        if stream.set_nonblocking(true).is_ok() && stream.set_nodelay(true).is_ok()
-                        {
+                match self.ring.accept_nonblock(fwd.listener.as_raw_fd()) {
+                    Ok(fd) => {
+                        // SAFETY: `fd` is a newly accepted non-blocking `SOCK_CLOEXEC` socket.
+                        let stream = unsafe { TcpStream::from_raw_fd(fd) };
+                        if stream.set_nodelay(true).is_ok() {
                             accepted.push((stream, fwd.guest_ip, fwd.guest_port));
                         }
                     }
@@ -873,7 +948,13 @@ impl UserNet {
         while i < self.tcp_conns.len() {
             let conn = &mut self.tcp_conns[i];
             if conn.state == TcpState::Connecting {
-                if poll_connect_ready(conn.stream.as_raw_fd()) {
+                let ready = self
+                    .ring
+                    .wait_ready(&[(conn.stream.as_raw_fd(), libc::POLLOUT)], Duration::ZERO)
+                    .ok()
+                    .and_then(|v| v.first().copied())
+                    .is_some_and(|rev| rev & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) != 0);
+                if ready {
                     if matches!(conn.stream.take_error(), Ok(None)) {
                         let syn_seq = conn.host_seq;
                         let next_seq = syn_seq.wrapping_add(1);
@@ -929,7 +1010,7 @@ impl UserNet {
                 self.tcp_conns.swap_remove(i);
                 continue;
             }
-            flush_to_host(conn);
+            flush_to_host(&mut self.ring, conn);
             if conn.state == TcpState::Established {
                 // RTO retransmission if guest missed a segment.
                 if !conn.unacked.is_empty()
@@ -967,7 +1048,10 @@ impl UserNet {
                         break;
                     }
                     let max_read = win_avail.min(TCP_MSS);
-                    match conn.stream.read(&mut buf[..max_read]) {
+                    match self
+                        .ring
+                        .recv_nonblock(conn.stream.as_raw_fd(), &mut buf[..max_read])
+                    {
                         Ok(0) => {
                             conn.host_eof = true;
                             break;
@@ -1057,7 +1141,7 @@ impl UserNet {
                 self.udp_flows.swap_remove(j);
                 continue;
             }
-            while let Ok((n, _)) = flow.socket.recv_from(&mut ubuf) {
+            while let Ok((n, _)) = self.ring.recv_from_v4(flow.socket.as_raw_fd(), &mut ubuf) {
                 flow.last_active = now;
                 udp_packets.push((
                     flow.remote_ip,
@@ -1073,7 +1157,7 @@ impl UserNet {
             j += 1;
         }
         for fwd in &mut self.udp_fwds {
-            while let Ok((n, peer)) = fwd.socket.recv_from(&mut ubuf) {
+            while let Ok((n, peer)) = self.ring.recv_from_v4(fwd.socket.as_raw_fd(), &mut ubuf) {
                 fwd.last_peer = Some(peer);
                 udp_packets.push((
                     GATEWAY_IP,
@@ -1173,51 +1257,15 @@ fn connect_tcp_nonblocking(ip: Ipv4Addr, port: u16) -> io::Result<(TcpStream, bo
     }
 }
 
-/// Non-blocking zero-timeout `poll()` checking whether an in-progress TCP
-/// `connect()` has completed (either connected or errored).
-fn poll_connect_ready(fd: RawFd) -> bool {
-    const SYS_POLL: isize = 7;
-    const POLLOUT: i16 = 0x0004;
-    const POLLERR: i16 = 0x0008;
-    const POLLHUP: i16 = 0x0010;
-
-    #[repr(C)]
-    struct PollFd {
-        fd: i32,
-        events: i16,
-        revents: i16,
-    }
-
-    let mut pfd = PollFd {
-        fd,
-        events: POLLOUT,
-        revents: 0,
-    };
-    let ret: isize;
-    // SAFETY: `pfd` is valid for 1 `pollfd` element with timeout 0 (non-blocking).
-    unsafe {
-        std::arch::asm!(
-            "syscall",
-            inlateout("rax") SYS_POLL => ret,
-            in("rdi") (&mut pfd as *mut PollFd) as usize,
-            in("rsi") 1usize,
-            in("rdx") 0isize,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
-        );
-    }
-    ret > 0 && (pfd.revents & (POLLOUT | POLLERR | POLLHUP)) != 0
-}
-
-fn flush_to_host(conn: &mut TcpConn) {
+fn flush_to_host(ring: &mut IoRing, conn: &mut TcpConn) {
+    let fd = conn.stream.as_raw_fd();
     while !conn.to_host.is_empty() {
         let (front, _) = conn.to_host.as_slices();
         if front.is_empty() {
             conn.to_host.make_contiguous();
             continue;
         }
-        match conn.stream.write(front) {
+        match ring.send_nonblock(fd, front) {
             Ok(0) => break,
             Ok(n) => {
                 conn.to_host.drain(..n);
@@ -1235,15 +1283,27 @@ fn flush_to_host(conn: &mut TcpConn) {
     }
 }
 
-fn discover_host_dns() -> SocketAddrV4 {
-    if let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") {
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("nameserver")
-                && let Some(addr_str) = rest.split_whitespace().next()
-                && let Ok(IpAddr::V4(v4)) = addr_str.parse::<IpAddr>()
-            {
-                return SocketAddrV4::new(v4, 53);
+fn discover_host_dns(ring: &mut IoRing) -> SocketAddrV4 {
+    if let Ok(file) = std::fs::File::open("/etc/resolv.conf") {
+        let mut buf = [0u8; 4096];
+        let mut len = 0usize;
+        while len < buf.len() {
+            match ring.read_stream(file.as_raw_fd(), &mut buf[len..]) {
+                Ok(0) => break,
+                Ok(n) => len += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        if let Ok(text) = std::str::from_utf8(&buf[..len]) {
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("nameserver")
+                    && let Some(addr_str) = rest.split_whitespace().next()
+                    && let Ok(IpAddr::V4(v4)) = addr_str.parse::<IpAddr>()
+                {
+                    return SocketAddrV4::new(v4, 53);
+                }
             }
         }
     }
@@ -1291,6 +1351,7 @@ fn transport_checksum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, segment: &[u8]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
 
     const TEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 

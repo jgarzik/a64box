@@ -362,6 +362,16 @@ struct ParsedRequest {
 pub(crate) struct WorkerSignal {
     pending: Mutex<(bool, bool)>, // (has_work, shutdown)
     cv: Condvar,
+    eventfd: Option<std::os::fd::RawFd>,
+}
+
+impl Drop for WorkerSignal {
+    fn drop(&mut self) {
+        if let Some(efd) = self.eventfd {
+            // SAFETY: `efd` is owned exclusively by this `WorkerSignal`.
+            unsafe { libc::close(efd) };
+        }
+    }
 }
 
 impl WorkerSignal {
@@ -369,13 +379,37 @@ impl WorkerSignal {
         Arc::new(Self {
             pending: Mutex::new((false, false)),
             cv: Condvar::new(),
+            eventfd: None,
         })
+    }
+
+    pub(crate) fn new_with_eventfd() -> Arc<Self> {
+        // SAFETY: `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` creates an isolated wakeup fd.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        let eventfd = (fd >= 0).then_some(fd);
+        Arc::new(Self {
+            pending: Mutex::new((false, false)),
+            cv: Condvar::new(),
+            eventfd,
+        })
+    }
+
+    pub(crate) fn event_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.eventfd
     }
 
     pub(crate) fn notify_work(&self) {
         let mut state = self.pending.lock().unwrap();
+        let wake = !state.0;
         state.0 = true;
-        self.cv.notify_one();
+        if wake {
+            if let Some(efd) = self.eventfd {
+                let one: u64 = 1;
+                // SAFETY: `efd` is a valid open `eventfd` and `one` is an 8-byte counter.
+                let _ = unsafe { libc::write(efd, (&one as *const u64).cast(), 8) };
+            }
+            self.cv.notify_one();
+        }
     }
 
     pub(crate) fn wait_work(&self) -> bool {
@@ -386,6 +420,28 @@ impl WorkerSignal {
         let shutdown = state.1;
         state.0 = false;
         shutdown
+    }
+
+    pub(crate) fn is_shutdown(&self) -> bool {
+        self.pending.lock().unwrap().1
+    }
+
+    /// Checks for shutdown or queued work before sleeping in `io_uring` `wait_ready`.
+    /// Returns `Some(true)` on shutdown, `Some(false)` if work is already pending
+    /// (after draining the eventfd counter), or `None` if safe to sleep on `event_fd()`.
+    pub(crate) fn poll_before_wait(&self, drain: impl FnOnce(std::os::fd::RawFd)) -> Option<bool> {
+        let mut state = self.pending.lock().unwrap();
+        if state.1 {
+            return Some(true);
+        }
+        if state.0 {
+            state.0 = false;
+            if let Some(efd) = self.eventfd {
+                drain(efd);
+            }
+            return Some(false);
+        }
+        None
     }
 
     pub(crate) fn wait_timeout(&self, timeout: std::time::Duration) -> bool {
@@ -420,6 +476,11 @@ impl Drop for DeviceWorker {
         {
             let mut state = self.signal.pending.lock().unwrap();
             state.1 = true;
+            if let Some(efd) = self.signal.eventfd {
+                let one: u64 = 1;
+                // SAFETY: `efd` is a valid open `eventfd` and `one` is an 8-byte counter.
+                let _ = unsafe { libc::write(efd, (&one as *const u64).cast(), 8) };
+            }
             self.signal.cv.notify_all();
         }
         if let Some(handle) = self.handle.take() {

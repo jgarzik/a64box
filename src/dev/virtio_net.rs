@@ -10,6 +10,7 @@ use crate::dev::net_tap::TapBackend;
 use crate::dev::net_user::UserNet;
 use crate::dev::virtio::{DeviceWorker, FEATURE_VERSION_1, QUEUE_MAX, VirtioMmio, WorkerSignal};
 use crate::ram::Ram;
+use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -38,6 +39,27 @@ impl NetBackend {
         match self {
             Self::User(u) => u.recv_frame(out),
             Self::Tap(t) => t.recv_frame(out),
+        }
+    }
+
+    fn has_queued_rx(&self) -> bool {
+        match self {
+            Self::User(u) => u.has_queued_rx(),
+            Self::Tap(_) => false,
+        }
+    }
+
+    fn drain_eventfd(&mut self, efd: RawFd) {
+        match self {
+            Self::User(u) => u.drain_eventfd(efd),
+            Self::Tap(t) => t.drain_eventfd(efd),
+        }
+    }
+
+    fn wait_ready(&mut self, wake_fd: RawFd, rx_has_space: bool) {
+        match self {
+            Self::User(u) => u.wait_ready(wake_fd, rx_has_space),
+            Self::Tap(t) => t.wait_ready(wake_fd, rx_has_space),
         }
     }
 }
@@ -104,7 +126,7 @@ impl VirtioNet {
                 return None;
             }
             let backend = net.backend.take()?;
-            let signal = WorkerSignal::new();
+            let signal = WorkerSignal::new_with_eventfd();
             net.worker_signal = Some(Arc::clone(&signal));
             (backend, signal)
         };
@@ -258,12 +280,24 @@ fn net_worker_loop(
     let mut rx_buf = [0u8; 2048];
 
     let mut busy = false;
+    let mut rx_had_space = true;
     loop {
         if !busy {
-            if signal.wait_timeout(Duration::from_millis(2)) {
+            if let Some(wake_fd) = signal.event_fd() {
+                match signal.poll_before_wait(|efd| backend.drain_eventfd(efd)) {
+                    Some(true) => return,
+                    Some(false) => {}
+                    None => {
+                        backend.wait_ready(wake_fd, rx_had_space);
+                        if signal.is_shutdown() {
+                            return;
+                        }
+                    }
+                }
+            } else if signal.wait_timeout(Duration::from_millis(2)) {
                 return;
             }
-        } else if signal.wait_timeout(Duration::ZERO) {
+        } else if signal.is_shutdown() {
             return;
         }
         // 1. Pop all available TX frames under the device lock, then transmit outside the lock.
@@ -309,6 +343,7 @@ fn net_worker_loop(
         //    raising one batched IRQ per pass while holding `slot.lock()`.
         let mut delivered = 0usize;
         let mut batch_raised = false;
+        rx_had_space = false;
         while delivered < 64 {
             let rx_ready = {
                 let guard = slot.lock().unwrap();
@@ -323,6 +358,7 @@ fn net_worker_loop(
                         .and_then(|pa| crate::dev::virtio::u16_at(&ram, pa))
                         .is_some_and(|avail| avail != net.mmio.queues[0].next)
             };
+            rx_had_space = rx_ready;
             if !rx_ready {
                 break;
             }
@@ -338,7 +374,10 @@ fn net_worker_loop(
                     delivered += 1;
                     batch_raised = true;
                 }
-                Some(false) => break,
+                Some(false) => {
+                    rx_had_space = false;
+                    break;
+                }
                 None => {
                     net.mmio.fail();
                     batch_raised = true;
@@ -352,7 +391,8 @@ fn net_worker_loop(
                 irq_cb(net.mmio.interrupt());
             }
         }
-        busy = delivered >= 64 || !tx_frames.is_empty();
+        busy =
+            delivered >= 64 || !tx_frames.is_empty() || (rx_had_space && backend.has_queued_rx());
     }
 }
 

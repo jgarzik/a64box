@@ -1,10 +1,10 @@
 //! Direct Linux boot: places the kernel, initramfs and device tree in RAM.
 
 use crate::board::RAM_BASE;
+use crate::io_uring::IoRing;
 use crate::ram::Ram;
 use std::error::Error;
 use std::fs::File;
-use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
@@ -92,11 +92,12 @@ pub fn load(
     virtio_count: usize,
     vcpus: usize,
 ) -> Result<(u64, u64), Box<dyn Error>> {
-    let (mut kernel, kernel_len) = open(kernel)?;
+    let (kernel, kernel_len) = open(kernel)?;
     let initrd = initrd.map(open).transpose()?;
     let initrd_len = initrd.as_ref().map_or(0, |(_, len)| *len);
+    let mut ring = IoRing::new(8);
     let mut header = [0; 64];
-    kernel.read_exact(&mut header)?;
+    ring.read_exact_at(kernel.as_raw_fd(), 0, &mut header)?;
     let layout = Layout::new(&header, kernel_len, initrd_len, ram.len())?;
 
     let start = RAM_BASE + layout.initrd;
@@ -111,7 +112,8 @@ pub fn load(
     let missing = "boot files exceed guest RAM";
     let kernel_pa = RAM_BASE + layout.kernel;
     ram.write_bytes(kernel_pa, &header).ok_or(missing)?;
-    ram.read_from_fd(
+    ram.read_from_fd_with_ring(
+        &mut ring,
         kernel_pa + 64,
         kernel.as_raw_fd(),
         64,
@@ -119,7 +121,7 @@ pub fn load(
     )
     .ok_or(missing)??;
     if let Some((file, len)) = &initrd {
-        ram.read_from_fd(start, file.as_raw_fd(), 0, *len as usize)
+        ram.read_from_fd_with_ring(&mut ring, start, file.as_raw_fd(), 0, *len as usize)
             .ok_or(missing)??;
     }
     let tree_address = RAM_BASE + layout.tree;

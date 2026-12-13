@@ -1,14 +1,16 @@
-//! Pure-Rust Linux `io_uring` ring for asynchronous/batched block I/O.
+//! Pure-Rust Linux `io_uring` ring for block, file, console, and network I/O.
 //!
 //! Talks directly to the Linux x86-64 `io_uring_setup` (425) and
 //! `io_uring_enter` (426) syscalls with zero C/liburing dependencies.
-//! Falls back transparently to `pread`/`pwrite`/`fdatasync` if the host
-//! environment blocks `io_uring_setup` (for example under seccomp in CI).
+//! Falls back transparently to POSIX syscalls only if the host environment
+//! blocks `io_uring_setup` (for example under seccomp in restricted containers).
 
 use std::io::{self, Error, ErrorKind};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::fd::RawFd;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 const SYS_IO_URING_SETUP: libc::c_long = 425;
 const SYS_IO_URING_ENTER: libc::c_long = 426;
@@ -21,9 +23,27 @@ const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
 const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
 
 const IORING_OP_FSYNC: u8 = 3;
+const IORING_OP_POLL_ADD: u8 = 6;
+const IORING_OP_SENDMSG: u8 = 9;
+const IORING_OP_RECVMSG: u8 = 10;
+const IORING_OP_TIMEOUT: u8 = 11;
+const IORING_OP_ACCEPT: u8 = 13;
+const IORING_OP_ASYNC_CANCEL: u8 = 14;
 const IORING_OP_READ: u8 = 22;
 const IORING_OP_WRITE: u8 = 23;
+const IORING_OP_SEND: u8 = 26;
+const IORING_OP_RECV: u8 = 27;
 const IORING_FSYNC_DATASYNC: u32 = 1 << 0;
+/// `off = -1` tells `IORING_OP_READ` / `IORING_OP_WRITE` to use the current
+/// stream position (required for non-seekable fds like pipes, tty, tun, eventfd).
+const IORING_OFFSET_STREAM: u64 = u64::MAX;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KernelTimespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -327,23 +347,236 @@ impl KernelRing {
         }
     }
 
-    fn fdatasync(&mut self, fd: RawFd) -> io::Result<()> {
-        self.push_sqe(IoUringSqe {
+    fn submit_one(&mut self, sqe: IoUringSqe) -> Result<i32, RingErr> {
+        self.push_sqe(sqe);
+        self.submit_and_wait(1, 1).map_err(|_| RingErr::Ring)?;
+        let cqe = self.pop_cqe().ok_or(RingErr::Ring)?;
+        if cqe.res < 0 {
+            Err(RingErr::Op(Error::from_raw_os_error(-cqe.res)))
+        } else {
+            Ok(cqe.res)
+        }
+    }
+
+    fn fdatasync(&mut self, fd: RawFd) -> Result<(), RingErr> {
+        self.submit_one(IoUringSqe {
             opcode: IORING_OP_FSYNC,
             fd,
             op_flags: IORING_FSYNC_DATASYNC,
             user_data: 0,
             ..Default::default()
-        });
-        self.submit_and_wait(1, 1)?;
-        let cqe = self
-            .pop_cqe()
-            .ok_or_else(|| Error::other("missing io_uring fsync completion"))?;
-        if cqe.res < 0 {
-            Err(Error::from_raw_os_error(-cqe.res))
-        } else {
-            Ok(())
+        })
+        .map(|_| ())
+    }
+
+    fn read_stream(&mut self, fd: RawFd, buf: &mut [u8]) -> Result<usize, RingErr> {
+        let len = buf.len().min(i32::MAX as usize) as u32;
+        self.submit_one(IoUringSqe {
+            opcode: IORING_OP_READ,
+            fd,
+            off: IORING_OFFSET_STREAM,
+            addr: buf.as_mut_ptr() as u64,
+            len,
+            ..Default::default()
+        })
+        .map(|n| n as usize)
+    }
+
+    fn write_stream(&mut self, fd: RawFd, buf: &[u8]) -> Result<usize, RingErr> {
+        let len = buf.len().min(i32::MAX as usize) as u32;
+        self.submit_one(IoUringSqe {
+            opcode: IORING_OP_WRITE,
+            fd,
+            off: IORING_OFFSET_STREAM,
+            addr: buf.as_ptr() as u64,
+            len,
+            ..Default::default()
+        })
+        .map(|n| n as usize)
+    }
+
+    fn recv(&mut self, fd: RawFd, buf: &mut [u8], flags: i32) -> Result<usize, RingErr> {
+        let len = buf.len().min(i32::MAX as usize) as u32;
+        self.submit_one(IoUringSqe {
+            opcode: IORING_OP_RECV,
+            fd,
+            addr: buf.as_mut_ptr() as u64,
+            len,
+            op_flags: flags as u32,
+            ..Default::default()
+        })
+        .map(|n| n as usize)
+    }
+
+    fn send(&mut self, fd: RawFd, buf: &[u8], flags: i32) -> Result<usize, RingErr> {
+        let len = buf.len().min(i32::MAX as usize) as u32;
+        self.submit_one(IoUringSqe {
+            opcode: IORING_OP_SEND,
+            fd,
+            addr: buf.as_ptr() as u64,
+            len,
+            op_flags: flags as u32,
+            ..Default::default()
+        })
+        .map(|n| n as usize)
+    }
+
+    fn recv_from_v4(
+        &mut self,
+        fd: RawFd,
+        buf: &mut [u8],
+    ) -> Result<(usize, SocketAddrV4), RingErr> {
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        };
+        // SAFETY: zero-initialized `sockaddr_in` and `msghdr` are valid C structs.
+        let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_name = (&mut addr as *mut libc::sockaddr_in).cast();
+        msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        let n = self.submit_one(IoUringSqe {
+            opcode: IORING_OP_RECVMSG,
+            fd,
+            addr: (&mut msg as *mut libc::msghdr) as u64,
+            len: 1,
+            op_flags: libc::MSG_DONTWAIT as u32,
+            ..Default::default()
+        })? as usize;
+        let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
+        let port = u16::from_be(addr.sin_port);
+        Ok((n, SocketAddrV4::new(ip, port)))
+    }
+
+    fn send_to_v4(&mut self, fd: RawFd, buf: &[u8], dst: SocketAddrV4) -> Result<usize, RingErr> {
+        let mut iov = libc::iovec {
+            iov_base: buf.as_ptr().cast_mut().cast(),
+            iov_len: buf.len(),
+        };
+        let mut addr = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: dst.port().to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes(dst.ip().octets()),
+            },
+            sin_zero: [0; 8],
+        };
+        // SAFETY: zero-initialized `msghdr` with valid pointers to `addr` and `iov`.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_name = (&mut addr as *mut libc::sockaddr_in).cast();
+        msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        self.submit_one(IoUringSqe {
+            opcode: IORING_OP_SENDMSG,
+            fd,
+            addr: (&msg as *const libc::msghdr) as u64,
+            len: 1,
+            op_flags: (libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) as u32,
+            ..Default::default()
+        })
+        .map(|n| n as usize)
+    }
+
+    fn accept_nonblock(&mut self, fd: RawFd) -> Result<RawFd, RingErr> {
+        self.submit_one(IoUringSqe {
+            opcode: IORING_OP_ACCEPT,
+            fd,
+            op_flags: (libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) as u32,
+            ..Default::default()
+        })
+    }
+
+    /// Waits via `IORING_OP_POLL_ADD` + `IORING_OP_TIMEOUT` until at least one
+    /// descriptor in `fds` is ready or `timeout` elapses, cancelling and reaping
+    /// every remaining in-flight SQE before returning.
+    fn wait_ready(&mut self, fds: &[(RawFd, i16)], timeout: Duration) -> Result<Vec<i16>, RingErr> {
+        const CANCEL_TAG: u64 = 1 << 63;
+        let max_fds = (self.sq_entries as usize).saturating_sub(1);
+        let k = fds.len().min(max_fds);
+        let mut revents = vec![0i16; fds.len()];
+        let ts = KernelTimespec {
+            tv_sec: timeout.as_secs().min(i64::MAX as u64) as i64,
+            tv_nsec: timeout.subsec_nanos() as i64,
+        };
+        // Submit poll SQEs (user_data = 1..=k) and timeout SQE (user_data = 0).
+        for (i, &(fd, events)) in fds[..k].iter().enumerate() {
+            self.push_sqe(IoUringSqe {
+                opcode: IORING_OP_POLL_ADD,
+                fd,
+                op_flags: (events as u16) as u32,
+                user_data: (i + 1) as u64,
+                ..Default::default()
+            });
         }
+        self.push_sqe(IoUringSqe {
+            opcode: IORING_OP_TIMEOUT,
+            fd: -1,
+            off: 0,
+            addr: (&ts as *const KernelTimespec) as u64,
+            len: 1,
+            user_data: 0,
+            ..Default::default()
+        });
+        let total_ops = k + 1;
+        self.submit_and_wait(total_ops as u32, 1)
+            .map_err(|_| RingErr::Ring)?;
+
+        let mut done = vec![false; total_ops];
+        let mut in_flight = total_ops;
+        while let Some(cqe) = self.pop_cqe() {
+            let ud = cqe.user_data as usize;
+            if ud < total_ops && !done[ud] {
+                done[ud] = true;
+                in_flight -= 1;
+                if ud >= 1 && cqe.res > 0 {
+                    revents[ud - 1] = cqe.res as i16;
+                }
+            }
+        }
+
+        // Cancel every still-pending poll/timeout SQE and reap all completions so
+        // `ts` stays live until the kernel is done and no stale CQEs remain.
+        let mut cancels = 0u32;
+        for (slot, &is_done) in done.iter().enumerate() {
+            if !is_done {
+                self.push_sqe(IoUringSqe {
+                    opcode: IORING_OP_ASYNC_CANCEL,
+                    fd: -1,
+                    addr: slot as u64,
+                    user_data: CANCEL_TAG | (slot as u64),
+                    ..Default::default()
+                });
+                cancels += 1;
+                in_flight += 1;
+            }
+        }
+        while in_flight > 0 {
+            if cancels > 0 {
+                self.submit_and_wait(cancels, 1)
+                    .map_err(|_| RingErr::Ring)?;
+                cancels = 0;
+            } else if self.cq_ready() == 0 {
+                self.submit_and_wait(0, 1).map_err(|_| RingErr::Ring)?;
+            }
+            while let Some(cqe) = self.pop_cqe() {
+                if cqe.user_data & CANCEL_TAG != 0 {
+                    in_flight = in_flight.saturating_sub(1);
+                } else {
+                    let ud = cqe.user_data as usize;
+                    if ud < total_ops && !done[ud] {
+                        done[ud] = true;
+                        in_flight = in_flight.saturating_sub(1);
+                        if ud >= 1 && cqe.res > 0 {
+                            revents[ud - 1] = cqe.res as i16;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(revents)
     }
 
     /// Submits a batch of read or write segments directly via `io_uring`,
@@ -467,8 +700,15 @@ fn mmap_ring(fd: RawFd, len: usize, offset: libc::off_t) -> io::Result<NonNull<u
     }
 }
 
-/// High-throughput Linux block I/O ring backed by `io_uring` with automatic
-/// POSIX `pread`/`pwrite`/`fdatasync` fallback on seccomp-restricted hosts.
+enum RingErr {
+    /// Per-operation error from `cqe.res < 0` (ring remains healthy).
+    Op(Error),
+    /// Ring-level `io_uring_enter` / protocol error (tear down ring and fall back).
+    Ring,
+}
+
+/// High-throughput Linux I/O ring backed by `io_uring` (block, file, console,
+/// and network I/O) with automatic POSIX fallback only on seccomp-restricted hosts.
 pub struct IoRing {
     kernel: Option<KernelRing>,
 }
@@ -496,11 +736,8 @@ impl IoRing {
         if let Some(ring) = &mut self.kernel {
             match ring.fdatasync(fd) {
                 Ok(()) => return Ok(()),
-                Err(_) => {
-                    // Tear down kernel ring on protocol/enter failure so stale CQEs
-                    // cannot corrupt subsequent operations, and fall back to POSIX.
-                    self.kernel = None;
-                }
+                Err(RingErr::Op(e)) => return Err(e),
+                Err(RingErr::Ring) => self.kernel = None,
             }
         }
         // SAFETY: `fd` is a valid open file descriptor.
@@ -508,6 +745,228 @@ impl IoRing {
             Err(Error::last_os_error())
         } else {
             Ok(())
+        }
+    }
+
+    /// Reads from a stream/character/pipe/TAP fd using `IORING_OP_READ` (`off = -1`).
+    pub fn read_stream(&mut self, fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Some(ring) = &mut self.kernel {
+            match ring.read_stream(fd, buf) {
+                Ok(n) => return Ok(n),
+                Err(RingErr::Op(e)) => return Err(e),
+                Err(RingErr::Ring) => self.kernel = None,
+            }
+        }
+        // SAFETY: `buf` is valid writable memory of `buf.len()` bytes.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            Err(Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    }
+
+    /// Writes to a stream/character/pipe/TAP fd using `IORING_OP_WRITE` (`off = -1`).
+    pub fn write_stream(&mut self, fd: RawFd, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Some(ring) = &mut self.kernel {
+            match ring.write_stream(fd, buf) {
+                Ok(n) => return Ok(n),
+                Err(RingErr::Op(e)) => return Err(e),
+                Err(RingErr::Ring) => self.kernel = None,
+            }
+        }
+        // SAFETY: `buf` is valid readable memory of `buf.len()` bytes.
+        let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+        if n < 0 {
+            Err(Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    }
+
+    /// Non-blocking socket receive via `IORING_OP_RECV` (`MSG_DONTWAIT`).
+    pub fn recv_nonblock(&mut self, fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Some(ring) = &mut self.kernel {
+            match ring.recv(fd, buf, libc::MSG_DONTWAIT) {
+                Ok(n) => return Ok(n),
+                Err(RingErr::Op(e)) => return Err(e),
+                Err(RingErr::Ring) => self.kernel = None,
+            }
+        }
+        // SAFETY: `buf` is valid writable memory.
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+        if n < 0 {
+            Err(Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    }
+
+    /// Non-blocking socket send via `IORING_OP_SEND` (`MSG_DONTWAIT | MSG_NOSIGNAL`).
+    pub fn send_nonblock(&mut self, fd: RawFd, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+        if let Some(ring) = &mut self.kernel {
+            match ring.send(fd, buf, flags) {
+                Ok(n) => return Ok(n),
+                Err(RingErr::Op(e)) => return Err(e),
+                Err(RingErr::Ring) => self.kernel = None,
+            }
+        }
+        // SAFETY: `buf` is valid readable memory.
+        let n = unsafe { libc::send(fd, buf.as_ptr().cast(), buf.len(), flags) };
+        if n < 0 {
+            Err(Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    }
+
+    /// Non-blocking IPv4 UDP receive via `IORING_OP_RECVMSG` (`MSG_DONTWAIT`).
+    pub fn recv_from_v4(&mut self, fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, SocketAddrV4)> {
+        if let Some(ring) = &mut self.kernel {
+            match ring.recv_from_v4(fd, buf) {
+                Ok(r) => return Ok(r),
+                Err(RingErr::Op(e)) => return Err(e),
+                Err(RingErr::Ring) => self.kernel = None,
+            }
+        }
+        // SAFETY: valid `sockaddr_in` and writable `buf`.
+        let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        let mut addr_len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        let n = unsafe {
+            libc::recvfrom(
+                fd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                libc::MSG_DONTWAIT,
+                (&mut addr as *mut libc::sockaddr_in).cast(),
+                &mut addr_len,
+            )
+        };
+        if n < 0 {
+            Err(Error::last_os_error())
+        } else {
+            let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
+            let port = u16::from_be(addr.sin_port);
+            Ok((n as usize, SocketAddrV4::new(ip, port)))
+        }
+    }
+
+    /// Non-blocking IPv4 UDP send via `IORING_OP_SENDMSG` (`MSG_DONTWAIT | MSG_NOSIGNAL`).
+    pub fn send_to_v4(&mut self, fd: RawFd, buf: &[u8], dst: SocketAddrV4) -> io::Result<usize> {
+        if let Some(ring) = &mut self.kernel {
+            match ring.send_to_v4(fd, buf, dst) {
+                Ok(n) => return Ok(n),
+                Err(RingErr::Op(e)) => return Err(e),
+                Err(RingErr::Ring) => self.kernel = None,
+            }
+        }
+        let addr = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: dst.port().to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes(dst.ip().octets()),
+            },
+            sin_zero: [0; 8],
+        };
+        // SAFETY: valid `sockaddr_in` and readable `buf`.
+        let n = unsafe {
+            libc::sendto(
+                fd,
+                buf.as_ptr().cast(),
+                buf.len(),
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                (&addr as *const libc::sockaddr_in).cast(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        };
+        if n < 0 {
+            Err(Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    }
+
+    /// Non-blocking accept via `IORING_OP_ACCEPT` (caller must check readiness
+    /// first or use a non-blocking listener).
+    pub fn accept_nonblock(&mut self, fd: RawFd) -> io::Result<RawFd> {
+        if let Some(ring) = &mut self.kernel {
+            // Check readiness via zero-timeout `wait_ready` first so `IORING_OP_ACCEPT`
+            // never arms an indefinite kernel poll when no client is queued.
+            match ring.wait_ready(&[(fd, libc::POLLIN)], Duration::ZERO) {
+                Ok(rev) if rev.first().copied().unwrap_or(0) & libc::POLLIN == 0 => {
+                    return Err(Error::from(ErrorKind::WouldBlock));
+                }
+                Ok(_) => {}
+                Err(RingErr::Op(e)) => return Err(e),
+                Err(RingErr::Ring) => self.kernel = None,
+            }
+        }
+        if let Some(ring) = &mut self.kernel {
+            match ring.accept_nonblock(fd) {
+                Ok(client) => return Ok(client),
+                Err(RingErr::Op(e)) => return Err(e),
+                Err(RingErr::Ring) => self.kernel = None,
+            }
+        }
+        // SAFETY: `fd` is a valid listening socket.
+        let client = unsafe {
+            libc::accept4(
+                fd,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            )
+        };
+        if client < 0 {
+            Err(Error::last_os_error())
+        } else {
+            Ok(client)
+        }
+    }
+
+    /// Waits via `IORING_OP_POLL_ADD` + `IORING_OP_TIMEOUT` until any fd in `fds`
+    /// has a matching event or `timeout` expires. Returns revents for each fd.
+    pub fn wait_ready(&mut self, fds: &[(RawFd, i16)], timeout: Duration) -> io::Result<Vec<i16>> {
+        if let Some(ring) = &mut self.kernel {
+            match ring.wait_ready(fds, timeout) {
+                Ok(rev) => return Ok(rev),
+                Err(RingErr::Op(e)) => return Err(e),
+                Err(RingErr::Ring) => self.kernel = None,
+            }
+        }
+        let mut pfds: Vec<libc::pollfd> = fds
+            .iter()
+            .map(|&(fd, events)| libc::pollfd {
+                fd,
+                events,
+                revents: 0,
+            })
+            .collect();
+        let ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+        loop {
+            // SAFETY: `pfds` is a valid slice of `pollfd` structs.
+            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, ms) };
+            if ret < 0 {
+                let err = Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Ok(pfds.into_iter().map(|p| p.revents).collect());
         }
     }
 
@@ -679,5 +1138,116 @@ mod tests {
     fn io_uring_and_fallback_round_trip() {
         exercise_ring(IoRing::new(8));
         exercise_ring(IoRing::fallback_only());
+    }
+
+    fn exercise_net_and_stream(mut ring: IoRing) {
+        use std::net::{TcpListener, TcpStream, UdpSocket};
+        use std::os::fd::FromRawFd;
+
+        // 1. Stream pipe read/write + wait_ready.
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe2`.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let (rfd, wfd) = (fds[0], fds[1]);
+        assert_eq!(ring.write_stream(wfd, b"hello").unwrap(), 5);
+        let rev = ring
+            .wait_ready(&[(rfd, libc::POLLIN)], Duration::from_millis(50))
+            .unwrap();
+        assert_ne!(rev[0] & libc::POLLIN, 0);
+        let mut pbuf = [0u8; 16];
+        assert_eq!(ring.read_stream(rfd, &mut pbuf).unwrap(), 5);
+        assert_eq!(&pbuf[..5], b"hello");
+        // Empty pipe with short timeout must return 0 revents cleanly (no hang/stale CQE).
+        let rev_empty = ring
+            .wait_ready(&[(rfd, libc::POLLIN)], Duration::from_millis(2))
+            .unwrap();
+        assert_eq!(rev_empty[0], 0);
+        // SAFETY: closing our test pipe descriptors.
+        unsafe {
+            libc::close(rfd);
+            libc::close(wfd);
+        }
+
+        // 2. TCP accept_nonblock + send_nonblock + recv_nonblock (including EAGAIN).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert_eq!(
+            ring.accept_nonblock(listener.as_raw_fd())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::WouldBlock
+        );
+        let client = TcpStream::connect(addr).unwrap();
+        client.set_nonblocking(true).unwrap();
+        // Wait for listener readiness then accept via io_uring.
+        let rev = ring
+            .wait_ready(
+                &[(listener.as_raw_fd(), libc::POLLIN)],
+                Duration::from_millis(500),
+            )
+            .unwrap();
+        assert_ne!(rev[0] & libc::POLLIN, 0);
+        let srv_fd = ring.accept_nonblock(listener.as_raw_fd()).unwrap();
+        // SAFETY: `srv_fd` is a valid newly accepted socket fd.
+        let srv = unsafe { TcpStream::from_raw_fd(srv_fd) };
+        let mut rbuf = [0u8; 32];
+        assert_eq!(
+            ring.recv_nonblock(srv.as_raw_fd(), &mut rbuf)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            ring.send_nonblock(client.as_raw_fd(), b"uring-tcp")
+                .unwrap(),
+            9
+        );
+        let rev = ring
+            .wait_ready(
+                &[(srv.as_raw_fd(), libc::POLLIN)],
+                Duration::from_millis(500),
+            )
+            .unwrap();
+        assert_ne!(rev[0] & libc::POLLIN, 0);
+        assert_eq!(ring.recv_nonblock(srv.as_raw_fd(), &mut rbuf).unwrap(), 9);
+        assert_eq!(&rbuf[..9], b"uring-tcp");
+
+        // 3. UDP send_to_v4 + recv_from_v4 (including EAGAIN).
+        let u1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let u2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        u1.set_nonblocking(true).unwrap();
+        u2.set_nonblocking(true).unwrap();
+        assert_eq!(
+            ring.recv_from_v4(u2.as_raw_fd(), &mut rbuf)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::WouldBlock
+        );
+        let std::net::SocketAddr::V4(u2_addr) = u2.local_addr().unwrap() else {
+            unreachable!();
+        };
+        assert_eq!(
+            ring.send_to_v4(u1.as_raw_fd(), b"uring-udp", u2_addr)
+                .unwrap(),
+            9
+        );
+        let rev = ring
+            .wait_ready(
+                &[(u2.as_raw_fd(), libc::POLLIN)],
+                Duration::from_millis(500),
+            )
+            .unwrap();
+        assert_ne!(rev[0] & libc::POLLIN, 0);
+        let (n, peer) = ring.recv_from_v4(u2.as_raw_fd(), &mut rbuf).unwrap();
+        assert_eq!(&rbuf[..n], b"uring-udp");
+        assert_eq!(peer.ip(), &Ipv4Addr::LOCALHOST);
+    }
+
+    #[test]
+    fn io_uring_and_fallback_net_and_stream() {
+        let ring = IoRing::new(32);
+        exercise_net_and_stream(ring);
+        exercise_net_and_stream(IoRing::fallback_only());
     }
 }

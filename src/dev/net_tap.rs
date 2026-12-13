@@ -1,8 +1,11 @@
-//! Linux TAP host network backend (`/dev/net/tun` with `IFF_TAP | IFF_NO_PI`).
+//! Linux TAP host network backend (`/dev/net/tun` with `IFF_TAP | IFF_NO_PI`)
+//! driven via `io_uring`.
 
+use crate::io_uring::IoRing;
 use std::fs::File;
 use std::io::{self, Error, ErrorKind};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::time::Duration;
 
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 const IFF_TAP: libc::c_short = 0x0002;
@@ -15,9 +18,10 @@ struct IfReq {
     pad: [u8; 22],
 }
 
-/// Non-blocking Linux TAP interface backend.
+/// Non-blocking Linux TAP interface backend backed by `io_uring`.
 pub struct TapBackend {
     file: File,
+    ring: IoRing,
 }
 
 impl TapBackend {
@@ -52,7 +56,10 @@ impl TapBackend {
         if unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF as _, &mut req) } < 0 {
             return Err(Error::last_os_error());
         }
-        Ok(Self { file })
+        Ok(Self {
+            file,
+            ring: IoRing::new(16),
+        })
     }
 
     /// Wraps a pre-opened TAP file descriptor (duplicates it and enables `O_NONBLOCK`).
@@ -74,17 +81,42 @@ impl TapBackend {
         {
             return Err(Error::last_os_error());
         }
-        Ok(Self { file })
+        Ok(Self {
+            file,
+            ring: IoRing::new(16),
+        })
     }
 
     pub fn send_frame(&mut self, frame: &[u8]) {
-        // SAFETY: `frame` is a valid readable slice and `self.file` is open non-blocking.
-        let _ = unsafe { libc::write(self.file.as_raw_fd(), frame.as_ptr().cast(), frame.len()) };
+        let _ = self.ring.write_stream(self.file.as_raw_fd(), frame);
     }
 
     pub fn recv_frame(&mut self, out: &mut [u8]) -> Option<usize> {
-        // SAFETY: `out` is a valid writable slice and `self.file` is open non-blocking.
-        let n = unsafe { libc::read(self.file.as_raw_fd(), out.as_mut_ptr().cast(), out.len()) };
-        if n > 0 { Some(n as usize) } else { None }
+        let fd = self.file.as_raw_fd();
+        let rev = self
+            .ring
+            .wait_ready(&[(fd, libc::POLLIN)], Duration::ZERO)
+            .ok()?;
+        if rev.first().copied().unwrap_or(0) & libc::POLLIN == 0 {
+            return None;
+        }
+        match self.ring.read_stream(fd, out) {
+            Ok(n) if n > 0 => Some(n),
+            _ => None,
+        }
+    }
+
+    pub fn drain_eventfd(&mut self, efd: RawFd) {
+        let mut buf = [0u8; 8];
+        let _ = self.ring.read_stream(efd, &mut buf);
+    }
+
+    pub fn wait_ready(&mut self, wake_fd: RawFd, rx_has_space: bool) {
+        let fds = [
+            (wake_fd, libc::POLLIN),
+            (self.file.as_raw_fd(), libc::POLLIN),
+        ];
+        let slice = if rx_has_space { &fds[..] } else { &fds[..1] };
+        let _ = self.ring.wait_ready(slice, Duration::from_millis(250));
     }
 }
