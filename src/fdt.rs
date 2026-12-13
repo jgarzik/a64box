@@ -1,5 +1,7 @@
 //! Device tree for the single-core virt board.
-use crate::board::{GIC_BASE, RAM_BASE, UART_BASE, UART_SIZE, UART_SPI};
+use crate::board::{
+    GIC_BASE, RAM_BASE, UART_BASE, UART_SIZE, UART_SPI, VIRTIO_BASE, VIRTIO_SIZE, VIRTIO_SPI,
+};
 use vm_fdt::{Error, FdtWriter};
 
 pub fn build(
@@ -7,6 +9,7 @@ pub fn build(
     initrd: Option<std::ops::Range<u64>>,
     args: &str,
     seed: &[u8; 40],
+    disk: bool,
 ) -> Result<Vec<u8>, Error> {
     let mut fdt = FdtWriter::new()?;
     let root = fdt.begin_node("")?;
@@ -78,6 +81,45 @@ pub fn build(
     fdt.property_array_u32("clocks", &[2, 2])?;
     fdt.property("clock-names", b"uartclk\0apb_pclk\0")?;
     fdt.end_node(node)?;
+
+    if disk {
+        let node = fdt.begin_node("virtio_mmio@a000000")?;
+        fdt.property_string("compatible", "virtio,mmio")?;
+        fdt.property_array_u64("reg", &[VIRTIO_BASE, VIRTIO_SIZE])?;
+        fdt.property_array_u32("interrupts", &[0, VIRTIO_SPI as u32, 4])?;
+        fdt.property_null("dma-coherent")?;
+        fdt.end_node(node)?;
+    }
     fdt.end_node(root)?;
     fdt.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contains(tree: &[u8], text: &[u8]) -> bool {
+        tree.windows(text.len()).any(|window| window == text)
+    }
+
+    #[test]
+    fn describes_the_configured_machine() {
+        let seed = [7; 40];
+        let initrd = Some(0x4800_0000..0x4900_0000);
+        let tree = build(1 << 30, initrd, "quiet", &seed, false).unwrap();
+        assert_eq!(tree[..4], [0xd0, 0x0d, 0xfe, 0xed]);
+        let expected: [&[u8]; 5] = [
+            b"arm,pl011",
+            b"arm,cortex-a15-gic",
+            b"arm,psci-0.2",
+            b"quiet",
+            b"linux,initrd-end",
+        ];
+        assert!(expected.iter().all(|text| contains(&tree, text)));
+        assert!(!contains(&tree, b"virtio,mmio"));
+        // Without an initramfs the properties are absent; a disk adds a node.
+        let tree = build(1 << 30, None, "", &seed, true).unwrap();
+        assert!(!contains(&tree, b"linux,initrd-end"));
+        assert!(contains(&tree, b"virtio,mmio"));
+    }
 }

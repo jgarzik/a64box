@@ -7,6 +7,7 @@ How to boot a guest with armemu. For installation and host setup, see the
 
 ```bash
 armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB]
+       [-drive file=FILE,format=raw,if=virtio[,readonly=on]]
        [-machine virt] [-smp 1] [-nographic]
 ```
 
@@ -16,6 +17,8 @@ armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB]
 | `-initrd FILE` | Initial ramdisk. |
 | `-append TEXT` | Kernel command line. Default `console=ttyAMA0`. |
 | `-m MiB` | Guest RAM, 128–65536. Default 2048. |
+| `-drive OPTIONS` | One raw disk image on a VirtIO block device. |
+| `-device virtio-blk-device,drive=ID` | Attaches a drive declared with `if=none,id=ID`. |
 | `-machine virt`, `-smp 1`, `-nographic` | Accepted for QEMU compatibility. |
 
 Option names match `qemu-system-aarch64`. Any other option or value is an
@@ -29,10 +32,27 @@ error; armemu never ignores an argument.
 | Interrupts | GICv2 |
 | Timers | ARM generic timers on host wall-clock time |
 | Console | PL011 at `ttyAMA0` |
+| Storage | One VirtIO block device over MMIO, when `-drive` is given |
 | Power | PSCI power-off and reset; both end the process |
 
-The guest has no disk or network device. Everything it needs must be in the
-initramfs.
+The guest has no network device.
+
+## Disks
+
+`-drive` takes QEMU's comma-separated options. armemu accepts these:
+
+| Option | Meaning |
+|---|---|
+| `file=FILE` | The image. Required. |
+| `format=raw` | The only format. It is also the default. |
+| `if=virtio` | Attach to the VirtIO block device. The default. |
+| `if=none,id=ID` | Declare only; attach with `-device virtio-blk-device,drive=ID`. |
+| `readonly=on` | Open the image read-only and tell the guest. |
+| `media=cdrom` | Same as `readonly=on`. |
+
+The guest sees the disk as `/dev/vda`. Without `readonly=on`, guest writes
+go straight to the image file. armemu serves each request before the guest
+continues, so a slow host disk slows the guest.
 
 ## Boot files
 
@@ -50,6 +70,15 @@ armemu -kernel target/ubuntu/Image -initrd target/ubuntu/initrd \
     -append "console=ttyAMA0 break=pre-multipath"
 ```
 
+To boot the live system instead of stopping in the initramfs, attach the
+ISO as a disk and drop the `break=` argument. Give the guest 4096 MiB.
+
+```bash
+armemu -m 4096 -kernel target/ubuntu/Image -initrd target/ubuntu/initrd \
+    -drive file=ubuntu-26.04.1-live-server-arm64.iso,format=raw,media=cdrom \
+    -append "console=ttyAMA0"
+```
+
 ## Console
 
 Guest serial output goes to stdout and stdin feeds the guest. The terminal
@@ -62,7 +91,8 @@ process.
 - The CPU has no cryptographic extension. Its ID registers say so, and
   guests fall back to generic code.
 - Execution is interpreted. Expect it to be slower than QEMU.
-- One vCPU, no storage, no network, no UEFI.
+- One vCPU, one raw disk, no network, no UEFI.
+- No real-time clock. The guest starts in 1970 until it sets the time.
 
 The [roadmap](roadmap.md) tracks each of these.
 

@@ -19,7 +19,7 @@ use std::process::ExitCode;
 compile_error!("armemu requires x86-64 Linux");
 
 const USAGE: &str = "armemu -kernel Image [-initrd FILE] [-append CMDLINE] [-m MiB] \
-[-machine virt] [-smp 1] [-nographic]";
+[-drive file=FILE,format=raw,if=virtio[,readonly=on]] [-machine virt] [-smp 1] [-nographic]";
 const MAX_MIB: u64 = 64 << 10;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -28,8 +28,41 @@ struct Config {
     initrd: Option<PathBuf>,
     cmdline: String,
     mib: u64,
+    drive: Option<Drive>,
     /// Report unimplemented instructions to the guest as undefined.
     lenient: bool,
+}
+
+/// A raw disk image on the VirtIO block device.
+#[derive(Debug, PartialEq, Eq)]
+struct Drive {
+    path: PathBuf,
+    read_only: bool,
+    /// `if=none`: attached by a `-device` naming this identifier.
+    detached: Option<String>,
+}
+
+/// Parses a QEMU `-drive` option list.
+fn parse_drive(text: &str) -> Result<Drive, String> {
+    let mut path = None;
+    let (mut read_only, mut detached, mut id) = (false, false, String::new());
+    for item in text.split(',') {
+        match item.split_once('=') {
+            Some(("file", value)) if !value.is_empty() => path = Some(PathBuf::from(value)),
+            Some(("format", "raw")) | Some(("if", "virtio")) | Some(("media", "disk")) => (),
+            Some(("readonly", "off")) => read_only = false,
+            Some(("readonly", "on")) | Some(("media", "cdrom")) => read_only = true,
+            Some(("if", "none")) => detached = true,
+            Some(("id", value)) => id = value.to_owned(),
+            _ => return Err(format!("unsupported drive option {item:?}")),
+        }
+    }
+    let path = path.ok_or("a drive needs file=FILE")?;
+    Ok(Drive {
+        path,
+        read_only,
+        detached: detached.then_some(id),
+    })
 }
 
 /// Parses the command line. `Ok(None)` means help was requested.
@@ -40,6 +73,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, Str
     let mut mib = 2048;
     let mut cmdline = "console=ttyAMA0".to_owned();
     let mut lenient = false;
+    let (mut drive, mut device) = (None, None);
     let usage = || USAGE.to_owned();
     while let Some(option) = args.next() {
         let mut value = || args.next().ok_or_else(usage);
@@ -52,6 +86,14 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, Str
                     .to_str()
                     .and_then(|v| v.parse().ok())
                     .ok_or_else(usage)?
+            }
+            Some("-drive") if drive.is_none() => {
+                drive = Some(parse_drive(value()?.to_str().ok_or_else(usage)?)?)
+            }
+            Some("-device") if device.is_none() => {
+                let text = value()?.into_string().map_err(|_| usage())?;
+                let id = text.strip_prefix("virtio-blk-device,drive=");
+                device = Some(id.ok_or(format!("unsupported device {text:?}"))?.to_owned());
             }
             Some("-machine") if value()? == "virt" => (),
             Some("-smp") if value()? == "1" => (),
@@ -66,11 +108,22 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, Str
             "expected 128–{MAX_MIB} MiB and a command line under 2048 bytes"
         ));
     }
+    // A detached drive and the device that names it come as a pair.
+    if drive
+        .as_ref()
+        .and_then(|drive: &Drive| drive.detached.clone())
+        != device
+    {
+        return Err(
+            "expected -device virtio-blk-device,drive=ID for a drive with if=none,id=ID".into(),
+        );
+    }
     Ok(Some(Config {
         kernel: kernel.ok_or_else(usage)?,
         initrd,
         cmdline,
         mib,
+        drive,
         lenient,
     }))
 }
@@ -90,18 +143,30 @@ fn console() -> std::sync::mpsc::Receiver<u8> {
     rx
 }
 
+fn open_drive(drive: &Drive) -> Result<dev::virtio::VirtioBlock, Box<dyn Error>> {
+    let file = std::fs::File::options()
+        .read(true)
+        .write(!drive.read_only)
+        .open(&drive.path)
+        .map_err(|e| format!("{}: {e}", drive.path.display()))?;
+    Ok(dev::virtio::VirtioBlock::new(file, drive.read_only)?)
+}
+
 fn run(config: Config) -> Result<(), Box<dyn Error>> {
     if !cpu::host_supported() {
         return Err("this host lacks FMA, which armemu requires".into());
     }
     let mut ram = ram::Ram::new(RAM_BASE, (config.mib << 20) as usize)?;
+    let disk = config.drive.as_ref().map(open_drive).transpose()?;
     let (entry, tree) = loader::load(
         &mut ram,
         &config.kernel,
         config.initrd.as_deref(),
         &config.cmdline,
+        disk.is_some(),
     )?;
     let mut board = Board::new(ram, Some(console()))?;
+    board.disk = disk;
     let mut cpu = Cpu::new(entry, tree);
     cpu.lenient = config.lenient;
     cpu.trace = std::env::var_os("ARMEMU_TRACE").is_some_and(|value| value == "1");
@@ -169,12 +234,51 @@ mod tests {
                 initrd: Some("rd".into()),
                 cmdline: "quiet".into(),
                 mib: 512,
+                drive: None,
                 lenient: false,
             }
         );
         let minimal = args(&["-kernel", "Image"]).unwrap().unwrap();
         assert_eq!((minimal.initrd, minimal.mib), (None, 2048));
         assert_eq!(args(&["--help"]), Ok(None));
+    }
+
+    #[test]
+    fn drives() {
+        let drive =
+            |text| args(&["-kernel", "Image", "-drive", text]).map(|c| c.unwrap().drive.unwrap());
+        assert_eq!(
+            drive("file=disk.img,format=raw,if=virtio"),
+            Ok(Drive {
+                path: "disk.img".into(),
+                read_only: false,
+                detached: None
+            })
+        );
+        assert!(drive("file=a.iso,media=cdrom").unwrap().read_only);
+        assert!(drive("file=a.img,readonly=on").unwrap().read_only);
+        assert!(drive("format=raw").is_err());
+        assert!(drive("file=a.qcow2,format=qcow2").is_err());
+        assert!(drive("file=a.img,if=ide").is_err());
+        assert!(drive("file=a.img,cache=none").is_err());
+        // A detached drive needs its device, and the names must agree.
+        assert!(drive("file=a.img,if=none,id=d0").is_err());
+        let pair = |id| {
+            args(&[
+                "-kernel",
+                "Image",
+                "-drive",
+                "file=a.img,if=none,id=d0",
+                "-device",
+                id,
+            ])
+        };
+        assert!(pair("virtio-blk-device,drive=d0").is_ok());
+        assert!(pair("virtio-blk-device,drive=d1").is_err());
+        assert!(pair("virtio-net-device").is_err());
+        assert!(args(&["-kernel", "Image", "-device", "virtio-blk-device,drive=d0"]).is_err());
+        let twice = ["-kernel", "Image", "-drive", "file=a", "-drive", "file=b"];
+        assert!(args(&twice).is_err());
     }
 
     #[test]

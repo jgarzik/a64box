@@ -3,7 +3,7 @@
 //! The layout follows QEMU's `virt` machine so its device trees and guest
 //! kernels apply unchanged.
 
-use crate::dev::{gic::Gic, pl011::Pl011};
+use crate::dev::{gic::Gic, pl011::Pl011, virtio::VirtioBlock};
 use crate::ram::Ram;
 use std::io::Write;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -16,6 +16,10 @@ pub const UART_BASE: u64 = 0x0900_0000;
 pub const UART_SIZE: u64 = 0x1000;
 /// Shared peripheral interrupt number of the UART.
 pub const UART_SPI: usize = 1;
+/// The first VirtIO MMIO transport of the virt board.
+pub const VIRTIO_BASE: u64 = 0x0a00_0000;
+pub const VIRTIO_SIZE: u64 = 0x200;
+pub const VIRTIO_SPI: usize = 16;
 
 /// The generic timer's counter, driven by the host monotonic clock.
 pub struct Clock {
@@ -35,6 +39,7 @@ pub struct Board {
     pub clock: Clock,
     pub gic: Gic,
     pub uart: Pl011,
+    pub disk: Option<VirtioBlock>,
     /// Console input, sent by a reader thread that unparks this thread.
     input: Option<Receiver<u8>>,
     output: Box<dyn Write>,
@@ -49,6 +54,7 @@ impl Board {
             },
             gic: Gic::new(),
             uart: Pl011::default(),
+            disk: None,
             input,
             output: Box::new(std::io::stdout()),
         })
@@ -66,6 +72,10 @@ impl Board {
             Some(self.gic.read(pa - GIC_BASE, size))
         } else if pa.wrapping_sub(UART_BASE) < UART_SIZE {
             Some(self.uart.read(pa - UART_BASE))
+        } else if pa.wrapping_sub(VIRTIO_BASE) < VIRTIO_SIZE {
+            self.disk
+                .as_ref()
+                .map(|disk| disk.read(pa - VIRTIO_BASE, size))
         } else {
             None
         }
@@ -76,6 +86,10 @@ impl Board {
             self.gic.write(pa - GIC_BASE, size, value);
         } else if pa.wrapping_sub(UART_BASE) < UART_SIZE {
             self.uart.write(pa - UART_BASE, value);
+        } else if pa.wrapping_sub(VIRTIO_BASE) < VIRTIO_SIZE {
+            let disk = self.disk.as_mut()?;
+            disk.write(pa - VIRTIO_BASE, value, &mut self.ram);
+            self.gic.set_shared(VIRTIO_SPI, disk.interrupt());
         } else {
             return None;
         }
@@ -102,6 +116,9 @@ impl Board {
             }
         }
         self.gic.set_shared(UART_SPI, self.uart.interrupt());
+        if let Some(disk) = &self.disk {
+            self.gic.set_shared(VIRTIO_SPI, disk.interrupt());
+        }
     }
 
     /// Blocks until a device may need service or `timeout` passes.

@@ -1,0 +1,456 @@
+//! VirtIO block device behind the MMIO transport, version 2.
+//!
+//! Requests complete synchronously inside the notify write: the guest
+//! sees the used ring updated and the interrupt raised before its next
+//! instruction. Every guest-supplied address goes through `Ram::slice`, so
+//! a malformed ring can break the device but cannot reach host memory.
+
+use crate::ram::Ram;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+
+const MAGIC: u32 = 0x7472_6976;
+const VENDOR: u32 = 0x554d_4551;
+const DEVICE_BLOCK: u32 = 2;
+const QUEUE_MAX: u32 = 256;
+const SECTOR: u64 = 512;
+
+const FEATURE_SEG_MAX: u64 = 1 << 2;
+const FEATURE_READ_ONLY: u64 = 1 << 5;
+const FEATURE_FLUSH: u64 = 1 << 9;
+const FEATURE_VERSION_1: u64 = 1 << 32;
+
+const STATUS_DRIVER_OK: u32 = 4;
+const STATUS_FEATURES_OK: u32 = 8;
+const STATUS_NEEDS_RESET: u32 = 0x40;
+
+const DESC_NEXT: u16 = 1;
+const DESC_WRITE: u16 = 2;
+
+const REQUEST_IN: u32 = 0;
+const REQUEST_OUT: u32 = 1;
+const REQUEST_FLUSH: u32 = 4;
+const REQUEST_GET_ID: u32 = 8;
+const OK: u8 = 0;
+const IO_ERROR: u8 = 1;
+const UNSUPPORTED: u8 = 2;
+
+#[derive(Default)]
+struct Queue {
+    size: u32,
+    ready: bool,
+    descriptors: u64,
+    available: u64,
+    used: u64,
+    /// Next available-ring entry to consume and next used index to fill.
+    next: u16,
+    used_index: u16,
+}
+
+pub struct VirtioBlock {
+    disk: File,
+    sectors: u64,
+    read_only: bool,
+    status: u32,
+    features_select: [u32; 2],
+    driver_features: u64,
+    interrupts: u32,
+    queue_select: u32,
+    queue: Queue,
+}
+
+fn low_high(value: &mut u64, high: bool, half: u32) {
+    *value = if high {
+        *value & 0xffff_ffff | (half as u64) << 32
+    } else {
+        *value & !0xffff_ffff | half as u64
+    };
+}
+
+fn u16_at(ram: &Ram, pa: u64) -> Option<u16> {
+    Some(u16::from_le_bytes(ram.slice(pa, 2)?.try_into().unwrap()))
+}
+
+impl VirtioBlock {
+    pub fn new(disk: File, read_only: bool) -> std::io::Result<Self> {
+        let sectors = disk.metadata()?.len() / SECTOR;
+        Ok(Self {
+            disk,
+            sectors,
+            read_only,
+            status: 0,
+            features_select: [0; 2],
+            driver_features: 0,
+            interrupts: 0,
+            queue_select: 0,
+            queue: Queue::default(),
+        })
+    }
+
+    fn features(&self) -> u64 {
+        FEATURE_VERSION_1
+            | FEATURE_SEG_MAX
+            | FEATURE_FLUSH
+            | if self.read_only { FEATURE_READ_ONLY } else { 0 }
+    }
+
+    /// Device configuration: capacity, size_max and seg_max.
+    fn config(&self) -> [u8; 16] {
+        let mut config = [0; 16];
+        config[..8].copy_from_slice(&self.sectors.to_le_bytes());
+        config[12..].copy_from_slice(&(QUEUE_MAX - 2).to_le_bytes());
+        config
+    }
+
+    /// Level of the interrupt output.
+    pub fn interrupt(&self) -> bool {
+        self.interrupts != 0
+    }
+
+    pub fn read(&self, offset: u64, size: usize) -> u64 {
+        if offset >= 0x100 {
+            let config = self.config();
+            let start = (offset - 0x100) as usize;
+            return (0..size).fold(0, |value, i| {
+                value | (*config.get(start + i).unwrap_or(&0) as u64) << (8 * i)
+            });
+        }
+        let selected = self.queue_select == 0;
+        (match offset {
+            0x000 => MAGIC,
+            0x004 => 2,
+            0x008 => DEVICE_BLOCK,
+            0x00c => VENDOR,
+            0x010 => match self.features_select[0] {
+                0 => self.features() as u32,
+                1 => (self.features() >> 32) as u32,
+                _ => 0,
+            },
+            0x034 if selected => QUEUE_MAX,
+            0x044 if selected => self.queue.ready as u32,
+            0x060 => self.interrupts,
+            0x070 => self.status,
+            _ => 0,
+        }) as u64
+    }
+
+    pub fn write(&mut self, offset: u64, value: u64, ram: &mut Ram) {
+        let value = value as u32;
+        let selected = self.queue_select == 0;
+        let high = offset & 4 != 0;
+        match offset {
+            0x014 => self.features_select[0] = value,
+            0x024 => self.features_select[1] = value,
+            0x020 if self.features_select[1] < 2 => low_high(
+                &mut self.driver_features,
+                self.features_select[1] == 1,
+                value,
+            ),
+            0x030 => self.queue_select = value,
+            0x038 if selected && !self.queue.ready => self.queue.size = value,
+            0x044 if selected => {
+                let size = self.queue.size;
+                self.queue.ready = value & 1 != 0 && size.is_power_of_two() && size <= QUEUE_MAX;
+            }
+            0x050 if value == 0 => self.notify(ram),
+            0x064 => self.interrupts &= !value,
+            0x070 if value == 0 => self.reset(),
+            0x070 => {
+                let accepted = self.driver_features & !self.features() == 0
+                    && self.driver_features & FEATURE_VERSION_1 != 0;
+                let refused = if accepted { 0 } else { STATUS_FEATURES_OK };
+                self.status = value & !refused | self.status & STATUS_NEEDS_RESET;
+            }
+            0x080 | 0x084 if selected => low_high(&mut self.queue.descriptors, high, value),
+            0x090 | 0x094 if selected => low_high(&mut self.queue.available, high, value),
+            0x0a0 | 0x0a4 if selected => low_high(&mut self.queue.used, high, value),
+            _ => (),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.status = 0;
+        self.features_select = [0; 2];
+        self.driver_features = 0;
+        self.interrupts = 0;
+        self.queue_select = 0;
+        self.queue = Queue::default();
+    }
+
+    /// Serves every request the driver has made available.
+    fn notify(&mut self, ram: &mut Ram) {
+        if !self.queue.ready
+            || self.status & (STATUS_DRIVER_OK | STATUS_NEEDS_RESET) != STATUS_DRIVER_OK
+        {
+            return;
+        }
+        if self.drain(ram).is_none() {
+            // The driver gave the device a ring it cannot follow.
+            self.status |= STATUS_NEEDS_RESET;
+            self.interrupts |= 2;
+        }
+    }
+
+    fn drain(&mut self, ram: &mut Ram) -> Option<()> {
+        let size = self.queue.size as u64;
+        while self.queue.next != u16_at(ram, self.queue.available + 2)? {
+            let slot = self.queue.next as u64 % size;
+            let head = u16_at(ram, self.queue.available + 4 + 2 * slot)?;
+            let written = self.request(ram, head)?;
+            let element = self.queue.used + 4 + 8 * (self.queue.used_index as u64 % size);
+            let entry = ram.slice_mut(element, 8)?;
+            entry[..4].copy_from_slice(&(head as u32).to_le_bytes());
+            entry[4..].copy_from_slice(&written.to_le_bytes());
+            self.queue.used_index = self.queue.used_index.wrapping_add(1);
+            ram.slice_mut(self.queue.used + 2, 2)?
+                .copy_from_slice(&self.queue.used_index.to_le_bytes());
+            self.queue.next = self.queue.next.wrapping_add(1);
+            self.interrupts |= 1;
+        }
+        Some(())
+    }
+
+    /// Performs one request and returns the bytes written to the guest.
+    fn request(&mut self, ram: &mut Ram, head: u16) -> Option<u32> {
+        // Collect the chain: address, length, device-writable.
+        let mut segments = Vec::new();
+        let mut index = head;
+        loop {
+            if index as u32 >= self.queue.size || segments.len() as u32 >= self.queue.size {
+                return None;
+            }
+            let entry = ram.slice(self.queue.descriptors + 16 * index as u64, 16)?;
+            let address = u64::from_le_bytes(entry[..8].try_into().unwrap());
+            let length = u32::from_le_bytes(entry[8..12].try_into().unwrap());
+            let flags = u16::from_le_bytes(entry[12..14].try_into().unwrap());
+            segments.push((address, length as usize, flags & DESC_WRITE != 0));
+            if flags & DESC_NEXT == 0 {
+                break;
+            }
+            index = u16::from_le_bytes(entry[14..].try_into().unwrap());
+        }
+        let (&(header, header_len, header_writable), rest) = segments.split_first()?;
+        let (&(status, status_len, status_writable), data) = rest.split_last()?;
+        if header_len < 16 || header_writable || status_len < 1 || !status_writable {
+            return None;
+        }
+        let header = ram.slice(header, 16)?;
+        let kind = u32::from_le_bytes(header[..4].try_into().unwrap());
+        let sector = u64::from_le_bytes(header[8..].try_into().unwrap());
+
+        let mut written = 0u32;
+        let mut offset = sector.checked_mul(SECTOR);
+        let limit = self.sectors * SECTOR;
+        let mut result = OK;
+        for &(address, length, writable) in data {
+            let buffer = ram.slice_mut(address, length)?;
+            let in_range =
+                offset.filter(|o| o.checked_add(length as u64).is_some_and(|end| end <= limit));
+            let done = match (kind, writable, in_range) {
+                (REQUEST_IN, true, Some(at)) => self.disk.read_exact_at(buffer, at).is_ok(),
+                (REQUEST_OUT, false, Some(at)) if !self.read_only => {
+                    self.disk.write_all_at(buffer, at).is_ok()
+                }
+                (REQUEST_GET_ID, true, _) => {
+                    let id = b"armemu";
+                    buffer.fill(0);
+                    let n = id.len().min(length);
+                    buffer[..n].copy_from_slice(&id[..n]);
+                    true
+                }
+                (REQUEST_IN | REQUEST_OUT | REQUEST_GET_ID, ..) => false,
+                _ => {
+                    result = UNSUPPORTED;
+                    break;
+                }
+            };
+            if !done {
+                result = IO_ERROR;
+                break;
+            }
+            if writable {
+                written += length as u32;
+            }
+            offset = offset.and_then(|o| o.checked_add(length as u64));
+        }
+        if kind == REQUEST_FLUSH {
+            result = if self.disk.sync_data().is_ok() {
+                OK
+            } else {
+                IO_ERROR
+            };
+        } else if !matches!(kind, REQUEST_IN | REQUEST_OUT | REQUEST_GET_ID) {
+            result = UNSUPPORTED;
+        }
+        ram.slice_mut(status, 1)?[0] = result;
+        Some(written + 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    const BASE: u64 = 0x4000_0000;
+    const DESC: u64 = BASE + 0x1000;
+    const AVAIL: u64 = BASE + 0x2000;
+    const USED: u64 = BASE + 0x3000;
+    const HEADER: u64 = BASE + 0x4000;
+    const DATA: u64 = BASE + 0x5000;
+    const STATUS: u64 = BASE + 0x6000;
+
+    fn disk(name: &str, sectors: usize) -> File {
+        let path = std::env::temp_dir().join(format!("armemu-{name}-{}", std::process::id()));
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let bytes: Vec<u8> = (0..sectors * 512).map(|i| (i / 512) as u8).collect();
+        file.write_all(&bytes).unwrap();
+        std::fs::remove_file(path).unwrap();
+        file
+    }
+
+    /// Brings a device up the way a driver does, with a queue of eight.
+    fn start(device: &mut VirtioBlock, ram: &mut Ram) {
+        assert_eq!(device.read(0, 4), MAGIC as u64);
+        assert_eq!((device.read(4, 4), device.read(8, 4)), (2, 2));
+        device.write(0x70, 1 | 2, ram);
+        device.write(0x14, 1, ram);
+        assert_eq!(device.read(0x10, 4), 1);
+        device.write(0x24, 1, ram);
+        device.write(0x20, 1, ram);
+        device.write(0x70, 1 | 2 | 8, ram);
+        assert_eq!(device.read(0x70, 4), 11);
+        assert_eq!(device.read(0x34, 4), QUEUE_MAX as u64);
+        device.write(0x38, 8, ram);
+        for (offset, address) in [(0x80, DESC), (0x90, AVAIL), (0xa0, USED)] {
+            device.write(offset, address, ram);
+            device.write(offset + 4, 0, ram);
+        }
+        device.write(0x44, 1, ram);
+        device.write(0x70, 15, ram);
+    }
+
+    fn descriptor(ram: &mut Ram, index: u64, address: u64, length: u32, flags: u16, next: u16) {
+        let entry = ram.slice_mut(DESC + 16 * index, 16).unwrap();
+        entry[..8].copy_from_slice(&address.to_le_bytes());
+        entry[8..12].copy_from_slice(&length.to_le_bytes());
+        entry[12..14].copy_from_slice(&flags.to_le_bytes());
+        entry[14..].copy_from_slice(&next.to_le_bytes());
+    }
+
+    /// Queues one three-descriptor request and notifies the device.
+    fn submit(device: &mut VirtioBlock, ram: &mut Ram, kind: u32, sector: u64, length: u32) -> u8 {
+        let header = ram.slice_mut(HEADER, 16).unwrap();
+        header[..4].copy_from_slice(&kind.to_le_bytes());
+        header[8..].copy_from_slice(&sector.to_le_bytes());
+        let data_flags = if kind == REQUEST_OUT {
+            DESC_NEXT
+        } else {
+            DESC_NEXT | DESC_WRITE
+        };
+        descriptor(ram, 0, HEADER, 16, DESC_NEXT, 1);
+        descriptor(ram, 1, DATA, length, data_flags, 2);
+        descriptor(ram, 2, STATUS, 1, DESC_WRITE, 0);
+        ram.slice_mut(STATUS, 1).unwrap()[0] = 0xff;
+        let index = u16_at(ram, AVAIL + 2).unwrap();
+        ram.slice_mut(AVAIL + 4 + 2 * (index as u64 % 8), 2)
+            .unwrap()
+            .copy_from_slice(&[0, 0]);
+        ram.slice_mut(AVAIL + 2, 2)
+            .unwrap()
+            .copy_from_slice(&(index + 1).to_le_bytes());
+        device.write(0x50, 0, ram);
+        ram.slice(STATUS, 1).unwrap()[0]
+    }
+
+    #[test]
+    fn reads_writes_and_completes() {
+        let mut ram = Ram::new(BASE, 1 << 16).unwrap();
+        let mut device = VirtioBlock::new(disk("rw", 8), false).unwrap();
+        assert_eq!(device.read(0x100, 8), 8);
+        assert_eq!(device.read(0x10c, 4), 254);
+        start(&mut device, &mut ram);
+        assert_eq!(submit(&mut device, &mut ram, REQUEST_IN, 3, 1024), OK);
+        let data = ram.slice(DATA, 1024).unwrap();
+        assert!(data[..512].iter().all(|&b| b == 3) && data[512..].iter().all(|&b| b == 4));
+        // The used ring names the request and counts data plus status.
+        assert_eq!(u16_at(&ram, USED + 2), Some(1));
+        assert_eq!(ram.slice(USED + 4, 8).unwrap(), [0, 0, 0, 0, 1, 4, 0, 0]);
+        assert!(device.interrupt());
+        device.write(0x64, 1, &mut ram);
+        assert!(!device.interrupt());
+
+        ram.slice_mut(DATA, 512).unwrap().fill(0xee);
+        assert_eq!(submit(&mut device, &mut ram, REQUEST_OUT, 5, 512), OK);
+        assert_eq!(submit(&mut device, &mut ram, REQUEST_FLUSH, 0, 0), OK);
+        assert_eq!(submit(&mut device, &mut ram, REQUEST_IN, 5, 512), OK);
+        assert!(ram.slice(DATA, 512).unwrap().iter().all(|&b| b == 0xee));
+        assert_eq!(submit(&mut device, &mut ram, REQUEST_GET_ID, 0, 20), OK);
+        assert_eq!(ram.slice(DATA, 7).unwrap(), b"armemu\0");
+        assert_eq!(u16_at(&ram, USED + 2), Some(5));
+    }
+
+    #[test]
+    fn refuses_bad_requests() {
+        let mut ram = Ram::new(BASE, 1 << 16).unwrap();
+        let mut device = VirtioBlock::new(disk("ro", 8), true).unwrap();
+        assert_ne!(device.read(0x10, 4) & FEATURE_READ_ONLY, 0);
+        start(&mut device, &mut ram);
+        assert_eq!(submit(&mut device, &mut ram, REQUEST_OUT, 0, 512), IO_ERROR);
+        assert_eq!(submit(&mut device, &mut ram, REQUEST_IN, 8, 512), IO_ERROR);
+        assert_eq!(
+            submit(&mut device, &mut ram, REQUEST_IN, u64::MAX, 512),
+            IO_ERROR
+        );
+        assert_eq!(submit(&mut device, &mut ram, 99, 0, 512), UNSUPPORTED);
+        assert_eq!(submit(&mut device, &mut ram, REQUEST_IN, 7, 512), OK);
+    }
+
+    #[test]
+    fn malformed_rings_break_the_device_not_the_host() {
+        let mut ram = Ram::new(BASE, 1 << 16).unwrap();
+        let mut device = VirtioBlock::new(disk("bad", 8), false).unwrap();
+        start(&mut device, &mut ram);
+        // A data buffer outside RAM.
+        descriptor(&mut ram, 0, HEADER, 16, DESC_NEXT, 1);
+        descriptor(&mut ram, 1, 0x1000, 512, DESC_NEXT | DESC_WRITE, 2);
+        descriptor(&mut ram, 2, STATUS, 1, DESC_WRITE, 0);
+        ram.slice_mut(AVAIL + 2, 2)
+            .unwrap()
+            .copy_from_slice(&1u16.to_le_bytes());
+        device.write(0x50, 0, &mut ram);
+        assert_ne!(device.read(0x70, 4) & STATUS_NEEDS_RESET as u64, 0);
+        assert_eq!(u16_at(&ram, USED + 2), Some(0));
+        // Reset clears the condition; a descriptor loop is caught as well.
+        device.write(0x70, 0, &mut ram);
+        assert_eq!(device.read(0x70, 4), 0);
+        start(&mut device, &mut ram);
+        descriptor(&mut ram, 0, HEADER, 16, DESC_NEXT, 0);
+        ram.slice_mut(AVAIL + 2, 2)
+            .unwrap()
+            .copy_from_slice(&1u16.to_le_bytes());
+        device.write(0x50, 0, &mut ram);
+        assert_ne!(device.read(0x70, 4) & STATUS_NEEDS_RESET as u64, 0);
+    }
+
+    #[test]
+    fn negotiation_requires_version_one() {
+        let mut ram = Ram::new(BASE, 1 << 16).unwrap();
+        let mut device = VirtioBlock::new(disk("neg", 1), false).unwrap();
+        device.write(0x70, 1 | 2 | 8, &mut ram);
+        assert_eq!(device.read(0x70, 4), 3);
+        // A queue size that is not a power of two never becomes ready.
+        device.write(0x38, 6, &mut ram);
+        device.write(0x44, 1, &mut ram);
+        assert_eq!(device.read(0x44, 4), 0);
+        // Queues other than the first do not exist.
+        device.write(0x30, 1, &mut ram);
+        assert_eq!(device.read(0x34, 4), 0);
+    }
+}

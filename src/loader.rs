@@ -64,6 +64,7 @@ pub fn load(
     kernel: &Path,
     initrd: Option<&Path>,
     cmdline: &str,
+    disk: bool,
 ) -> Result<(u64, u64), Box<dyn Error>> {
     let (mut kernel, kernel_len) = open(kernel)?;
     let mut initrd = initrd.map(open).transpose()?;
@@ -76,7 +77,7 @@ pub fn load(
     let mut seed = [0; SEED];
     File::open("/dev/urandom")?.read_exact(&mut seed)?;
     let range = initrd.is_some().then_some(start..start + initrd_len);
-    let tree = crate::fdt::build(ram.len(), range, cmdline, &seed)?;
+    let tree = crate::fdt::build(ram.len(), range, cmdline, &seed, disk)?;
     if tree.len() as u64 > ALIGN {
         return Err("device tree exceeds 2 MiB".into());
     }
@@ -158,13 +159,14 @@ mod tests {
         std::fs::write(&kernel, &image).unwrap();
         std::fs::write(&initrd, b"ramdisk").unwrap();
         let mut ram = Ram::new(RAM_BASE, 8 << 20).unwrap();
-        let (entry, tree) = load(&mut ram, &kernel, Some(&initrd), "console=ttyAMA0").unwrap();
+        let (entry, tree) =
+            load(&mut ram, &kernel, Some(&initrd), "console=ttyAMA0", true).unwrap();
         assert_eq!((entry, tree), (RAM_BASE + 0x80000, RAM_BASE + (6 << 20)));
         assert_eq!(ram.slice(entry + 4095, 1), Some(&[0xaa][..]));
         assert_eq!(ram.slice(RAM_BASE + ALIGN, 7), Some(&b"ramdisk"[..]));
         // The flattened tree starts with its big-endian magic.
         assert_eq!(ram.slice(tree, 4), Some(&[0xd0, 0x0d, 0xfe, 0xed][..]));
-        assert!(load(&mut ram, &dir.join("missing"), None, "").is_err());
+        assert!(load(&mut ram, &dir.join("missing"), None, "", false).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

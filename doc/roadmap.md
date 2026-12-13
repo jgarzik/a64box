@@ -9,9 +9,9 @@ the performance and reliability milestones as well.
 
 ### Boot Ubuntu to a login
 
-- Add a VirtIO block device over MMIO and attach the live-server ISO.
-- Boot through systemd to the installer or a login on the serial console.
-- Put the host terminal in raw mode so guest line editing works.
+- Boot the live-server ISO through systemd to the installer or a login on
+  the serial console.
+- Add a PL031 real-time clock so the guest starts with the correct date.
 
 ### Architecture core
 
@@ -39,8 +39,8 @@ the performance and reliability milestones as well.
 
 ### Usable virtual machine
 
-- Extend direct boot with VirtIO storage and networking, UEFI and
-  persistent disks.
+- Add VirtIO networking, UEFI firmware boot and QCOW2 images.
+- Move disk I/O off the CPU thread.
 - Boot an Ubuntu cloud image and reach it over SSH.
 
 ### Hardware-assisted memory
