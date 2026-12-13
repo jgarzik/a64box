@@ -17,12 +17,12 @@ cargo build --release --locked
 tools/ubuntu ~/tmp/ubuntu-26.04.1-live-server-arm64.iso* target/ubuntu
 target/release/armemu -machine virt -smp 1 -m 2048 -nographic \
     -kernel target/ubuntu/Image -initrd target/ubuntu/initrd \
-    -append 'console=ttyAMA0 break=modules'
+    -append 'console=ttyAMA0 break=pre-multipath quiet'
 ```
 
 Wait for the `(initramfs)` prompt. Run `uname -a` and `cat /proc/1/comm`.
 Type `poweroff -f` to shut down or press Ctrl-A then X to quit. To start the
-shell directly as PID 1, replace `break=modules` with `rdinit=/bin/sh`.
+shell directly as PID 1, replace `break=pre-multipath` with `rdinit=/bin/sh`.
 
 The CLI requires an uncompressed little-endian arm64 Linux `Image` and an
 initramfs. RAM ranges from 128 to 3072 MiB and defaults to 2048. The guest

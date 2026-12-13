@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-CMDLINE = "console=ttyAMA0 rdinit=/bin/sh quiet"
+CMDLINE = "console=ttyAMA0 break=pre-multipath quiet"
 HASH = (b"c990d1158b934aa75c53ddd593583adad7ff72dccddb0fa8b61355c74729ee32"
         b"0b97dc35d8d68c67f7eff85fbc9721240db88cecbf8a1f3f158bb61f44cf5126")
 ROUNDTRIP = (b"92ef97a110139b37d668177acf7b823e71e1eb179a9e28de6a8756f061ecb19c"
@@ -27,7 +27,7 @@ def prompt(vm, command=None):
     deadline = time.monotonic() + 180
     data = bytearray()
     # BusyBox may append a terminal cursor-position query to the prompt.
-    while not data.endswith((b"\n# ", b"\n# \x1b[6n")):
+    while not data.endswith((b"\n(initramfs) ", b"\n(initramfs) \x1b[6n")):
         if not select.select([vm.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
             raise TimeoutError(data[-2000:])
         chunk = os.read(vm.stdout.fileno(), 4096)
@@ -47,8 +47,8 @@ def measure(command):
         times = {"boot": time.monotonic() - started}
         if b"BusyBox" not in banner or b"Ubuntu" not in banner:
             raise RuntimeError(banner)
-        result = prompt(vm, b"uname -a; mkdir /proc && mount -t proc proc /proc && cat /proc/1/comm")
-        if not re.search(rb"Linux .*7\.0\.0-30-generic .*aarch64 GNU/Linux\nsh\n", result):
+        result = prompt(vm, b"uname -a; cat /proc/1/comm")
+        if not re.search(rb"Linux .*7\.0\.0-30-generic .*aarch64 GNU/Linux\ninit\n", result):
             raise RuntimeError(result)
         print((banner + result).decode(errors="replace"), file=sys.stderr)
         for name, task, digest in [
