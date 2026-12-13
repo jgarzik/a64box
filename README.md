@@ -29,7 +29,8 @@ initramfs. RAM ranges from 128 to 3072 MiB and defaults to 2048. The guest
 uses 4 KiB pages. Use trusted guest images during development.
 
 Run `cargo test --locked` for loader tests. See [design](DESIGN.md) for
-runtime boundaries and [research](doc/research.md) for compiler measurements.
+runtime boundaries, [research](doc/research.md) for compiler measurements
+and the [Ubuntu benchmark](doc/benchmark.md) for guest performance.
 
 ## License
 

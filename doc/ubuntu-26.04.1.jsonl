@@ -1,0 +1,14 @@
+{"engine": "qemu", "seconds": {"boot": 3.3828156609961297, "sha512": 4.207790468004532, "gzip": 0.6579403850191738}, "host_cpu_seconds": 8.289995, "peak_rss_kib": 840316}
+{"engine": "armemu", "seconds": {"boot": 2.685612546018092, "sha512": 0.8424505320144817, "gzip": 0.614957293990301}, "host_cpu_seconds": 4.169621, "peak_rss_kib": 583880}
+{"engine": "armemu", "seconds": {"boot": 2.7107032959756907, "sha512": 0.8649715770152397, "gzip": 0.6170462050067727}, "host_cpu_seconds": 4.202179000000001, "peak_rss_kib": 583592}
+{"engine": "qemu", "seconds": {"boot": 3.4229708340135403, "sha512": 4.248904503008816, "gzip": 0.6582944119872991}, "host_cpu_seconds": 8.365368999999998, "peak_rss_kib": 839868}
+{"engine": "qemu", "seconds": {"boot": 3.416432158992393, "sha512": 4.23581899702549, "gzip": 0.6576310450036544}, "host_cpu_seconds": 8.350752000000002, "peak_rss_kib": 840304}
+{"engine": "armemu", "seconds": {"boot": 2.6830771240056492, "sha512": 0.8683160229993518, "gzip": 0.5888721820083447}, "host_cpu_seconds": 4.170026, "peak_rss_kib": 581660}
+{"engine": "armemu", "seconds": {"boot": 2.7005674870160874, "sha512": 0.8661601080093533, "gzip": 0.6136046200117562}, "host_cpu_seconds": 4.194841, "peak_rss_kib": 583744}
+{"engine": "qemu", "seconds": {"boot": 3.3864024780050386, "sha512": 4.199833769001998, "gzip": 0.6577404139970895}, "host_cpu_seconds": 8.285601999999997, "peak_rss_kib": 842292}
+{"engine": "qemu", "seconds": {"boot": 3.3987234310188796, "sha512": 4.282225955976173, "gzip": 0.6947096409858204}, "host_cpu_seconds": 8.418081000000003, "peak_rss_kib": 839736}
+{"engine": "armemu", "seconds": {"boot": 2.731421545991907, "sha512": 0.8585044330102392, "gzip": 0.6350300660124049}, "host_cpu_seconds": 4.247341999999996, "peak_rss_kib": 583596}
+{"engine": "armemu", "seconds": {"boot": 2.7235072960029356, "sha512": 0.8954170650104061, "gzip": 0.6068971400090959}, "host_cpu_seconds": 4.2439120000000035, "peak_rss_kib": 583692}
+{"engine": "qemu", "seconds": {"boot": 4.052286791993538, "sha512": 4.368085088004591, "gzip": 0.6880396259948611}, "host_cpu_seconds": 9.149563000000004, "peak_rss_kib": 837844}
+{"median_seconds": {"qemu": {"boot": 3.4075777950056363, "sha512": 4.242361750017153, "gzip": 0.6581173985032365}, "armemu": {"boot": 2.705635391495889, "sha512": 0.8655658425122965, "gzip": 0.6142809570010286}}}
+{"armemu_over_qemu": {"boot": 0.7940054649556177, "sha512": 0.20402923972921375, "gzip": 0.9333911523963573}}
