@@ -1,0 +1,17 @@
+# Curated cargo-mutants configuration focusing on critical semantic,
+# security, and storage/network parsing modules.
+# Run with: `cargo mutants --in-diff main..HEAD` or `cargo mutants`.
+examine_globs = [
+    "src/cpu/mmu.rs",
+    "src/cpu/crypto.rs",
+    "src/cpu/jit/mod.rs",
+    "src/dev/qcow2.rs",
+    "src/dev/virtio.rs",
+    "src/dev/net_user.rs",
+    "src/io_uring.rs",
+]
+exclude_globs = [
+    "src/fuzz_tests.rs",
+    "src/cpu/stats.rs",
+]
+timeout_multiplier = 3.0

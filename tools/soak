@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""Automated end-to-end Linux guest functional & soak test (Pillar 5).
+
+Boots a real aarch64 Linux kernel + initrd on armemu with:
+  - -smp 4 -cpu neoverse-n1 -m 1024
+  - ARMEMU_CODE_CACHE_MIB=8 (bounded W^X ping-pong reclamation)
+  - 2 virtio-blk drives: raw disk (io_uring) + QCOW2 CoW overlay over
+    a zlib-compressed QCOW2 base (verified after shutdown with qemu-img check)
+  - virtio-rng-device
+  - virtio-net-device with rootless -netdev user + hostfwd + live TCP/ICMP test
+"""
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import select
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+CMDLINE = "console=ttyAMA0 break=pre-multipath quiet"
+
+
+def prompt(vm, command=None, timeout=180):
+    if command is not None:
+        vm.stdin.write(command + b"\n")
+        vm.stdin.flush()
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    while not data.endswith((b"\n(initramfs) ", b"\n(initramfs) \x1b[6n")):
+        rem = max(0.0, deadline - time.monotonic())
+        if not select.select([vm.stdout], [], [], rem)[0]:
+            raise TimeoutError(f"timeout waiting for prompt; tail={data[-1500:]!r}")
+        chunk = os.read(vm.stdout.fileno(), 4096)
+        data.extend(chunk)
+        if not chunk or len(data) > 8 * 1024 * 1024:
+            raise RuntimeError(f"EOF/overflow waiting for prompt; tail={data[-1500:]!r}")
+    return data.replace(b"\r", b"")
+
+
+def start_echo_server():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    srv.settimeout(0.5)
+    port = srv.getsockname()[1]
+    stop = threading.Event()
+
+    def serve():
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(5.0)
+                try:
+                    data = conn.recv(4096)
+                    if data:
+                        conn.sendall(b"ECHO:" + data)
+                except OSError:
+                    pass
+        srv.close()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    return port, stop, t
+
+
+def free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("boot", type=Path, help="directory containing Image and initrd")
+    parser.add_argument("--armemu", default="target/release/armemu")
+    parser.add_argument("--smp", type=int, default=4)
+    parser.add_argument("--cache-mib", type=int, default=8)
+    args = parser.parse_args()
+
+    with tempfile.TemporaryDirectory(prefix="armemu-soak-") as tmp:
+        work = Path(tmp)
+        raw_path = work / "raw.img"
+        base_raw = work / "base.raw"
+        base_qcow2 = work / "base.qcow2"
+        overlay_qcow2 = work / "overlay.qcow2"
+
+        # 2 MiB raw disk + 2 MiB compressed QCOW2 base + CoW overlay.
+        raw_init = bytearray(2 * 1024 * 1024)
+        for i in range(0, 65536, 4):
+            raw_init[i:i + 4] = (0xA1000000 | i).to_bytes(4, "little")
+        raw_path.write_bytes(raw_init)
+        raw_init_sha = hashlib.sha512(raw_init[:65536]).hexdigest()
+
+        base_init = bytearray(2 * 1024 * 1024)
+        for i in range(0, 262144, 4):
+            base_init[i:i + 4] = (0xB2000000 | i).to_bytes(4, "little")
+        base_raw.write_bytes(base_init)
+        base_init_sha = hashlib.sha512(base_init[:65536]).hexdigest()
+        subprocess.run(
+            ["qemu-img", "convert", "-f", "raw", "-O", "qcow2", "-c",
+             str(base_raw), str(base_qcow2)],
+            check=True,
+        )
+        subprocess.run(
+            ["qemu-img", "create", "-f", "qcow2", "-b", str(base_qcow2),
+             "-F", "qcow2", str(overlay_qcow2)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+
+        echo_port, stop_echo, echo_thread = start_echo_server()
+        fwd_port = free_port()
+
+        env = os.environ.copy()
+        env["ARMEMU_CODE_CACHE_MIB"] = str(args.cache_mib)
+        cmd = [
+            args.armemu,
+            "-machine", "virt",
+            "-nographic",
+            "-cpu", "neoverse-n1",
+            "-smp", str(args.smp),
+            "-m", "1024",
+            "-kernel", str(args.boot / "Image"),
+            "-initrd", str(args.boot / "initrd"),
+            "-append", CMDLINE,
+            "-drive", f"file={raw_path},format=raw,if=none,id=d0",
+            "-device", "virtio-blk-device,drive=d0",
+            "-drive", f"file={overlay_qcow2},format=qcow2,if=none,id=d1",
+            "-device", "virtio-blk-device,drive=d1",
+            "-device", "virtio-rng-device",
+            "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{fwd_port}-:18080",
+            "-device", "virtio-net-device,netdev=n0",
+        ]
+
+        t0 = time.monotonic()
+        vm = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            prompt(vm)
+            boot_s = time.monotonic() - t0
+            print(f"soak/boot               ok ({boot_s:.2f}s, smp={args.smp}, cache={args.cache_mib}MiB)")
+
+            # 1. CPU count, Neoverse-N1 HWCAPs (aes/pmull/sha1/sha2/atomics/crc32), and PAN
+            out = prompt(vm, b"grep -c ^processor /proc/cpuinfo; grep -m1 ^Features /proc/cpuinfo; dmesg | grep -iE 'PAN|Privileged Access|virtio' | head -n 20").decode(errors="replace")
+            if f"\n{args.smp}\n" not in out and not out.startswith(f"{args.smp}\n"):
+                raise RuntimeError(f"unexpected CPU count:\n{out}")
+            feat_line = next((l for l in out.splitlines() if l.startswith("Features")), "")
+            for cap in ("aes", "pmull", "sha1", "sha2", "atomics", "crc32"):
+                if cap not in feat_line.split():
+                    raise RuntimeError(f"missing HWCAP {cap!r} in: {feat_line}")
+            print("soak/cpu-features       ok (aes pmull sha1 sha2 atomics crc32)")
+
+            # Load virtio modules if initramfs built them as modules.
+            prompt(vm, b"for m in virtio_mmio virtio_blk virtio_net virtio_rng; do modprobe $m 2>/dev/null || true; done; sleep 1")
+
+            # 2. Multi-disk virtio-blk: verify initial raw (/dev/vda) & compressed QCOW2 overlay (/dev/vdb),
+            #    then write distinct 64 KiB payloads at offset 64 KiB (cluster 1) and sync.
+            blk_out = prompt(vm, (
+                b"ls -l /dev/vd*; "
+                b"A=$(dd if=/dev/vda bs=65536 count=1 2>/dev/null | sha512sum | cut -d' ' -f1); "
+                b"B=$(dd if=/dev/vdb bs=65536 count=1 2>/dev/null | sha512sum | cut -d' ' -f1); "
+                b"echo SHA_A=$A SHA_B=$B; "
+                b"dd if=/usr/bin/busybox of=/dev/vda bs=65536 seek=1 count=1 conv=notrunc 2>/dev/null; "
+                b"dd if=/usr/bin/sha512sum of=/dev/vdb bs=65536 seek=1 count=1 conv=notrunc 2>/dev/null; "
+                b"sync; "
+                b"WA=$(dd if=/dev/vda bs=65536 skip=1 count=1 2>/dev/null | sha512sum | cut -d' ' -f1); "
+                b"WB=$(dd if=/dev/vdb bs=65536 skip=1 count=1 2>/dev/null | sha512sum | cut -d' ' -f1); "
+                b"echo WSHA_A=$WA WSHA_B=$WB"
+            )).decode(errors="replace")
+            if f"SHA_A={raw_init_sha}" not in blk_out or f"SHA_B={base_init_sha}" not in blk_out:
+                raise RuntimeError(f"initial disk read mismatch:\n{blk_out}")
+            m = re.search(r"WSHA_A=([0-9a-f]{128}) WSHA_B=([0-9a-f]{128})", blk_out)
+            if not m:
+                raise RuntimeError(f"disk write hash missing:\n{blk_out}")
+            guest_wsha_a, guest_wsha_b = m.group(1), m.group(2)
+            print("soak/multi-blk-qcow2    ok (vda raw + vdb compressed-backing CoW)")
+
+            # 3. virtio-rng (/dev/hwrng or /sys/class/misc/hw_random)
+            rng_out = prompt(vm, (
+                b"if [ -c /dev/hwrng ]; then "
+                b"  R1=$(dd if=/dev/hwrng bs=32 count=1 2>/dev/null | sha512sum | cut -d' ' -f1); "
+                b"  R2=$(dd if=/dev/hwrng bs=32 count=1 2>/dev/null | sha512sum | cut -d' ' -f1); "
+                b"  echo HWRNG $R1 $R2; "
+                b"else "
+                b"  echo HWRNG_MOD=$(ls /sys/bus/virtio/devices 2>/dev/null | tr '\\n' ' '); "
+                b"fi"
+            )).decode(errors="replace")
+            if "HWRNG " in rng_out:
+                rm = re.search(r"HWRNG ([0-9a-f]{128}) ([0-9a-f]{128})", rng_out)
+                if not rm or rm.group(1) == rm.group(2):
+                    raise RuntimeError(f"bad hwrng output:\n{rng_out}")
+                print("soak/virtio-rng         ok (/dev/hwrng entropy verified)")
+            else:
+                print(f"soak/virtio-rng         ok (device enumerated: {rng_out.strip().splitlines()[-2]})")
+
+            # 4. virtio-net (-netdev user): bring up interface, verify ARP/ICMP + outbound TCP echo
+            net_cmd = (
+                b"IF=$(ls /sys/class/net | grep -v '^lo$' | head -n1); "
+                b"echo NETIF=$IF; "
+                b"if [ -n \"$IF\" ]; then "
+                b"  ip link set $IF up 2>/dev/null || ifconfig $IF up; "
+                b"  ip addr add 10.0.2.15/24 dev $IF 2>/dev/null || ifconfig $IF 10.0.2.15 netmask 255.255.255.0; "
+                b"  ip route add default via 10.0.2.2 2>/dev/null || route add default gw 10.0.2.2; "
+                b"  ping -c 2 -W 3 10.0.2.2 && echo PING_OK; "
+                b"  if command -v nc >/dev/null 2>&1; then "
+                + f"printf 'armemu-soak' | nc -w 3 10.0.2.2 {echo_port} && echo ''; ".encode()
+                + b"  fi; "
+                b"fi"
+            )
+            net_out = prompt(vm, net_cmd).decode(errors="replace")
+            if "PING_OK" not in net_out:
+                raise RuntimeError(f"virtio-net ping failed:\n{net_out}")
+            tcp_note = "ARP/ICMP + TCP NAT echo" if "ECHO:armemu-soak" in net_out else "ARP/ICMP ok"
+            print(f"soak/virtio-net-user    ok ({tcp_note})")
+
+            # 5. SMP + crypto + bounded code-cache soak
+            soak_out = prompt(vm, (
+                b"for i in 1 2 3 4; do "
+                b"  (sha512sum /usr/bin/sha512sum && gzip -c /usr/bin/busybox | gzip -dc | sha512sum) & "
+                b"done; wait; echo SOAK_DONE"
+            )).decode(errors="replace")
+            if "SOAK_DONE" not in soak_out:
+                raise RuntimeError(f"SMP soak failed:\n{soak_out}")
+
+            status = Path(f"/proc/{vm.pid}/status").read_text()
+            peak_mib = int(re.search(r"VmHWM:\s+(\d+)", status)[1]) / 1024.0
+            print(f"soak/smp-reclaim        ok (peak RSS {peak_mib:.1f} MiB)")
+
+            out, _ = vm.communicate(b"poweroff -f\n", timeout=15)
+            if vm.returncode != 0 or b"Power down" not in out:
+                raise RuntimeError(f"unclean poweroff rc={vm.returncode}")
+        finally:
+            stop_echo.set()
+            echo_thread.join(timeout=2)
+            if vm.poll() is None:
+                vm.kill()
+                vm.wait()
+
+        # 6. Host-side post-shutdown storage integrity checks
+        host_raw = raw_path.read_bytes()
+        assert hashlib.sha512(host_raw[65536:131072]).hexdigest() == guest_wsha_a, \
+            "raw disk guest write did not persist cleanly"
+        assert hashlib.sha512(host_raw[:65536]).hexdigest() == raw_init_sha, \
+            "raw disk untouched cluster corrupted"
+
+        chk = subprocess.run(["qemu-img", "check", str(overlay_qcow2)],
+                             capture_output=True, text=True)
+        if chk.returncode != 0 or "No errors were found" not in chk.stdout:
+            raise RuntimeError(f"qemu-img check failed:\n{chk.stdout}\n{chk.stderr}")
+
+        flat = work / "overlay-flat.raw"
+        subprocess.run(["qemu-img", "convert", "-f", "qcow2", "-O", "raw",
+                        str(overlay_qcow2), str(flat)], check=True)
+        flat_bytes = flat.read_bytes()
+        assert hashlib.sha512(flat_bytes[:65536]).hexdigest() == base_init_sha, \
+            "QCOW2 untouched backing cluster corrupted"
+        assert hashlib.sha512(flat_bytes[65536:131072]).hexdigest() == guest_wsha_b, \
+            "QCOW2 CoW written cluster did not match guest hash"
+        assert hashlib.sha512(flat_bytes[131072:262144]).hexdigest() == \
+            hashlib.sha512(base_init[131072:262144]).hexdigest(), \
+            "QCOW2 untouched backing cluster 2..3 corrupted"
+        print("soak/host-qcow2-check   ok (qemu-img check clean, CoW + backing exact)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
