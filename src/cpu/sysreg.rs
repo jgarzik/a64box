@@ -42,6 +42,15 @@ pub struct Timer {
     pub compare: u64,
 }
 
+impl Timer {
+    /// Whether the timer asserts its interrupt: enabled, unmasked and due.
+    pub fn fired(&self, now: u64) -> bool {
+        // The architecture compares as a signed difference, so a compare
+        // value that wrapped below the counter has already passed.
+        self.control & 3 == 1 && now.wrapping_sub(self.compare) as i64 >= 0
+    }
+}
+
 /// EL1 registers with no dedicated field elsewhere in the CPU.
 #[derive(Default)]
 pub struct Sys {
@@ -279,7 +288,11 @@ impl Cpu {
                 let (op0, op1, crn, crm, op2) = fields(k);
                 if let Some((virt, which)) = Self::timer_key(k) {
                     let timer = if virt { self.sys.cntv } else { self.sys.cntp };
-                    let fired = timer.control & 1 != 0 && now() >= timer.compare;
+                    let fired = Timer {
+                        control: 1,
+                        ..timer
+                    }
+                    .fired(now());
                     match which {
                         0 => timer.compare.wrapping_sub(now()) as u32 as u64,
                         1 => timer.control | (fired as u64) << 2,
@@ -385,7 +398,25 @@ impl Cpu {
                         return Err(Fault::Unimplemented);
                     }
                     self.sys.debug[op2 as usize - 4][crm as usize] = value;
-                } else if absent(k) || (op0, op1, crn) == (3, 0, 0) || k == TPIDRRO_EL0 {
+                } else if absent(k)
+                    || (op0, op1, crn) == (3, 0, 0)
+                    || matches!(
+                        k,
+                        TPIDRRO_EL0
+                            | CTR_EL0
+                            | DCZID_EL0
+                            | CNTPCT_EL0
+                            | CNTVCT_EL0
+                            | ISR_EL1
+                            | CCSIDR_EL1
+                            | CLIDR_EL1
+                            | AIDR_EL1
+                            | MDRAR_EL1
+                            | OSLSR_EL1
+                            | CURRENT_EL
+                    )
+                {
+                    // Read-only registers: a write is undefined.
                     return Err(Fault::Undefined);
                 } else {
                     return Err(Fault::Unimplemented);
@@ -490,6 +521,7 @@ impl Cpu {
 
 #[cfg(test)]
 mod tests {
+    use super::super::mmu::Regime;
     use super::super::tests::{machine, run};
     use super::*;
 
@@ -652,5 +684,108 @@ mod tests {
         // TLBI VMALLE1 drops everything.
         cpu.system_write(&mut board, key(1, 0, 8, 7, 0), 0).unwrap();
         assert!(cpu.tlb.lookup(0x4000_2000, Access::Read, false).is_none());
+    }
+
+    /// Maps VA 0x4000_0000 with one 2 MiB block and turns the MMU on.
+    fn block_mapped() -> (Cpu, Board) {
+        let (mut cpu, mut board) = machine();
+        let mut entry = |pa: u64, value: u64| {
+            board
+                .ram
+                .slice_mut(pa, 8)
+                .unwrap()
+                .copy_from_slice(&value.to_le_bytes())
+        };
+        entry(0x4000_1008, 0x4000_2000 | 3);
+        entry(0x4000_2000, 0x4000_0000 | 1 << 10 | 1);
+        cpu.regime = Regime {
+            sctlr: 1,
+            tcr: 25 | 25 << 16 | 1 << 37,
+            ttbr: [0x4000_1000, 0],
+        };
+        (cpu, board)
+    }
+
+    #[test]
+    fn invalidating_a_block_drops_every_page_of_it() {
+        let (mut cpu, mut board) = block_mapped();
+        cpu.load(&mut board, 0x4000_8000, 8, false).unwrap();
+        cpu.load(&mut board, 0x4000_9000, 8, false).unwrap();
+        assert!(cpu.tlb.lookup(0x4000_9000, Access::Read, false).is_some());
+        // Linux issues one TLBI VAE1 per block, naming its first page.
+        cpu.x[0] = 0x4000_0000 >> 12;
+        cpu.system_write(&mut board, key(1, 0, 8, 7, 1), 0).unwrap();
+        assert!(cpu.tlb.lookup(0x4000_8000, Access::Read, false).is_none());
+        assert!(cpu.tlb.lookup(0x4000_9000, Access::Read, false).is_none());
+    }
+
+    #[test]
+    fn invalidation_reaches_tagged_addresses() {
+        let (mut cpu, mut board) = block_mapped();
+        let tagged = 0xab00_0000_4000_8000;
+        cpu.load(&mut board, tagged, 8, false).unwrap();
+        assert!(cpu.tlb.lookup(tagged, Access::Read, false).is_some());
+        cpu.x[0] = 0x4000_8000 >> 12;
+        cpu.system_write(&mut board, key(1, 0, 8, 7, 5), 0).unwrap();
+        assert!(cpu.tlb.lookup(tagged, Access::Read, false).is_none());
+    }
+
+    #[test]
+    fn writes_to_read_only_registers_are_undefined() {
+        let (mut cpu, mut board) = machine();
+        cpu.regime.sctlr |= SCTLR_UCT;
+        for k in [
+            CTR_EL0, DCZID_EL0, CNTVCT_EL0, CNTPCT_EL0, ISR_EL1, CCSIDR_EL1, OSLSR_EL1,
+        ] {
+            assert_eq!(
+                cpu.system_write(&mut board, k, 0),
+                Err(Fault::Undefined),
+                "{k:#x}"
+            );
+        }
+        // The same from EL0, where a process must not be able to stop the VM.
+        cpu.set_mode(0, false);
+        assert_eq!(
+            cpu.system_write(&mut board, DCZID_EL0, 0),
+            Err(Fault::Undefined)
+        );
+        assert_eq!(
+            cpu.system_write(&mut board, CTR_EL0, 0),
+            Err(Fault::Undefined)
+        );
+    }
+
+    #[test]
+    fn timer_condition_is_a_signed_difference() {
+        let timer = |compare| Timer {
+            control: 1,
+            compare,
+        };
+        assert!(timer(100).fired(100) && timer(100).fired(101) && !timer(100).fired(99));
+        // A compare value "behind" a small counter by wrapping has fired.
+        assert!(timer(5u64.wrapping_sub(10)).fired(5));
+        assert!(
+            !Timer {
+                control: 3,
+                compare: 0
+            }
+            .fired(5)
+        );
+        assert!(
+            !Timer {
+                control: 0,
+                compare: 0
+            }
+            .fired(5)
+        );
+        // TVAL is signed: a negative value names a moment already past.
+        let (mut cpu, mut board) = machine();
+        cpu.x[0] = (-1000i32) as u32 as u64;
+        cpu.system_write(&mut board, key(3, 3, 14, 3, 0), 0)
+            .unwrap();
+        cpu.x[0] = 1;
+        cpu.system_write(&mut board, key(3, 3, 14, 3, 1), 0)
+            .unwrap();
+        assert!(cpu.sys.cntv.fired(board.clock.now()));
     }
 }

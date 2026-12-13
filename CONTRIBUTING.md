@@ -26,10 +26,15 @@ steps.
 ```bash
 cargo fmt --check
 cargo test --release --locked
+cargo test --locked
 cargo build --release --locked
 tools/check-entry
 tools/difftest
 ```
+
+The debug-profile test run keeps integer overflow checks on. Guest input
+must never panic armemu, and an unchecked sum of guest-supplied values only
+shows up there.
 
 `tools/check-entry` assembles `tests/entry.S` and boots it on QEMU and on
 armemu. The guest checks the boot registers, the device tree magic, a

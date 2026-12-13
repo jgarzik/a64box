@@ -209,6 +209,25 @@ mod tests {
     }
 
     #[test]
+    fn wide_and_odd_device_accesses_are_safe() {
+        use crate::cpu::tests::machine;
+        let (mut cpu, mut board) = machine();
+        // 16-byte loads of GICD_ITARGETSR and of the UART identification,
+        // then one that straddles a page and reaches the device in pieces.
+        cpu.load(&mut board, GIC_BASE + 0x820, 16, false).unwrap();
+        cpu.load(&mut board, UART_BASE + 0xfe0, 16, false).unwrap();
+        cpu.load(&mut board, GIC_BASE + 0xffb, 16, false).unwrap();
+        // A 16-byte store reaches the device as two 8-byte writes.
+        let priorities = 0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100u128;
+        cpu.store(&mut board, GIC_BASE + 0x420, 16, priorities, false)
+            .unwrap();
+        assert_eq!(
+            cpu.load(&mut board, GIC_BASE + 0x420, 16, false).unwrap(),
+            priorities
+        );
+    }
+
+    #[test]
     fn unmapped_addresses_decode_to_nothing() {
         let mut board = Board::new(Ram::new(RAM_BASE, 4096).unwrap(), None).unwrap();
         assert_eq!(board.read(0x1000, 4), None);

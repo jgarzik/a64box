@@ -269,7 +269,7 @@ impl Cpu {
 
     /// Timer output levels: virtual, then physical.
     fn timer_lines(&self, now: u64) -> [bool; 2] {
-        [self.sys.cntv, self.sys.cntp].map(|t| t.control & 3 == 1 && now >= t.compare)
+        [self.sys.cntv, self.sys.cntp].map(|t| t.fired(now))
     }
 
     fn poll(&mut self, board: &mut Board) {
@@ -289,10 +289,12 @@ impl Cpu {
                 return;
             }
             let now = board.clock.now();
+            // A timer that has fired without raising an interrupt is masked
+            // in the GIC. It is no deadline, or this loop would spin.
             let deadline = [self.sys.cntv, self.sys.cntp]
                 .iter()
-                .filter(|t| t.control & 3 == 1)
-                .map(|t| t.compare.saturating_sub(now))
+                .filter(|t| t.control & 3 == 1 && !t.fired(now))
+                .map(|t| t.compare.wrapping_sub(now))
                 .min();
             board.wait(deadline.map(|ticks| {
                 std::time::Duration::from_nanos(ticks.saturating_mul(1_000_000_000 / TIMER_HZ))

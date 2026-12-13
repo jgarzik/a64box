@@ -193,16 +193,19 @@ impl VirtioBlock {
 
     fn drain(&mut self, ram: &mut Ram) -> Option<()> {
         let size = self.queue.size as u64;
-        while self.queue.next != u16_at(ram, self.queue.available + 2)? {
+        // Ring addresses are the guest's: no sum of them may wrap.
+        let available = self.queue.available;
+        let used = self.queue.used;
+        while self.queue.next != u16_at(ram, available.checked_add(2)?)? {
             let slot = self.queue.next as u64 % size;
-            let head = u16_at(ram, self.queue.available + 4 + 2 * slot)?;
+            let head = u16_at(ram, available.checked_add(4 + 2 * slot)?)?;
             let written = self.request(ram, head)?;
-            let element = self.queue.used + 4 + 8 * (self.queue.used_index as u64 % size);
+            let element = used.checked_add(4 + 8 * (self.queue.used_index as u64 % size))?;
             let entry = ram.slice_mut(element, 8)?;
             entry[..4].copy_from_slice(&(head as u32).to_le_bytes());
             entry[4..].copy_from_slice(&written.to_le_bytes());
             self.queue.used_index = self.queue.used_index.wrapping_add(1);
-            ram.slice_mut(self.queue.used + 2, 2)?
+            ram.slice_mut(used.checked_add(2)?, 2)?
                 .copy_from_slice(&self.queue.used_index.to_le_bytes());
             self.queue.next = self.queue.next.wrapping_add(1);
             self.interrupts |= 1;
@@ -219,7 +222,7 @@ impl VirtioBlock {
             if index as u32 >= self.queue.size || segments.len() as u32 >= self.queue.size {
                 return None;
             }
-            let entry = ram.slice(self.queue.descriptors + 16 * index as u64, 16)?;
+            let entry = ram.slice(self.queue.descriptors.checked_add(16 * index as u64)?, 16)?;
             let address = u64::from_le_bytes(entry[..8].try_into().unwrap());
             let length = u32::from_le_bytes(entry[8..12].try_into().unwrap());
             let flags = u16::from_le_bytes(entry[12..14].try_into().unwrap());
@@ -238,7 +241,7 @@ impl VirtioBlock {
         let kind = u32::from_le_bytes(header[..4].try_into().unwrap());
         let sector = u64::from_le_bytes(header[8..].try_into().unwrap());
 
-        let mut written = 0u32;
+        let mut written = 0u64;
         let mut offset = sector.checked_mul(SECTOR);
         let limit = self.sectors * SECTOR;
         let mut result = OK;
@@ -269,7 +272,7 @@ impl VirtioBlock {
                 break;
             }
             if writable {
-                written += length as u32;
+                written += length as u64;
             }
             offset = offset.and_then(|o| o.checked_add(length as u64));
         }
@@ -283,7 +286,9 @@ impl VirtioBlock {
             result = UNSUPPORTED;
         }
         ram.slice_mut(status, 1)?[0] = result;
-        Some(written + 1)
+        // Buffers lie in RAM, so the total fits unless the driver repeats
+        // one; a count the used ring cannot carry is a broken request.
+        u32::try_from(written + 1).ok()
     }
 }
 
@@ -432,6 +437,38 @@ mod tests {
         assert_eq!(device.read(0x70, 4), 0);
         start(&mut device, &mut ram);
         descriptor(&mut ram, 0, HEADER, 16, DESC_NEXT, 0);
+        ram.slice_mut(AVAIL + 2, 2)
+            .unwrap()
+            .copy_from_slice(&1u16.to_le_bytes());
+        device.write(0x50, 0, &mut ram);
+        assert_ne!(device.read(0x70, 4) & STATUS_NEEDS_RESET as u64, 0);
+    }
+
+    #[test]
+    fn extreme_ring_addresses_and_lengths_cannot_overflow() {
+        let mut ram = Ram::new(BASE, 1 << 16).unwrap();
+        let mut device = VirtioBlock::new(disk("wrap", 8), false).unwrap();
+        start(&mut device, &mut ram);
+        for offset in [0x90, 0x94, 0xa0, 0xa4, 0x80, 0x84] {
+            device.write(offset, 0xffff_ffff, &mut ram);
+        }
+        device.write(0x50, 0, &mut ram);
+        assert_ne!(device.read(0x70, 4) & STATUS_NEEDS_RESET as u64, 0);
+        // Writable lengths that sum past 32 bits: the same buffer, many times.
+        device.write(0x70, 0, &mut ram);
+        start(&mut device, &mut ram);
+        descriptor(&mut ram, 0, HEADER, 16, DESC_NEXT, 1);
+        for i in 1..6 {
+            descriptor(
+                &mut ram,
+                i,
+                DATA,
+                0xffff_ffff,
+                DESC_NEXT | DESC_WRITE,
+                i as u16 + 1,
+            );
+        }
+        descriptor(&mut ram, 6, STATUS, 1, DESC_WRITE, 0);
         ram.slice_mut(AVAIL + 2, 2)
             .unwrap()
             .copy_from_slice(&1u16.to_le_bytes());

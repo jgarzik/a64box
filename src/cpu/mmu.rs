@@ -40,7 +40,14 @@ pub struct Tlb {
     sets: Vec<Set>,
     current: usize,
     victim: usize,
+    /// Whether pages of 2 MiB and of 1 GiB block mappings may be cached,
+    /// for the lower and the upper address range. Set on insert, cleared
+    /// only by a full flush.
+    blocks: [[bool; 2]; 2],
 }
+
+/// Address bits a translation depends on: the top byte may be a tag.
+const TRANSLATED: u64 = 0x00ff_ffff_ffff_f000;
 
 impl Default for Tlb {
     fn default() -> Self {
@@ -59,6 +66,7 @@ impl Default for Tlb {
             sets: (0..SETS).map(|_| set()).collect(),
             current: 0,
             victim: 0,
+            blocks: [[false; 2]; 2],
         };
         tlb.sets[0].asid = Some(0);
         tlb
@@ -78,7 +86,12 @@ impl Tlb {
         (entry.tag == va & !4095).then(|| (va as usize).wrapping_add(entry.addend) as *mut u8)
     }
 
-    fn insert(&mut self, va: u64, access: Access, user: bool, page: *mut u8) {
+    /// Caches one 4 KiB page. `shift` is the size of the mapping it came
+    /// from, which decides how far an invalidation must reach.
+    fn insert(&mut self, va: u64, access: Access, user: bool, page: *mut u8, shift: u8) {
+        if shift > 12 {
+            self.blocks[(va >> 55 & 1) as usize][(shift > 21) as usize] = true;
+        }
         let page_va = va & !4095;
         self.sets[self.current].entries[slot(va, access, user)] = Entry {
             tag: page_va,
@@ -114,6 +127,7 @@ impl Tlb {
                 addend: 0,
             });
         }
+        self.blocks = [[false; 2]; 2];
     }
 
     pub fn flush_asid(&mut self, asid: u16) {
@@ -127,13 +141,28 @@ impl Tlb {
         }
     }
 
-    /// Drops one page from every set. Global mappings may be cached in any.
+    /// Drops every cached page whose translation covers `va`, from every
+    /// set, since global mappings may be cached in any.
+    ///
+    /// A guest invalidates a block mapping with one instruction, but its
+    /// pages were cached one by one. When blocks may be cached, the scan
+    /// widens to the 2 MiB or 1 GiB region around `va`. Tag bits in the
+    /// top byte never take part in the comparison.
     pub fn flush_page(&mut self, va: u64) {
+        let [medium, large] = self.blocks[(va >> 55 & 1) as usize];
+        let (shift, slots) = match (medium, large) {
+            (_, true) => (30, 0..SLOTS),
+            (true, _) => (21, 0..512),
+            _ => (12, 0..1),
+        };
+        let first = (va >> 12) as usize & !(slots.len() - 1);
         for set in &mut self.sets {
             for kind in 0..KINDS {
-                let entry = &mut set.entries[kind * SLOTS + (va >> 12) as usize % SLOTS];
-                if entry.tag == va & !4095 {
-                    entry.tag = EMPTY;
+                for slot in slots.clone() {
+                    let entry = &mut set.entries[kind * SLOTS + (first + slot) % SLOTS];
+                    if (entry.tag ^ va) & (TRANSLATED >> shift << shift) == 0 {
+                        entry.tag = EMPTY;
+                    }
                 }
             }
         }
@@ -180,11 +209,23 @@ impl Regime {
         access: Access,
         user: bool,
     ) -> Result<u64, u8> {
+        self.walk_mapping(read_table, va, access, user)
+            .map(|(pa, _)| pa)
+    }
+
+    /// As [`Self::walk`], also returning log2 of the mapping's size.
+    pub fn walk_mapping(
+        &self,
+        read_table: impl Fn(u64) -> Option<u64>,
+        va: u64,
+        access: Access,
+        user: bool,
+    ) -> Result<(u64, u8), u8> {
         if self.sctlr & SCTLR_M == 0 {
             return if va >> PA_BITS != 0 {
                 Err(ADDRESS_SIZE)
             } else {
-                Ok(va)
+                Ok((va, 12))
             };
         }
         let high = (va >> 55 & 1) as u32;
@@ -253,7 +294,11 @@ impl Regime {
                         && !(wxn && writable)
                 }
             };
-            return if allowed { Ok(pa) } else { fault(PERMISSION) };
+            return if allowed {
+                Ok((pa, shift as u8))
+            } else {
+                fault(PERMISSION)
+            };
         }
     }
 }
@@ -284,12 +329,13 @@ impl Cpu {
         access: Access,
         user: bool,
     ) -> Result<Result<*mut u8, u64>, Fault> {
-        let pa = self
-            .walk(board, va, access, user)
+        let (pa, shift) = self
+            .regime
+            .walk_mapping(|pa| board.ram.read_u64(pa), va, access, user)
             .map_err(|code| Self::abort(va, code, access))?;
         Ok(match board.ram.page(pa) {
             Some(page) => {
-                self.tlb.insert(va, access, user, page);
+                self.tlb.insert(va, access, user, page, shift);
                 Ok(page.wrapping_add((va & 4095) as usize))
             }
             None => Err(pa),
@@ -317,12 +363,14 @@ impl Cpu {
                 unsafe { std::ptr::copy_nonoverlapping(host, bytes.as_mut_ptr(), size) };
                 Ok(u128::from_le_bytes(bytes))
             }
-            Err(pa) => {
-                board
-                    .read(pa, size)
-                    .map(u128::from)
-                    .ok_or(Self::abort(va, EXTERNAL, Access::Read))
-            }
+            // Devices see accesses of at most eight bytes.
+            Err(pa) => (0..size)
+                .step_by(8)
+                .try_fold(0u128, |value, done| {
+                    let part = board.read(pa + done as u64, (size - done).min(8))?;
+                    Some(value | (part as u128) << (8 * done))
+                })
+                .ok_or(Self::abort(va, EXTERNAL, Access::Read)),
         }
     }
 
@@ -350,11 +398,13 @@ impl Cpu {
                 unsafe { std::ptr::copy_nonoverlapping(value.to_le_bytes().as_ptr(), host, size) };
                 Ok(())
             }
-            Err(pa) => {
-                board
-                    .write(pa, size, value as u64)
-                    .ok_or(Self::abort(va, EXTERNAL, Access::Write))
-            }
+            Err(pa) => (0..size)
+                .step_by(8)
+                .try_for_each(|done| {
+                    let part = (value >> (8 * done)) as u64;
+                    board.write(pa + done as u64, (size - done).min(8), part)
+                })
+                .ok_or(Self::abort(va, EXTERNAL, Access::Write)),
         }
     }
 
@@ -611,7 +661,7 @@ mod tests {
     fn tlb_sets_survive_switches() {
         let mut tlb = Tlb::default();
         let mut page = [0u8; 4096];
-        tlb.insert(0x7000, Access::Read, false, page.as_mut_ptr());
+        tlb.insert(0x7000, Access::Read, false, page.as_mut_ptr(), 12);
         assert!(tlb.lookup(0x7008, Access::Read, false).is_some());
         assert!(tlb.lookup(0x7008, Access::Write, false).is_none());
         assert!(tlb.lookup(0x7008, Access::Read, true).is_none());
@@ -621,8 +671,31 @@ mod tests {
         assert!(tlb.lookup(0x7008, Access::Read, false).is_some());
         tlb.flush_page(0x7000);
         assert!(tlb.lookup(0x7008, Access::Read, false).is_none());
+        // Pages cached from a block go together, whichever page is named,
+        // and tag bits do not hide an entry.
+        tlb.insert(0x20_3000, Access::Read, false, page.as_mut_ptr(), 21);
+        tlb.insert(0x40_3000, Access::Read, false, page.as_mut_ptr(), 12);
+        tlb.insert(
+            0x7700_0000_0060_0000,
+            Access::Write,
+            true,
+            page.as_mut_ptr(),
+            12,
+        );
+        tlb.flush_page(0x3f_f000);
+        assert!(tlb.lookup(0x20_3000, Access::Read, false).is_none());
+        assert!(tlb.lookup(0x40_3000, Access::Read, false).is_some());
+        tlb.flush_page(0x60_0000);
+        assert!(
+            tlb.lookup(0x7700_0000_0060_0000, Access::Write, true)
+                .is_none()
+        );
+        tlb.insert(0x4000_5000, Access::Read, false, page.as_mut_ptr(), 30);
+        tlb.flush_page(0x7fff_f000);
+        assert!(tlb.lookup(0x4000_5000, Access::Read, false).is_none());
+        assert!(tlb.lookup(0x40_3000, Access::Read, false).is_some());
         // More address spaces than sets: the current one is never recycled.
-        tlb.insert(0x7000, Access::Read, false, page.as_mut_ptr());
+        tlb.insert(0x7000, Access::Read, false, page.as_mut_ptr(), 12);
         for asid in 10..30 {
             tlb.switch(asid);
         }

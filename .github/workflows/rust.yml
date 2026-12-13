@@ -15,6 +15,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --release --locked --all-targets -- -D warnings
       - run: cargo test --release --locked
+      - name: Test with overflow checks
+        run: cargo test --locked
       - name: Install the reference emulator and cross binutils
         run: |
           sudo apt-get update
