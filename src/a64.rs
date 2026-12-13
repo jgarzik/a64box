@@ -222,7 +222,7 @@ pub fn add(a: u64, b: u64, carry: bool, wide: bool) -> (u64, u32) {
     let v = ((a ^ r) & (b ^ r)) >> (width(wide) - 1) & 1;
     (
         r,
-        nz(r, wide) | ((sum >> width(wide)) as u32) * 2 | v as u32,
+        nz(r, wide) | (((sum >> width(wide)) as u32) * 2) | v as u32,
     )
 }
 

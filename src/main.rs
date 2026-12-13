@@ -1,4 +1,7 @@
 mod a64;
+mod board;
+mod machine;
+mod memory;
 mod tree;
 
 use std::error::Error;
@@ -110,7 +113,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     memory[layout.tree as usize..][..tree.len()].copy_from_slice(&tree);
     drop((kernel, initrd));
 
-    Err("CPU backend unavailable".into())
+    machine::run(memory, RAM_BASE + layout.kernel, RAM_BASE + layout.tree)
 }
 
 fn main() -> ExitCode {
