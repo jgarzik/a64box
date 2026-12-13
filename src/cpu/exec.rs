@@ -666,7 +666,7 @@ impl Cpu {
                     let both = first & mask | second << (8 * bytes);
                     self.store(board, va, 2 * bytes as usize, both, user)?;
                 } else {
-                    self.store_probe(board, second_va.wrapping_add(15), user)?;
+                    self.probe_write_range(board, va, 32, user)?;
                     self.store(board, va, 16, first, user)?;
                     self.store(board, second_va, 16, second, user)?;
                 }
@@ -1108,5 +1108,49 @@ mod tests {
             cpu.execute(&mut board, Insn::Hvc(0), 0),
             Err(Fault::Undefined)
         );
+    }
+
+    #[test]
+    fn cross_page_stores_abort_precisely() {
+        let (mut cpu, mut board) = machine();
+        cpu.sys.cpacr = 3 << 20;
+        cpu.sys.vbar = 0x4000_8000;
+        // Last page of the 1 MiB RAM ends at 0x4010_0000; 0x4010_0000 is unmapped.
+        let end = 0x4010_0000u64;
+        // 1) Cross-page 8-byte STR straddling RAM end: RAM bytes must stay zero.
+        cpu.x[1] = end - 4;
+        cpu.x[2] = 0xdead_beef_cafe_babe;
+        // str x2, [x1]
+        run(&mut cpu, &mut board, &[0xf900_0022]);
+        assert_eq!(cpu.sys.esr >> 26, 0x25);
+        assert_eq!(cpu.sys.far, end);
+        assert_eq!(board.ram.slice(end - 4, 4).unwrap(), [0, 0, 0, 0]);
+
+        // 2) Cross-page 32-byte STP Q0, Q1 straddling RAM end: RAM bytes stay zero,
+        //    and FAR reports the second page (end).
+        cpu.pc = 0x4000_0000;
+        cpu.v[0] = u128::MAX;
+        cpu.v[1] = u128::MAX;
+        cpu.x[1] = end - 16;
+        // stp q0, q1, [x1]
+        run(&mut cpu, &mut board, &[0xad00_0420]);
+        assert_eq!(cpu.sys.esr >> 26, 0x25);
+        assert_eq!(cpu.sys.far, end);
+        assert!(
+            board
+                .ram
+                .slice(end - 16, 16)
+                .unwrap()
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        // 3) 32-byte STP Q0, Q1 where BOTH pages are unmapped: FAR must report
+        //    the first faulting address (va), not va + 31.
+        cpu.pc = 0x4000_0000;
+        cpu.x[1] = 0x9000_0ff0;
+        run(&mut cpu, &mut board, &[0xad00_0420]);
+        assert_eq!(cpu.sys.esr >> 26, 0x25);
+        assert_eq!(cpu.sys.far, 0x9000_0ff0);
     }
 }

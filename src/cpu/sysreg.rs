@@ -458,21 +458,25 @@ impl Cpu {
             (3, 7, 4, 1) => {
                 let va = value & !(ZERO_BLOCK - 1);
                 let user = self.el == 0;
-                // The block lies in one page, so the first store decides.
-                // A fault is an ordinary write fault at the address given:
-                // DC ZVA is a store, not cache maintenance, and a kernel
-                // only resolves copy-on-write for the former.
+                // The block lies in one page, so probing once validates the
+                // whole block before writing. A fault is an ordinary write
+                // fault at the address given: DC ZVA is a store, not cache
+                // maintenance, and a kernel only resolves copy-on-write for
+                // the former.
+                let map_abort = |fault| match fault {
+                    Fault::Abort { code, access, .. } => Fault::Abort {
+                        va: value,
+                        code,
+                        access,
+                        cache: false,
+                    },
+                    other => other,
+                };
+                self.probe_write_address(board, va, user)
+                    .map_err(map_abort)?;
                 for offset in (0..ZERO_BLOCK).step_by(16) {
                     self.store(board, va + offset, 16, 0, user)
-                        .map_err(|fault| match fault {
-                            Fault::Abort { code, access, .. } => Fault::Abort {
-                                va: value,
-                                code,
-                                access,
-                                cache: false,
-                            },
-                            other => other,
-                        })?;
+                        .map_err(map_abort)?;
                 }
             }
             // Instruction and data cache maintenance needs no action: the
@@ -497,26 +501,6 @@ impl Cpu {
             _ => return Err(Fault::Unimplemented),
         }
         Ok(())
-    }
-
-    /// Faults if a store to `va` would, without writing.
-    pub(super) fn store_probe(
-        &mut self,
-        board: &mut Board,
-        va: u64,
-        user: bool,
-    ) -> Result<(), Fault> {
-        if self.tlb.lookup(va, Access::Write, user).is_some() {
-            return Ok(());
-        }
-        self.walk(board, va, Access::Write, user)
-            .map(drop)
-            .map_err(|code| Fault::Abort {
-                va,
-                code,
-                access: Access::Write,
-                cache: false,
-            })
     }
 
     /// MSR to a PSTATE field.

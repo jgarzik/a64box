@@ -417,10 +417,11 @@ impl Cpu {
     ) -> Result<(), Fault> {
         let room = 4096 - (va & 4095) as usize;
         if size > room {
-            // Fault on either page before writing to either.
+            // Fault on either page (translation or unmapped external address)
+            // before writing to either.
             let next = va.wrapping_add(room as u64);
-            let _ = self.resolve(board, va, Access::Write, user)?;
-            let _ = self.resolve(board, next, Access::Write, user)?;
+            self.probe_write_address(board, va, user)?;
+            self.probe_write_address(board, next, user)?;
             self.store_slow(board, va, room, value, user)?;
             return self.store_slow(board, next, size - room, value >> (8 * room), user);
         }
@@ -438,6 +439,43 @@ impl Cpu {
                 })
                 .ok_or(Self::abort(va, EXTERNAL, Access::Write)),
         }
+    }
+
+    /// Checks that a single address is writable (RAM or decoded device),
+    /// raising the exact abort it would take without modifying state.
+    pub(super) fn probe_write_address(
+        &mut self,
+        board: &mut Board,
+        va: u64,
+        user: bool,
+    ) -> Result<(), Fault> {
+        if self.tlb.lookup(va, Access::Write, user).is_some() {
+            return Ok(());
+        }
+        match self.resolve(board, va, Access::Write, user)? {
+            Ok(_) => Ok(()),
+            Err(pa) if board.decodes(pa) => Ok(()),
+            Err(_) => Err(Self::abort(va, EXTERNAL, Access::Write)),
+        }
+    }
+
+    /// Checks every page touched by a contiguous write of `size` bytes
+    /// (1..=4096) in ascending address order so a fault reports the lowest
+    /// faulting address and writes nothing before aborting.
+    pub(super) fn probe_write_range(
+        &mut self,
+        board: &mut Board,
+        va: u64,
+        size: usize,
+        user: bool,
+    ) -> Result<(), Fault> {
+        debug_assert!(size > 0 && size <= 4096);
+        self.probe_write_address(board, va, user)?;
+        let room = 4096 - (va & 4095) as usize;
+        if size > room {
+            self.probe_write_address(board, va.wrapping_add(room as u64), user)?;
+        }
+        Ok(())
     }
 
     /// Loads `size` bytes, at most 16, little-endian.

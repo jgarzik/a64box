@@ -1224,8 +1224,7 @@ fn structure(cpu: &mut Cpu, board: &mut Board, word: u32) -> Result<(), Fault> {
             }
         }
     } else {
-        cpu.store_probe(board, base, user)?;
-        cpu.store_probe(board, base.wrapping_add(total as u64 - 1), user)?;
+        cpu.probe_write_range(board, base, total, user)?;
         for (i, (register, e)) in slots.enumerate() {
             let value = lane(cpu.v[register] >> position(e), shape.size, 0);
             cpu.store(

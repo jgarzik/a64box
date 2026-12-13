@@ -78,6 +78,14 @@ impl Board {
         self.output = output;
     }
 
+    /// Whether `pa` maps to a device on this board.
+    pub fn decodes(&self, pa: u64) -> bool {
+        pa.wrapping_sub(GIC_BASE) < GIC_SIZE
+            || pa.wrapping_sub(UART_BASE) < UART_SIZE
+            || pa.wrapping_sub(RTC_BASE) < RTC_SIZE
+            || (self.disk.is_some() && pa.wrapping_sub(VIRTIO_BASE) < VIRTIO_SIZE)
+    }
+
     /// Reads a device register. `None` means nothing decodes the address.
     pub fn read(&mut self, pa: u64, size: usize) -> Option<u64> {
         if pa.wrapping_sub(GIC_BASE) < GIC_SIZE {

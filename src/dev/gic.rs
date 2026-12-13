@@ -23,10 +23,6 @@ pub struct Gic {
     priority: [u8; IRQS],
 }
 
-fn bit(words: &[u32; WORDS], id: usize) -> bool {
-    words[id / 32] >> (id % 32) & 1 != 0
-}
-
 fn assign(words: &mut [u32; WORDS], id: usize, value: bool) {
     words[id / 32] = words[id / 32] & !(1 << (id % 32)) | (value as u32) << (id % 32);
 }
@@ -60,11 +56,16 @@ impl Gic {
     }
 
     fn running_priority(&self) -> u8 {
-        (0..IRQS)
-            .filter(|&id| bit(&self.active, id))
-            .map(|id| self.priority[id])
-            .min()
-            .unwrap_or(255)
+        let mut best = 255u8;
+        for word in 0..WORDS {
+            let mut active = self.active[word];
+            while active != 0 {
+                let id = word * 32 + active.trailing_zeros() as usize;
+                best = best.min(self.priority[id]);
+                active &= active - 1;
+            }
+        }
+        best
     }
 
     /// The interrupt the CPU interface would acknowledge next.
@@ -104,8 +105,9 @@ impl Gic {
         id as u32
     }
 
-    fn word(offset: u64) -> usize {
-        (offset as usize & 0x7f) / 4 % WORDS
+    fn word(offset: u64) -> Option<usize> {
+        let index = (offset as usize & 0x7f) / 4;
+        (index < WORDS).then_some(index)
     }
 
     pub fn read(&mut self, offset: u64, size: usize) -> u64 {
@@ -126,18 +128,28 @@ impl Gic {
             0x000 => self.distributor_on as u64,
             0x004 => (WORDS - 1) as u64,
             0x008 => 0x43b,
-            0x100..=0x1ff => self.enabled[word] as u64,
-            0x200..=0x2ff => (self.latched[word] | self.level[word]) as u64,
-            0x300..=0x3ff => self.active[word] as u64,
+            0x100..=0x1ff => word.map_or(0, |w| self.enabled[w]) as u64,
+            0x200..=0x2ff => word.map_or(0, |w| self.latched[w] | self.level[w]) as u64,
+            0x300..=0x3ff => word.map_or(0, |w| self.active[w]) as u64,
             0x400..=0x7ff => {
                 let first = (offset - 0x400) as usize;
                 (0..size).fold(0, |v, i| {
-                    v | (self.priority[(first + i) % IRQS] as u64) << (8 * i)
+                    let byte = self.priority.get(first + i).copied().unwrap_or(0);
+                    v | (byte as u64) << (8 * i)
                 })
             }
-            // Every interrupt targets the one processor.
-            0x800..=0xbff => 0x0101_0101 & (u64::MAX >> (64 - 8 * size)),
-            0xc00..=0xcff => self.config[(offset as usize - 0xc00) / 4 % (IRQS / 16)] as u64,
+            // Every implemented interrupt targets the one processor.
+            0x800..=0xbff => {
+                let first = (offset - 0x800) as usize;
+                (0..size).fold(0, |v, i| {
+                    let byte = u64::from(first + i < IRQS);
+                    v | byte << (8 * i)
+                })
+            }
+            0xc00..=0xcff => {
+                let index = (offset as usize - 0xc00) / 4;
+                self.config.get(index).copied().unwrap_or(0) as u64
+            }
             0xfe8 => 0x2b,
             _ => 0,
         }
@@ -150,7 +162,12 @@ impl Gic {
                 0x00 => self.interface_on = v & 1 != 0,
                 0x04 => self.priority_mask = v as u8,
                 0x08 => self.binary_point = v as u8 & 7,
-                0x10 | 0x1000 => assign(&mut self.active, (v as usize % IRQS) & 0x3ff, false),
+                0x10 | 0x1000 => {
+                    let id = (v & 0x3ff) as usize;
+                    if id < IRQS {
+                        assign(&mut self.active, id, false);
+                    }
+                }
                 _ => (),
             }
             return;
@@ -158,22 +175,51 @@ impl Gic {
         let word = Self::word(offset);
         match offset {
             0x000 => self.distributor_on = v & 1 != 0,
-            0x100..=0x17f => self.enabled[word] |= v,
-            0x180..=0x1ff => {
-                self.enabled[word] &= !v;
-                self.enabled[0] |= 0xffff;
+            0x100..=0x17f => {
+                if let Some(w) = word {
+                    self.enabled[w] |= v;
+                }
             }
-            0x200..=0x27f => self.latched[word] |= v,
-            0x280..=0x2ff => self.latched[word] &= !v,
-            0x300..=0x37f => self.active[word] |= v,
-            0x380..=0x3ff => self.active[word] &= !v,
+            0x180..=0x1ff => {
+                if let Some(w) = word {
+                    self.enabled[w] &= !v;
+                    self.enabled[0] |= 0xffff;
+                }
+            }
+            0x200..=0x27f => {
+                if let Some(w) = word {
+                    self.latched[w] |= v;
+                }
+            }
+            0x280..=0x2ff => {
+                if let Some(w) = word {
+                    self.latched[w] &= !v;
+                }
+            }
+            0x300..=0x37f => {
+                if let Some(w) = word {
+                    self.active[w] |= v;
+                }
+            }
+            0x380..=0x3ff => {
+                if let Some(w) = word {
+                    self.active[w] &= !v;
+                }
+            }
             0x400..=0x7ff => {
                 let first = (offset - 0x400) as usize;
                 for i in 0..size {
-                    self.priority[(first + i) % IRQS] = (value >> (8 * i)) as u8;
+                    if let Some(slot) = self.priority.get_mut(first + i) {
+                        *slot = (value >> (8 * i)) as u8;
+                    }
                 }
             }
-            0xc00..=0xcff => self.config[(offset as usize - 0xc00) / 4 % (IRQS / 16)] = v,
+            0xc00..=0xcff => {
+                let index = (offset as usize - 0xc00) / 4;
+                if let Some(slot) = self.config.get_mut(index) {
+                    *slot = v;
+                }
+            }
             // GICD_SGIR: deliver when the one processor is a target.
             0xf00 => {
                 let to_self = match v >> 24 & 3 {
@@ -278,5 +324,31 @@ mod tests {
         assert_eq!(gic.read(0x284, 4), 1 << 8);
         gic.write(0x284, 4, 1 << 8);
         assert_eq!(gic.read(0x204, 4), 0);
+    }
+
+    #[test]
+    fn out_of_range_ids_and_offsets_do_not_alias() {
+        let mut gic = enabled();
+        // Activate IRQ 255, then write spurious EOIR (1023): IRQ 255 must stay active.
+        gic.write(0x11c, 4, 1 << 31);
+        gic.write(0x21c, 4, 1 << 31);
+        assert_eq!(gic.read(CPU + 0x0c, 4), 255);
+        assert_eq!(gic.read(0x31c, 4), 1 << 31);
+        gic.write(CPU + 0x10, 4, SPURIOUS as u64);
+        assert_eq!(gic.read(0x31c, 4), 1 << 31);
+        gic.write(CPU + 0x10, 4, 255);
+        assert_eq!(gic.read(0x31c, 4), 0);
+
+        // Unimplemented register banks beyond IRQS read as zero and ignore writes.
+        gic.write(0x120, 4, 0xffff_ffff);
+        assert_eq!(gic.read(0x120, 4), 0);
+        assert_eq!(gic.read(0x100, 4), 0xffff);
+        gic.write(0x500, 4, 0x1122_3344);
+        assert_eq!(gic.read(0x500, 4), 0);
+        assert_eq!(gic.read(0x400, 4), 0);
+        assert_eq!(gic.read(0x900, 4), 0);
+        gic.write(0xc40, 4, 0x5555_5555);
+        assert_eq!(gic.read(0xc40, 4), 0);
+        assert_eq!(gic.read(0xc00, 4), 0);
     }
 }
