@@ -218,14 +218,24 @@ impl Tlb {
         }
     }
 
+    /// Index (`0..SETS`) of the currently active per-ASID TLB set.
+    #[inline]
+    pub fn current_set(&self) -> u8 {
+        self.current as u8
+    }
+
     /// Selects the per-ASID table set for `asid`, recycling the least-recently-used
     /// set on a miss. Shared global (`TTBR1`) entries stay intact across switches,
     /// and per-ASID KPTI high-half tables survive switches without flushing.
-    pub fn switch(&mut self, asid: u16) {
+    ///
+    /// Returns `true` if a previously occupied set was recycled for `asid` (requiring
+    /// ASID-slot-tagged caches such as `JitL1` to invalidate stale entries for that slot).
+    pub fn switch(&mut self, asid: u16) -> bool {
         if self.sets[self.current].asid == Some(asid) {
-            return;
+            return false;
         }
         self.tick += 1;
+        let mut recycled = false;
         let target = if let Some(found) = self.sets.iter().position(|set| set.asid == Some(asid)) {
             found
         } else {
@@ -237,6 +247,7 @@ impl Tlb {
                 .unwrap();
             self.counts.recycled_sets += 1;
             let set = &mut self.sets[victim];
+            recycled = set.asid.is_some();
             set.entries.fill(Entry {
                 tag: EMPTY,
                 addend: 0,
@@ -257,6 +268,7 @@ impl Tlb {
         if self.kpti_mode {
             self.tables[1] = set.high_mut().as_mut_ptr();
         }
+        recycled
     }
 
     pub fn flush(&mut self) {
@@ -1368,10 +1380,18 @@ mod tests {
         assert!(tlb.lookup(0x7008, Access::Read, false).is_some());
         assert!(tlb.lookup(0x7008, Access::Write, false).is_none());
         assert!(tlb.lookup(0x7008, Access::Read, true).is_none());
-        tlb.switch(5);
+        assert!(!tlb.switch(5));
+        assert_ne!(tlb.current_set(), 0);
         assert!(tlb.lookup(0x7008, Access::Read, false).is_none());
-        tlb.switch(0);
+        assert!(!tlb.switch(0));
+        assert_eq!(tlb.current_set(), 0);
         assert!(tlb.lookup(0x7008, Access::Read, false).is_some());
+        // Filling all remaining unused ASID sets does not recycle; the next miss does.
+        for asid in 10..(10 + (SETS as u16) - 2) {
+            assert!(!tlb.switch(asid));
+        }
+        assert!(tlb.switch(100));
+        assert!(!tlb.switch(0));
         tlb.flush_page(0x7000, None);
         assert!(tlb.lookup(0x7008, Access::Read, false).is_none());
         // Pages cached from a block go together, whichever page is named,

@@ -479,7 +479,8 @@ pub const L1_SLOTS: usize = 16384;
 #[derive(Clone, Copy)]
 pub struct L1Slot {
     pub va: u64,
-    /// Packed `(epoch << 8) | (flags as u32)` (24-bit epoch, 8-bit context flags).
+    /// Packed `(epoch << 16) | (asid_slot << 8) | (flags as u32)`
+    /// (16-bit invalidation epoch, 8-bit TLB ASID set index, 8-bit context flags).
     pub meta: u32,
     /// Byte offset from `JitL1::rx_base` (or `u32::MAX` when empty).
     pub rx_off: u32,
@@ -512,7 +513,7 @@ pub struct JitL1 {
     pub ptr: *const L1Slot,
     /// Base address of `WxArena::rx` so 32-bit slot offsets resolve in 1 add.
     pub rx_base: u64,
-    /// Current 24-bit epoch shifted left by 8 (`1..0x0100_0000` in bits 31..8).
+    /// Current `(epoch << 16) | (asid_slot << 8)` (`epoch` in `1..=65535`).
     pub epoch_shifted: u32,
     slots: Box<[L1Slot]>,
     /// 2-hash 4096-bit Bloom filter of pages inserted since the last flush,
@@ -541,7 +542,7 @@ impl Default for JitL1 {
         Self {
             ptr,
             rx_base: 0,
-            epoch_shifted: 1 << 8,
+            epoch_shifted: 1 << 16,
             slots,
             pages: [0; 64],
         }
@@ -551,7 +552,15 @@ impl Default for JitL1 {
 impl JitL1 {
     #[inline]
     pub fn epoch(&self) -> u32 {
-        self.epoch_shifted
+        self.epoch_shifted >> 16
+    }
+
+    /// Switches the active TLB ASID slot tag in O(1) without invalidating other
+    /// slots' cached translations (preserves both kernel and user entries across
+    /// KPTI and context switches).
+    #[inline]
+    pub fn set_asid_slot(&mut self, slot: u8) {
+        self.epoch_shifted = (self.epoch_shifted & 0xffff_0000) | ((slot as u32) << 8);
     }
 
     #[inline]
@@ -563,12 +572,15 @@ impl JitL1 {
 
     #[inline]
     pub fn invalidate(&mut self) {
-        self.epoch_shifted = self.epoch_shifted.wrapping_add(1 << 8);
-        if self.epoch_shifted == 0 {
+        let asid_bits = self.epoch_shifted & 0x0000_ff00;
+        let next_epoch = self.epoch_shifted.wrapping_add(1 << 16) & 0xffff_0000;
+        if next_epoch == 0 {
             for slot in &mut self.slots {
                 slot.meta = 0;
             }
-            self.epoch_shifted = 1 << 8;
+            self.epoch_shifted = (1 << 16) | asid_bits;
+        } else {
+            self.epoch_shifted = next_epoch | asid_bits;
         }
         self.pages = [0; 64];
     }
@@ -1358,7 +1370,7 @@ mod tests {
             .unwrap();
         assert_eq!(cache.compiled_count(), 1);
 
-        // Exercise L1 cache lookup, 2-hash page Bloom filter, and O(1) epoch invalidation.
+        // Exercise L1 cache lookup, ASID-slot isolation, 2-hash page Bloom filter, and O(1) epoch invalidation.
         let mut l1 = JitL1::default();
         assert!(l1.lookup(pa, 0).is_none());
         assert!(!l1.may_contain_page(pa));
@@ -1368,8 +1380,24 @@ mod tests {
         // Tagged alias in the top byte must match the same page Bloom entry.
         assert!(l1.may_contain_page(pa | (0xab << 56)));
         assert!(l1.lookup(pa, 1).is_none());
-        l1.invalidate();
+        // Switching to another ASID slot hides slot 0's entry without wiping it.
+        let other_va = pa + 0x100;
+        let ep_before = l1.epoch();
+        l1.set_asid_slot(3);
+        assert_eq!(l1.epoch(), ep_before);
         assert!(l1.lookup(pa, 0).is_none());
+        l1.insert(other_va, 0, cache.rx_base(), f);
+        assert!(l1.lookup(other_va, 0).is_some());
+        // Switching back to slot 0 restores `pa` still warm while isolating `other_va`.
+        l1.set_asid_slot(0);
+        assert!(l1.lookup(pa, 0).is_some());
+        assert!(l1.lookup(other_va, 0).is_none());
+        // Full invalidation drops all ASID slots and clears the page Bloom filter.
+        l1.invalidate();
+        assert_ne!(l1.epoch(), ep_before);
+        assert!(l1.lookup(pa, 0).is_none());
+        l1.set_asid_slot(3);
+        assert!(l1.lookup(other_va, 0).is_none());
         assert!(!l1.may_contain_page(pa));
 
         // Execute through the RX mapping and verify ArchState mutation.
