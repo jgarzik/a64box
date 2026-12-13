@@ -212,8 +212,9 @@ impl Cpu {
     /// Executes one decoded instruction. `word` is its encoding.
     #[inline]
     pub fn execute(&mut self, board: &mut Board, insn: Insn, word: u32) -> Result<(), Fault> {
-        let next = self.pc.wrapping_add(4);
-        let target = |offset: i32| self.pc.wrapping_add(offset as i64 as u64);
+        let pc = self.pc;
+        let next = pc.wrapping_add(4);
+        let target = |offset: i32| pc.wrapping_add(offset as i64 as u64);
         match insn {
             Insn::AddSubImm {
                 wide,

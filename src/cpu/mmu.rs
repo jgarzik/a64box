@@ -333,9 +333,9 @@ impl Regime {
 
 impl Cpu {
     /// Translates without touching the TLB. The error is a status code.
-    pub fn walk(&self, board: &Board, va: u64, access: Access, user: bool) -> Result<u64, u8> {
+    pub fn walk(&self, va: u64, access: Access, user: bool) -> Result<u64, u8> {
         self.regime
-            .walk(|pa| board.ram.read_u64(pa), va, access, user)
+            .walk(|pa| self.ram.read_u64(pa), va, access, user)
     }
 
     fn abort(va: u64, code: u8, access: Access) -> Fault {
@@ -352,17 +352,16 @@ impl Cpu {
     #[cold]
     fn resolve(
         &mut self,
-        board: &mut Board,
         va: u64,
         access: Access,
         user: bool,
     ) -> Result<Result<*mut u8, u64>, Fault> {
         let (pa, shift) = self
             .regime
-            .walk_mapping(|pa| board.ram.read_u64(pa), va, access, user)
+            .walk_mapping(|pa| self.ram.read_u64(pa), va, access, user)
             .map_err(|code| Self::abort(va, code, access))?;
         self.tlb.counts.misses += 1;
-        Ok(match board.ram.page_ptr(pa) {
+        Ok(match self.ram.page_ptr(pa) {
             Some(page) => {
                 self.tlb.insert(va, access, user, page, shift);
                 Ok(page.wrapping_add((va & 4095) as usize))
@@ -385,7 +384,7 @@ impl Cpu {
             let high = self.load_slow(board, va.wrapping_add(room as u64), size - room, user)?;
             return Ok(low | high << (8 * room));
         }
-        match self.resolve(board, va, Access::Read, user)? {
+        match self.resolve(va, Access::Read, user)? {
             Ok(host) => {
                 let mut bytes = [0; 16];
                 // SAFETY: `host` points into a RAM page with `size` bytes left.
@@ -394,15 +393,18 @@ impl Cpu {
             }
             // Device registers are 32 bits wide: a wider access is a run
             // of register accesses, and a narrower one sees only its bytes.
-            Err(pa) => (0..size)
-                .step_by(4)
-                .try_fold(0u128, |value, done| {
-                    let width = (size - done).min(4);
-                    let part =
-                        board.read(pa + done as u64, width)? & (u64::MAX >> (64 - 8 * width));
-                    Some(value | (part as u128) << (8 * done))
-                })
-                .ok_or(Self::abort(va, EXTERNAL, Access::Read)),
+            Err(pa) => {
+                let vcpu = self.vcpu_index();
+                (0..size)
+                    .step_by(4)
+                    .try_fold(0u128, |value, done| {
+                        let width = (size - done).min(4);
+                        let part = board.read(vcpu, pa + done as u64, width)?
+                            & (u64::MAX >> (64 - 8 * width));
+                        Some(value | (part as u128) << (8 * done))
+                    })
+                    .ok_or(Self::abort(va, EXTERNAL, Access::Read))
+            }
         }
     }
 
@@ -425,19 +427,22 @@ impl Cpu {
             self.store_slow(board, va, room, value, user)?;
             return self.store_slow(board, next, size - room, value >> (8 * room), user);
         }
-        match self.resolve(board, va, Access::Write, user)? {
+        match self.resolve(va, Access::Write, user)? {
             Ok(host) => {
                 // SAFETY: `host` points into a RAM page with `size` bytes left.
                 unsafe { std::ptr::copy_nonoverlapping(value.to_le_bytes().as_ptr(), host, size) };
                 Ok(())
             }
-            Err(pa) => (0..size)
-                .step_by(4)
-                .try_for_each(|done| {
-                    let part = (value >> (8 * done)) as u32 as u64;
-                    board.write(pa + done as u64, (size - done).min(4), part)
-                })
-                .ok_or(Self::abort(va, EXTERNAL, Access::Write)),
+            Err(pa) => {
+                let vcpu = self.vcpu_index();
+                (0..size)
+                    .step_by(4)
+                    .try_for_each(|done| {
+                        let part = (value >> (8 * done)) as u32 as u64;
+                        board.write(vcpu, pa + done as u64, (size - done).min(4), part)
+                    })
+                    .ok_or(Self::abort(va, EXTERNAL, Access::Write))
+            }
         }
     }
 
@@ -452,7 +457,7 @@ impl Cpu {
         if self.tlb.lookup(va, Access::Write, user).is_some() {
             return Ok(());
         }
-        match self.resolve(board, va, Access::Write, user)? {
+        match self.resolve(va, Access::Write, user)? {
             Ok(_) => Ok(()),
             Err(pa) if board.decodes(pa) => Ok(()),
             Err(_) => Err(Self::abort(va, EXTERNAL, Access::Write)),
@@ -540,14 +545,13 @@ impl Cpu {
             // SAFETY: the PC is 4-byte aligned, so the word lies in the page.
             return Ok(unsafe { host.cast::<u32>().read_unaligned() });
         }
-        match self.resolve(board, pc, Access::Fetch, user)? {
+        match self.resolve(pc, Access::Fetch, user)? {
             // SAFETY: as above.
             Ok(host) => Ok(unsafe { host.cast::<u32>().read_unaligned() }),
-            Err(pa) => board.read(pa, 4).map(|word| word as u32).ok_or(Self::abort(
-                pc,
-                EXTERNAL,
-                Access::Fetch,
-            )),
+            Err(pa) => board
+                .read(self.vcpu_index(), pa, 4)
+                .map(|word| word as u32)
+                .ok_or(Self::abort(pc, EXTERNAL, Access::Fetch)),
         }
     }
 }

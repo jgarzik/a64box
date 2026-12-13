@@ -52,7 +52,6 @@ impl Timer {
 }
 
 /// EL1 registers with no dedicated field elsewhere in the CPU.
-#[derive(Default)]
 pub struct Sys {
     pub spsr: u64,
     pub elr: u64,
@@ -75,9 +74,38 @@ pub struct Sys {
     pub cntp: Timer,
     pub mdscr: u64,
     pub os_lock: bool,
-    /// Breakpoint and watchpoint value and control registers. They hold
-    /// what the guest writes and never match.
-    pub debug: [[u64; 16]; 4],
+    /// Breakpoint and watchpoint value and control registers. Boxed off the
+    /// hot CPU cache lines; they hold what the guest writes and never match.
+    pub debug: Box<[[u64; 16]; 4]>,
+}
+
+impl Default for Sys {
+    fn default() -> Self {
+        Self {
+            spsr: 0,
+            elr: 0,
+            esr: 0,
+            far: 0,
+            vbar: 0,
+            cpacr: 0,
+            par: 0,
+            mair: 0,
+            amair: 0,
+            afsr: [0; 2],
+            contextidr: 0,
+            tpidr_el0: 0,
+            tpidrro_el0: 0,
+            tpidr_el1: 0,
+            actlr: 0,
+            csselr: 0,
+            cntkctl: 0,
+            cntv: Timer::default(),
+            cntp: Timer::default(),
+            mdscr: 0,
+            os_lock: false,
+            debug: Box::new([[0; 16]; 4]),
+        }
+    }
 }
 
 const fn el1(crn: u32, crm: u32, op2: u32) -> u16 {
@@ -261,7 +289,7 @@ impl Cpu {
         let now = || board.clock.now();
         Ok(match k {
             MIDR_EL1 => MIDR,
-            MPIDR_EL1 => 1 << 31,
+            MPIDR_EL1 => (1 << 31) | self.arch.vcpu_id,
             REVIDR_EL1 | AIDR_EL1 | MDRAR_EL1 | MDCCINT_EL1 | DBGPRCR_EL1 | OSDLR_EL1 => 0,
             CCSIDR_EL1 => 0x701f_e01a,
             CLIDR_EL1 => 0x0a20_0023,
@@ -298,7 +326,7 @@ impl Cpu {
             MAIR_EL1 => self.sys.mair,
             AMAIR_EL1 => self.sys.amair,
             VBAR_EL1 => self.sys.vbar,
-            ISR_EL1 => (board.gic.pending() as u64) << 7,
+            ISR_EL1 => (board.gic.pending(self.vcpu_index()) as u64) << 7,
             CONTEXTIDR_EL1 => self.sys.contextidr,
             TPIDR_EL1 => self.sys.tpidr_el1,
             TPIDR_EL0 => self.sys.tpidr_el0,
@@ -481,10 +509,10 @@ impl Cpu {
             }
             // Instruction cache maintenance bumps the code-page epoch so
             // cached decoded or translated pages refresh.
-            (0, 7, 1 | 5, 0) => board.ram.bump_code_epoch(),
+            (0, 7, 1 | 5, 0) => self.ram.bump_code_epoch(),
             (3, 7, 5, 1) => {
-                if let Ok(pa) = self.walk(board, value, Access::Read, self.el == 0) {
-                    board.ram.invalidate_code_range(pa & !4095, 4096);
+                if let Ok(pa) = self.walk(value, Access::Read, self.el == 0) {
+                    self.ram.invalidate_code_range(pa & !4095, 4096);
                 }
             }
             // Data cache maintenance needs no action on coherent host RAM.
@@ -495,7 +523,7 @@ impl Cpu {
                 } else {
                     Access::Read
                 };
-                self.sys.par = match self.walk(board, value, access, op2 & 2 != 0) {
+                self.sys.par = match self.walk(value, access, op2 & 2 != 0) {
                     Ok(pa) => pa & 0x0000_ffff_ffff_f000 | 1 << 11,
                     Err(code) => 1 | (code as u64) << 1 | 1 << 11,
                 };

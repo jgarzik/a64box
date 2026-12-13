@@ -13,7 +13,10 @@ mod stats;
 mod sysreg;
 
 use crate::board::Board;
+use crate::ram::Ram;
 use mmu::{Access, Regime, Tlb};
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 use sysreg::Sys;
 
 pub use fp::host_supported;
@@ -68,8 +71,10 @@ pub const TIMER_HZ: u64 = 62_500_000;
 /// Instructions between interrupt and timer polls.
 const POLL_INTERVAL: u32 = 1024;
 
+/// Hot architectural core state, laid out for a pinned JIT state pointer
+/// and tight L1 cache residency.
 #[repr(C)]
-pub struct Cpu {
+pub struct ArchState {
     pub x: [u64; 31],
     /// The stack pointer selected by PSTATE.EL and PSTATE.SP.
     pub sp: u64,
@@ -81,14 +86,55 @@ pub struct Cpu {
     pub sp_sel: bool,
     /// PSTATE.IL: the next instruction raises an Illegal State exception.
     pub illegal: bool,
-    pub v: [u128; 32],
+    _pad: [u8; 3],
     pub fpcr: u32,
     pub fpsr: u32,
+    /// Affinity / logical processor index (reported in MPIDR_EL1 and routed to GIC).
+    pub vcpu_id: u64,
+    pub v: [u128; 32],
+}
+
+const _: () = {
+    assert!(std::mem::offset_of!(ArchState, x) == 0);
+    assert!(std::mem::offset_of!(ArchState, sp) == 248);
+    assert!(std::mem::offset_of!(ArchState, pc) == 256);
+    assert!(std::mem::offset_of!(ArchState, nzcv) == 264);
+    assert!(std::mem::offset_of!(ArchState, fpcr) == 272);
+    assert!(std::mem::offset_of!(ArchState, fpsr) == 276);
+    assert!(std::mem::offset_of!(ArchState, vcpu_id) == 280);
+    assert!(std::mem::offset_of!(ArchState, v) == 288);
+    assert!(std::mem::size_of::<ArchState>() == 800);
+};
+
+/// Cold telemetry and profiling state kept off the hot CPU cache lines.
+struct Diagnostics {
+    /// Where to append one line of counters each second.
+    stats: Option<Stats>,
+    /// Exceptions taken, by ESR class; class 64 counts interrupts.
+    taken: [u64; 65],
+    waits: u64,
+}
+
+impl Default for Diagnostics {
+    fn default() -> Self {
+        Self {
+            stats: None,
+            taken: [0; 65],
+            waits: 0,
+        }
+    }
+}
+
+pub struct Cpu {
+    pub arch: ArchState,
     /// Stack pointers of the banks not currently selected.
     banked_sp: [u64; 2],
     pub regime: Regime,
     pub sys: Sys,
     pub tlb: Tlb,
+    /// Shared guest RAM owned alongside the TLB so cached host pointers
+    /// can never outlive the underlying mapping.
+    ram: Arc<Ram>,
     /// Address marked by the last exclusive load.
     exclusive: Option<u64>,
     /// An interrupt was pending at the last poll.
@@ -100,29 +146,45 @@ pub struct Cpu {
     /// Log every instruction and the state it starts from to stderr.
     pub trace: bool,
     pub instructions: u64,
-    /// Where to append one line of counters each second.
-    pub stats: Option<Stats>,
-    /// Exceptions taken, by ESR class; class 64 counts interrupts.
-    taken: [u64; 65],
-    waits: u64,
+    diag: Box<Diagnostics>,
+}
+
+impl Deref for Cpu {
+    type Target = ArchState;
+
+    #[inline]
+    fn deref(&self) -> &ArchState {
+        &self.arch
+    }
+}
+
+impl DerefMut for Cpu {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut ArchState {
+        &mut self.arch
+    }
 }
 
 impl Cpu {
-    pub fn new(pc: u64, x0: u64) -> Self {
+    pub fn new(ram: Arc<Ram>, pc: u64, x0: u64) -> Self {
         let mut x = [0; 31];
         x[0] = x0;
         Self {
-            x,
-            sp: 0,
-            pc,
-            nzcv: 0,
-            daif: 15,
-            el: 1,
-            sp_sel: true,
-            illegal: false,
-            v: [0; 32],
-            fpcr: 0,
-            fpsr: 0,
+            arch: ArchState {
+                x,
+                sp: 0,
+                pc,
+                nzcv: 0,
+                daif: 15,
+                el: 1,
+                sp_sel: true,
+                illegal: false,
+                _pad: [0; 3],
+                fpcr: 0,
+                fpsr: 0,
+                vcpu_id: 0,
+                v: [0; 32],
+            },
             banked_sp: [0; 2],
             regime: Regime {
                 sctlr: sysreg::SCTLR_RESET,
@@ -130,16 +192,24 @@ impl Cpu {
             },
             sys: Sys::default(),
             tlb: Tlb::default(),
+            ram,
             exclusive: None,
             irq: false,
             countdown: 1,
             lenient: false,
             trace: false,
             instructions: 0,
-            stats: None,
-            taken: [0; 65],
-            waits: 0,
+            diag: Box::default(),
         }
+    }
+
+    pub fn set_stats(&mut self, stats: Stats) {
+        self.diag.stats = Some(stats);
+    }
+
+    #[inline]
+    pub fn vcpu_index(&self) -> usize {
+        self.arch.vcpu_id as usize
     }
 
     #[inline]
@@ -174,18 +244,21 @@ impl Cpu {
 
     /// Changes exception level and stack selection, swapping the banked SP.
     fn set_mode(&mut self, el: u8, sp_sel: bool) {
-        let (old, new) = (Self::bank(self.el, self.sp_sel), Self::bank(el, sp_sel));
+        let (old, new) = (
+            Self::bank(self.arch.el, self.arch.sp_sel),
+            Self::bank(el, sp_sel),
+        );
         if old != new {
-            self.banked_sp[old] = self.sp;
-            self.sp = self.banked_sp[new];
+            self.banked_sp[old] = self.arch.sp;
+            self.arch.sp = self.banked_sp[new];
         }
-        (self.el, self.sp_sel) = (el, sp_sel);
+        (self.arch.el, self.arch.sp_sel) = (el, sp_sel);
     }
 
     /// SP_EL0 as seen from EL1 with SP_EL1 selected.
     fn sp_el0(&mut self) -> &mut u64 {
-        if Self::bank(self.el, self.sp_sel) == 0 {
-            &mut self.sp
+        if Self::bank(self.arch.el, self.arch.sp_sel) == 0 {
+            &mut self.arch.sp
         } else {
             &mut self.banked_sp[0]
         }
@@ -274,7 +347,7 @@ impl Cpu {
             Fault::PowerOff | Fault::Reset => unreachable!(),
         };
         self.sys.esr = class << 26 | 1 << 25 | iss;
-        self.taken[class as usize] += 1;
+        self.diag.taken[class as usize] += 1;
         self.enter(0, return_pc);
     }
 
@@ -286,18 +359,22 @@ impl Cpu {
     fn poll(&mut self, board: &mut Board) {
         self.countdown = POLL_INTERVAL;
         let now = board.clock.now();
+        let el = self.arch.el;
+        let pc = self.arch.pc;
         if self
+            .diag
             .stats
             .as_mut()
-            .is_some_and(|stats| stats.sample(now, self.el, self.pc))
+            .is_some_and(|stats| stats.sample(now, el, pc))
         {
             self.report(now);
         }
+        let vcpu = self.vcpu_index();
         let [virt, phys] = self.timer_lines(now);
-        board.gic.set_private(27, virt);
-        board.gic.set_private(30, phys);
+        board.gic.set_private(vcpu, 27, virt);
+        board.gic.set_private(vcpu, 30, phys);
         board.poll();
-        self.irq = board.gic.pending();
+        self.irq = board.gic.pending(vcpu);
     }
 
     /// Writes the counters to the statistics log: instructions, waits,
@@ -305,25 +382,25 @@ impl Cpu {
     #[cold]
     fn report(&mut self, now: u64) {
         let classes: Vec<String> = (0..64)
-            .filter(|&class| self.taken[class] != 0)
-            .map(|class| format!("ec{class:02x}={}", self.taken[class]))
+            .filter(|&class| self.diag.taken[class] != 0)
+            .map(|class| format!("ec{class:02x}={}", self.diag.taken[class]))
             .collect();
         let counters = format!(
             "insns={} waits={} irqs={} {:?} {}",
             self.instructions,
-            self.waits,
-            self.taken[64],
+            self.diag.waits,
+            self.diag.taken[64],
             self.tlb.counts,
             classes.join(" ")
         );
-        if let Some(stats) = &mut self.stats {
+        if let Some(stats) = &mut self.diag.stats {
             stats.write(now, &counters);
         }
     }
 
     /// Sleeps until an interrupt is pending or a timer can fire.
     fn wait(&mut self, board: &mut Board) {
-        self.waits += 1;
+        self.diag.waits += 1;
         loop {
             self.poll(board);
             if self.irq || board.quit_requested() {
@@ -401,8 +478,8 @@ impl Cpu {
                 }
             }
             if self.irq && self.daif & MASK_I == 0 {
-                if board.gic.pending() {
-                    self.taken[64] += 1;
+                if board.gic.pending(self.vcpu_index()) {
+                    self.diag.taken[64] += 1;
                     self.enter(0x80, self.pc);
                 }
                 self.irq = false;
@@ -421,8 +498,9 @@ pub mod tests {
 
     /// A CPU at EL1 and a board with RAM at 1 GiB.
     pub fn machine() -> (Cpu, Board) {
-        let board = Board::new(crate::ram::Ram::new(0x4000_0000, 1 << 20).unwrap(), None).unwrap();
-        (Cpu::new(0x4000_0000, 0), board)
+        let ram = Arc::new(Ram::new(0x4000_0000, 1 << 20).unwrap());
+        let board = Board::new(Arc::clone(&ram), None).unwrap();
+        (Cpu::new(ram, 0x4000_0000, 0), board)
     }
 
     /// Places `words` at the PC and executes them in order.
