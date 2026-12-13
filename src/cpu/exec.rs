@@ -279,9 +279,11 @@ impl Cpu {
             PSCI_VERSION => 2,
             PSCI_CPU_OFF => return Err(Fault::CpuOff),
             PSCI_CPU_ON_32 | PSCI_CPU_ON_64 => {
-                let target = self.x[1];
-                let entry = self.x[2];
-                let context = self.x[3];
+                let is_32 = function == PSCI_CPU_ON_32;
+                let mask = |v: u64| if is_32 { v as u32 as u64 } else { v };
+                let target = mask(self.x[1]);
+                let entry = mask(self.x[2]);
+                let context = mask(self.x[3]);
                 if let Ok(id) = usize::try_from(target) {
                     match board.cpu_on(id, entry, context) {
                         Ok(()) => PSCI_SUCCESS,
@@ -293,7 +295,11 @@ impl Cpu {
                 }
             }
             PSCI_AFFINITY_INFO_32 | PSCI_AFFINITY_INFO_64 => {
-                let target = self.x[1];
+                let target = if function == PSCI_AFFINITY_INFO_32 {
+                    self.x[1] as u32 as u64
+                } else {
+                    self.x[1]
+                };
                 match usize::try_from(target)
                     .ok()
                     .and_then(|id| board.cpu_is_on(id))

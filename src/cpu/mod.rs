@@ -1113,4 +1113,29 @@ pub mod tests {
         assert!(insns > 13);
         assert_eq!(ram.read_u64(0x4000_2000), Some(0x551));
     }
+
+    #[test]
+    fn psci_cpu_off_on_last_online_vcpu_stops_machine_cleanly() {
+        let ram = Arc::new(Ram::new(0x4000_0000, 1 << 20).unwrap());
+        let board = Arc::new(Board::new(Arc::clone(&ram), 1, None));
+        let prog: [u32; 3] = [
+            0xd2b0_8000, // movz x0, #0x8400, lsl #16
+            0xf280_0040, // movk x0, #0x0002 (PSCI_CPU_OFF)
+            0xd400_0002, // hvc  #0
+        ];
+        for (i, w) in prog.iter().enumerate() {
+            ram.write_bytes(0x4000_0000 + 4 * i as u64, &w.to_le_bytes())
+                .unwrap();
+        }
+        let (stop, _) = run_machine(
+            &board,
+            0x4000_0000,
+            0,
+            Profile::CortexA57,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(stop, Stop::PowerOff);
+    }
 }

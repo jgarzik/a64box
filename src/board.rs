@@ -5,8 +5,9 @@
 //!
 //! [`Board`] is `Send + Sync` and shared across vCPU threads as `Arc<Board>`:
 //! guest RAM, wall clock, per-vCPU IRQ-pending indicators, and shutdown state
-//! are lock-free, while each MMIO device has its own mutex (always released
-//! before acquiring the GIC lock to prevent lock-order inversions).
+//! are lock-free, while each MMIO device has its own mutex. Lock order is
+//! strictly acyclic (`device -> gic -> wake.thread`) so device state updates
+//! and GIC SPI line updates execute atomically without races or deadlocks.
 
 use crate::console::Console;
 use crate::cpu::Stop;
@@ -242,13 +243,24 @@ impl Board {
         Ok(())
     }
 
-    /// Marks `vcpu` powered off via `PSCI_CPU_OFF`.
+    /// Marks `vcpu` powered off via `PSCI_CPU_OFF`. If no vCPU remains online,
+    /// stops the machine cleanly so no worker thread hangs waiting for `CPU_ON`.
     pub fn cpu_off(&self, vcpu: usize) {
         if let Some(wake) = self.wakes.get(vcpu) {
             let mut power = wake.power.lock().unwrap();
             *power = CpuPower::Off;
             wake.power_cv.notify_all();
         }
+        if !self.any_cpu_on() {
+            self.request_stop(Stop::PowerOff);
+        }
+    }
+
+    /// Whether at least one vCPU is currently ON or pending ON.
+    pub fn any_cpu_on(&self) -> bool {
+        self.wakes
+            .iter()
+            .any(|wake| *wake.power.lock().unwrap() != CpuPower::Off)
     }
 
     /// Returns `Some(true)` if `target` is ON (or pending ON), `Some(false)` if OFF,
@@ -452,22 +464,17 @@ impl Board {
             self.refresh_vcpu_irq(&gic, vcpu);
             Some(value)
         } else if pa.wrapping_sub(UART_BASE) < UART_SIZE {
-            let (value, irq) = {
-                let mut uart = self.uart.lock().unwrap();
-                let value = uart.dev.read(pa - UART_BASE);
-                if uart.drain_input() {
-                    self.console_rx_pending.store(true, Ordering::Release);
-                }
-                (value, uart.dev.interrupt())
-            };
-            self.set_shared_irq(UART_SPI, irq);
+            let mut uart = self.uart.lock().unwrap();
+            let value = uart.dev.read(pa - UART_BASE);
+            if uart.drain_input() {
+                self.console_rx_pending.store(true, Ordering::Release);
+            }
+            self.set_shared_irq(UART_SPI, uart.dev.interrupt());
             Some(value)
         } else if pa.wrapping_sub(RTC_BASE) < RTC_SIZE {
-            let (value, irq) = {
-                let mut rtc = self.rtc.lock().unwrap();
-                (rtc.read(pa - RTC_BASE, wall_seconds()), rtc.interrupt())
-            };
-            self.set_shared_irq(RTC_SPI, irq);
+            let mut rtc = self.rtc.lock().unwrap();
+            let value = rtc.read(pa - RTC_BASE, wall_seconds());
+            self.set_shared_irq(RTC_SPI, rtc.interrupt());
             Some(value)
         } else if pa.wrapping_sub(VIRTIO_BASE) < VIRTIO_SIZE {
             self.disk
@@ -484,31 +491,22 @@ impl Board {
             gic.write(vcpu, pa - GIC_BASE, size, value);
             self.refresh_all_irqs(&gic);
         } else if pa.wrapping_sub(UART_BASE) < UART_SIZE {
-            let irq = {
-                let mut uart = self.uart.lock().unwrap();
-                uart.dev.write(pa - UART_BASE, value);
-                if !uart.dev.output().is_empty() {
-                    self.uart_dirty.store(true, Ordering::Release);
-                }
-                uart.dev.interrupt()
-            };
-            self.set_shared_irq(UART_SPI, irq);
+            let mut uart = self.uart.lock().unwrap();
+            uart.dev.write(pa - UART_BASE, value);
+            if !uart.dev.output().is_empty() {
+                self.uart_dirty.store(true, Ordering::Release);
+            }
+            self.set_shared_irq(UART_SPI, uart.dev.interrupt());
         } else if pa.wrapping_sub(RTC_BASE) < RTC_SIZE {
-            let irq = {
-                let mut rtc = self.rtc.lock().unwrap();
-                rtc.write(pa - RTC_BASE, value, wall_seconds());
-                self.rtc_armed.store(rtc.is_armed(), Ordering::Release);
-                rtc.interrupt()
-            };
-            self.set_shared_irq(RTC_SPI, irq);
+            let mut rtc = self.rtc.lock().unwrap();
+            rtc.write(pa - RTC_BASE, value, wall_seconds());
+            self.rtc_armed.store(rtc.is_armed(), Ordering::Release);
+            self.set_shared_irq(RTC_SPI, rtc.interrupt());
         } else if pa.wrapping_sub(VIRTIO_BASE) < VIRTIO_SIZE {
             let disk_lock = self.disk.as_ref()?;
-            let irq = {
-                let mut disk = disk_lock.lock().unwrap();
-                disk.write(pa - VIRTIO_BASE, value, &self.ram);
-                disk.interrupt()
-            };
-            self.set_shared_irq(VIRTIO_SPI, irq);
+            let mut disk = disk_lock.lock().unwrap();
+            disk.write(pa - VIRTIO_BASE, value, &self.ram);
+            self.set_shared_irq(VIRTIO_SPI, disk.interrupt());
         } else {
             return None;
         }
@@ -519,32 +517,26 @@ impl Board {
     /// Acquires zero mutexes on the steady-state hot path.
     pub fn poll(&self) {
         if self.uart_dirty.swap(false, Ordering::AcqRel)
-            || self.console_rx_pending.swap(false, Ordering::AcqRel)
+            | self.console_rx_pending.swap(false, Ordering::AcqRel)
         {
-            let irq = {
-                let uart = &mut *self.uart.lock().unwrap();
-                if !uart.dev.output().is_empty() {
-                    let _ = uart.output.write_all(uart.dev.output());
-                    let _ = uart.output.flush();
-                    uart.dev.clear_output();
-                }
-                if uart.drain_input() {
-                    self.console_rx_pending.store(true, Ordering::Release);
-                }
-                uart.dev.interrupt()
-            };
-            self.set_shared_irq(UART_SPI, irq);
+            let uart = &mut *self.uart.lock().unwrap();
+            if !uart.dev.output().is_empty() {
+                let _ = uart.output.write_all(uart.dev.output());
+                let _ = uart.output.flush();
+                uart.dev.clear_output();
+            }
+            if uart.drain_input() {
+                self.console_rx_pending.store(true, Ordering::Release);
+            }
+            self.set_shared_irq(UART_SPI, uart.dev.interrupt());
         }
         if self.rtc_armed.load(Ordering::Acquire) {
-            let irq = {
-                let mut rtc = self.rtc.lock().unwrap();
-                rtc.poll(wall_seconds());
-                if !rtc.is_armed() {
-                    self.rtc_armed.store(false, Ordering::Release);
-                }
-                rtc.interrupt()
-            };
-            self.set_shared_irq(RTC_SPI, irq);
+            let mut rtc = self.rtc.lock().unwrap();
+            rtc.poll(wall_seconds());
+            if !rtc.is_armed() {
+                self.rtc_armed.store(false, Ordering::Release);
+            }
+            self.set_shared_irq(RTC_SPI, rtc.interrupt());
         }
     }
 
