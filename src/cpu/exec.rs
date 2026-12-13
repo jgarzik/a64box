@@ -881,6 +881,72 @@ impl Cpu {
                     self.atomic_store_release(board, va, bytes, value, self.el == 0)?;
                 }
             }
+            Insn::Cas {
+                size,
+                pair,
+                rs,
+                rt,
+                rn,
+            } => {
+                if !self.profile.has_lse() {
+                    return Err(Fault::Undefined);
+                }
+                let va = self.base(rn)?;
+                let bytes = 1usize << (size + pair as u8);
+                if va % bytes as u64 != 0 {
+                    return Err(Fault::Abort {
+                        va,
+                        code: ALIGNMENT,
+                        access: super::mmu::Access::Write,
+                        cache: false,
+                    });
+                }
+                if pair {
+                    let half = 8 << size;
+                    let mask = (1u128 << half) - 1;
+                    let expected =
+                        (self.reg(rs) as u128 & mask) | ((self.reg(rs + 1) as u128 & mask) << half);
+                    let new =
+                        (self.reg(rt) as u128 & mask) | ((self.reg(rt + 1) as u128 & mask) << half);
+                    let (_, old) = self.atomic_cas(board, va, bytes, None, expected, new)?;
+                    self.set_reg(rs, (old & mask) as u64);
+                    self.set_reg(rs + 1, (old >> half) as u64);
+                } else {
+                    let mask = if bytes == 8 {
+                        u64::MAX as u128
+                    } else {
+                        (1u128 << (8 * bytes)) - 1
+                    };
+                    let expected = self.reg(rs) as u128 & mask;
+                    let new = self.reg(rt) as u128 & mask;
+                    let (_, old) = self.atomic_cas(board, va, bytes, None, expected, new)?;
+                    self.set_reg(rs, old as u64);
+                }
+            }
+            Insn::Atomic {
+                size,
+                op,
+                rs,
+                rt,
+                rn,
+            } => {
+                if !self.profile.has_lse() {
+                    return Err(Fault::Undefined);
+                }
+                let va = self.base(rn)?;
+                let bytes = 1usize << size;
+                if va % bytes as u64 != 0 {
+                    return Err(Fault::Abort {
+                        va,
+                        code: ALIGNMENT,
+                        access: super::mmu::Access::Write,
+                        cache: false,
+                    });
+                }
+                let operand = self.reg(rs);
+                let old = self.atomic_rmw(board, va, bytes, op, operand)?;
+                self.set_reg(rt, old);
+            }
 
             Insn::FpUnary { .. }
             | Insn::FpBinary { .. }
@@ -1288,5 +1354,44 @@ mod tests {
         run(&mut cpu, &board, &[0xad00_0420]);
         assert_eq!(cpu.sys.esr >> 26, 0x25);
         assert_eq!(cpu.sys.far, 0x9000_0ff0);
+    }
+
+    #[test]
+    fn lse_atomics_and_profile_gating() {
+        let (mut cpu, board) = machine();
+        cpu.sys.vbar = 0x4000_8000;
+        let data = 0x4000_2000u64;
+        cpu.x[2] = data;
+        // cas x0, x1, [x2] (0xc8a0_7c41) is Undefined on Cortex-A57.
+        run(&mut cpu, &board, &[0xc8a0_7c41]);
+        assert_eq!(cpu.sys.esr >> 26, 0x00);
+
+        // Enable Neoverse-N1 (ARMv8.1 LSE).
+        cpu.profile = super::super::Profile::NeoverseN1;
+        cpu.pc = 0x4000_0000;
+        board.ram.write_bytes(data, &10u64.to_le_bytes()).unwrap();
+        cpu.x[0] = 99; // wrong expected
+        cpu.x[1] = 42;
+        run(&mut cpu, &board, &[0xc8a0_7c41]);
+        assert_eq!(cpu.x[0], 10);
+        assert_eq!(board.ram.read_u64(data), Some(10));
+
+        // Now x0 == 10 matches: CAS replaces memory with 42 and returns old value 10.
+        cpu.pc = 0x4000_0000;
+        run(&mut cpu, &board, &[0xc8a0_7c41]);
+        assert_eq!(cpu.x[0], 10);
+        assert_eq!(board.ram.read_u64(data), Some(42));
+
+        // ldadd x0, x1, [x2] (0xf820_0041): adds 10 to 42 -> 52, returns 42 in x1.
+        cpu.pc = 0x4000_0000;
+        run(&mut cpu, &board, &[0xf820_0041]);
+        assert_eq!(cpu.x[1], 42);
+        assert_eq!(board.ram.read_u64(data), Some(52));
+
+        // swp x0, x1, [x2] (0xf820_8041): swaps 10 into memory, returns 52 in x1.
+        cpu.pc = 0x4000_0000;
+        run(&mut cpu, &board, &[0xf820_8041]);
+        assert_eq!(cpu.x[1], 52);
+        assert_eq!(board.ram.read_u64(data), Some(10));
     }
 }

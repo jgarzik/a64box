@@ -172,6 +172,22 @@ def mem_exclusive(word, rng):
     return word, patch(rn, near(rng))
 
 
+def mem_lse_cas(word, rng):
+    rn = field(word, 5, 5)
+    # 16-byte aligned near address so CASP/CAS test both hit and miss cleanly.
+    addr = CENTER + 16 * rng.randrange(-4, 4)
+    return word, patch(rn, addr)
+
+
+def mem_lse_op(word, rng):
+    rn = field(word, 5, 5)
+    # Exclude o3=1, opc!=0 (LDAPR is ARMv8.3 LRCPC, not ARMv8.1 LSE).
+    if field(word, 12, 4) > 8:
+        return None
+    addr = CENTER + 8 * rng.randrange(-8, 8)
+    return word, patch(rn, addr)
+
+
 def simd_long(word, rng):
     # PMULL on 64-bit lanes belongs to the cryptographic extension.
     if field(word, 22, 2) == 3 and field(word, 12, 4) == 14:
@@ -224,6 +240,8 @@ def classes(slot):
         "mem-pair": ("xx101x0xxx xxxxxxx xxxxx xxxxx xxxxx", mem_pair),
         "mem-literal": ("xx011x00 xxxxxxxxxxxxxxxxxxx xxxxx", mem_literal),
         "mem-excl": ("xx001000xxx xxxxx x xxxxx xxxxx xxxxx", mem_exclusive),
+        "lse-cas": ("xx001000xx1 xxxxx x 11111 xxxxx xxxxx", mem_lse_cas),
+        "lse-op": ("xx111000xx1 xxxxx xxxx 00 xxxxx xxxxx", mem_lse_op),
         "fp-dp1": ("00011110 xx 1 xxxxxx 10000 xxxxx xxxxx", plain),
         "fp-dp2": ("00011110 xx 1 xxxxx xxxx 10 xxxxx xxxxx", plain),
         "fp-dp3": ("00011111 xx x xxxxx x xxxxx xxxxx xxxxx", plain),
@@ -308,10 +326,10 @@ def run(engine, args, blob, work, expect):
     initrd.write_bytes(b"\0")
     if engine == "qemu":
         command = [args.qemu, "-accel", "tcg", "-machine", "virt-8.2,gic-version=2",
-                   "-cpu", "cortex-a57", "-nodefaults", "-display", "none",
+                   "-cpu", args.cpu, "-nodefaults", "-display", "none",
                    "-serial", "stdio", "-m", "256", "-kernel", path]
     else:
-        command = [args.armemu, "--lenient", "-m", "256", "-kernel", path]
+        command = [args.armemu, "--lenient", "-cpu", args.cpu, "-m", "256", "-kernel", path]
     try:
         result = subprocess.run(command, stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=args.timeout)
@@ -361,6 +379,8 @@ def main():
     parser.add_argument("classes", nargs="*", help="classes to run; default all")
     parser.add_argument("--qemu", default="qemu-system-aarch64")
     parser.add_argument("--armemu", default=str(ROOT / "target/release/armemu"))
+    parser.add_argument("--cpu", default="cortex-a57",
+                        choices=["cortex-a57", "neoverse-n1"])
     parser.add_argument("--count", type=int, default=2000, help="cases per class")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--show", type=int, default=5, help="mismatches to explain")
@@ -375,32 +395,40 @@ def main():
         if args.list:
             print("\n".join(table))
             return 0
-        chosen = args.classes or list(table)
+        chosen = args.classes or [name for name in table
+                                  if args.cpu == "neoverse-n1" or not name.startswith("lse-")]
         unknown = [name for name in chosen if name not in table]
         if unknown:
             parser.error(f"unknown classes {unknown}")
+        batches = [(args.cpu, chosen)]
+        if not args.classes and args.cpu == "cortex-a57":
+            batches.append(("neoverse-n1", ["lse-cas", "lse-op"]))
         rng = random.Random(args.seed)
         sets = [make_set(rng) for _ in range(64)]
-        cases = generate(rng, table, chosen, args.count, len(sets))
-        blob = image(runner, sets, cases, 0, len(cases), 0)
-        hashes = {engine: run(engine, args, blob, work, 8 * len(cases))
-                  for engine in ("qemu", "armemu")}
-        bad = [i for i in range(len(cases))
-               if hashes["qemu"][8 * i:8 * i + 8] != hashes["armemu"][8 * i:8 * i + 8]
-               or len(hashes["qemu"]) < 8 * i + 8]
-        failed = {}
-        for i in bad:
-            failed.setdefault(cases[i][0], []).append(i)
-        for name in chosen:
-            status = f"{len(failed[name])} mismatches" if name in failed else "ok"
-            print(f"{name:16} {args.count:5} cases  {status}")
-        shown = 0
-        for name, indexes in failed.items():
-            for i in indexes[:2]:
-                if shown < args.show:
-                    explain(args, runner, sets, cases, i, work)
-                    shown += 1
-        return int(bool(bad))
+        any_bad = False
+        for cpu_model, names_batch in batches:
+            args.cpu = cpu_model
+            cases = generate(rng, table, names_batch, args.count, len(sets))
+            blob = image(runner, sets, cases, 0, len(cases), 0)
+            hashes = {engine: run(engine, args, blob, work, 8 * len(cases))
+                      for engine in ("qemu", "armemu")}
+            bad = [i for i in range(len(cases))
+                   if hashes["qemu"][8 * i:8 * i + 8] != hashes["armemu"][8 * i:8 * i + 8]
+                   or len(hashes["qemu"]) < 8 * i + 8]
+            failed = {}
+            for i in bad:
+                failed.setdefault(cases[i][0], []).append(i)
+            for name in names_batch:
+                status = f"{len(failed[name])} mismatches" if name in failed else "ok"
+                print(f"{name:16} {args.count:5} cases  {status}")
+            shown = 0
+            for name, indexes in failed.items():
+                for i in indexes[:2]:
+                    if shown < args.show:
+                        explain(args, runner, sets, cases, i, work)
+                        shown += 1
+            any_bad = any_bad or bool(bad)
+        return int(any_bad)
 
 
 if __name__ == "__main__":

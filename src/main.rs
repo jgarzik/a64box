@@ -9,7 +9,7 @@ mod loader;
 mod ram;
 
 use board::{Board, RAM_BASE};
-use cpu::Stop;
+use cpu::{Profile, Stop};
 use std::error::Error;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -20,7 +20,7 @@ use std::sync::Arc;
 compile_error!("armemu requires x86-64 Linux");
 
 const USAGE: &str = "armemu -kernel Image [-initrd FILE] [-append CMDLINE] [-m MiB] \
-[-drive file=FILE,format=raw,if=virtio[,readonly=on]] [-machine virt] [-smp 1..=8] [-nographic]";
+[-drive file=FILE,format=raw,if=virtio[,readonly=on]] [-machine virt] [-cpu cortex-a57|neoverse-n1] [-smp 1..=8] [-nographic]";
 const MAX_MIB: u64 = 64 << 10;
 const MAX_SMP: usize = 8;
 
@@ -31,6 +31,7 @@ struct Config {
     cmdline: String,
     mib: u64,
     smp: usize,
+    cpu: Profile,
     drive: Option<Drive>,
     /// Report unimplemented instructions to the guest as undefined.
     lenient: bool,
@@ -75,6 +76,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, Str
     let mut initrd = None;
     let mut mib = 2048;
     let mut smp = 1;
+    let mut cpu = Profile::CortexA57;
     let mut cmdline = "console=ttyAMA0".to_owned();
     let mut lenient = false;
     let (mut drive, mut device) = (None, None);
@@ -100,6 +102,14 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, Str
                 device = Some(id.ok_or(format!("unsupported device {text:?}"))?.to_owned());
             }
             Some("-machine") if value()? == "virt" => (),
+            Some("-cpu") => {
+                let model = value()?;
+                cpu = match model.to_str() {
+                    Some("cortex-a57") => Profile::CortexA57,
+                    Some("neoverse-n1") => Profile::NeoverseN1,
+                    _ => return Err(format!("unsupported argument {model:?}\n{USAGE}")),
+                };
+            }
             Some("-smp") => {
                 smp = value()?
                     .to_str()
@@ -134,6 +144,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, Str
         cmdline,
         mib,
         smp,
+        cpu,
         drive,
         lenient,
     }))
@@ -173,7 +184,15 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
-    let (stop, instructions) = cpu::run_machine(&board, entry, tree, config.lenient, trace, stats);
+    let (stop, instructions) = cpu::run_machine(
+        &board,
+        entry,
+        tree,
+        config.cpu,
+        config.lenient,
+        trace,
+        stats,
+    );
     board.poll();
     match stop {
         Stop::PowerOff | Stop::Reset | Stop::CpuOff => Ok(()),
@@ -215,6 +234,8 @@ mod tests {
         let config = args(&[
             "-machine",
             "virt",
+            "-cpu",
+            "neoverse-n1",
             "-smp",
             "4",
             "-nographic",
@@ -237,12 +258,16 @@ mod tests {
                 cmdline: "quiet".into(),
                 mib: 512,
                 smp: 4,
+                cpu: Profile::NeoverseN1,
                 drive: None,
                 lenient: false,
             }
         );
         let minimal = args(&["-kernel", "Image"]).unwrap().unwrap();
-        assert_eq!((minimal.initrd, minimal.mib, minimal.smp), (None, 2048, 1));
+        assert_eq!(
+            (minimal.initrd, minimal.mib, minimal.smp, minimal.cpu),
+            (None, 2048, 1, Profile::CortexA57)
+        );
         assert_eq!(args(&["--help"]), Ok(None));
     }
 

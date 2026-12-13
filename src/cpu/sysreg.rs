@@ -7,7 +7,7 @@
 
 use super::decode::key;
 use super::mmu::Access;
-use super::{Cpu, Fault, TIMER_HZ};
+use super::{Cpu, Fault, Profile, TIMER_HZ};
 use crate::board::{Board, TlbOp};
 
 /// RES1 bits, with the MMU, caches and alignment checks off.
@@ -18,13 +18,16 @@ const SCTLR_UCT: u64 = 1 << 15;
 const SCTLR_UCI: u64 = 1 << 26;
 
 /// Cortex-A57 r1p0. Linux keys errata handling off this value.
-const MIDR: u64 = 0x411f_d070;
+const MIDR_CORTEX_A57: u64 = 0x411f_d070;
+/// Neoverse-N1 r1p0.
+const MIDR_NEOVERSE_N1: u64 = 0x411f_d0c0;
 /// AArch64-only EL0 and EL1, FP and Advanced SIMD, no speculation leaks.
 const ID_AA64PFR0: u64 = 0x1100_0000_0000_0011;
 /// Debug v8, six breakpoints, four watchpoints, no PMU.
 const ID_AA64DFR0: u64 = 0x1030_5006;
-/// CRC32.
-const ID_AA64ISAR0: u64 = 0x1_0000;
+/// CRC32 (Cortex-A57) and CRC32 + ARMv8.1 LSE atomics (Neoverse-N1).
+const ID_AA64ISAR0_A57: u64 = 0x0001_0000;
+const ID_AA64ISAR0_N1: u64 = 0x0021_0000;
 /// 4 KiB granule only, 16-bit ASIDs, 40-bit physical addresses.
 const ID_AA64MMFR0: u64 = 0x0f00_0022;
 /// 64-byte cache lines, 16-byte exclusive reservation granule.
@@ -288,7 +291,10 @@ impl Cpu {
         }
         let now = || board.clock.now();
         Ok(match k {
-            MIDR_EL1 => MIDR,
+            MIDR_EL1 => match self.profile {
+                Profile::CortexA57 => MIDR_CORTEX_A57,
+                Profile::NeoverseN1 => MIDR_NEOVERSE_N1,
+            },
             MPIDR_EL1 => (1 << 31) | self.arch.vcpu_id,
             REVIDR_EL1 | AIDR_EL1 | MDRAR_EL1 | MDCCINT_EL1 | DBGPRCR_EL1 | OSDLR_EL1 => 0,
             CCSIDR_EL1 => 0x701f_e01a,
@@ -355,7 +361,10 @@ impl Cpu {
                     match (crm, op2) {
                         (4, 0) => ID_AA64PFR0,
                         (5, 0) => ID_AA64DFR0,
-                        (6, 0) => ID_AA64ISAR0,
+                        (6, 0) => match self.profile {
+                            Profile::CortexA57 => ID_AA64ISAR0_A57,
+                            Profile::NeoverseN1 => ID_AA64ISAR0_N1,
+                        },
                         (7, 0) => ID_AA64MMFR0,
                         _ => 0,
                     }
@@ -642,7 +651,7 @@ mod tests {
     #[test]
     fn identification_and_unknown_registers() {
         let (mut cpu, board) = machine();
-        assert_eq!(cpu.system_read(&board, MIDR_EL1, 0), Ok(MIDR));
+        assert_eq!(cpu.system_read(&board, MIDR_EL1, 0), Ok(MIDR_CORTEX_A57));
         assert_eq!(cpu.system_read(&board, el1(0, 4, 0), 0), Ok(ID_AA64PFR0));
         assert_eq!(cpu.system_read(&board, el1(0, 3, 7), 0), Ok(0));
         // PMCR_EL0 is absent; an unmodelled register is a gap.

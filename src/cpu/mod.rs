@@ -57,6 +57,24 @@ pub enum Fault {
     Reset,
 }
 
+/// Virtual CPU profile advertised through identification registers and
+/// enforced on optional architectural extensions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Profile {
+    /// ARMv8.0 Cortex-A57 r1p0 (FP, AdvSIMD, CRC32).
+    #[default]
+    CortexA57,
+    /// ARMv8.2 Neoverse-N1 r1p0 (adds ARMv8.1 LSE atomics).
+    NeoverseN1,
+}
+
+impl Profile {
+    #[inline]
+    pub fn has_lse(self) -> bool {
+        matches!(self, Self::NeoverseN1)
+    }
+}
+
 /// Why the machine or a vCPU stopped.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Stop {
@@ -185,6 +203,8 @@ pub struct Cpu {
     /// polls skip the GIC mutex unless a timer line changes.
     timer_state: [bool; 2],
     countdown: u32,
+    /// Virtual CPU feature profile (`-cpu`).
+    pub profile: Profile,
     /// Report armemu gaps to the guest as undefined instructions. Tests
     /// use this to collect every gap in one run.
     pub lenient: bool,
@@ -245,6 +265,7 @@ impl Cpu {
             irq: false,
             timer_state: [false; 2],
             countdown: 0,
+            profile: Profile::default(),
             lenient: false,
             trace: false,
             instructions: 0,
@@ -717,6 +738,7 @@ pub fn run_machine(
     board: &Arc<Board>,
     entry: u64,
     tree: u64,
+    profile: Profile,
     lenient: bool,
     trace: bool,
     stats: Option<Stats>,
@@ -731,6 +753,7 @@ pub fn run_machine(
                 while let Some(start) = b.wait_for_cpu_on(id) {
                     let mut cpu = Cpu::new(Arc::clone(&b.ram), start.entry, start.context);
                     cpu.arch.vcpu_id = id as u64;
+                    cpu.profile = profile;
                     cpu.lenient = lenient;
                     cpu.trace = trace;
                     let stop = cpu.run(&b);
@@ -743,6 +766,7 @@ pub fn run_machine(
         }
 
         let mut cpu0 = Cpu::new(Arc::clone(&board.ram), entry, tree);
+        cpu0.profile = profile;
         cpu0.lenient = lenient;
         cpu0.trace = trace;
         if let Some(s) = stats {
@@ -1056,7 +1080,15 @@ pub mod tests {
             ram.write_bytes(0x4000_0100 + 4 * i as u64, &w.to_le_bytes())
                 .unwrap();
         }
-        let (stop, insns) = run_machine(&board, 0x4000_0000, 0, false, false, None);
+        let (stop, insns) = run_machine(
+            &board,
+            0x4000_0000,
+            0,
+            Profile::CortexA57,
+            false,
+            false,
+            None,
+        );
         assert_eq!(stop, Stop::PowerOff);
         assert!(insns > 13);
         assert_eq!(ram.read_u64(0x4000_2000), Some(0x551));
