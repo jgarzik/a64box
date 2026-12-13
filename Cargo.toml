@@ -1,0 +1,13 @@
+[package]
+name = "armemu"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+memmap2 = "0.9"
+vm-fdt = "0.3"
+
+[build-dependencies]
+cc = "1"

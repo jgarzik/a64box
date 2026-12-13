@@ -245,18 +245,9 @@ static size_t jit_cache_size(void) {
     return (size_t)mb << 20;
 }
 
-/* RWX if the host allows it; else a dual-mapped memfd (RW + RX views of the
- * same pages) for W^X hosts; else the JIT degrades to the interpreter. */
+/* Modified for armemu: always separate writable and executable views. */
 static int cache_alloc(JitEnv *env) {
     size_t size = jit_cache_size();
-    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC,
-                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p != MAP_FAILED) {
-        env->cache_rw = env->cache_rx = p;
-        env->memfd = -1;
-        env->cache_size = size;
-        return 0;
-    }
 #ifdef SYS_memfd_create
     int fd = (int)syscall(SYS_memfd_create, "arm64emu-jit", 1 /*MFD_CLOEXEC*/);
     if (fd >= 0 && ftruncate(fd, (off_t)size) == 0) {
@@ -313,12 +304,19 @@ static void jit_env_destroy(JitEnv *env) {
     if (env->cache_rx && env->cache_rx != env->cache_rw)
         munmap((void *)env->cache_rx, env->cache_size);
     if (env->memfd >= 0) close(env->memfd);
+    free(g_code_bitmap);
+    g_code_bitmap = NULL;
+    g_jit_code_bitmap = NULL;
     free(env->hash);
     free(env->pages);
     free(env->arena);
     free(env->edges);
     memset(env, 0, sizeof *env);
     env->memfd = -1;
+}
+
+void jit_shutdown(void) {
+    if (g_jit_env.active) jit_env_destroy(&g_jit_env);
 }
 
 static int jit_env_init(JitEnv *env, CPU *c) {
@@ -364,8 +362,6 @@ static int jit_env_init(JitEnv *env, CPU *c) {
     g_code_bitmap = calloc(1, (g_code_bitmap_bits >> 3) + 1);
     if (!env->hash || !env->pages || !env->arena || !env->edges ||
         !g_code_bitmap) {
-        free(g_code_bitmap);
-        g_code_bitmap = NULL;
         jit_env_destroy(env);
         return -1;
     }

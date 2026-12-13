@@ -51,8 +51,21 @@ void gic_set_irq(GIC *g, int intid, int level) {
 }
 
 /* ---- distributor ---- */
+/* Modified for armemu: RAZ/WI outside the implemented interrupt banks. */
+static bool valid_register(u64 off, unsigned size) {
+    if (size > 4 || size == 0 || (off & (size - 1))) return false;
+    if (off >= 0x100 && off < 0x400)
+        return size == 4 && (off & 0x7f) < GIC_NUM_IRQS / 8;
+    if (off >= 0x400 && off < 0xc00)
+        return (off & 0x3ff) + size <= GIC_NUM_IRQS;
+    if (off >= 0xc00 && off < 0xd00)
+        return size == 4 && off - 0xc00 < GIC_NUM_IRQS / 4;
+    return true;
+}
+
 static u64 gicd_read(void *opaque, u64 off, unsigned size) {
     GIC *g = opaque;
+    if (!valid_register(off, size)) return 0;
     if (off == 0x000) return g->d_ctlr;
     if (off == 0x004) return (GIC_NUM_IRQS / 32 - 1) | (0 << 5);    /* TYPER */
     if (off == 0x008) return 0x0200043b;                           /* IIDR */
@@ -109,6 +122,7 @@ static u64 gicd_read(void *opaque, u64 off, unsigned size) {
 
 static void gicd_write(void *opaque, u64 off, unsigned size, u64 val) {
     GIC *g = opaque;
+    if (!valid_register(off, size)) return;
     if (off == 0x000) { g->d_ctlr = (u32)val; gic_update(g); return; }
     if (off >= 0x100 && off < 0x180) {                             /* ISENABLER */
         unsigned base = (off - 0x100) * 8;
@@ -159,7 +173,14 @@ static void gicd_write(void *opaque, u64 off, unsigned size, u64 val) {
         for (int i = 0; i < 16; i++) g->cfg_edge[base + i] = ((val >> (i * 2)) & 2) != 0;
         return;
     }
-    /* SGIR etc: ignore (single CPU) */
+    /* A uniprocessor still sends software interrupts to itself. */
+    if (off == 0xf00) {
+        unsigned filter = (val >> 24) & 3;
+        if (filter == 2 || (filter == 0 && (val & (1u << 16)))) {
+            g->pending[val & 15] = true;
+            gic_update(g);
+        }
+    }
 }
 
 /* ---- CPU interface ---- */
@@ -173,7 +194,7 @@ static u64 gicc_read(void *opaque, u64 off, unsigned size) {
             int best = gic_best(g);
             if (best != SPURIOUS) {
                 g->active[best] = true;
-                if (g->cfg_edge[best]) g->pending[best] = false;
+                if (best < 16 || g->cfg_edge[best]) g->pending[best] = false;
                 if (g_dbg) fprintf(stderr, "[gic] IAR ack intid=%d\n", best);
                 gic_update(g);
             }

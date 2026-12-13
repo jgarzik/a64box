@@ -102,13 +102,14 @@ static void do_mrs(CPU *c, unsigned key, unsigned Rt) {
         case KEY(3,0,0,0,6): v = 0; break;                   /* REVIDR_EL1 */
         case KEY(3,3,0,0,1): v = 0x8444c004; break;          /* CTR_EL0 */
         case KEY(3,3,0,0,7): v = 4; break;                   /* DCZID_EL0: BS=4 (64B), DZP=0 */
-        case KEY(3,0,0,4,0): v = 0x110022; break;            /* ID_AA64PFR0_EL1: EL0/EL1=AArch64+32, FP[19:16]=1 & AdvSIMD[23:20]=1 (FEAT_FP16, half-precision arith implemented in exec_fpsimd.c) */
-        case KEY(3,0,0,4,1): v = 0; break;                   /* ID_AA64PFR1_EL1 */
-        case KEY(3,0,0,5,0): v = 0x10305106; break;          /* ID_AA64DFR0_EL1 (QEMU cortex-a57) */
-        case KEY(3,0,0,5,1): v = 0; break;                   /* ID_AA64DFR1_EL1 */
-        case KEY(3,0,0,6,0): v = 0x21100110212120ULL; break; /* ID_AA64ISAR0_EL1: AES=2,SHA1=1,SHA2=2(+SHA512),CRC32=1,Atomic=2(LSE),RDM=1,SHA3=1,DP=1,FHM=1,TS=2(FLAGM2) */
-        case KEY(3,0,0,6,1): v = 0x211000; break;            /* ID_AA64ISAR1_EL1: JSCVT=1,FCMA=1,LRCPC=2(LDAPUR/STLUR) */
-        case KEY(3,0,0,6,2): v = 0x10000; break;             /* ID_AA64ISAR2_EL1: MOPS=1 (CPYx/SETx) */
+        /* Modified for armemu: A64 EL0/EL1, FP, ASIMD and A57 crypto. */
+        case KEY(3,0,0,4,0): v = 0x11; break;
+        case KEY(3,0,0,4,1): v = 0; break;
+        case KEY(3,0,0,5,0): v = 0x6; break;
+        case KEY(3,0,0,5,1): v = 0; break;
+        case KEY(3,0,0,6,0): v = 0x11120; break;
+        case KEY(3,0,0,6,1): v = 0; break;
+        case KEY(3,0,0,6,2): v = 0; break;
         case KEY(3,0,0,7,0): v = 0x0F001124; break;          /* ID_AA64MMFR0_EL1: like QEMU cortex-a57 but TGran64[27:24]=0xF (only the 4 KB granule is implemented; TGran16[23:20]=0 already says 16 KB unsupported) */
         case KEY(3,0,0,7,1): v = 0; break;                   /* ID_AA64MMFR1_EL1 */
         case KEY(3,0,0,7,2): v = 0; break;                   /* ID_AA64MMFR2_EL1 */

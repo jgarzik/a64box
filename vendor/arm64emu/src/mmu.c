@@ -400,9 +400,10 @@ u64 mmu_at_s1(CPU *c, u64 va, bool is_write, bool as_el0) {
 /* Return a host pointer to the start of a guest physical page if it is backed
  * by RAM or flash, else NULL (MMIO / unmapped — must go through the bus). */
 static u8 *host_page_ptr(Machine *m, u64 pa_page) {
-    if (pa_page >= m->ram_base && pa_page + 0x1000 <= m->ram_base + m->ram_size)
+    /* Modified for armemu: both regions consist of whole pages. */
+    if (pa_page >= m->ram_base && pa_page - m->ram_base < m->ram_size)
         return m->ram + (pa_page - m->ram_base);
-    if (pa_page >= m->flash_base && pa_page + 0x1000 <= m->flash_base + m->flash_size)
+    if (pa_page >= m->flash_base && pa_page - m->flash_base < m->flash_size)
         return m->flash + (pa_page - m->flash_base);
     return NULL;
 }

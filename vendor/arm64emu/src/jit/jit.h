@@ -43,6 +43,9 @@ void jit_invalidate_phys_range(u64 pa, u64 len);
 /* PSCI warm reboot (machine_reset): drop all translations and reset state. */
 void jit_reset(void);
 
+/* Modified for armemu: release process-local translations at shutdown. */
+void jit_shutdown(void);
+
 /* Called from the host signal catcher (async-signal-safe: one store): make
  * generated code exit at the next block entry. */
 void jit_request_exit(void);

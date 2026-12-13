@@ -165,8 +165,13 @@ static MMIODev *find_dev(Machine *m, u64 pa) {
     return NULL;
 }
 
+/* Modified for armemu: range checks must tolerate wrapping guest addresses. */
+static bool contains(u64 base, u64 capacity, u64 pa, u64 size) {
+    return pa >= base && size <= capacity && pa - base <= capacity - size;
+}
+
 void *ram_ptr(Machine *m, u64 pa, u64 len) {
-    if (pa >= m->ram_base && pa + len <= m->ram_base + m->ram_size)
+    if (contains(m->ram_base, m->ram_size, pa, len))
         return m->ram + (pa - m->ram_base);
     return NULL;
 }
@@ -200,9 +205,9 @@ u64 phys_read(Machine *m, u64 pa, unsigned size) {
         if (n++ < 40) fprintf(stderr, "[dtbrd] pa=0x%llx size=%u pc=0x%llx\n",
                               (unsigned long long)pa, size, (unsigned long long)m->cpu.cur_insn_pc);
     }
-    if (pa >= m->ram_base && pa + size <= m->ram_base + m->ram_size)
+    if (contains(m->ram_base, m->ram_size, pa, size))
         return ld_le(m->ram + (pa - m->ram_base), size);
-    if (pa >= m->flash_base && pa + size <= m->flash_base + m->flash_size) {
+    if (contains(m->flash_base, m->flash_size, pa, size)) {
         u64 off = pa - m->flash_base, v = 0;
         if (flash_cfi_read(m, off, size, &v)) return v;   /* status/id/cfi mode */
         return ld_le(m->flash + off, size);               /* read-array mode */
@@ -228,11 +233,11 @@ void phys_write(Machine *m, u64 pa, unsigned size, u64 value) {
                 (unsigned long long)pa, size, (unsigned long long)value,
                 (unsigned long long)m->cpu.cur_insn_pc,
                 (unsigned long long)m->cpu.icount);
-    if (pa >= m->ram_base && pa + size <= m->ram_base + m->ram_size) {
+    if (contains(m->ram_base, m->ram_size, pa, size)) {
         st_le(m->ram + (pa - m->ram_base), size, value);
         return;
     }
-    if (pa >= m->flash_base && pa + size <= m->flash_base + m->flash_size) {
+    if (contains(m->flash_base, m->flash_size, pa, size)) {
         flash_cfi_write(m, pa - m->flash_base, size, value);   /* Intel CFI commands */
         return;
     }
@@ -252,11 +257,11 @@ void phys_write_blk(Machine *m, u64 pa, const void *src, u64 len) {
      * fwcfg blobs, warm-reboot DTB restore). Cheap no-op when -jit is off. */
     jit_invalidate_phys_range(pa, len);
     /* RAM fast path */
-    if (pa >= m->ram_base && pa + len <= m->ram_base + m->ram_size) {
+    if (contains(m->ram_base, m->ram_size, pa, len)) {
         memcpy(m->ram + (pa - m->ram_base), s, len);
         return;
     }
-    if (pa >= m->flash_base && pa + len <= m->flash_base + m->flash_size) {
+    if (contains(m->flash_base, m->flash_size, pa, len)) {
         memcpy(m->flash + (pa - m->flash_base), s, len);
         return;
     }
@@ -265,11 +270,11 @@ void phys_write_blk(Machine *m, u64 pa, const void *src, u64 len) {
 
 void phys_read_blk(Machine *m, u64 pa, void *dst, u64 len) {
     u8 *d = dst;
-    if (pa >= m->ram_base && pa + len <= m->ram_base + m->ram_size) {
+    if (contains(m->ram_base, m->ram_size, pa, len)) {
         memcpy(d, m->ram + (pa - m->ram_base), len);
         return;
     }
-    if (pa >= m->flash_base && pa + len <= m->flash_base + m->flash_size) {
+    if (contains(m->flash_base, m->flash_size, pa, len)) {
         memcpy(d, m->flash + (pa - m->flash_base), len);
         return;
     }
