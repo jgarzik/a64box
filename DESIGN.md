@@ -262,9 +262,9 @@ up and offlined via PSCI `CPU_ON`/`CPU_OFF`), with its own architectural
 state, MMU context, software TLB, decode cache and exclusive reservation.
 `Board` is `Send + Sync` with lock-free guest RAM (`Arc<Ram>`), monotonic
 clock, cache-line-isolated per-vCPU IRQ-pending hints and atomic dirty
-flags so steady-state polling and RAM execution take no locks. Device
-registers use fine-grained per-device mutexes (always released before
-acquiring the GIC mutex).
+flags so steady-state polling and RAM execution take no locks. Device registers use fine-grained per-device mutexes under a strict
+acyclic lock order (`device -> gic -> wake.thread`) so device state and
+GIC SPI updates stay atomic.
 
 x86 TSO is stronger than the ARM memory model, and `DMB`/`DSB`/`ISB` emit
 host `SeqCst` fences while draining pending shootdowns. LSE atomics map
