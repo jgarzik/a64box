@@ -60,7 +60,7 @@ fn open(path: &Path) -> Result<(File, u64), Box<dyn Error>> {
 }
 
 /// Fills `buf` with host entropy via Linux `getrandom(2)`.
-fn fill_random(buf: &mut [u8]) -> std::io::Result<()> {
+pub fn fill_random(buf: &mut [u8]) -> std::io::Result<()> {
     let mut done = 0;
     while done < buf.len() {
         // SAFETY: `buf[done..]` is valid writable memory of `buf.len() - done` bytes.
@@ -89,7 +89,7 @@ pub fn load(
     kernel: &Path,
     initrd: Option<&Path>,
     cmdline: &str,
-    disk: bool,
+    virtio_count: usize,
     vcpus: usize,
 ) -> Result<(u64, u64), Box<dyn Error>> {
     let (mut kernel, kernel_len) = open(kernel)?;
@@ -103,7 +103,7 @@ pub fn load(
     let mut seed = [0; SEED];
     fill_random(&mut seed)?;
     let range = initrd.is_some().then_some(start..start + initrd_len);
-    let tree = crate::fdt::build(ram.len(), range, cmdline, &seed, disk, vcpus)?;
+    let tree = crate::fdt::build(ram.len(), range, cmdline, &seed, virtio_count, vcpus)?;
     if tree.len() as u64 > ALIGN {
         return Err("device tree exceeds 2 MiB".into());
     }
@@ -188,7 +188,7 @@ mod tests {
         std::fs::write(&kernel, &image).unwrap();
         std::fs::write(&initrd, b"ramdisk").unwrap();
         let ram = Ram::new(RAM_BASE, 8 << 20).unwrap();
-        let (entry, tree) = load(&ram, &kernel, Some(&initrd), "console=ttyAMA0", true, 2).unwrap();
+        let (entry, tree) = load(&ram, &kernel, Some(&initrd), "console=ttyAMA0", 1, 2).unwrap();
         assert_eq!((entry, tree), (RAM_BASE + 0x80000, RAM_BASE + (6 << 20)));
         let mut byte = [0u8; 1];
         ram.read_bytes(entry + 4095, &mut byte).unwrap();
@@ -200,7 +200,7 @@ mod tests {
         let mut magic = [0u8; 4];
         ram.read_bytes(tree, &mut magic).unwrap();
         assert_eq!(magic, [0xd0, 0x0d, 0xfe, 0xed]);
-        assert!(load(&ram, &dir.join("missing"), None, "", false, 1).is_err());
+        assert!(load(&ram, &dir.join("missing"), None, "", 0, 1).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -502,6 +502,7 @@ impl IoRing {
         }
     }
 
+    #[allow(dead_code)]
     pub fn read_exact_at(&mut self, fd: RawFd, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         if buf.is_empty() {
             return Ok(());
@@ -515,6 +516,7 @@ impl IoRing {
         unsafe { self.rw_batch(fd, &seg, false) }
     }
 
+    #[allow(dead_code)]
     pub fn write_all_at(&mut self, fd: RawFd, offset: u64, buf: &[u8]) -> io::Result<()> {
         if buf.is_empty() {
             return Ok(());

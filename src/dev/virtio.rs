@@ -1,32 +1,34 @@
-//! VirtIO block device behind the MMIO transport, version 2.
+//! Shared VirtIO-MMIO v2 transport, block backend abstraction (`io_uring`),
+//! and VirtIO block device (`virtio-blk-device`).
 //!
-//! Requests complete synchronously inside the notify write: the guest
-//! sees the used ring updated and the interrupt raised before its next
-//! instruction. Every guest-supplied address goes through [`Ram`]'s checked
-//! raw-pointer helpers, so a malformed ring can break the device but cannot
-//! reach host memory or alias live TLB pointers.
+//! Every guest-supplied address goes through [`Ram`]'s checked helpers, so a
+//! malformed ring can break the device (`STATUS_NEEDS_RESET`) but cannot reach
+//! host memory or alias live TLB pointers.
 
+use crate::io_uring::{IoRing, IoSegment};
 use crate::ram::Ram;
 use std::fs::File;
 use std::os::fd::AsRawFd;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
-const MAGIC: u32 = 0x7472_6976;
-const VENDOR: u32 = 0x554d_4551;
-const DEVICE_BLOCK: u32 = 2;
-const QUEUE_MAX: u32 = 256;
-const SECTOR: u64 = 512;
+pub const MAGIC: u32 = 0x7472_6976;
+pub const VENDOR: u32 = 0x554d_4551;
+pub const DEVICE_BLOCK: u32 = 2;
+pub const QUEUE_MAX: u32 = 256;
+pub const SECTOR: u64 = 512;
 
 const FEATURE_SEG_MAX: u64 = 1 << 2;
 const FEATURE_READ_ONLY: u64 = 1 << 5;
 const FEATURE_FLUSH: u64 = 1 << 9;
-const FEATURE_VERSION_1: u64 = 1 << 32;
+pub const FEATURE_VERSION_1: u64 = 1 << 32;
 
-const STATUS_DRIVER_OK: u32 = 4;
-const STATUS_FEATURES_OK: u32 = 8;
-const STATUS_NEEDS_RESET: u32 = 0x40;
+pub const STATUS_DRIVER_OK: u32 = 4;
+pub const STATUS_FEATURES_OK: u32 = 8;
+pub const STATUS_NEEDS_RESET: u32 = 0x40;
 
-const DESC_NEXT: u16 = 1;
-const DESC_WRITE: u16 = 2;
+pub const DESC_NEXT: u16 = 1;
+pub const DESC_WRITE: u16 = 2;
 
 const REQUEST_IN: u32 = 0;
 const REQUEST_OUT: u32 = 1;
@@ -36,32 +38,6 @@ const OK: u8 = 0;
 const IO_ERROR: u8 = 1;
 const UNSUPPORTED: u8 = 2;
 
-#[derive(Default)]
-struct Queue {
-    size: u32,
-    ready: bool,
-    descriptors: u64,
-    available: u64,
-    used: u64,
-    /// Next available-ring entry to consume and next used index to fill.
-    next: u16,
-    used_index: u16,
-}
-
-pub struct VirtioBlock {
-    disk: File,
-    sectors: u64,
-    read_only: bool,
-    status: u32,
-    features_select: [u32; 2],
-    driver_features: u64,
-    interrupts: u32,
-    queue_select: u32,
-    queue: Queue,
-    /// Reusable descriptor-chain buffer to avoid per-request heap allocation.
-    segments: Vec<(u64, usize, bool)>,
-}
-
 fn low_high(value: &mut u64, high: bool, half: u32) {
     *value = if high {
         *value & 0xffff_ffff | (half as u64) << 32
@@ -70,25 +46,366 @@ fn low_high(value: &mut u64, high: bool, half: u32) {
     };
 }
 
-fn u16_at(ram: &Ram, pa: u64) -> Option<u16> {
+#[inline]
+pub fn u16_at(ram: &Ram, pa: u64) -> Option<u16> {
     ram.read_u16(pa)
 }
 
-impl VirtioBlock {
-    pub fn new(disk: File, read_only: bool) -> std::io::Result<Self> {
-        let sectors = disk.metadata()?.len() / SECTOR;
-        Ok(Self {
-            disk,
-            sectors,
-            read_only,
+/// One VirtIO split virtqueue.
+#[derive(Clone, Copy, Default)]
+pub struct Virtqueue {
+    pub size: u32,
+    pub ready: bool,
+    pub descriptors: u64,
+    pub available: u64,
+    pub used: u64,
+    /// Next available-ring entry to consume and next used index to fill.
+    pub next: u16,
+    pub used_index: u16,
+}
+
+impl Virtqueue {
+    /// Pops the next available descriptor-chain head from guest RAM, or returns
+    /// `Ok(None)` when the ring is caught up. Returns `Err(())` on an invalid
+    /// guest ring address.
+    pub fn pop_avail(&mut self, ram: &Ram) -> Result<Option<u16>, ()> {
+        let avail_idx = u16_at(ram, self.available.checked_add(2).ok_or(())?).ok_or(())?;
+        if self.next == avail_idx {
+            return Ok(None);
+        }
+        let slot = self.next as u64 % self.size as u64;
+        let head = u16_at(ram, self.available.checked_add(4 + 2 * slot).ok_or(())?).ok_or(())?;
+        self.next = self.next.wrapping_add(1);
+        Ok(Some(head))
+    }
+
+    /// Walks the descriptor chain starting at `head` into `out` as
+    /// `(guest_pa, len, device_writable)`. Returns `None` on cycle or OOB.
+    pub fn collect_chain(
+        &self,
+        ram: &Ram,
+        head: u16,
+        out: &mut Vec<(u64, usize, bool)>,
+    ) -> Option<()> {
+        out.clear();
+        let mut index = head;
+        let mut entry = [0u8; 16];
+        loop {
+            if index as u32 >= self.size || out.len() as u32 >= self.size {
+                return None;
+            }
+            ram.read_bytes(self.descriptors.checked_add(16 * index as u64)?, &mut entry)?;
+            let address = u64::from_le_bytes(entry[..8].try_into().unwrap());
+            let length = u32::from_le_bytes(entry[8..12].try_into().unwrap());
+            let flags = u16::from_le_bytes(entry[12..14].try_into().unwrap());
+            out.push((address, length as usize, flags & DESC_WRITE != 0));
+            if flags & DESC_NEXT == 0 {
+                break;
+            }
+            index = u16::from_le_bytes(entry[14..].try_into().unwrap());
+        }
+        Some(())
+    }
+
+    /// Writes `(head, written)` into the guest's used ring and advances `used_index`.
+    pub fn push_used(&mut self, ram: &Ram, head: u16, written: u32) -> Option<()> {
+        let size = self.size as u64;
+        let element = self
+            .used
+            .checked_add(4 + 8 * (self.used_index as u64 % size))?;
+        let mut entry = [0u8; 8];
+        entry[..4].copy_from_slice(&(head as u32).to_le_bytes());
+        entry[4..].copy_from_slice(&written.to_le_bytes());
+        ram.write_bytes(element, &entry)?;
+        self.used_index = self.used_index.wrapping_add(1);
+        ram.write_bytes(self.used.checked_add(2)?, &self.used_index.to_le_bytes())?;
+        Some(())
+    }
+}
+
+/// Shared VirtIO-MMIO v2 register file with `N` split virtqueues.
+pub struct VirtioMmio<const N: usize> {
+    device_id: u32,
+    queue_max: u32,
+    pub status: u32,
+    features_select: [u32; 2],
+    pub driver_features: u64,
+    pub interrupts: u32,
+    queue_select: u32,
+    pub queues: [Virtqueue; N],
+    /// Monotonically incremented on reset so async workers discard stale completions.
+    pub generation: u64,
+}
+
+impl<const N: usize> VirtioMmio<N> {
+    pub fn new(device_id: u32, queue_max: u32) -> Self {
+        Self {
+            device_id,
+            queue_max,
             status: 0,
             features_select: [0; 2],
             driver_features: 0,
             interrupts: 0,
             queue_select: 0,
-            queue: Queue::default(),
-            segments: Vec::with_capacity(16),
+            queues: [Virtqueue::default(); N],
+            generation: 0,
+        }
+    }
+
+    #[inline]
+    pub fn interrupt(&self) -> bool {
+        self.interrupts != 0
+    }
+
+    #[inline]
+    pub fn driver_ok(&self) -> bool {
+        self.status & (STATUS_DRIVER_OK | STATUS_NEEDS_RESET) == STATUS_DRIVER_OK
+    }
+
+    pub fn fail(&mut self) {
+        self.status |= STATUS_NEEDS_RESET;
+        self.interrupts |= 2;
+    }
+
+    pub fn reset(&mut self) {
+        self.status = 0;
+        self.features_select = [0; 2];
+        self.driver_features = 0;
+        self.interrupts = 0;
+        self.queue_select = 0;
+        self.queues = [Virtqueue::default(); N];
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn read(&self, offset: u64, size: usize, features: u64, config: &[u8]) -> u64 {
+        if offset >= 0x100 {
+            let start = (offset - 0x100) as usize;
+            return (0..size).fold(0, |value, i| {
+                value | (*config.get(start + i).unwrap_or(&0) as u64) << (8 * i)
+            });
+        }
+        let q = self.queues.get(self.queue_select as usize);
+        (match offset {
+            0x000 => MAGIC,
+            0x004 => 2,
+            0x008 => self.device_id,
+            0x00c => VENDOR,
+            0x010 => match self.features_select[0] {
+                0 => features as u32,
+                1 => (features >> 32) as u32,
+                _ => 0,
+            },
+            0x034 => q.map_or(0, |_| self.queue_max),
+            0x044 => q.map_or(0, |q| q.ready as u32),
+            0x060 => self.interrupts,
+            0x070 => self.status,
+            _ => 0,
+        }) as u64
+    }
+
+    /// Applies an MMIO write and returns `Some(queue_idx)` when the guest
+    /// notified a valid queue (`offset == 0x050`).
+    pub fn write(&mut self, offset: u64, value: u64, features: u64) -> Option<usize> {
+        let value = value as u32;
+        let high = offset & 4 != 0;
+        let qsel = self.queue_select as usize;
+        match offset {
+            0x014 => self.features_select[0] = value,
+            0x024 => self.features_select[1] = value,
+            0x020 if self.features_select[1] < 2 => low_high(
+                &mut self.driver_features,
+                self.features_select[1] == 1,
+                value,
+            ),
+            0x030 => self.queue_select = value,
+            0x038 => {
+                if let Some(q) = self.queues.get_mut(qsel)
+                    && !q.ready
+                {
+                    q.size = value;
+                }
+            }
+            0x044 => {
+                if let Some(q) = self.queues.get_mut(qsel) {
+                    let size = q.size;
+                    q.ready = value & 1 != 0 && size.is_power_of_two() && size <= self.queue_max;
+                }
+            }
+            0x050 if (value as usize) < N => return Some(value as usize),
+            0x064 => self.interrupts &= !value,
+            0x070 if value == 0 => self.reset(),
+            0x070 => {
+                let accepted = self.driver_features & !features == 0
+                    && self.driver_features & FEATURE_VERSION_1 != 0;
+                let refused = if accepted { 0 } else { STATUS_FEATURES_OK };
+                self.status = value & !refused | self.status & STATUS_NEEDS_RESET;
+            }
+            0x080 | 0x084 => {
+                if let Some(q) = self.queues.get_mut(qsel) {
+                    low_high(&mut q.descriptors, high, value);
+                }
+            }
+            0x090 | 0x094 => {
+                if let Some(q) = self.queues.get_mut(qsel) {
+                    low_high(&mut q.available, high, value);
+                }
+            }
+            0x0a0 | 0x0a4 => {
+                if let Some(q) = self.queues.get_mut(qsel) {
+                    low_high(&mut q.used, high, value);
+                }
+            }
+            _ => (),
+        }
+        None
+    }
+}
+
+/// Block storage backend (`RawDisk` via `io_uring`, or `Qcow2Disk`).
+pub trait BlockBackend: Send {
+    fn sectors(&self) -> u64;
+
+    /// Reads `(guest_pa, len, file_offset)` segments into guest RAM.
+    /// Returns `None` if any guest buffer lies outside RAM (device error),
+    /// `Some(true)` on I/O success, or `Some(false)` on storage I/O error.
+    fn read_segments(&mut self, ram: &Ram, segs: &[(u64, usize, u64)]) -> Option<bool>;
+
+    /// Writes `(guest_pa, len, file_offset)` segments from guest RAM to storage.
+    /// Returns `None` if any guest buffer lies outside RAM.
+    fn write_segments(&mut self, ram: &Ram, segs: &[(u64, usize, u64)]) -> Option<bool>;
+
+    fn flush(&mut self) -> bool;
+}
+
+/// Raw file block backend using Linux `io_uring` batched scatter-gather I/O.
+pub struct RawDisk {
+    file: File,
+    sectors: u64,
+    ring: IoRing,
+}
+
+impl RawDisk {
+    pub fn new(file: File) -> std::io::Result<Self> {
+        let sectors = file.metadata()?.len() / SECTOR;
+        Ok(Self {
+            file,
+            sectors,
+            ring: IoRing::new(64),
         })
+    }
+}
+
+impl BlockBackend for RawDisk {
+    fn sectors(&self) -> u64 {
+        self.sectors
+    }
+
+    fn read_segments(&mut self, ram: &Ram, segs: &[(u64, usize, u64)]) -> Option<bool> {
+        let mut io_segs = Vec::with_capacity(segs.len());
+        for &(pa, len, file_offset) in segs {
+            let ptr = ram.host_range(pa, len)?;
+            if len > 0 {
+                io_segs.push(IoSegment {
+                    ptr,
+                    len,
+                    file_offset,
+                });
+            }
+        }
+        // SAFETY: Every pointer came from `ram.host_range(pa, len)` and `ram` outlives this call.
+        let res = unsafe { self.ring.rw_batch(self.file.as_raw_fd(), &io_segs, false) };
+        // Invalidate any tracked code pages written by DMA, even on partial error.
+        for &(pa, len, _) in segs {
+            if len > 0 {
+                ram.invalidate_code_range(pa, len);
+            }
+        }
+        Some(res.is_ok())
+    }
+
+    fn write_segments(&mut self, ram: &Ram, segs: &[(u64, usize, u64)]) -> Option<bool> {
+        let mut io_segs = Vec::with_capacity(segs.len());
+        for &(pa, len, file_offset) in segs {
+            let ptr = ram.host_range(pa, len)?;
+            if len > 0 {
+                io_segs.push(IoSegment {
+                    ptr,
+                    len,
+                    file_offset,
+                });
+            }
+        }
+        // SAFETY: Every pointer came from `ram.host_range(pa, len)` and `ram` outlives this call.
+        let res = unsafe { self.ring.rw_batch(self.file.as_raw_fd(), &io_segs, true) };
+        Some(res.is_ok())
+    }
+
+    fn flush(&mut self) -> bool {
+        self.ring.fdatasync(self.file.as_raw_fd()).is_ok()
+    }
+}
+
+struct ParsedRequest {
+    head: u16,
+    generation: u64,
+    kind: u32,
+    sector: u64,
+    status_pa: u64,
+    /// `(guest_pa, len, writable)` for each data descriptor in the chain.
+    data: Vec<(u64, usize, bool)>,
+}
+
+struct WorkerSignal {
+    pending: Mutex<(bool, bool)>, // (has_work, shutdown)
+    cv: Condvar,
+}
+
+/// Owned handle for a background VirtIO device worker thread, joined cleanly on drop.
+pub struct DeviceWorker {
+    signal: Arc<WorkerSignal>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for DeviceWorker {
+    fn drop(&mut self) {
+        {
+            let mut state = self.signal.pending.lock().unwrap();
+            state.1 = true;
+            self.signal.cv.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub struct VirtioBlock {
+    mmio: VirtioMmio<1>,
+    sectors: u64,
+    read_only: bool,
+    /// Backend is owned here in synchronous mode, or moved to the async worker thread.
+    backend: Option<Box<dyn BlockBackend>>,
+    /// Reusable descriptor-chain buffer in synchronous mode.
+    segments: Vec<(u64, usize, bool)>,
+    worker_signal: Option<Arc<WorkerSignal>>,
+}
+
+impl VirtioBlock {
+    pub fn new(disk: File, read_only: bool) -> std::io::Result<Self> {
+        let backend = RawDisk::new(disk)?;
+        Ok(Self::from_backend(Box::new(backend), read_only))
+    }
+
+    pub fn from_backend(backend: Box<dyn BlockBackend>, read_only: bool) -> Self {
+        let sectors = backend.sectors();
+        Self {
+            mmio: VirtioMmio::new(DEVICE_BLOCK, QUEUE_MAX),
+            sectors,
+            read_only,
+            backend: Some(backend),
+            segments: Vec::with_capacity(16),
+            worker_signal: None,
+        }
     }
 
     fn features(&self) -> u64 {
@@ -108,144 +425,121 @@ impl VirtioBlock {
 
     /// Level of the interrupt output.
     pub fn interrupt(&self) -> bool {
-        self.interrupts != 0
+        self.mmio.interrupt()
     }
 
     pub fn read(&self, offset: u64, size: usize) -> u64 {
-        if offset >= 0x100 {
-            let config = self.config();
-            let start = (offset - 0x100) as usize;
-            return (0..size).fold(0, |value, i| {
-                value | (*config.get(start + i).unwrap_or(&0) as u64) << (8 * i)
-            });
-        }
-        let selected = self.queue_select == 0;
-        (match offset {
-            0x000 => MAGIC,
-            0x004 => 2,
-            0x008 => DEVICE_BLOCK,
-            0x00c => VENDOR,
-            0x010 => match self.features_select[0] {
-                0 => self.features() as u32,
-                1 => (self.features() >> 32) as u32,
-                _ => 0,
-            },
-            0x034 if selected => QUEUE_MAX,
-            0x044 if selected => self.queue.ready as u32,
-            0x060 => self.interrupts,
-            0x070 => self.status,
-            _ => 0,
-        }) as u64
+        self.mmio
+            .read(offset, size, self.features(), &self.config())
     }
 
     pub fn write(&mut self, offset: u64, value: u64, ram: &Ram) {
-        let value = value as u32;
-        let selected = self.queue_select == 0;
-        let high = offset & 4 != 0;
-        match offset {
-            0x014 => self.features_select[0] = value,
-            0x024 => self.features_select[1] = value,
-            0x020 if self.features_select[1] < 2 => low_high(
-                &mut self.driver_features,
-                self.features_select[1] == 1,
-                value,
-            ),
-            0x030 => self.queue_select = value,
-            0x038 if selected && !self.queue.ready => self.queue.size = value,
-            0x044 if selected => {
-                let size = self.queue.size;
-                self.queue.ready = value & 1 != 0 && size.is_power_of_two() && size <= QUEUE_MAX;
-            }
-            0x050 if value == 0 => self.notify(ram),
-            0x064 => self.interrupts &= !value,
-            0x070 if value == 0 => self.reset(),
-            0x070 => {
-                let accepted = self.driver_features & !self.features() == 0
-                    && self.driver_features & FEATURE_VERSION_1 != 0;
-                let refused = if accepted { 0 } else { STATUS_FEATURES_OK };
-                self.status = value & !refused | self.status & STATUS_NEEDS_RESET;
-            }
-            0x080 | 0x084 if selected => low_high(&mut self.queue.descriptors, high, value),
-            0x090 | 0x094 if selected => low_high(&mut self.queue.available, high, value),
-            0x0a0 | 0x0a4 if selected => low_high(&mut self.queue.used, high, value),
-            _ => (),
+        let features = self.features();
+        if self.mmio.write(offset, value, features) == Some(0) {
+            self.notify(ram);
         }
     }
 
-    fn reset(&mut self) {
-        self.status = 0;
-        self.features_select = [0; 2];
-        self.driver_features = 0;
-        self.interrupts = 0;
-        self.queue_select = 0;
-        self.queue = Queue::default();
+    /// Moves disk I/O onto a dedicated background thread using `io_uring`,
+    /// keeping vCPU threads free during disk transfers and flushes.
+    pub fn start_worker(
+        slot: Arc<Mutex<crate::dev::VirtioDev>>,
+        ram: Arc<Ram>,
+        irq_cb: Arc<dyn Fn(bool) + Send + Sync>,
+    ) -> Option<DeviceWorker> {
+        let (backend, read_only, sectors, signal) = {
+            let mut guard = slot.lock().unwrap();
+            let crate::dev::VirtioDev::Block(blk) = &mut *guard else {
+                return None;
+            };
+            if blk.worker_signal.is_some() {
+                return None;
+            }
+            let backend = blk.backend.take()?;
+            let signal = Arc::new(WorkerSignal {
+                pending: Mutex::new((false, false)),
+                cv: Condvar::new(),
+            });
+            blk.worker_signal = Some(Arc::clone(&signal));
+            (backend, blk.read_only, blk.sectors, signal)
+        };
+        let worker_signal = Arc::clone(&signal);
+        let handle = std::thread::Builder::new()
+            .name("armemu-blk".into())
+            .spawn(move || {
+                block_worker_loop(
+                    slot,
+                    backend,
+                    read_only,
+                    sectors,
+                    ram,
+                    worker_signal,
+                    irq_cb,
+                )
+            })
+            .expect("failed to spawn virtio-blk worker thread");
+        Some(DeviceWorker {
+            signal,
+            handle: Some(handle),
+        })
     }
 
-    /// Serves every request the driver has made available.
     fn notify(&mut self, ram: &Ram) {
-        if !self.queue.ready
-            || self.status & (STATUS_DRIVER_OK | STATUS_NEEDS_RESET) != STATUS_DRIVER_OK
-        {
+        if !self.mmio.queues[0].ready || !self.mmio.driver_ok() {
             return;
         }
-        if self.drain(ram).is_none() {
-            // The driver gave the device a ring it cannot follow.
-            self.status |= STATUS_NEEDS_RESET;
-            self.interrupts |= 2;
+        if let Some(signal) = &self.worker_signal {
+            let mut state = signal.pending.lock().unwrap();
+            state.0 = true;
+            signal.cv.notify_one();
+            return;
+        }
+        // Synchronous path (used by unit tests without a Board worker).
+        let mut backend = self
+            .backend
+            .take()
+            .expect("VirtioBlock missing backend in sync mode");
+        let ok = self.drain_sync(ram, &mut *backend).is_some();
+        self.backend = Some(backend);
+        if !ok {
+            self.mmio.fail();
         }
     }
 
-    fn drain(&mut self, ram: &Ram) -> Option<()> {
-        let size = self.queue.size as u64;
-        // Ring addresses are the guest's: no sum of them may wrap.
-        let available = self.queue.available;
-        let used = self.queue.used;
-        while self.queue.next != u16_at(ram, available.checked_add(2)?)? {
-            let slot = self.queue.next as u64 % size;
-            let head = u16_at(ram, available.checked_add(4 + 2 * slot)?)?;
-            let written = self.request(ram, head)?;
-            let element = used.checked_add(4 + 8 * (self.queue.used_index as u64 % size))?;
-            let mut entry = [0u8; 8];
-            entry[..4].copy_from_slice(&(head as u32).to_le_bytes());
-            entry[4..].copy_from_slice(&written.to_le_bytes());
-            ram.write_bytes(element, &entry)?;
-            self.queue.used_index = self.queue.used_index.wrapping_add(1);
-            ram.write_bytes(used.checked_add(2)?, &self.queue.used_index.to_le_bytes())?;
-            self.queue.next = self.queue.next.wrapping_add(1);
-            self.interrupts |= 1;
+    fn drain_sync(&mut self, ram: &Ram, backend: &mut dyn BlockBackend) -> Option<()> {
+        let mut io_reqs = Vec::with_capacity(16);
+        while let Some(req) = self.pop_request(ram)? {
+            let written = execute_request(
+                &req,
+                ram,
+                backend,
+                self.read_only,
+                self.sectors,
+                &mut io_reqs,
+            )?;
+            self.mmio.queues[0].push_used(ram, req.head, written)?;
+            self.mmio.interrupts |= 1;
         }
         Some(())
     }
 
-    /// Performs one request and returns the bytes written to the guest.
-    fn request(&mut self, ram: &Ram, head: u16) -> Option<u32> {
-        // Collect the chain: address, length, device-writable.
-        self.segments.clear();
-        let mut index = head;
-        let mut entry = [0u8; 16];
-        loop {
-            if index as u32 >= self.queue.size || self.segments.len() as u32 >= self.queue.size {
-                return None;
-            }
-            ram.read_bytes(
-                self.queue.descriptors.checked_add(16 * index as u64)?,
-                &mut entry,
-            )?;
-            let address = u64::from_le_bytes(entry[..8].try_into().unwrap());
-            let length = u32::from_le_bytes(entry[8..12].try_into().unwrap());
-            let flags = u16::from_le_bytes(entry[12..14].try_into().unwrap());
-            self.segments
-                .push((address, length as usize, flags & DESC_WRITE != 0));
-            if flags & DESC_NEXT == 0 {
-                break;
-            }
-            index = u16::from_le_bytes(entry[14..].try_into().unwrap());
+    /// Pops and parses one available request under the device lock.
+    /// Returns `None` on malformed ring/descriptors, `Some(None)` when caught up.
+    fn pop_request(&mut self, ram: &Ram) -> Option<Option<ParsedRequest>> {
+        if !self.mmio.queues[0].ready || !self.mmio.driver_ok() {
+            return Some(None);
         }
+        let head = match self.mmio.queues[0].pop_avail(ram) {
+            Ok(Some(head)) => head,
+            Ok(None) => return Some(None),
+            Err(()) => return None,
+        };
+        self.mmio.queues[0].collect_chain(ram, head, &mut self.segments)?;
         if self.segments.len() < 2 {
             return None;
         }
         let (header_pa, header_len, header_writable) = self.segments[0];
-        let (status, status_len, status_writable) = *self.segments.last().unwrap();
+        let (status_pa, status_len, status_writable) = *self.segments.last().unwrap();
         if header_len < 16 || header_writable || status_len < 1 || !status_writable {
             return None;
         }
@@ -253,66 +547,165 @@ impl VirtioBlock {
         ram.read_bytes(header_pa, &mut header)?;
         let kind = u32::from_le_bytes(header[..4].try_into().unwrap());
         let sector = u64::from_le_bytes(header[8..].try_into().unwrap());
+        let data = self.segments[1..self.segments.len() - 1].to_vec();
+        Some(Some(ParsedRequest {
+            head,
+            generation: self.mmio.generation,
+            kind,
+            sector,
+            status_pa,
+            data,
+        }))
+    }
+}
 
-        let mut written = 0u64;
-        let mut data_range = 1..self.segments.len() - 1;
-        let result = match kind {
-            REQUEST_FLUSH => {
-                if data_range.all(|i| self.segments[i].1 == 0) && self.disk.sync_data().is_ok() {
+fn execute_request(
+    req: &ParsedRequest,
+    ram: &Ram,
+    backend: &mut dyn BlockBackend,
+    read_only: bool,
+    sectors: u64,
+    io_reqs: &mut Vec<(u64, usize, u64)>,
+) -> Option<u32> {
+    let mut written = 0u64;
+    let result = match req.kind {
+        REQUEST_FLUSH => {
+            if req.data.iter().all(|&(_, len, _)| len == 0) && backend.flush() {
+                OK
+            } else {
+                IO_ERROR
+            }
+        }
+        REQUEST_IN | REQUEST_OUT => {
+            let is_read = req.kind == REQUEST_IN;
+            let limit = sectors * SECTOR;
+            let mut offset = req.sector.checked_mul(SECTOR);
+            let mut valid = true;
+            io_reqs.clear();
+            for &(address, length, writable) in &req.data {
+                // Validate every guest buffer lies in RAM even if the request fails.
+                ram.host_range(address, length)?;
+                let dir_ok = if is_read {
+                    writable
+                } else {
+                    !writable && !read_only
+                };
+                let range_ok =
+                    offset.filter(|o| o.checked_add(length as u64).is_some_and(|end| end <= limit));
+                if dir_ok && let Some(at) = range_ok {
+                    io_reqs.push((address, length, at));
+                    if writable {
+                        written += length as u64;
+                    }
+                    offset = at.checked_add(length as u64);
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if !valid {
+                IO_ERROR
+            } else if is_read {
+                if backend.read_segments(ram, io_reqs)? {
                     OK
                 } else {
                     IO_ERROR
                 }
+            } else if backend.write_segments(ram, io_reqs)? {
+                OK
+            } else {
+                IO_ERROR
             }
-            REQUEST_IN | REQUEST_OUT | REQUEST_GET_ID => {
-                let fd = self.disk.as_raw_fd();
-                let mut offset = sector.checked_mul(SECTOR);
-                let limit = self.sectors * SECTOR;
-                let mut status_code = OK;
-                for i in data_range {
-                    let (address, length, writable) = self.segments[i];
-                    let in_range = offset
-                        .filter(|o| o.checked_add(length as u64).is_some_and(|end| end <= limit));
-                    let done = match (kind, writable, in_range) {
-                        (REQUEST_IN, true, Some(at)) => {
-                            ram.read_from_fd(address, fd, at, length)?.is_ok()
-                        }
-                        (REQUEST_OUT, false, Some(at)) if !self.read_only => {
-                            ram.write_to_fd(address, fd, at, length)?.is_ok()
-                        }
-                        (REQUEST_GET_ID, true, _) => {
-                            let id = b"armemu";
-                            ram.fill_bytes(address, length, 0)?;
-                            let n = id.len().min(length);
-                            ram.write_bytes(address, &id[..n])?;
-                            true
-                        }
-                        _ => {
-                            // Still validate that the guest buffer lies in RAM.
-                            ram.read_bytes(address, &mut [])?;
-                            if length > 0 {
-                                ram.read_bytes(address.checked_add(length as u64 - 1)?, &mut [0])?;
-                            }
-                            false
-                        }
-                    };
-                    if !done {
-                        status_code = IO_ERROR;
-                        break;
-                    }
-                    if writable {
-                        written += length as u64;
-                    }
-                    offset = offset.and_then(|o| o.checked_add(length as u64));
+        }
+        REQUEST_GET_ID => {
+            let mut status_code = OK;
+            for &(address, length, writable) in &req.data {
+                ram.host_range(address, length)?;
+                if !writable {
+                    status_code = IO_ERROR;
+                    break;
                 }
-                status_code
+                let id = b"armemu";
+                ram.fill_bytes(address, length, 0)?;
+                let n = id.len().min(length);
+                ram.write_bytes(address, &id[..n])?;
+                written += length as u64;
             }
-            _ => UNSUPPORTED,
-        };
-        ram.write_bytes(status, &[result])?;
-        // Buffers lie in RAM, so the total fits unless the driver repeats
-        // one; a count the used ring cannot carry is a broken request.
-        u32::try_from(written + 1).ok()
+            status_code
+        }
+        _ => {
+            for &(address, length, _) in &req.data {
+                ram.host_range(address, length)?;
+            }
+            UNSUPPORTED
+        }
+    };
+    ram.write_bytes(req.status_pa, &[result])?;
+    u32::try_from(written + 1).ok()
+}
+
+fn block_worker_loop(
+    slot: Arc<Mutex<crate::dev::VirtioDev>>,
+    mut backend: Box<dyn BlockBackend>,
+    read_only: bool,
+    sectors: u64,
+    ram: Arc<Ram>,
+    signal: Arc<WorkerSignal>,
+    irq_cb: Arc<dyn Fn(bool) + Send + Sync>,
+) {
+    let mut io_reqs = Vec::with_capacity(16);
+    loop {
+        {
+            let mut state = signal.pending.lock().unwrap();
+            while !state.0 && !state.1 {
+                state = signal.cv.wait(state).unwrap();
+            }
+            if state.1 {
+                return;
+            }
+            state.0 = false;
+        }
+        // Drain all available requests, performing actual disk I/O outside the device lock.
+        loop {
+            let next_req = {
+                let mut guard = slot.lock().unwrap();
+                let crate::dev::VirtioDev::Block(blk) = &mut *guard else {
+                    return;
+                };
+                match blk.pop_request(&ram) {
+                    Some(req) => Ok(req),
+                    None => {
+                        blk.mmio.fail();
+                        irq_cb(blk.mmio.interrupt());
+                        Err(())
+                    }
+                }
+            };
+            let Ok(Some(req)) = next_req else {
+                break;
+            };
+            let written =
+                execute_request(&req, &ram, &mut *backend, read_only, sectors, &mut io_reqs);
+            let mut guard = slot.lock().unwrap();
+            let crate::dev::VirtioDev::Block(blk) = &mut *guard else {
+                return;
+            };
+            // Discard completion silently if the guest reset the device mid-flight.
+            if blk.mmio.generation != req.generation {
+                continue;
+            }
+            match written {
+                Some(n) if blk.mmio.queues[0].push_used(&ram, req.head, n).is_some() => {
+                    blk.mmio.interrupts |= 1;
+                    irq_cb(true);
+                }
+                _ => {
+                    blk.mmio.fail();
+                    irq_cb(blk.mmio.interrupt());
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -320,6 +713,7 @@ impl VirtioBlock {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     const BASE: u64 = 0x4000_0000;
     const DESC: u64 = BASE + 0x1000;
@@ -432,6 +826,54 @@ mod tests {
         ram.read_bytes(DATA, &mut id).unwrap();
         assert_eq!(&id, b"armemu\0");
         assert_eq!(u16_at(&ram, USED + 2), Some(5));
+    }
+
+    #[test]
+    fn async_io_uring_worker_completes_and_raises_irq() {
+        let ram = Arc::new(Ram::new(BASE, 1 << 16).unwrap());
+        let mut device = VirtioBlock::new(disk("async", 8), false).unwrap();
+        start(&mut device, &ram);
+        let slot = Arc::new(Mutex::new(crate::dev::VirtioDev::Block(device)));
+        let irq_seen = Arc::new(AtomicBool::new(false));
+        let irq_flag = Arc::clone(&irq_seen);
+        let _worker = VirtioBlock::start_worker(
+            Arc::clone(&slot),
+            Arc::clone(&ram),
+            Arc::new(move |level| {
+                if level {
+                    irq_flag.store(true, Ordering::Release);
+                }
+            }),
+        )
+        .unwrap();
+        // Submit a read request asynchronously.
+        let mut header = [0u8; 16];
+        header[..4].copy_from_slice(&REQUEST_IN.to_le_bytes());
+        header[8..].copy_from_slice(&2u64.to_le_bytes());
+        ram.write_bytes(HEADER, &header).unwrap();
+        descriptor(&ram, 0, HEADER, 16, DESC_NEXT, 1);
+        descriptor(&ram, 1, DATA, 512, DESC_NEXT | DESC_WRITE, 2);
+        descriptor(&ram, 2, STATUS, 1, DESC_WRITE, 0);
+        ram.write_bytes(STATUS, &[0xff]).unwrap();
+        ram.write_bytes(AVAIL + 4, &[0, 0]).unwrap();
+        ram.write_bytes(AVAIL + 2, &1u16.to_le_bytes()).unwrap();
+        slot.lock().unwrap().write(0x50, 0, &ram);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !irq_seen.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "async worker timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut status = [0u8; 1];
+        ram.read_bytes(STATUS, &mut status).unwrap();
+        assert_eq!(status[0], OK);
+        let mut data = [0u8; 512];
+        ram.read_bytes(DATA, &mut data).unwrap();
+        assert!(data.iter().all(|&b| b == 2));
+        assert_eq!(u16_at(&ram, USED + 2), Some(1));
     }
 
     #[test]

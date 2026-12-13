@@ -5,13 +5,13 @@ mod console;
 mod cpu;
 mod dev;
 mod fdt;
-#[allow(dead_code)]
 mod io_uring;
 mod loader;
 mod ram;
 
-use board::{Board, RAM_BASE};
+use board::{Board, MAX_VIRTIO, RAM_BASE};
 use cpu::{Profile, Stop};
+use dev::{VirtioDev, virtio::VirtioBlock, virtio_rng::VirtioRng};
 use std::error::Error;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -22,7 +22,9 @@ use std::sync::Arc;
 compile_error!("armemu requires x86-64 Linux");
 
 const USAGE: &str = "armemu -kernel Image [-initrd FILE] [-append CMDLINE] [-m MiB] \
-[-drive file=FILE,format=raw,if=virtio[,readonly=on]] [-machine virt] [-cpu cortex-a57|neoverse-n1] [-smp 1..=8] [-nographic]";
+[-drive file=FILE,format=raw,if=virtio|none[,id=ID][,readonly=on]] \
+[-device virtio-blk-device,drive=ID|virtio-rng-device] \
+[-machine virt] [-cpu cortex-a57|neoverse-n1] [-smp 1..=8] [-nographic]";
 const MAX_MIB: u64 = 64 << 10;
 const MAX_SMP: usize = 8;
 
@@ -34,12 +36,13 @@ struct Config {
     mib: u64,
     smp: usize,
     cpu: Profile,
-    drive: Option<Drive>,
+    drives: Vec<Drive>,
+    rng_count: usize,
     /// Report unimplemented instructions to the guest as undefined.
     lenient: bool,
 }
 
-/// A raw disk image on the VirtIO block device.
+/// A disk image attached to a VirtIO block device.
 #[derive(Debug, PartialEq, Eq)]
 struct Drive {
     path: PathBuf,
@@ -81,7 +84,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, Str
     let mut cpu = Profile::CortexA57;
     let mut cmdline = "console=ttyAMA0".to_owned();
     let mut lenient = false;
-    let (mut drive, mut device) = (None, None);
+    let mut drives: Vec<Drive> = Vec::new();
+    let mut blk_devices: Vec<String> = Vec::new();
+    let mut rng_count = 0usize;
     let usage = || USAGE.to_owned();
     while let Some(option) = args.next() {
         let mut value = || args.next().ok_or_else(usage);
@@ -95,13 +100,35 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, Str
                     .and_then(|v| v.parse().ok())
                     .ok_or_else(usage)?
             }
-            Some("-drive") if drive.is_none() => {
-                drive = Some(parse_drive(value()?.to_str().ok_or_else(usage)?)?)
+            Some("-drive") => {
+                drives.push(parse_drive(value()?.to_str().ok_or_else(usage)?)?);
             }
-            Some("-device") if device.is_none() => {
+            Some("-device") => {
                 let text = value()?.into_string().map_err(|_| usage())?;
-                let id = text.strip_prefix("virtio-blk-device,drive=");
-                device = Some(id.ok_or(format!("unsupported device {text:?}"))?.to_owned());
+                if let Some(rest) = text.strip_prefix("virtio-blk-device,") {
+                    let mut drive_id = None;
+                    for item in rest.split(',') {
+                        match item.split_once('=') {
+                            Some(("drive", id)) if !id.is_empty() => drive_id = Some(id.to_owned()),
+                            Some(("id", id)) if !id.is_empty() => (),
+                            _ => return Err(format!("unsupported device option {item:?}")),
+                        }
+                    }
+                    let id = drive_id.ok_or_else(|| format!("unsupported device {text:?}"))?;
+                    blk_devices.push(id);
+                } else if text == "virtio-rng-device" || text.starts_with("virtio-rng-device,") {
+                    if let Some(rest) = text.strip_prefix("virtio-rng-device,") {
+                        for item in rest.split(',') {
+                            match item.split_once('=') {
+                                Some(("id", id)) if !id.is_empty() => (),
+                                _ => return Err(format!("unsupported device option {item:?}")),
+                            }
+                        }
+                    }
+                    rng_count += 1;
+                } else {
+                    return Err(format!("unsupported device {text:?}"));
+                }
             }
             Some("-machine") if value()? == "virt" => (),
             Some("-cpu") => {
@@ -130,15 +157,35 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, Str
             "expected 128–{MAX_MIB} MiB and a command line under 2048 bytes"
         ));
     }
-    // A detached drive and the device that names it come as a pair.
-    if drive
-        .as_ref()
-        .and_then(|drive: &Drive| drive.detached.clone())
-        != device
-    {
+    // Every `if=none` drive must match a unique `-device virtio-blk-device,drive=ID`.
+    let mut detached_ids: Vec<&str> = Vec::new();
+    for drive in &drives {
+        if let Some(id) = &drive.detached {
+            if id.is_empty() || detached_ids.contains(&id.as_str()) {
+                return Err(format!("invalid or duplicate drive id {id:?}"));
+            }
+            detached_ids.push(id.as_str());
+        }
+    }
+    let mut matched = vec![false; detached_ids.len()];
+    for dev_id in &blk_devices {
+        let Some(pos) = detached_ids.iter().position(|&id| id == dev_id.as_str()) else {
+            return Err(format!(
+                "expected -drive if=none,id={dev_id} for -device virtio-blk-device,drive={dev_id}"
+            ));
+        };
+        if matched[pos] {
+            return Err(format!("duplicate -device for drive {dev_id:?}"));
+        }
+        matched[pos] = true;
+    }
+    if matched.iter().any(|&m| !m) {
         return Err(
             "expected -device virtio-blk-device,drive=ID for a drive with if=none,id=ID".into(),
         );
+    }
+    if drives.len() + rng_count > MAX_VIRTIO {
+        return Err(format!("at most {MAX_VIRTIO} VirtIO devices are supported"));
     }
     Ok(Some(Config {
         kernel: kernel.ok_or_else(usage)?,
@@ -147,18 +194,19 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, Str
         mib,
         smp,
         cpu,
-        drive,
+        drives,
+        rng_count,
         lenient,
     }))
 }
 
-fn open_drive(drive: &Drive) -> Result<dev::virtio::VirtioBlock, Box<dyn Error>> {
+fn open_drive(drive: &Drive) -> Result<VirtioBlock, Box<dyn Error>> {
     let file = std::fs::File::options()
         .read(true)
         .write(!drive.read_only)
         .open(&drive.path)
         .map_err(|e| format!("{}: {e}", drive.path.display()))?;
-    Ok(dev::virtio::VirtioBlock::new(file, drive.read_only)?)
+    Ok(VirtioBlock::new(file, drive.read_only)?)
 }
 
 fn run(config: Config) -> Result<(), Box<dyn Error>> {
@@ -166,16 +214,23 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
         return Err("this host lacks FMA, which armemu requires".into());
     }
     let ram = Arc::new(ram::Ram::new(RAM_BASE, (config.mib << 20) as usize)?);
-    let disk = config.drive.as_ref().map(open_drive).transpose()?;
+    let mut devices = Vec::with_capacity(config.drives.len() + config.rng_count);
+    for drive in &config.drives {
+        devices.push(VirtioDev::Block(open_drive(drive)?));
+    }
+    for _ in 0..config.rng_count {
+        devices.push(VirtioDev::Rng(VirtioRng::default()));
+    }
     let (entry, tree) = loader::load(
         &ram,
         &config.kernel,
         config.initrd.as_deref(),
         &config.cmdline,
-        disk.is_some(),
+        devices.len(),
         config.smp,
     )?;
-    let board = Arc::new(Board::new(Arc::clone(&ram), config.smp, disk));
+    let board = Arc::new(Board::with_devices(Arc::clone(&ram), config.smp, devices));
+    board.start_io_workers();
     let wake = Arc::clone(&board);
     board.attach_console(console::start(move || wake.notify_console()));
     let trace = std::env::var_os("ARMEMU_TRACE").is_some_and(|value| value == "1");
@@ -261,7 +316,8 @@ mod tests {
                 mib: 512,
                 smp: 4,
                 cpu: Profile::NeoverseN1,
-                drive: None,
+                drives: Vec::new(),
+                rng_count: 0,
                 lenient: false,
             }
         );
@@ -275,8 +331,10 @@ mod tests {
 
     #[test]
     fn drives() {
-        let drive =
-            |text| args(&["-kernel", "Image", "-drive", text]).map(|c| c.unwrap().drive.unwrap());
+        let drive = |text| {
+            args(&["-kernel", "Image", "-drive", text])
+                .map(|c| c.unwrap().drives.into_iter().next().unwrap())
+        };
         assert_eq!(
             drive("file=disk.img,format=raw,if=virtio"),
             Ok(Drive {
@@ -307,8 +365,23 @@ mod tests {
         assert!(pair("virtio-blk-device,drive=d1").is_err());
         assert!(pair("virtio-net-device").is_err());
         assert!(args(&["-kernel", "Image", "-device", "virtio-blk-device,drive=d0"]).is_err());
-        let twice = ["-kernel", "Image", "-drive", "file=a", "-drive", "file=b"];
-        assert!(args(&twice).is_err());
+        // Multiple drives and virtio-rng-device are supported up to MAX_VIRTIO.
+        let multi = args(&[
+            "-kernel",
+            "Image",
+            "-drive",
+            "file=root.img,format=raw,if=virtio",
+            "-drive",
+            "file=seed.iso,media=cdrom,if=none,id=cidata",
+            "-device",
+            "virtio-blk-device,drive=cidata",
+            "-device",
+            "virtio-rng-device,id=rng0",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(multi.drives.len(), 2);
+        assert_eq!(multi.rng_count, 1);
     }
 
     #[test]

@@ -87,6 +87,14 @@ impl Ram {
         (offset < self.len as u64).then_some((offset >> 12) as usize)
     }
 
+    /// Host pointer to `[pa .. pa + len)` if the entire range lies inside guest RAM.
+    #[inline]
+    pub fn host_range(&self, pa: u64, len: usize) -> Option<*mut u8> {
+        let offset = self.offset(pa, len)?;
+        // SAFETY: `offset + len <= self.len`, so the pointer lies in the mapping.
+        Some(unsafe { self.ptr.as_ptr().add(offset) })
+    }
+
     /// Host pointer to the start of the 4 KiB page at `pa`, for the TLB.
     #[inline]
     pub fn page_ptr(&self, pa: u64) -> Option<*mut u8> {
@@ -294,51 +302,6 @@ impl Ram {
             done += n as usize;
         }
         self.invalidate_code_range(pa, len);
-        Some(Ok(()))
-    }
-
-    /// Writes `len` bytes from guest RAM directly to `fd` at `file_offset` via `pwrite(2)`.
-    /// Returns `None` if `[pa, pa + len)` lies outside guest RAM.
-    pub fn write_to_fd(
-        &self,
-        pa: u64,
-        fd: RawFd,
-        file_offset: u64,
-        len: usize,
-    ) -> Option<Result<()>> {
-        let offset = self.offset(pa, len)?;
-        let mut done = 0usize;
-        while done < len {
-            let Some(pos) = file_offset
-                .checked_add(done as u64)
-                .and_then(|p| libc::off_t::try_from(p).ok())
-            else {
-                return Some(Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    "file offset overflow",
-                )));
-            };
-            // SAFETY: `[offset + done .. offset + len)` lies within the RAM mapping.
-            let n = unsafe {
-                libc::pwrite(
-                    fd,
-                    self.ptr.as_ptr().add(offset + done).cast::<libc::c_void>(),
-                    len - done,
-                    pos,
-                )
-            };
-            if n < 0 {
-                let err = Error::last_os_error();
-                if err.kind() == ErrorKind::Interrupted {
-                    continue;
-                }
-                return Some(Err(err));
-            }
-            if n == 0 {
-                return Some(Err(Error::new(ErrorKind::WriteZero, "short pwrite")));
-            }
-            done += n as usize;
-        }
         Some(Ok(()))
     }
 }
