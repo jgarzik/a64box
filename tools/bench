@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Compare cold boots and checked guest workloads over a serial console."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import select
+import statistics
+import subprocess
+import sys
+import time
+
+CMDLINE = "console=ttyAMA0 rdinit=/bin/sh quiet"
+HASH = (b"c990d1158b934aa75c53ddd593583adad7ff72dccddb0fa8b61355c74729ee32"
+        b"0b97dc35d8d68c67f7eff85fbc9721240db88cecbf8a1f3f158bb61f44cf5126")
+ROUNDTRIP = (b"92ef97a110139b37d668177acf7b823e71e1eb179a9e28de6a8756f061ecb19c"
+             b"13746a37122e23015b578c0b1fb092a3c0f93a12412d10bf813497dfe74a9c5f")
+
+
+def prompt(vm, command=None):
+    if command:
+        vm.stdin.write(command + b"\n")
+        vm.stdin.flush()
+    deadline = time.monotonic() + 180
+    data = bytearray()
+    while not data.endswith(b"\n# "):
+        if not select.select([vm.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+            raise TimeoutError(data[-2000:])
+        chunk = os.read(vm.stdout.fileno(), 4096)
+        data.extend(chunk)
+        if not chunk or len(data) > 4 * 1024 * 1024:
+            raise RuntimeError(data[-2000:])
+    return data.replace(b"\r", b"")
+
+
+def measure(command):
+    started = time.monotonic()
+    vm = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT)
+    try:
+        banner = prompt(vm)
+        times = {"boot": time.monotonic() - started}
+        if b"BusyBox" not in banner or b"Ubuntu" not in banner:
+            raise RuntimeError(banner)
+        result = prompt(vm, b"uname -a; mkdir /proc && mount -t proc proc /proc && cat /proc/1/comm")
+        if not re.search(rb"Linux .*7\.0\.0-30-generic .*aarch64 GNU/Linux\nsh\n", result):
+            raise RuntimeError(result)
+        print((banner + result).decode(errors="replace"), file=sys.stderr)
+        for name, task, digest in [
+            ("sha512", b"sha512sum /usr/bin/sha512sum", HASH),
+            ("gzip", b"gzip -c /usr/bin/busybox | gzip -dc | sha512sum", ROUNDTRIP),
+        ]:
+            started = time.monotonic()
+            output = prompt(vm, b"for i in 1 2 3 4; do " + task + b"; done")
+            times[name] = time.monotonic() - started
+            if output.count(digest) != 4:
+                raise RuntimeError(output)
+        output, _ = vm.communicate(b"poweroff -f\n", timeout=10)
+        if vm.returncode or b"Power down" not in output:
+            raise RuntimeError(output)
+        return times
+    finally:
+        if vm.poll() is None:
+            vm.kill()
+            vm.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("boot", type=Path)
+    parser.add_argument("--qemu", default="qemu-system-aarch64")
+    parser.add_argument("--armemu", default="target/release/armemu")
+    parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--only", choices=["qemu", "armemu"])
+    args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("--runs must be positive")
+    common = ["-m", "2048", "-smp", "1", "-kernel", str(args.boot / "Image"),
+              "-initrd", str(args.boot / "initrd"), "-append", CMDLINE]
+    commands = {
+        "qemu": [args.qemu, "-accel", "tcg", "-machine", "virt-8.2,gic-version=2",
+                 "-cpu", "cortex-a57", "-nodefaults", "-display", "none",
+                 "-serial", "stdio"] + common,
+        "armemu": [args.armemu, "-machine", "virt", "-nographic"] + common,
+    }
+    order = [args.only] if args.only else list(commands)
+    results = {name: [] for name in order}
+    for _ in range(args.runs):
+        for name in order:
+            times = measure(commands[name])
+            results[name].append(times)
+            print(json.dumps({"engine": name, "seconds": times}), flush=True)
+        order.reverse()
+    medians = {name: {task: statistics.median(r[task] for r in rows)
+                      for task in rows[0]} for name, rows in results.items()}
+    print(json.dumps({"median_seconds": medians}))
+    if not args.only:
+        ratios = {task: medians["armemu"][task] / value
+                  for task, value in medians["qemu"].items()}
+        print(json.dumps({"armemu_over_qemu": ratios}))
+        return int(max(ratios.values()) > 1.10)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
