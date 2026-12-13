@@ -49,8 +49,8 @@ pub const FLAG_SP_SEL: u8 = 1 << 3;
 pub const FLAG_LSE: u8 = 1 << 4;
 pub const FLAG_DZE: u8 = 1 << 5;
 
-const MAX_BLOCKS: usize = 3;
-const MAX_INSNS: usize = 48;
+const MAX_BLOCKS: usize = 4;
+const MAX_INSNS: usize = 64;
 
 // Exact compile-time offsets into `#[repr(C)] Cpu` (with `ArchState` at offset 0).
 const OFF_X0: i32 = offset_of!(Cpu, arch) as i32;
