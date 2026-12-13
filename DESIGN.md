@@ -71,11 +71,23 @@ reports a Cortex-A57 identity.
 - **Precise exceptions.** An instruction commits the PC and its register
   writeback only after every faultable operation succeeds. An access that
   crosses a page translates both pages before it writes either.
-- **Shared decode.** The integer decoder produces a compact operation form
-  and resolves `XZR` versus `SP` at decode time. The interpreter consumes
-  it today; the native emitter is its second intended consumer.
-- **Loud gaps.** An unimplemented encoding stops the machine with the
-  instruction, PC and register state. It never executes as a no-op.
+- **Shared decode.** The decoder follows the Arm ARM encoding index and
+  turns each word into a typed operation of at most 16 bytes, small enough
+  to cache per page. The interpreter consumes it today; the native emitter
+  is its second intended consumer. AdvSIMD words decode inside their
+  executor, by encoding class.
+- **Three outcomes.** An unallocated encoding raises the guest's undefined
+  instruction exception. An allocated encoding armemu lacks stops the
+  machine with the instruction and PC. Nothing executes as a no-op.
+- **System registers.** Registers are keyed by their packed encoding. EL0
+  access rules and the EL1 trap controls apply before any side effect, and
+  registers of absent extensions are undefined, matching the ID registers.
+- **Floating point.** Arithmetic runs on host SSE and FMA under an `MXCSR`
+  built from `FPCR`, inside one assembly block, so Rust code never sees a
+  changed FP environment. Software handles what x86 defines differently:
+  NaN selection and the positive default NaN, underflow detected before
+  rounding, and flush-to-zero flags. Conversions, rounding, comparisons and
+  estimates use integer arithmetic. The host must support FMA.
 - **Exclusive monitor.** One address is tracked. Exceptions and `CLREX`
   clear it.
 
@@ -102,9 +114,13 @@ direct-mapped software TLB. Separate tables per access kind and exception
 level make a hit a single tag compare with no permission check.
 
 Only RAM pages enter the TLB. Device addresses always miss, which routes
-every MMIO access through the board. Writes to translation control
-registers and every invalidation instruction flush the whole TLB. This
-trades flush cost for an invalidation path with no partial-coverage bugs.
+every MMIO access through the board.
+
+The TLB keeps eight sets of tables, each tagged with an ASID. A context
+switch selects the set for the new ASID instead of flushing, so returning
+to a process finds its translations intact. `TLBI` by address clears the
+page from every set, `TLBI` by ASID clears one set, and writes to `SCTLR`
+or `TCR` clear everything.
 
 ### Hardware-assisted translation
 
@@ -221,9 +237,11 @@ devices.
 
 Timers derive from the host monotonic clock rather than an instruction
 count, so guest time tracks wall time. The CPU loop polls for interrupts at
-a fixed instruction interval. `WFI` sleeps the host thread until an
-interrupt is pending. A helper thread reads stdin into a bounded queue so
-console input never blocks the CPU loop.
+a fixed instruction interval. `WFI` parks the host thread until a timer
+deadline or console input. A helper thread reads stdin into a bounded queue
+and unparks the CPU thread, so input never blocks the CPU loop and never
+waits for it. Devices are plain structs that the board dispatches to by
+address range, with no dynamic dispatch on the access path.
 
 The target is a versioned QEMU `virt` baseline: GICv3, VirtIO block and
 network over MMIO and PCI, raw and QCOW2 images, UEFI firmware, user-mode
@@ -241,7 +259,10 @@ between them is not independent.
 
 Differential tests generate random instructions and sequences, compare
 registers, memory and exceptions, and keep each minimized failure as a
-regression test. Concurrent tests accept every outcome ARM permits.
+regression test. `tools/difftest` does this today for single instructions
+of every implemented class, against QEMU, on each CI run. Where the
+architecture leaves a choice, armemu makes the choice QEMU makes.
+Concurrent tests accept every outcome ARM permits.
 
 ## Security
 

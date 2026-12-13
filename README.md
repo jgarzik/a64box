@@ -36,15 +36,16 @@ under mixed load for months.
 
 armemu is an early prototype. A Rust interpreter executes one vCPU at EL0 and
 EL1 on a minimal `virt` board with a GICv2, generic timer and PL011 console.
-It boots the Ubuntu Server 26.04.1 kernel and starts `/init` from the
-initramfs. Scalar floating point is unimplemented, so the rescue shell stops
-before its prompt. Native translation does not exist yet. The
-[roadmap](doc/roadmap.md) lists what remains.
+It boots Ubuntu Server 26.04.1 from its kernel and initramfs to an
+interactive BusyBox rescue shell. Differential tests check every implemented
+instruction class against QEMU. The guest has no storage or network device
+yet, and native translation does not exist. The [roadmap](doc/roadmap.md)
+lists what remains.
 
 ## Quick start
 
 Install a stable Rust toolchain, then build and boot an uncompressed arm64
-`Image` with an initramfs.
+`Image`, usually with an initramfs.
 
 ```bash
 cargo build --release
@@ -62,10 +63,12 @@ extract Ubuntu boot files with `tools/ubuntu`.
 cargo fmt --check
 cargo test --release --locked
 tools/check-entry
+tools/difftest
 ```
 
-`tools/check-entry` runs the same bare-metal guest on QEMU and armemu. Set
-`ARMEMU_TRACE=1` to log every executed instruction with register state.
+`tools/check-entry` runs the same bare-metal guest on QEMU and armemu.
+`tools/difftest` runs random instructions on both and compares the results.
+Set `ARMEMU_TRACE=1` to log every executed instruction with register state.
 [CONTRIBUTING.md](CONTRIBUTING.md) covers setup and debugging in full.
 
 ## Documentation

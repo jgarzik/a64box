@@ -28,6 +28,7 @@ cargo fmt --check
 cargo test --release --locked
 cargo build --release --locked
 tools/check-entry
+tools/difftest
 ```
 
 `tools/check-entry` assembles `tests/entry.S` and boots it on QEMU and on
@@ -35,6 +36,15 @@ armemu. The guest checks the boot registers, the device tree magic, a
 self-directed GIC interrupt and a stage-one translation fault with `ERET`
 recovery. It reports over the PL011 and powers down through PSCI. Pass
 `--qemu PATH` or `--armemu PATH` to select binaries.
+
+`tools/difftest` is the instruction oracle. It draws random encodings from
+each A64 instruction class and runs every one alone, from random register
+and memory contents, on QEMU and on armemu. The bare-metal runner in
+`tests/difftest.S` hashes the general and vector registers, flags, `FPSR`,
+any exception syndrome and a memory window after each case. The tool lists
+the cases whose hashes differ with a disassembly and the differing values.
+Name classes to restrict the run, and pass `--count`, `--seed` or `--list`
+to steer it. Add a class there with every new instruction group.
 
 Prepare Ubuntu boot files as the [user guide](doc/user-guide.md) shows for
 an end-to-end boot. [doc/benchmark.md](doc/benchmark.md) describes the timed
@@ -48,13 +58,14 @@ cargo run --release --locked --manifest-path experiments/Cargo.toml
 
 ## Debugging
 
-- **Unimplemented instructions.** armemu exits with the encoding, PC,
-  physical address, instruction count and register state. Decode the
-  encoding with `aarch64-linux-gnu-objdump` and add the semantics with a
-  unit test.
+- **Unimplemented instructions.** armemu exits with the encoding, PC and
+  instruction count. Decode the encoding with `aarch64-linux-gnu-objdump`,
+  then add the semantics with a unit test and a `tools/difftest` class.
+  Pass `--lenient` to raise an undefined-instruction exception in the
+  guest instead, which lets one run collect every gap.
 - **Instruction trace.** Set `ARMEMU_TRACE=1` to print the PC, encoding,
-  general registers and flags for every instruction on stderr. The trace is
-  large; bound it with a small guest or `head`.
+  exception level, flags and general registers for every instruction on
+  stderr. The trace is large; bound it with a small guest or `head`.
 - **Reference behaviour.** Run the same guest under QEMU with `-machine
   virt-8.2,gic-version=2 -cpu cortex-a57`, the configuration the checks use.
 
