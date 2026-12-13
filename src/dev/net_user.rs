@@ -12,6 +12,7 @@
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::time::{Duration, Instant};
 
 pub const GATEWAY_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
@@ -110,6 +111,9 @@ impl HostFwd {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TcpState {
+    /// Outbound non-blocking `connect()` in progress (`EINPROGRESS`), waiting
+    /// for host socket writability before replying `SYN|ACK` to the guest.
+    Connecting,
     /// Host initiated SYN to guest (`hostfwd`), waiting for guest SYN-ACK.
     SynSent,
     /// Active bidirectional stream.
@@ -601,6 +605,9 @@ impl UserNet {
             conn.last_active = now;
             conn.guest_window = window;
 
+            if conn.state == TcpState::Connecting {
+                return;
+            }
             if conn.state == TcpState::SynSent && (flags & (TCP_SYN | TCP_ACK) == TCP_SYN | TCP_ACK)
             {
                 conn.guest_seq = seq.wrapping_add(1);
@@ -673,37 +680,50 @@ impl UserNet {
             } else {
                 dst
             };
-            let target = SocketAddr::V4(SocketAddrV4::new(target_ip, dst_port));
-            match TcpStream::connect_timeout(&target, Duration::from_millis(200)) {
-                Ok(stream) => {
-                    if stream.set_nonblocking(true).is_err() || stream.set_nodelay(true).is_err() {
-                        return;
-                    }
+            match connect_tcp_nonblocking(target_ip, dst_port) {
+                Ok((stream, connected_now)) => {
+                    let _ = stream.set_nodelay(true);
                     let host_seq = self.next_seq();
                     let guest_seq = seq.wrapping_add(1);
-                    self.tcp_conns.push(TcpConn {
-                        guest_ip: src,
-                        guest_port: src_port,
-                        remote_ip: dst,
-                        remote_port: dst_port,
-                        host_seq: host_seq.wrapping_add(1),
-                        guest_seq,
-                        guest_window: window.max(TCP_MSS as u16),
-                        state: TcpState::Established,
-                        stream,
-                        to_host: VecDeque::new(),
-                        last_active: now,
-                    });
-                    self.emit_tcp(
-                        dst,
-                        dst_port,
-                        src,
-                        src_port,
-                        host_seq,
-                        guest_seq,
-                        TCP_SYN | TCP_ACK,
-                        &[],
-                    );
+                    if connected_now {
+                        self.tcp_conns.push(TcpConn {
+                            guest_ip: src,
+                            guest_port: src_port,
+                            remote_ip: dst,
+                            remote_port: dst_port,
+                            host_seq: host_seq.wrapping_add(1),
+                            guest_seq,
+                            guest_window: window.max(TCP_MSS as u16),
+                            state: TcpState::Established,
+                            stream,
+                            to_host: VecDeque::new(),
+                            last_active: now,
+                        });
+                        self.emit_tcp(
+                            dst,
+                            dst_port,
+                            src,
+                            src_port,
+                            host_seq,
+                            guest_seq,
+                            TCP_SYN | TCP_ACK,
+                            &[],
+                        );
+                    } else {
+                        self.tcp_conns.push(TcpConn {
+                            guest_ip: src,
+                            guest_port: src_port,
+                            remote_ip: dst,
+                            remote_port: dst_port,
+                            host_seq,
+                            guest_seq,
+                            guest_window: window.max(TCP_MSS as u16),
+                            state: TcpState::Connecting,
+                            stream,
+                            to_host: VecDeque::new(),
+                            last_active: now,
+                        });
+                    }
                 }
                 Err(_) => {
                     self.emit_tcp(
@@ -786,6 +806,56 @@ impl UserNet {
         let mut i = 0;
         while i < self.tcp_conns.len() {
             let conn = &mut self.tcp_conns[i];
+            if conn.state == TcpState::Connecting {
+                if poll_connect_ready(conn.stream.as_raw_fd()) {
+                    if matches!(conn.stream.take_error(), Ok(None)) {
+                        let syn_seq = conn.host_seq;
+                        conn.host_seq = syn_seq.wrapping_add(1);
+                        conn.state = TcpState::Established;
+                        conn.last_active = now;
+                        tcp_packets.push(TcpOut {
+                            src: conn.remote_ip,
+                            sp: conn.remote_port,
+                            dst: conn.guest_ip,
+                            dp: conn.guest_port,
+                            seq: syn_seq,
+                            ack: conn.guest_seq,
+                            flags: TCP_SYN | TCP_ACK,
+                            payload: Vec::new(),
+                        });
+                        i += 1;
+                    } else {
+                        tcp_packets.push(TcpOut {
+                            src: conn.remote_ip,
+                            sp: conn.remote_port,
+                            dst: conn.guest_ip,
+                            dp: conn.guest_port,
+                            seq: 0,
+                            ack: conn.guest_seq,
+                            flags: TCP_RST | TCP_ACK,
+                            payload: Vec::new(),
+                        });
+                        self.tcp_conns.swap_remove(i);
+                    }
+                    continue;
+                }
+                if now.duration_since(conn.last_active) > Duration::from_secs(5) {
+                    tcp_packets.push(TcpOut {
+                        src: conn.remote_ip,
+                        sp: conn.remote_port,
+                        dst: conn.guest_ip,
+                        dp: conn.guest_port,
+                        seq: 0,
+                        ack: conn.guest_seq,
+                        flags: TCP_RST | TCP_ACK,
+                        payload: Vec::new(),
+                    });
+                    self.tcp_conns.swap_remove(i);
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
             if now.duration_since(conn.last_active) > IDLE_TIMEOUT {
                 self.tcp_conns.swap_remove(i);
                 continue;
@@ -894,6 +964,123 @@ impl UserNet {
             self.emit_udp(src, sp, dst, dp, &payload);
         }
     }
+}
+
+/// Opens a non-blocking IPv4 TCP socket via raw Linux syscalls so unreachable
+/// destinations never stall the VirtIO-Net worker thread. Returns
+/// `(stream, true)` if connected immediately or `(stream, false)` on `EINPROGRESS`.
+fn connect_tcp_nonblocking(ip: Ipv4Addr, port: u16) -> io::Result<(TcpStream, bool)> {
+    const SYS_SOCKET: isize = 41;
+    const SYS_CONNECT: isize = 42;
+    const SYS_CLOSE: isize = 3;
+    const AF_INET: isize = 2;
+    const SOCK_STREAM: isize = 1;
+    const SOCK_NONBLOCK: isize = 0o4000;
+    const SOCK_CLOEXEC: isize = 0o2000000;
+    const IPPROTO_TCP: isize = 6;
+    const EINPROGRESS: isize = 115;
+
+    #[repr(C)]
+    struct SockAddrIn {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: [u8; 4],
+        sin_zero: [u8; 8],
+    }
+
+    let fd: isize;
+    // SAFETY: Linux x86-64 `socket(AF_INET, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, IPPROTO_TCP)`.
+    unsafe {
+        std::arch::asm!(
+            "syscall",
+            inlateout("rax") SYS_SOCKET => fd,
+            in("rdi") AF_INET,
+            in("rsi") SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+            in("rdx") IPPROTO_TCP,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    if fd < 0 {
+        return Err(io::Error::from_raw_os_error((-fd) as i32));
+    }
+
+    let sa = SockAddrIn {
+        sin_family: AF_INET as u16,
+        sin_port: port.to_be(),
+        sin_addr: ip.octets(),
+        sin_zero: [0; 8],
+    };
+    let ret: isize;
+    // SAFETY: `fd` is a valid open socket and `sa` is a valid 16-byte `sockaddr_in`.
+    unsafe {
+        std::arch::asm!(
+            "syscall",
+            inlateout("rax") SYS_CONNECT => ret,
+            in("rdi") fd,
+            in("rsi") (&sa as *const SockAddrIn) as usize,
+            in("rdx") std::mem::size_of::<SockAddrIn>(),
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    if ret == 0 || ret == -EINPROGRESS {
+        // SAFETY: `fd` is an owned, valid non-blocking TCP socket descriptor.
+        let stream = unsafe { TcpStream::from_raw_fd(fd as RawFd) };
+        Ok((stream, ret == 0))
+    } else {
+        // SAFETY: closing the newly created failed socket fd.
+        unsafe {
+            std::arch::asm!(
+                "syscall",
+                inlateout("rax") SYS_CLOSE => _,
+                in("rdi") fd,
+                lateout("rcx") _,
+                lateout("r11") _,
+                options(nostack),
+            );
+        }
+        Err(io::Error::from_raw_os_error((-ret) as i32))
+    }
+}
+
+/// Non-blocking zero-timeout `poll()` checking whether an in-progress TCP
+/// `connect()` has completed (either connected or errored).
+fn poll_connect_ready(fd: RawFd) -> bool {
+    const SYS_POLL: isize = 7;
+    const POLLOUT: i16 = 0x0004;
+    const POLLERR: i16 = 0x0008;
+    const POLLHUP: i16 = 0x0010;
+
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+
+    let mut pfd = PollFd {
+        fd,
+        events: POLLOUT,
+        revents: 0,
+    };
+    let ret: isize;
+    // SAFETY: `pfd` is valid for 1 `pollfd` element with timeout 0 (non-blocking).
+    unsafe {
+        std::arch::asm!(
+            "syscall",
+            inlateout("rax") SYS_POLL => ret,
+            in("rdi") (&mut pfd as *mut PollFd) as usize,
+            in("rsi") 1usize,
+            in("rdx") 0isize,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    ret > 0 && (pfd.revents & (POLLOUT | POLLERR | POLLHUP)) != 0
 }
 
 fn flush_to_host(conn: &mut TcpConn) {

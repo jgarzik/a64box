@@ -5,6 +5,8 @@ mod console;
 mod cpu;
 mod dev;
 mod fdt;
+#[cfg(test)]
+mod fuzz_tests;
 mod io_uring;
 mod loader;
 mod ram;
