@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Exercise the EL1 boot and exception contract on both machines."""
+
+import argparse
+from pathlib import Path
+import subprocess
+import tempfile
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--qemu", default="qemu-system-aarch64")
+parser.add_argument("--armemu", default="target/release/armemu")
+args = parser.parse_args()
+
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    obj = root / "entry.o"
+    image = root / "Image"
+    initrd = root / "initrd"
+    initrd.write_bytes(b"\0")
+    subprocess.run(["aarch64-linux-gnu-as", "tests/entry.S", "-o", obj], check=True)
+    subprocess.run(["aarch64-linux-gnu-objcopy", "-O", "binary", obj, image], check=True)
+    for engine in [
+        [args.qemu, "-accel", "tcg", "-machine", "virt-8.2,gic-version=2",
+         "-cpu", "cortex-a57", "-nodefaults", "-display", "none", "-serial", "stdio"],
+        [args.armemu],
+    ]:
+        result = subprocess.run(engine + ["-kernel", image, "-initrd", initrd, "-m", "256"],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                timeout=5, check=True)
+        if result.stdout != b"P":
+            raise SystemExit(f"{engine[0]} failed entry checks: {result.stdout!r}")
+        print(f"{engine[0]} passed")

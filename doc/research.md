@@ -23,3 +23,18 @@ cannot predict execution throughput or prove precise fault recovery.
 describes its A64 support as early. Its custom calling convention needs a
 compiler fork. A full-system CPU already has exception, MMU and block-link
 contracts that can be exercised with the distribution kernel.
+
+## Guest checks
+
+Build the release binary, then run `tools/check-entry` with GNU arm64
+binutils and QEMU installed. The assembly guest checks boot registers, the
+FDT magic, a self-directed GIC interrupt and a stage-1 translation fault.
+It checks register state and syndrome in the handler, resumes with `ERET`
+and reports the result over PL011 before powering down.
+
+Run `taskset -c 2 tools/bench target/ubuntu` on an otherwise idle host.
+Choose a CPU in the allowed affinity set. Both scripts accept `--qemu PATH`
+and `--armemu PATH`. The benchmark exits unsuccessfully if any median
+elapsed time exceeds the corresponding QEMU median by more than 10%.
+It prints individual samples as JSON lines to stdout and shell evidence
+to stderr. Redirect stdout to keep a machine-readable record.
