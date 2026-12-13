@@ -257,8 +257,13 @@ fn net_worker_loop(
     let mut tx_scratch = Vec::with_capacity(2048);
     let mut rx_buf = [0u8; 2048];
 
+    let mut busy = false;
     loop {
-        if signal.wait_timeout(Duration::from_millis(2)) {
+        if !busy {
+            if signal.wait_timeout(Duration::from_millis(2)) {
+                return;
+            }
+        } else if signal.wait_timeout(Duration::ZERO) {
             return;
         }
         // 1. Pop all available TX frames under the device lock, then transmit outside the lock.
@@ -300,9 +305,11 @@ fn net_worker_loop(
             backend.send_frame(frame);
         }
 
-        // 2. Poll incoming RX frames and deliver to guest RX queue.
+        // 2. Poll incoming RX frames and deliver a batch (up to 64) to guest RX queue,
+        //    raising one batched IRQ per pass while holding `slot.lock()`.
         let mut delivered = 0usize;
-        while delivered < 32 {
+        let mut batch_raised = false;
+        while delivered < 64 {
             let rx_ready = {
                 let guard = slot.lock().unwrap();
                 let crate::dev::VirtioDev::Net(net) = &*guard else {
@@ -326,29 +333,26 @@ fn net_worker_loop(
             let crate::dev::VirtioDev::Net(net) = &mut *guard else {
                 return;
             };
-            let mut stop_rx = false;
-            let rx_raised = match net.deliver_rx_frame(&ram, &rx_buf[..n]) {
+            match net.deliver_rx_frame(&ram, &rx_buf[..n]) {
                 Some(true) => {
                     delivered += 1;
-                    true
+                    batch_raised = true;
                 }
-                Some(false) => {
-                    stop_rx = true;
-                    false
-                }
+                Some(false) => break,
                 None => {
                     net.mmio.fail();
-                    stop_rx = true;
-                    true
+                    batch_raised = true;
+                    break;
                 }
-            };
-            if rx_raised {
-                irq_cb(net.mmio.interrupt());
-            }
-            if stop_rx {
-                break;
             }
         }
+        if batch_raised {
+            let guard = slot.lock().unwrap();
+            if let crate::dev::VirtioDev::Net(net) = &*guard {
+                irq_cb(net.mmio.interrupt());
+            }
+        }
+        busy = delivered >= 64 || !tx_frames.is_empty();
     }
 }
 

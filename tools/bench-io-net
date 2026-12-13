@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Matched alternating A/B block I/O (raw + QCOW2) and VirtIO-Net benchmarks vs QEMU."""
+
+import argparse
+import os
+from pathlib import Path
+import select
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+CMDLINE = "console=ttyAMA0 break=pre-multipath quiet"
+PAYLOAD_16M = b"A" * (16 * 1024 * 1024)
+HDR_16M = (
+    f"HTTP/1.0 200 OK\r\nContent-Length: {len(PAYLOAD_16M)}\r\nConnection: close\r\n\r\n"
+).encode()
+RESP_OK = b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+
+
+def start_http_server():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(64)
+    srv.settimeout(0.5)
+    port = srv.getsockname()[1]
+    stop = threading.Event()
+
+    def handle(conn):
+        with conn:
+            conn.settimeout(30.0)
+            try:
+                req = conn.recv(4096)
+                if b"GET /16m" in req:
+                    conn.sendall(HDR_16M)
+                    mv = memoryview(PAYLOAD_16M)
+                    off = 0
+                    while off < len(PAYLOAD_16M):
+                        n = conn.send(mv[off:off + 65536])
+                        if n <= 0:
+                            break
+                        off += n
+                else:
+                    conn.sendall(RESP_OK)
+            except OSError:
+                pass
+
+    def serve():
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+        srv.close()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    return port, stop, t
+
+
+def prompt(vm, cmd=None, timeout=180):
+    if cmd is not None:
+        vm.stdin.write(cmd + b"\n")
+        vm.stdin.flush()
+    buf = bytearray()
+    dl = time.monotonic() + timeout
+    while not buf.endswith((b"\n(initramfs) ", b"\n(initramfs) \x1b[6n")):
+        rem = max(0.0, dl - time.monotonic())
+        if not select.select([vm.stdout], [], [], rem)[0]:
+            raise TimeoutError(buf[-1200:])
+        chunk = os.read(vm.stdout.fileno(), 4096)
+        buf.extend(chunk)
+        if not chunk:
+            raise RuntimeError(buf[-1200:])
+    return buf.replace(b"\r", b"").decode(errors="replace")
+
+
+def bench_once(engine, args, work, http_port):
+    raw_path = work / f"{engine}.raw"
+    qcow_path = work / f"{engine}.qcow2"
+    for p in (raw_path, qcow_path):
+        if p.exists():
+            p.unlink()
+    with open(raw_path, "wb") as f:
+        f.truncate(96 * 1024 * 1024)
+    subprocess.run(
+        ["qemu-img", "create", "-f", "qcow2", str(qcow_path), "64M"],
+        check=True, stdout=subprocess.DEVNULL,
+    )
+
+    common = [
+        "-cpu", args.cpu, "-smp", str(args.smp), "-m", "1024",
+        "-kernel", str(args.boot / "Image"),
+        "-initrd", str(args.boot / "initrd"),
+        "-append", CMDLINE,
+        "-drive", f"file={raw_path},format=raw,if=none,id=d0",
+        "-device", "virtio-blk-device,drive=d0",
+        "-drive", f"file={qcow_path},format=qcow2,if=none,id=d1",
+        "-device", "virtio-blk-device,drive=d1",
+        "-netdev", "user,id=n0",
+        "-device", "virtio-net-device,netdev=n0",
+    ]
+    if engine == "qemu":
+        cmd = [
+            args.qemu, "-accel", "tcg",
+            "-machine", "virt-8.2,gic-version=2",
+            "-nodefaults", "-display", "none", "-serial", "stdio",
+        ] + common
+    else:
+        cmd = [args.armemu, "-machine", "virt", "-nographic"] + common
+
+    vm = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT)
+    try:
+        prompt(vm)
+        setup_out = prompt(vm, (
+            b"for m in virtio_mmio virtio_blk virtio_net; do modprobe $m 2>/dev/null || true; done; "
+            b"IF=$(ls /sys/class/net | grep -v '^lo$' | head -n1); "
+            b"ip link set $IF up 2>/dev/null || ifconfig $IF up; "
+            b"ip addr add 10.0.2.15/24 dev $IF 2>/dev/null || ifconfig $IF 10.0.2.15 netmask 255.255.255.0; "
+            b"ip route add default via 10.0.2.2 2>/dev/null || route add default gw 10.0.2.2; "
+            + f"wget -q -O - http://10.0.2.2:{http_port}/ok && echo _WARM_".encode()
+        ))
+        if "\nOK_WARM_\n" not in setup_out:
+            raise RuntimeError(f"network warmup failed on {engine}:\n{setup_out}")
+
+        res = {}
+        t0 = time.monotonic()
+        prompt(vm, b"dd if=/dev/zero of=/dev/vda bs=65536 count=1024 2>/dev/null; sync")
+        res["raw_wr_s"] = time.monotonic() - t0
+
+        prompt(vm, b"echo 3 > /proc/sys/vm/drop_caches")
+        t0 = time.monotonic()
+        prompt(vm, b"dd if=/dev/vda of=/dev/null bs=65536 count=1024 2>/dev/null")
+        res["raw_rd_s"] = time.monotonic() - t0
+
+        prompt(vm, b"echo 3 > /proc/sys/vm/drop_caches")
+        t0 = time.monotonic()
+        prompt(vm, b"dd if=/dev/vda of=/dev/null bs=4096 count=4096 2>/dev/null")
+        res["raw_4k_s"] = time.monotonic() - t0
+
+        t0 = time.monotonic()
+        prompt(vm, b"dd if=/dev/zero of=/dev/vdb bs=65536 count=512 2>/dev/null; sync")
+        res["qcow_wr_s"] = time.monotonic() - t0
+
+        prompt(vm, b"echo 3 > /proc/sys/vm/drop_caches")
+        t0 = time.monotonic()
+        prompt(vm, b"dd if=/dev/vdb of=/dev/null bs=65536 count=512 2>/dev/null")
+        res["qcow_rd_s"] = time.monotonic() - t0
+
+        t0 = time.monotonic()
+        wout = prompt(vm, f"N=$(wget -q -O - http://10.0.2.2:{http_port}/16m | wc -c); echo BYTES=$N".encode())
+        dt = time.monotonic() - t0
+        if "\nBYTES=16777216\n" not in wout:
+            raise RuntimeError(f"wget 16m failed on {engine}:\n{wout}")
+        res["tcp_rx_s"] = dt
+
+        t0 = time.monotonic()
+        rout = prompt(vm, f"OK=0; for i in $(seq 1 40); do [ \"$(wget -q -O - http://10.0.2.2:{http_port}/ok)\" = OK ] && OK=$((OK+1)); done; echo NREQ=$OK".encode())
+        dt = time.monotonic() - t0
+        if "\nNREQ=40\n" not in rout:
+            raise RuntimeError(f"wget 40x failed on {engine}:\n{rout}")
+        res["tcp_req_ms"] = (dt * 1000.0) / 40.0
+
+        vm.communicate(b"poweroff -f\n", timeout=15)
+        return res
+    finally:
+        if vm.poll() is None:
+            vm.kill()
+            vm.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("boot", type=Path, help="directory containing Image and initrd")
+    parser.add_argument("--qemu", default="qemu-system-aarch64")
+    parser.add_argument("--armemu", default="target/release/armemu")
+    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--smp", type=int, default=4)
+    parser.add_argument("--cpu", default="neoverse-n1", choices=["cortex-a57", "neoverse-n1"])
+    args = parser.parse_args()
+
+    http_port, stop_srv, srv_thread = start_http_server()
+    try:
+        with tempfile.TemporaryDirectory(prefix="armemu-ionet-bench-") as d:
+            work = Path(d)
+            order = ["armemu", "qemu"]
+            samples = {"armemu": [], "qemu": []}
+            for r in range(args.runs):
+                for eng in order:
+                    s = bench_once(eng, args, work, http_port)
+                    samples[eng].append(s)
+                    print(f"run {r+1} {eng:6s}: "
+                          f"raw_wr={64/s['raw_wr_s']:6.1f}M/s "
+                          f"raw_rd={64/s['raw_rd_s']:6.1f}M/s "
+                          f"raw_4k={16/s['raw_4k_s']:5.1f}M/s "
+                          f"qcow_wr={32/s['qcow_wr_s']:5.1f}M/s "
+                          f"qcow_rd={32/s['qcow_rd_s']:5.1f}M/s "
+                          f"tcp_rx={16/s['tcp_rx_s']:5.1f}M/s "
+                          f"tcp_req={s['tcp_req_ms']:5.2f}ms", flush=True)
+                order.reverse()
+            print(f"\n=== MEDIANS ({args.runs}-run A/B, {args.cpu} smp={args.smp}) ===", flush=True)
+            metrics = [
+                ("raw_wr  64M", "raw_wr_s",   64.0, "MiB/s"),
+                ("raw_rd  64M", "raw_rd_s",   64.0, "MiB/s"),
+                ("raw_4k  16M", "raw_4k_s",   16.0, "MiB/s"),
+                ("qcow_wr 32M", "qcow_wr_s",  32.0, "MiB/s"),
+                ("qcow_rd 32M", "qcow_rd_s",  32.0, "MiB/s"),
+                ("tcp_rx  16M", "tcp_rx_s",   16.0, "MiB/s"),
+                ("tcp_req 40x", "tcp_req_ms", None, "ms/rq"),
+            ]
+            for label, key, size_mib, unit in metrics:
+                ma = statistics.median(x[key] for x in samples["armemu"])
+                mq = statistics.median(x[key] for x in samples["qemu"])
+                if size_mib is not None:
+                    va, vq = size_mib / ma, size_mib / mq
+                    ratio = va / vq
+                else:
+                    va, vq = ma, mq
+                    ratio = vq / va
+                print(f"{label:12s}  armemu={va:7.2f} {unit:5s}  qemu={vq:7.2f} {unit:5s}  ratio={ratio:5.2f}x", flush=True)
+    finally:
+        stop_srv.set()
+        srv_thread.join(timeout=2)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

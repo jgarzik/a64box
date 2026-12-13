@@ -43,14 +43,18 @@ def prompt(vm, command=None, timeout=180):
     return data.replace(b"\r", b"")
 
 
-def start_echo_server():
+def start_http_server():
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", 0))
-    srv.listen(4)
+    srv.listen(8)
     srv.settimeout(0.5)
     port = srv.getsockname()[1]
     stop = threading.Event()
+    body = b"ARMEMU_SOAK_HTTP_OK"
+    resp = (
+        f"HTTP/1.0 200 OK\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+    ).encode() + body
 
     def serve():
         while not stop.is_set():
@@ -63,9 +67,8 @@ def start_echo_server():
             with conn:
                 conn.settimeout(5.0)
                 try:
-                    data = conn.recv(4096)
-                    if data:
-                        conn.sendall(b"ECHO:" + data)
+                    _ = conn.recv(4096)
+                    conn.sendall(resp)
                 except OSError:
                     pass
         srv.close()
@@ -120,7 +123,7 @@ def main():
             stdout=subprocess.DEVNULL,
         )
 
-        echo_port, stop_echo, echo_thread = start_echo_server()
+        http_port, stop_http, http_thread = start_http_server()
         fwd_port = free_port()
 
         env = os.environ.copy()
@@ -205,25 +208,20 @@ def main():
             else:
                 print(f"soak/virtio-rng         ok (device enumerated: {rng_out.strip().splitlines()[-2]})")
 
-            # 4. virtio-net (-netdev user): bring up interface, verify ARP/ICMP + outbound TCP echo
+            # 4. virtio-net (-netdev user): bring up interface and verify ARP + IPv4 + TCP HTTP NAT
             net_cmd = (
                 b"IF=$(ls /sys/class/net | grep -v '^lo$' | head -n1); "
-                b"echo NETIF=$IF; "
                 b"if [ -n \"$IF\" ]; then "
                 b"  ip link set $IF up 2>/dev/null || ifconfig $IF up; "
                 b"  ip addr add 10.0.2.15/24 dev $IF 2>/dev/null || ifconfig $IF 10.0.2.15 netmask 255.255.255.0; "
                 b"  ip route add default via 10.0.2.2 2>/dev/null || route add default gw 10.0.2.2; "
-                b"  ping -c 2 -W 3 10.0.2.2 && echo PING_OK; "
-                b"  if command -v nc >/dev/null 2>&1; then "
-                + f"printf 'armemu-soak' | nc -w 3 10.0.2.2 {echo_port} && echo ''; ".encode()
-                + b"  fi; "
-                b"fi"
+                + f"  BODY=$(wget -q -O - http://10.0.2.2:{http_port}/soak); echo \"GOT=$BODY\"; ".encode()
+                + b"fi"
             )
             net_out = prompt(vm, net_cmd).decode(errors="replace")
-            if "PING_OK" not in net_out:
-                raise RuntimeError(f"virtio-net ping failed:\n{net_out}")
-            tcp_note = "ARP/ICMP + TCP NAT echo" if "ECHO:armemu-soak" in net_out else "ARP/ICMP ok"
-            print(f"soak/virtio-net-user    ok ({tcp_note})")
+            if "\nGOT=ARMEMU_SOAK_HTTP_OK\n" not in net_out:
+                raise RuntimeError(f"virtio-net HTTP NAT check failed:\n{net_out}")
+            print("soak/virtio-net-user    ok (ARP + IPv4 + TCP HTTP NAT verified)")
 
             # 5. SMP + crypto + bounded code-cache soak
             soak_out = prompt(vm, (
@@ -242,8 +240,8 @@ def main():
             if vm.returncode != 0 or b"Power down" not in out:
                 raise RuntimeError(f"unclean poweroff rc={vm.returncode}")
         finally:
-            stop_echo.set()
-            echo_thread.join(timeout=2)
+            stop_http.set()
+            http_thread.join(timeout=2)
             if vm.poll() is None:
                 vm.kill()
                 vm.wait()

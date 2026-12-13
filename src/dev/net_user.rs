@@ -41,6 +41,7 @@ const MAX_TCP_CONNS: usize = 128;
 const MAX_UDP_FLOWS: usize = 64;
 const MAX_RX_QUEUE: usize = 256;
 const MAX_TO_HOST_BUF: usize = 256 * 1024;
+const TCP_RTO: Duration = Duration::from_millis(200);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +131,13 @@ struct TcpConn {
     remote_port: u16,
     /// Next sequence number we send to the guest.
     host_seq: u32,
+    /// Highest sequence number acknowledged by the guest (`guest_ack <= host_seq`).
+    guest_ack: u32,
+    /// Unacknowledged host->guest bytes `[guest_ack .. host_seq)` for window
+    /// tracking and fast/RTO retransmission.
+    unacked: VecDeque<u8>,
+    /// Consecutive duplicate ACKs seen for `guest_ack` (fast retransmit at 3).
+    dup_acks: u8,
     /// Next sequence number we expect from the guest.
     guest_seq: u32,
     guest_window: u16,
@@ -137,10 +145,13 @@ struct TcpConn {
     stream: TcpStream,
     /// Pending guest -> host bytes if host socket returned `WouldBlock`.
     to_host: VecDeque<u8>,
+    /// Host socket returned EOF; emit FIN once `unacked` is drained.
+    host_eof: bool,
     /// Guest has sent FIN; half-close (`shutdown(Write)`) once `to_host` drains.
     guest_fin: bool,
     /// `shutdown(Write)` has already been issued on `stream`.
     write_shut: bool,
+    last_tx: Instant,
     last_active: Instant,
 }
 
@@ -616,10 +627,37 @@ impl UserNet {
             if conn.state == TcpState::SynSent && (flags & (TCP_SYN | TCP_ACK) == TCP_SYN | TCP_ACK)
             {
                 conn.guest_seq = seq.wrapping_add(1);
+                conn.guest_ack = conn.host_seq;
                 conn.state = TcpState::Established;
                 let (h_seq, g_seq) = (conn.host_seq, conn.guest_seq);
                 self.emit_tcp(dst, dst_port, src, src_port, h_seq, g_seq, TCP_ACK, &[]);
                 return;
+            }
+
+            // Advance sliding send window on cumulative guest ACK, or trigger fast
+            // retransmit on 3 duplicate ACKs while data is in flight.
+            let mut fast_rtx: Option<(u32, Vec<u8>)> = None;
+            if flags & TCP_ACK != 0 {
+                let in_flight = conn.host_seq.wrapping_sub(conn.guest_ack);
+                let advance = ack.wrapping_sub(conn.guest_ack);
+                if advance > 0 && advance <= in_flight {
+                    let drop_bytes = (advance as usize).min(conn.unacked.len());
+                    conn.unacked.drain(..drop_bytes);
+                    conn.guest_ack = ack;
+                    conn.dup_acks = 0;
+                    conn.last_tx = now;
+                } else if advance == 0 && !conn.unacked.is_empty() && payload.is_empty() {
+                    conn.dup_acks = conn.dup_acks.saturating_add(1);
+                    if conn.dup_acks == 3 {
+                        let rtx_len = conn.unacked.len().min(TCP_MSS);
+                        let mut seg = Vec::with_capacity(rtx_len);
+                        for &b in conn.unacked.iter().take(rtx_len) {
+                            seg.push(b);
+                        }
+                        conn.last_tx = now;
+                        fast_rtx = Some((conn.guest_ack, seg));
+                    }
+                }
             }
 
             let mut need_ack = false;
@@ -644,10 +682,22 @@ impl UserNet {
 
             let (h_seq, g_seq, state, guest_fin) =
                 (conn.host_seq, conn.guest_seq, conn.state, conn.guest_fin);
+            if let Some((rtx_seq, seg)) = fast_rtx {
+                self.emit_tcp(
+                    dst,
+                    dst_port,
+                    src,
+                    src_port,
+                    rtx_seq,
+                    g_seq,
+                    TCP_PSH | TCP_ACK,
+                    &seg,
+                );
+            }
             if got_fin && state == TcpState::FinWait {
                 self.emit_tcp(dst, dst_port, src, src_port, h_seq, g_seq, TCP_ACK, &[]);
                 self.tcp_conns.swap_remove(idx);
-            } else if need_ack || guest_fin {
+            } else if need_ack || (got_fin && guest_fin) {
                 self.emit_tcp(dst, dst_port, src, src_port, h_seq, g_seq, TCP_ACK, &[]);
             }
             return;
@@ -679,19 +729,25 @@ impl UserNet {
                     let host_seq = self.next_seq();
                     let guest_seq = seq.wrapping_add(1);
                     if connected_now {
+                        let initial_next = host_seq.wrapping_add(1);
                         self.tcp_conns.push(TcpConn {
                             guest_ip: src,
                             guest_port: src_port,
                             remote_ip: dst,
                             remote_port: dst_port,
-                            host_seq: host_seq.wrapping_add(1),
+                            host_seq: initial_next,
+                            guest_ack: initial_next,
+                            unacked: VecDeque::new(),
+                            dup_acks: 0,
                             guest_seq,
-                            guest_window: window.max(TCP_MSS as u16),
+                            guest_window: window,
                             state: TcpState::Established,
                             stream,
                             to_host: VecDeque::new(),
+                            host_eof: false,
                             guest_fin: false,
                             write_shut: false,
+                            last_tx: now,
                             last_active: now,
                         });
                         self.emit_tcp(
@@ -711,13 +767,18 @@ impl UserNet {
                             remote_ip: dst,
                             remote_port: dst_port,
                             host_seq,
+                            guest_ack: host_seq,
+                            unacked: VecDeque::new(),
+                            dup_acks: 0,
                             guest_seq,
-                            guest_window: window.max(TCP_MSS as u16),
+                            guest_window: window,
                             state: TcpState::Connecting,
                             stream,
                             to_host: VecDeque::new(),
+                            host_eof: false,
                             guest_fin: false,
                             write_shut: false,
+                            last_tx: now,
                             last_active: now,
                         });
                     }
@@ -762,19 +823,25 @@ impl UserNet {
         for (stream, guest_ip, guest_port) in accepted {
             let remote_port = self.next_ephemeral();
             let host_seq = self.next_seq();
+            let initial_next = host_seq.wrapping_add(1);
             self.tcp_conns.push(TcpConn {
                 guest_ip,
                 guest_port,
                 remote_ip: GATEWAY_IP,
                 remote_port,
-                host_seq: host_seq.wrapping_add(1),
+                host_seq: initial_next,
+                guest_ack: initial_next,
+                unacked: VecDeque::new(),
+                dup_acks: 0,
                 guest_seq: 0,
                 guest_window: TCP_WINDOW,
                 state: TcpState::SynSent,
                 stream,
                 to_host: VecDeque::new(),
+                host_eof: false,
                 guest_fin: false,
                 write_shut: false,
+                last_tx: now,
                 last_active: now,
             });
             self.emit_tcp(
@@ -809,8 +876,11 @@ impl UserNet {
                 if poll_connect_ready(conn.stream.as_raw_fd()) {
                     if matches!(conn.stream.take_error(), Ok(None)) {
                         let syn_seq = conn.host_seq;
-                        conn.host_seq = syn_seq.wrapping_add(1);
+                        let next_seq = syn_seq.wrapping_add(1);
+                        conn.host_seq = next_seq;
+                        conn.guest_ack = next_seq;
                         conn.state = TcpState::Established;
+                        conn.last_tx = now;
                         conn.last_active = now;
                         tcp_packets.push(TcpOut {
                             src: conn.remote_ip,
@@ -860,59 +930,112 @@ impl UserNet {
                 continue;
             }
             flush_to_host(conn);
-            if conn.state == TcpState::Established
-                && self.rx_queue.len() + tcp_packets.len() < MAX_RX_QUEUE
-            {
-                let max_read = (conn.guest_window as usize).clamp(1, TCP_MSS);
-                match conn.stream.read(&mut buf[..max_read]) {
-                    Ok(0) => {
-                        let seq = conn.host_seq;
-                        conn.host_seq = conn.host_seq.wrapping_add(1);
-                        conn.last_active = now;
-                        let remove = conn.guest_fin;
-                        conn.state = TcpState::FinWait;
-                        tcp_packets.push(TcpOut {
-                            src: conn.remote_ip,
-                            sp: conn.remote_port,
-                            dst: conn.guest_ip,
-                            dp: conn.guest_port,
-                            seq,
-                            ack: conn.guest_seq,
-                            flags: TCP_FIN | TCP_ACK,
-                            payload: Vec::new(),
-                        });
-                        if remove {
-                            self.tcp_conns.swap_remove(i);
-                            continue;
+            if conn.state == TcpState::Established {
+                // RTO retransmission if guest missed a segment.
+                if !conn.unacked.is_empty()
+                    && now.duration_since(conn.last_tx) >= TCP_RTO
+                    && self.rx_queue.len() + tcp_packets.len() < MAX_RX_QUEUE
+                {
+                    let rtx_len = conn.unacked.len().min(TCP_MSS);
+                    let mut seg = Vec::with_capacity(rtx_len);
+                    for &b in conn.unacked.iter().take(rtx_len) {
+                        seg.push(b);
+                    }
+                    conn.last_tx = now;
+                    tcp_packets.push(TcpOut {
+                        src: conn.remote_ip,
+                        sp: conn.remote_port,
+                        dst: conn.guest_ip,
+                        dp: conn.guest_port,
+                        seq: conn.guest_ack,
+                        ack: conn.guest_seq,
+                        flags: TCP_PSH | TCP_ACK,
+                        payload: seg,
+                    });
+                }
+
+                // Burst host->guest segments strictly within the guest's advertised window.
+                let mut burst = 0usize;
+                let mut removed = false;
+                while !conn.host_eof
+                    && burst < 32
+                    && self.rx_queue.len() + tcp_packets.len() < MAX_RX_QUEUE
+                {
+                    let in_flight = conn.host_seq.wrapping_sub(conn.guest_ack) as usize;
+                    let win_avail = (conn.guest_window as usize).saturating_sub(in_flight);
+                    if win_avail == 0 {
+                        break;
+                    }
+                    let max_read = win_avail.min(TCP_MSS);
+                    match conn.stream.read(&mut buf[..max_read]) {
+                        Ok(0) => {
+                            conn.host_eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            let seq = conn.host_seq;
+                            conn.host_seq = conn.host_seq.wrapping_add(n as u32);
+                            if conn.unacked.is_empty() {
+                                conn.last_tx = now;
+                            }
+                            conn.unacked.extend(&buf[..n]);
+                            conn.last_active = now;
+                            burst += 1;
+                            tcp_packets.push(TcpOut {
+                                src: conn.remote_ip,
+                                sp: conn.remote_port,
+                                dst: conn.guest_ip,
+                                dp: conn.guest_port,
+                                seq,
+                                ack: conn.guest_seq,
+                                flags: TCP_PSH | TCP_ACK,
+                                payload: buf[..n].to_vec(),
+                            });
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            tcp_packets.push(TcpOut {
+                                src: conn.remote_ip,
+                                sp: conn.remote_port,
+                                dst: conn.guest_ip,
+                                dp: conn.guest_port,
+                                seq: conn.host_seq,
+                                ack: conn.guest_seq,
+                                flags: TCP_RST | TCP_ACK,
+                                payload: Vec::new(),
+                            });
+                            removed = true;
+                            break;
                         }
                     }
-                    Ok(n) => {
-                        let seq = conn.host_seq;
-                        conn.host_seq = conn.host_seq.wrapping_add(n as u32);
-                        conn.last_active = now;
-                        tcp_packets.push(TcpOut {
-                            src: conn.remote_ip,
-                            sp: conn.remote_port,
-                            dst: conn.guest_ip,
-                            dp: conn.guest_port,
-                            seq,
-                            ack: conn.guest_seq,
-                            flags: TCP_PSH | TCP_ACK,
-                            payload: buf[..n].to_vec(),
-                        });
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => (),
-                    Err(_) => {
-                        tcp_packets.push(TcpOut {
-                            src: conn.remote_ip,
-                            sp: conn.remote_port,
-                            dst: conn.guest_ip,
-                            dp: conn.guest_port,
-                            seq: conn.host_seq,
-                            ack: conn.guest_seq,
-                            flags: TCP_RST | TCP_ACK,
-                            payload: Vec::new(),
-                        });
+                }
+                if removed {
+                    self.tcp_conns.swap_remove(i);
+                    continue;
+                }
+                // Only emit FIN after all host data has been delivered and ACKed
+                // (or immediately if no unacked bytes remain).
+                if conn.host_eof
+                    && conn.unacked.is_empty()
+                    && self.rx_queue.len() + tcp_packets.len() < MAX_RX_QUEUE
+                {
+                    let seq = conn.host_seq;
+                    conn.host_seq = conn.host_seq.wrapping_add(1);
+                    conn.last_active = now;
+                    conn.last_tx = now;
+                    let remove = conn.guest_fin;
+                    conn.state = TcpState::FinWait;
+                    tcp_packets.push(TcpOut {
+                        src: conn.remote_ip,
+                        sp: conn.remote_port,
+                        dst: conn.guest_ip,
+                        dp: conn.guest_port,
+                        seq,
+                        ack: conn.guest_seq,
+                        flags: TCP_FIN | TCP_ACK,
+                        payload: Vec::new(),
+                    });
+                    if remove {
                         self.tcp_conns.swap_remove(i);
                         continue;
                     }
@@ -1335,5 +1458,121 @@ mod tests {
         assert!(HostFwd::parse("udp:127.0.0.1:5353-10.0.2.15:53").is_ok());
         assert!(HostFwd::parse("sctp::1-:2").is_err());
         assert!(HostFwd::parse("tcp::2222-:0").is_err());
+    }
+
+    #[test]
+    fn tcp_bulk_download_respects_guest_window_and_completes_without_stall() {
+        // Host server writes 128 KiB and closes; guest enforces a strict 8 KiB
+        // receive window (dropping any out-of-window segment just like Linux TCP).
+        const TOTAL: usize = 128 * 1024;
+        const WIN: u16 = 8192;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let payload: Vec<u8> = (0..TOTAL).map(|i| (i & 0xff) as u8).collect();
+            s.write_all(&payload).unwrap();
+        });
+
+        let mut net = UserNet::new(TEST_MAC, &[]).unwrap();
+        let guest_port = 40000u16;
+        let guest_isn = 0x1000_0000u32;
+
+        // Guest sends SYN to 10.0.2.2:port with window = 8 KiB.
+        let mut syn = vec![0u8; 20];
+        syn[0..2].copy_from_slice(&guest_port.to_be_bytes());
+        syn[2..4].copy_from_slice(&port.to_be_bytes());
+        syn[4..8].copy_from_slice(&guest_isn.to_be_bytes());
+        syn[12] = 0x50;
+        syn[13] = TCP_SYN;
+        syn[14..16].copy_from_slice(&WIN.to_be_bytes());
+        net.send_frame(&make_ipv4_frame(GUEST_IP, GATEWAY_IP, IP_PROTO_TCP, &syn));
+
+        let mut rx = [0u8; 2048];
+        let mut host_seq_next = 0u32;
+        let mut got_synack = false;
+        for _ in 0..100 {
+            if let Some(n) = net.recv_frame(&mut rx) {
+                let tcp = &rx[ETH_HLEN + 20..n];
+                let flags = tcp[13];
+                if flags & (TCP_SYN | TCP_ACK) == TCP_SYN | TCP_ACK {
+                    let isn = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+                    host_seq_next = isn.wrapping_add(1);
+                    got_synack = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(got_synack, "did not receive SYN+ACK");
+
+        // Send initial ACK completing handshake.
+        let send_ack = |net: &mut UserNet, ack_num: u32| {
+            let mut ack = vec![0u8; 20];
+            ack[0..2].copy_from_slice(&guest_port.to_be_bytes());
+            ack[2..4].copy_from_slice(&port.to_be_bytes());
+            ack[4..8].copy_from_slice(&guest_isn.wrapping_add(1).to_be_bytes());
+            ack[8..12].copy_from_slice(&ack_num.to_be_bytes());
+            ack[12] = 0x50;
+            ack[13] = TCP_ACK;
+            ack[14..16].copy_from_slice(&WIN.to_be_bytes());
+            net.send_frame(&make_ipv4_frame(GUEST_IP, GATEWAY_IP, IP_PROTO_TCP, &ack));
+        };
+        send_ack(&mut net, host_seq_next);
+
+        // Drain frames, asserting NO segment ever exceeds `[acked .. acked + WIN)`
+        // and that the entire 128 KiB payload arrives in order before FIN.
+        let mut acked = host_seq_next;
+        let mut received = Vec::with_capacity(TOTAL);
+        let mut got_fin = false;
+        let mut unacked_pkts = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !got_fin && Instant::now() < deadline {
+            if let Some(n) = net.recv_frame(&mut rx) {
+                let tcp = &rx[ETH_HLEN + 20..n];
+                let hdr_len = ((tcp[12] >> 4) as usize) * 4;
+                let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+                let flags = tcp[13];
+                let data = &tcp[hdr_len..];
+                if !data.is_empty() {
+                    let end_off = seq.wrapping_add(data.len() as u32).wrapping_sub(acked) as usize;
+                    assert!(
+                        end_off <= WIN as usize,
+                        "segment overflowed guest TCP window: end_off={end_off} > WIN={WIN}"
+                    );
+                    if seq == host_seq_next {
+                        received.extend_from_slice(data);
+                        host_seq_next = host_seq_next.wrapping_add(data.len() as u32);
+                        unacked_pkts += 1;
+                    }
+                }
+                if flags & TCP_FIN != 0 && seq.wrapping_add(data.len() as u32) == host_seq_next {
+                    host_seq_next = host_seq_next.wrapping_add(1);
+                    got_fin = true;
+                }
+                // Drain up to 16 frames before ACKing (just like VirtIO-Net worker
+                // bursting frames into the guest RX ring before Linux softirq ACKs).
+                if unacked_pkts >= 16 || got_fin {
+                    acked = host_seq_next;
+                    send_ack(&mut net, acked);
+                    unacked_pkts = 0;
+                }
+            } else {
+                if host_seq_next != acked {
+                    acked = host_seq_next;
+                    send_ack(&mut net, acked);
+                    unacked_pkts = 0;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        srv.join().unwrap();
+        assert!(
+            got_fin,
+            "stream stalled after {} / {} bytes",
+            received.len(),
+            TOTAL
+        );
+        assert_eq!(received.len(), TOTAL);
     }
 }
