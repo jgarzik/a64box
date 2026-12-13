@@ -640,6 +640,14 @@ fn discover_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Option<
     })
 }
 
+/// Instruction position inside a compiled region (eliminates passing
+/// `(idx, retired_before)` separately to every memory/atomic emitter).
+#[derive(Clone, Copy)]
+struct InsnPos {
+    idx: usize,
+    retired_before: i64,
+}
+
 /// Indirect helper call signatures imported lazily into each region.
 #[derive(Clone, Copy)]
 enum HelperSig {
@@ -724,9 +732,60 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         if delta == 0 {
             self.entry_pc
         } else {
-            let d = self.b.ins().iconst(I64, delta);
-            self.b.ins().iadd(self.entry_pc, d)
+            self.b.ins().iadd_imm_s(self.entry_pc, delta)
         }
+    }
+
+    #[inline]
+    fn emit_helper_call(&mut self, sig_kind: HelperSig, ptr: usize, args: &[Value]) -> Value {
+        let sig = self.sig(sig_kind);
+        let f = self.b.ins().iconst(I64, ptr as i64);
+        let call = self.b.ins().call_indirect(sig, f, args);
+        self.b.inst_results(call)[0]
+    }
+
+    #[inline]
+    fn emit_helper_void(&mut self, sig_kind: HelperSig, ptr: usize, args: &[Value]) {
+        let sig = self.sig(sig_kind);
+        let f = self.b.ins().iconst(I64, ptr as i64);
+        self.b.ins().call_indirect(sig, f, args);
+    }
+
+    /// Branches to the shared exit block with `EXIT_FAULT` when `status != 0`,
+    /// otherwise continues to `ok_blk`.
+    fn emit_fault_check(&mut self, status: Value, pos: InsnPos, ok_blk: Block) {
+        let is_fault = self.b.ins().icmp_imm_s(IntCC::NotEqual, status, 0);
+        let fault_pc = self.insn_pc(pos.idx);
+        let extra = self.b.ins().iconst(I64, pos.retired_before + 1);
+        let fault_code = self.b.ins().iconst(I64, EXIT_FAULT as i64);
+        self.b.ins().brif(
+            is_fault,
+            self.exit_blk,
+            &[fault_pc.into(), extra.into(), fault_code.into()],
+            ok_blk,
+            &[],
+        );
+    }
+
+    /// Checks whether unmasking `I` in `new_daif` with a pending `cpu.irq`
+    /// requires exiting immediately with `countdown = 0` to deliver the IRQ.
+    fn emit_irq_unmask_exit(&mut self, new_daif: Value, pos: InsnPos) {
+        let mem = MemFlagsData::trusted();
+        let irq = self.b.ins().load(I8, mem, self.cpu_ptr, OFF_CPU_IRQ);
+        let has_irq = self.b.ins().icmp_imm_s(IntCC::NotEqual, irq, 0);
+        let i_bit = self.b.ins().band_imm_u(new_daif, 2);
+        let unmasked = self.b.ins().icmp_imm_s(IntCC::Equal, i_bit, 0);
+        let deliver = self.b.ins().band(has_irq, unmasked);
+        let deliver_blk = self.b.create_block();
+        let cont_blk = self.b.create_block();
+        self.b.set_cold_block(deliver_blk);
+        self.b.ins().brif(deliver, deliver_blk, &[], cont_blk, &[]);
+        self.b.switch_to_block(deliver_blk);
+        let z32 = self.b.ins().iconst(I32, 0);
+        self.b.def_var(self.countdown_var, z32);
+        let next_pc = self.insn_pc(pos.idx + 1);
+        self.emit_exit(next_pc, pos.retired_before + 1, EXIT_CONTINUE);
+        self.b.switch_to_block(cont_blk);
     }
 
     #[inline]
@@ -865,131 +924,64 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             return self.b.ins().iconst(I8, 1);
         }
         let nzcv = self.get_nzcv();
-        let zero = self.b.ins().iconst(I32, 0);
         match c {
-            0 => {
-                // EQ: Z == 1
-                let m = self.b.ins().iconst(I32, 4);
-                let t = self.b.ins().band(nzcv, m);
-                self.b.ins().icmp(IntCC::NotEqual, t, zero)
+            0..=7 => {
+                // Single-flag tests: EQ/NE (Z=4), CS/CC (C=2), MI/PL (N=8), VS/VC (V=1).
+                let mask = [4i64, 2, 8, 1][(c >> 1) as usize];
+                let t = self.b.ins().band_imm_u(nzcv, mask);
+                let cc = if c & 1 == 0 {
+                    IntCC::NotEqual
+                } else {
+                    IntCC::Equal
+                };
+                self.b.ins().icmp_imm_s(cc, t, 0)
             }
-            1 => {
-                // NE: Z == 0
-                let m = self.b.ins().iconst(I32, 4);
-                let t = self.b.ins().band(nzcv, m);
-                self.b.ins().icmp(IntCC::Equal, t, zero)
-            }
-            2 => {
-                // CS/HS: C == 1
-                let m = self.b.ins().iconst(I32, 2);
-                let t = self.b.ins().band(nzcv, m);
-                self.b.ins().icmp(IntCC::NotEqual, t, zero)
-            }
-            3 => {
-                // CC/LO: C == 0
-                let m = self.b.ins().iconst(I32, 2);
-                let t = self.b.ins().band(nzcv, m);
-                self.b.ins().icmp(IntCC::Equal, t, zero)
-            }
-            4 => {
-                // MI: N == 1
-                let m = self.b.ins().iconst(I32, 8);
-                let t = self.b.ins().band(nzcv, m);
-                self.b.ins().icmp(IntCC::NotEqual, t, zero)
-            }
-            5 => {
-                // PL: N == 0
-                let m = self.b.ins().iconst(I32, 8);
-                let t = self.b.ins().band(nzcv, m);
-                self.b.ins().icmp(IntCC::Equal, t, zero)
-            }
-            6 => {
-                // VS: V == 1
-                let m = self.b.ins().iconst(I32, 1);
-                let t = self.b.ins().band(nzcv, m);
-                self.b.ins().icmp(IntCC::NotEqual, t, zero)
-            }
-            7 => {
-                // VC: V == 0
-                let m = self.b.ins().iconst(I32, 1);
-                let t = self.b.ins().band(nzcv, m);
-                self.b.ins().icmp(IntCC::Equal, t, zero)
-            }
-            8 => {
-                // HI: C == 1 && Z == 0  <=>  (nzcv & 6) == 2
-                let m = self.b.ins().iconst(I32, 6);
-                let t = self.b.ins().band(nzcv, m);
-                let two = self.b.ins().iconst(I32, 2);
-                self.b.ins().icmp(IntCC::Equal, t, two)
-            }
-            9 => {
-                // LS: !(C == 1 && Z == 0)
-                let m = self.b.ins().iconst(I32, 6);
-                let t = self.b.ins().band(nzcv, m);
-                let two = self.b.ins().iconst(I32, 2);
-                self.b.ins().icmp(IntCC::NotEqual, t, two)
-            }
-            10 | 11 => {
-                // GE (10): N == V; LT (11): N != V
-                let three = self.b.ins().iconst(I32, 3);
-                let n = self.b.ins().ushr(nzcv, three);
-                let x = self.b.ins().bxor(n, nzcv);
-                let one = self.b.ins().iconst(I32, 1);
-                let diff = self.b.ins().band(x, one);
-                let cc = if c == 10 {
+            8 | 9 => {
+                // HI (8): (nzcv & 6) == 2; LS (9): (nzcv & 6) != 2.
+                let t = self.b.ins().band_imm_u(nzcv, 6);
+                let cc = if c == 8 {
                     IntCC::Equal
                 } else {
                     IntCC::NotEqual
                 };
-                self.b.ins().icmp(cc, diff, zero)
+                self.b.ins().icmp_imm_s(cc, t, 2)
             }
-            12 | 13 => {
-                // GT (12): Z == 0 && N == V; LE (13): Z == 1 || N != V
-                let three = self.b.ins().iconst(I32, 3);
-                let n = self.b.ins().ushr(nzcv, three);
+            10..=13 => {
+                // GE/LT (10/11): N == V; GT/LE (12/13): Z == 0 && N == V.
+                let n = self.b.ins().ushr_imm_u(nzcv, 3);
                 let x = self.b.ins().bxor(n, nzcv);
-                let one = self.b.ins().iconst(I32, 1);
-                let nv_diff = self.b.ins().band(x, one);
-                let four = self.b.ins().iconst(I32, 4);
-                let z = self.b.ins().band(nzcv, four);
-                let both = self.b.ins().bor(z, nv_diff);
-                let cc = if c == 12 {
+                let mut diff = self.b.ins().band_imm_u(x, 1);
+                if c >= 12 {
+                    let z = self.b.ins().band_imm_u(nzcv, 4);
+                    diff = self.b.ins().bor(z, diff);
+                }
+                let cc = if c & 1 == 0 {
                     IntCC::Equal
                 } else {
                     IntCC::NotEqual
                 };
-                self.b.ins().icmp(cc, both, zero)
+                self.b.ins().icmp_imm_s(cc, diff, 0)
             }
             _ => unreachable!(),
         }
     }
 
     fn emit_nz(&mut self, value: Value, wide: bool) -> Value {
-        if wide {
-            let s63 = self.b.ins().iconst(I64, 63);
-            let n64 = self.b.ins().ushr(value, s63);
+        let (n_bit, is_z) = if wide {
+            let n64 = self.b.ins().ushr_imm_u(value, 63);
             let n32 = self.b.ins().ireduce(I32, n64);
-            let sh3 = self.b.ins().iconst(I32, 3);
-            let n = self.b.ins().ishl(n32, sh3);
-            let z0 = self.b.ins().iconst(I64, 0);
-            let is_z = self.b.ins().icmp(IntCC::Equal, value, z0);
-            let z32 = self.b.ins().uextend(I32, is_z);
-            let sh2 = self.b.ins().iconst(I32, 2);
-            let z = self.b.ins().ishl(z32, sh2);
-            self.b.ins().bor(n, z)
+            let is_z = self.b.ins().icmp_imm_s(IntCC::Equal, value, 0);
+            (n32, is_z)
         } else {
             let v32 = self.b.ins().ireduce(I32, value);
-            let s31 = self.b.ins().iconst(I32, 31);
-            let n_bit = self.b.ins().ushr(v32, s31);
-            let sh3 = self.b.ins().iconst(I32, 3);
-            let n = self.b.ins().ishl(n_bit, sh3);
-            let z0 = self.b.ins().iconst(I32, 0);
-            let is_z = self.b.ins().icmp(IntCC::Equal, v32, z0);
-            let z32 = self.b.ins().uextend(I32, is_z);
-            let sh2 = self.b.ins().iconst(I32, 2);
-            let z = self.b.ins().ishl(z32, sh2);
-            self.b.ins().bor(n, z)
-        }
+            let n32 = self.b.ins().ushr_imm_u(v32, 31);
+            let is_z = self.b.ins().icmp_imm_s(IntCC::Equal, v32, 0);
+            (n32, is_z)
+        };
+        let n = self.b.ins().ishl_imm_u(n_bit, 3);
+        let z32 = self.b.ins().uextend(I32, is_z);
+        let z = self.b.ins().ishl_imm_u(z32, 2);
+        self.b.ins().bor(n, z)
     }
 
     /// Computes `(result_u64, nzcv_i32)` matching `exec::add_with_carry(a, b, carry, wide)`.
@@ -1012,14 +1004,12 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             let c2 = self.b.ins().icmp(IntCC::UnsignedLessThan, sum, s1);
             let c_bool = self.b.ins().bor(c1, c2);
             let c32 = self.b.ins().uextend(I32, c_bool);
-            let one32 = self.b.ins().iconst(I32, 1);
-            let c_flag = self.b.ins().ishl(c32, one32);
+            let c_flag = self.b.ins().ishl_imm_u(c32, 1);
 
             let xa = self.b.ins().bxor(a, sum);
             let xb = self.b.ins().bxor(b, sum);
             let ov = self.b.ins().band(xa, xb);
-            let s63 = self.b.ins().iconst(I64, 63);
-            let v64 = self.b.ins().ushr(ov, s63);
+            let v64 = self.b.ins().ushr_imm_u(ov, 63);
             let v_flag = self.b.ins().ireduce(I32, v64);
 
             let nz = self.emit_nz(sum, true);
@@ -1039,17 +1029,14 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             if !compute_flags {
                 return (sum64, None);
             }
-            let s32 = self.b.ins().iconst(I64, 32);
-            let c_bit = self.b.ins().ushr(wide_sum, s32);
+            let c_bit = self.b.ins().ushr_imm_u(wide_sum, 32);
             let c32 = self.b.ins().ireduce(I32, c_bit);
-            let one32 = self.b.ins().iconst(I32, 1);
-            let c_flag = self.b.ins().ishl(c32, one32);
+            let c_flag = self.b.ins().ishl_imm_u(c32, 1);
 
             let xa = self.b.ins().bxor(a32, sum32);
             let xb = self.b.ins().bxor(b32, sum32);
             let ov = self.b.ins().band(xa, xb);
-            let s31 = self.b.ins().iconst(I32, 31);
-            let v_flag = self.b.ins().ushr(ov, s31);
+            let v_flag = self.b.ins().ushr_imm_u(ov, 31);
 
             let nz = self.emit_nz(sum64, false);
             let cv = self.b.ins().bor(c_flag, v_flag);
@@ -1063,22 +1050,21 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         if amount == 0 {
             return value;
         }
+        let amt = amount as i64;
         if wide {
-            let amt = self.b.ins().iconst(I64, amount as i64);
             match kind {
-                Shift::Lsl => self.b.ins().ishl(value, amt),
-                Shift::Lsr => self.b.ins().ushr(value, amt),
-                Shift::Asr => self.b.ins().sshr(value, amt),
-                Shift::Ror => self.b.ins().rotr(value, amt),
+                Shift::Lsl => self.b.ins().ishl_imm_u(value, amt),
+                Shift::Lsr => self.b.ins().ushr_imm_u(value, amt),
+                Shift::Asr => self.b.ins().sshr_imm_u(value, amt),
+                Shift::Ror => self.b.ins().rotr_imm_u(value, amt),
             }
         } else {
             let v32 = self.b.ins().ireduce(I32, value);
-            let amt = self.b.ins().iconst(I32, amount as i64);
             let r32 = match kind {
-                Shift::Lsl => self.b.ins().ishl(v32, amt),
-                Shift::Lsr => self.b.ins().ushr(v32, amt),
-                Shift::Asr => self.b.ins().sshr(v32, amt),
-                Shift::Ror => self.b.ins().rotr(v32, amt),
+                Shift::Lsl => self.b.ins().ishl_imm_u(v32, amt),
+                Shift::Lsr => self.b.ins().ushr_imm_u(v32, amt),
+                Shift::Asr => self.b.ins().sshr_imm_u(v32, amt),
+                Shift::Ror => self.b.ins().rotr_imm_u(v32, amt),
             };
             self.b.ins().uextend(I64, r32)
         }
@@ -1104,14 +1090,8 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             }
         } else {
             match bits {
-                8 => {
-                    let m = self.b.ins().iconst(I64, 0xff);
-                    self.b.ins().band(value, m)
-                }
-                16 => {
-                    let m = self.b.ins().iconst(I64, 0xffff);
-                    self.b.ins().band(value, m)
-                }
+                8 => self.b.ins().band_imm_u(value, 0xff),
+                16 => self.b.ins().band_imm_u(value, 0xffff),
                 32 => {
                     let v32 = self.b.ins().ireduce(I32, value);
                     self.b.ins().uextend(I64, v32)
@@ -1122,8 +1102,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         if amount == 0 {
             ext
         } else {
-            let sh = self.b.ins().iconst(I64, amount as i64);
-            self.b.ins().ishl(ext, sh)
+            self.b.ins().ishl_imm_u(ext, amount as i64)
         }
     }
 
@@ -1221,16 +1200,14 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
 
     /// Computes base register value, emitting an SP-alignment check when
     /// `rn == 31` and `SCTLR.SA`/`SA0` is set in the block context.
-    fn emit_base(&mut self, rn: u8, idx: usize, retired_before: i64) -> Value {
+    fn emit_base(&mut self, rn: u8, pos: InsnPos) -> Value {
         let base = self.get_reg_sp(rn);
         if rn == 31 && self.sp_align() {
-            let mask15 = self.b.ins().iconst(I64, 15);
-            let rem = self.b.ins().band(base, mask15);
-            let z = self.b.ins().iconst(I64, 0);
-            let bad = self.b.ins().icmp(IntCC::NotEqual, rem, z);
+            let rem = self.b.ins().band_imm_u(base, 15);
+            let bad = self.b.ins().icmp_imm_s(IntCC::NotEqual, rem, 0);
             let ok_blk = self.b.create_block();
-            let pc = self.insn_pc(idx);
-            let extra = self.b.ins().iconst(I64, retired_before + 1);
+            let pc = self.insn_pc(pos.idx);
+            let extra = self.b.ins().iconst(I64, pos.retired_before + 1);
             let code = self.b.ins().iconst(I64, EXIT_SP_ALIGN as i64);
             self.b.ins().brif(
                 bad,
@@ -1245,21 +1222,14 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     }
 
     /// Computes `(va, writeback)` matching `Cpu::address`.
-    fn emit_address(
-        &mut self,
-        rn: u8,
-        address: Address,
-        idx: usize,
-        retired_before: i64,
-    ) -> (Value, Option<Value>) {
+    fn emit_address(&mut self, rn: u8, address: Address, pos: InsnPos) -> (Value, Option<Value>) {
         match address {
             Address::Immediate { offset, index } => {
-                let base = self.emit_base(rn, idx, retired_before);
+                let base = self.emit_base(rn, pos);
                 let moved = if offset == 0 {
                     base
                 } else {
-                    let off = self.b.ins().iconst(I64, offset as i64);
-                    self.b.ins().iadd(base, off)
+                    self.b.ins().iadd_imm_s(base, offset as i64)
                 };
                 match index {
                     Index::Offset => (moved, None),
@@ -1268,18 +1238,17 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 }
             }
             Address::Register { rm, option, shift } => {
-                let base = self.emit_base(rn, idx, retired_before);
+                let base = self.emit_base(rn, pos);
                 let idx_val = self.get_reg(rm);
                 let ext = self.emit_extend(idx_val, option, shift);
                 (self.b.ins().iadd(base, ext), None)
             }
             Address::Literal { offset } => {
-                let delta = ((idx as i64) - (self.start_idx as i64)) * 4 + (offset as i64);
+                let delta = ((pos.idx as i64) - (self.start_idx as i64)) * 4 + (offset as i64);
                 let va = if delta == 0 {
                     self.entry_pc
                 } else {
-                    let d = self.b.ins().iconst(I64, delta);
-                    self.b.ins().iadd(self.entry_pc, d)
+                    self.b.ins().iadd_imm_s(self.entry_pc, delta)
                 };
                 (va, None)
             }
@@ -1311,35 +1280,27 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         let table = if user && let Some(t0) = self.user_tlb0 {
             t0
         } else {
-            let s55 = self.b.ins().iconst(I64, 55);
-            let high_raw = self.b.ins().ushr(va, s55);
-            let one = self.b.ins().iconst(I64, 1);
-            let high = self.b.ins().band(high_raw, one);
-            let s3 = self.b.ins().iconst(I64, 3);
-            let tbl_off = self.b.ins().ishl(high, s3);
+            let high_raw = self.b.ins().ushr_imm_u(va, 55);
+            let high = self.b.ins().band_imm_u(high_raw, 1);
+            let tbl_off = self.b.ins().ishl_imm_u(high, 3);
             let tbl_slot = self.b.ins().iadd(self.cpu_ptr, tbl_off);
             self.b.ins().load(I64, mem, tbl_slot, OFF_TLB_TABLES)
         };
 
         // Compute entry pointer: table + (((va >> 12) & 1023) << 4).
-        let s12 = self.b.ins().iconst(I64, 12);
-        let vpn = self.b.ins().ushr(va, s12);
-        let mask1023 = self.b.ins().iconst(I64, TLB_SLOTS - 1);
-        let slot = self.b.ins().band(vpn, mask1023);
-        let s4 = self.b.ins().iconst(I64, 4);
-        let slot_bytes = self.b.ins().ishl(slot, s4);
+        let vpn = self.b.ins().ushr_imm_u(va, 12);
+        let slot = self.b.ins().band_imm_u(vpn, TLB_SLOTS - 1);
+        let slot_bytes = self.b.ins().ishl_imm_u(slot, 4);
         let entry_ptr = self.b.ins().iadd(table, slot_bytes);
         let kind_offset = ((access as i64) + 3 * (user as i64)) * TLB_SLOTS * TLB_ENTRY_BYTES;
 
         let tag = self.b.ins().load(I64, mem, entry_ptr, kind_offset as i32);
         let end_va = if bytes > 1 {
-            let delta = self.b.ins().iconst(I64, bytes - 1);
-            self.b.ins().iadd(va, delta)
+            self.b.ins().iadd_imm_s(va, bytes - 1)
         } else {
             va
         };
-        let page_mask = self.b.ins().iconst(I64, !4095i64);
-        let end_page = self.b.ins().band(end_va, page_mask);
+        let end_page = self.b.ins().band_imm_s(end_va, !4095i64);
         let hit = self.b.ins().icmp(IntCC::Equal, tag, end_page);
 
         // Speculatively load addend from the same cache line as `tag` and pass
@@ -1360,8 +1321,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         size: u8,
         data: Data,
         user: bool,
-        idx: usize,
-        retired_before: i64,
+        pos: InsnPos,
     ) -> Value {
         let bytes = 1i64 << size;
         let hit_blk = self.b.create_block();
@@ -1400,30 +1360,13 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         let out_ptr = self.b.ins().stack_addr(I64, slot, 0);
         let size_v = self.b.ins().iconst(I64, bytes);
         let user_v = self.b.ins().iconst(I64, user as i64);
-        let f = self
-            .b
-            .ins()
-            .iconst(I64, jit_load_slow as *const () as usize as i64);
-        let sig = self.sig(HelperSig::R6);
-        let call = self.b.ins().call_indirect(
-            sig,
-            f,
+        let status = self.emit_helper_call(
+            HelperSig::R6,
+            jit_load_slow as *const () as usize,
             &[self.cpu_ptr, self.board_ptr, va, size_v, user_v, out_ptr],
         );
-        let status = self.b.inst_results(call)[0];
-        let zero = self.b.ins().iconst(I64, 0);
-        let is_fault = self.b.ins().icmp(IntCC::NotEqual, status, zero);
-        let fault_pc = self.insn_pc(idx);
-        let extra = self.b.ins().iconst(I64, retired_before + 1);
-        let fault_code = self.b.ins().iconst(I64, EXIT_FAULT as i64);
         let ok_slow = self.b.create_block();
-        self.b.ins().brif(
-            is_fault,
-            self.exit_blk,
-            &[fault_pc.into(), extra.into(), fault_code.into()],
-            ok_slow,
-            &[],
-        );
+        self.emit_fault_check(status, pos, ok_slow);
 
         self.b.switch_to_block(ok_slow);
         let loaded_slow = self.b.ins().stack_load(I64, I64, slot, 0);
@@ -1466,7 +1409,6 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_store_value(
         &mut self,
         va: Value,
@@ -1474,8 +1416,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         value: Value,
         user: bool,
         writeback: Option<(u8, Value)>,
-        idx: usize,
-        retired_before: i64,
+        pos: InsnPos,
     ) {
         let bytes = 1i64 << size;
         let hit_blk = self.b.create_block();
@@ -1513,18 +1454,12 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.b.switch_to_block(miss_blk);
         let size_v = self.b.ins().iconst(I64, bytes);
         let user_v = self.b.ins().iconst(I64, user as i64);
-        let f = self
-            .b
-            .ins()
-            .iconst(I64, jit_store_slow as *const () as usize as i64);
-        let sig = self.sig(HelperSig::R6);
-        let call = self.b.ins().call_indirect(
-            sig,
-            f,
+        let status = self.emit_helper_call(
+            HelperSig::R6,
+            jit_store_slow as *const () as usize,
             &[self.cpu_ptr, self.board_ptr, va, size_v, value, user_v],
         );
-        let status = self.b.inst_results(call)[0];
-        self.emit_store_slow_epilogue(status, writeback, idx, retired_before, merge_blk);
+        self.emit_store_slow_epilogue(status, writeback, pos, merge_blk);
 
         self.b.switch_to_block(merge_blk);
         if let Some((rn, wb)) = writeback {
@@ -1536,22 +1471,22 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         &mut self,
         status: Value,
         writeback: Option<(u8, Value)>,
-        idx: usize,
-        retired_before: i64,
+        pos: InsnPos,
         merge_blk: Block,
     ) {
-        let zero = self.b.ins().iconst(I64, 0);
-        let is_ok = self.b.ins().icmp(IntCC::Equal, status, zero);
+        let is_ok = self.b.ins().icmp_imm_s(IntCC::Equal, status, 0);
         let non_ok_blk = self.b.create_block();
         self.b.set_cold_block(non_ok_blk);
         self.b.ins().brif(is_ok, merge_blk, &[], non_ok_blk, &[]);
 
         self.b.switch_to_block(non_ok_blk);
-        let smc_c = self.b.ins().iconst(I64, STATUS_SMC as i64);
-        let is_smc = self.b.ins().icmp(IntCC::Equal, status, smc_c);
-        let fault_pc = self.insn_pc(idx);
-        let next_pc = self.insn_pc(idx + 1);
-        let extra = self.b.ins().iconst(I64, retired_before + 1);
+        let is_smc = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, status, STATUS_SMC as i64);
+        let fault_pc = self.insn_pc(pos.idx);
+        let next_pc = self.insn_pc(pos.idx + 1);
+        let extra = self.b.ins().iconst(I64, pos.retired_before + 1);
         let fault_code = self.b.ins().iconst(I64, EXIT_FAULT as i64);
         let cont_code = self.b.ins().iconst(I64, EXIT_CONTINUE as i64);
         if let Some((rn, wb)) = writeback {
@@ -1579,14 +1514,48 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         }
     }
 
-    fn emit_load_pair(
+    /// Handles a helper returning `STATUS_OK`, `STATUS_SMC`, or `STATUS_FAULT`
+    /// where `commit` writes back the helper's architectural result registers
+    /// (run on both the SMC-exit path and the normal `ok_blk` path).
+    fn emit_status_with_commit(
         &mut self,
-        va: Value,
-        size: u8,
-        data: Data,
-        idx: usize,
-        retired_before: i64,
-    ) -> (Value, Value) {
+        status: Value,
+        pos: InsnPos,
+        mut commit: impl FnMut(&mut Self),
+    ) {
+        let is_ok = self.b.ins().icmp_imm_s(IntCC::Equal, status, 0);
+        let ok_blk = self.b.create_block();
+        let non_ok_blk = self.b.create_block();
+        self.b.set_cold_block(non_ok_blk);
+        self.b.ins().brif(is_ok, ok_blk, &[], non_ok_blk, &[]);
+
+        self.b.switch_to_block(non_ok_blk);
+        let is_smc = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, status, STATUS_SMC as i64);
+        let fault_pc = self.insn_pc(pos.idx);
+        let extra = self.b.ins().iconst(I64, pos.retired_before + 1);
+        let fault_code = self.b.ins().iconst(I64, EXIT_FAULT as i64);
+        let smc_blk = self.b.create_block();
+        self.b.set_cold_block(smc_blk);
+        self.b.ins().brif(
+            is_smc,
+            smc_blk,
+            &[],
+            self.exit_blk,
+            &[fault_pc.into(), extra.into(), fault_code.into()],
+        );
+        self.b.switch_to_block(smc_blk);
+        commit(self);
+        let next_pc = self.insn_pc(pos.idx + 1);
+        self.emit_exit(next_pc, pos.retired_before + 1, EXIT_CONTINUE);
+
+        self.b.switch_to_block(ok_blk);
+        commit(self);
+    }
+
+    fn emit_load_pair(&mut self, va: Value, size: u8, data: Data, pos: InsnPos) -> (Value, Value) {
         let elem = 1i64 << size;
         let total = elem * 2;
         let user = self.user();
@@ -1624,14 +1593,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         let size_v = self.b.ins().iconst(I64, size as i64);
         let sign_v = self.b.ins().iconst(I64, (data == Data::Sign64) as i64);
         let user_v = self.b.ins().iconst(I64, user as i64);
-        let f = self
-            .b
-            .ins()
-            .iconst(I64, jit_ldp_slow as *const () as usize as i64);
-        let sig = self.sig(HelperSig::R7);
-        let call = self.b.ins().call_indirect(
-            sig,
-            f,
+        let status = self.emit_helper_call(
+            HelperSig::R7,
+            jit_ldp_slow as *const () as usize,
             &[
                 self.cpu_ptr,
                 self.board_ptr,
@@ -1642,20 +1606,8 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 out_ptr,
             ],
         );
-        let status = self.b.inst_results(call)[0];
-        let zero = self.b.ins().iconst(I64, 0);
-        let is_fault = self.b.ins().icmp(IntCC::NotEqual, status, zero);
-        let fault_pc = self.insn_pc(idx);
-        let extra = self.b.ins().iconst(I64, retired_before + 1);
-        let fault_code = self.b.ins().iconst(I64, EXIT_FAULT as i64);
         let ok_slow = self.b.create_block();
-        self.b.ins().brif(
-            is_fault,
-            self.exit_blk,
-            &[fault_pc.into(), extra.into(), fault_code.into()],
-            ok_slow,
-            &[],
-        );
+        self.emit_fault_check(status, pos, ok_slow);
 
         self.b.switch_to_block(ok_slow);
         let r1 = self.b.ins().stack_load(I64, I64, slot, 0);
@@ -1667,7 +1619,6 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         (p[0], p[1])
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_store_pair(
         &mut self,
         va: Value,
@@ -1675,8 +1626,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         v1: Value,
         v2: Value,
         writeback: Option<(u8, Value)>,
-        idx: usize,
-        retired_before: i64,
+        pos: InsnPos,
     ) {
         let elem = 1i64 << size;
         let total = elem * 2;
@@ -1706,18 +1656,12 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.b.switch_to_block(miss_blk);
         let size_v = self.b.ins().iconst(I64, size as i64);
         let user_v = self.b.ins().iconst(I64, user as i64);
-        let f = self
-            .b
-            .ins()
-            .iconst(I64, jit_stp_slow as *const () as usize as i64);
-        let sig = self.sig(HelperSig::R7);
-        let call = self.b.ins().call_indirect(
-            sig,
-            f,
+        let status = self.emit_helper_call(
+            HelperSig::R7,
+            jit_stp_slow as *const () as usize,
             &[self.cpu_ptr, self.board_ptr, va, size_v, v1, v2, user_v],
         );
-        let status = self.b.inst_results(call)[0];
-        self.emit_store_slow_epilogue(status, writeback, idx, retired_before, merge_blk);
+        self.emit_store_slow_epilogue(status, writeback, pos, merge_blk);
 
         self.b.switch_to_block(merge_blk);
         if let Some((rn, wb)) = writeback {
@@ -1725,15 +1669,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         }
     }
 
-    fn emit_vload(
-        &mut self,
-        va: Value,
-        size: u8,
-        rt: u8,
-        user: bool,
-        idx: usize,
-        retired_before: i64,
-    ) {
+    fn emit_vload(&mut self, va: Value, size: u8, rt: u8, user: bool, pos: InsnPos) {
         let bytes = 1i64 << size;
         let hit_blk = self.b.create_block();
         self.b.append_block_param(hit_blk, I64);
@@ -1785,34 +1721,16 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         let size_v = self.b.ins().iconst(I64, bytes);
         let rt_v = self.b.ins().iconst(I64, rt as i64);
         let user_v = self.b.ins().iconst(I64, user as i64);
-        let f = self
-            .b
-            .ins()
-            .iconst(I64, jit_vload_slow as *const () as usize as i64);
-        let sig = self.sig(HelperSig::R6);
-        let call = self.b.ins().call_indirect(
-            sig,
-            f,
+        let status = self.emit_helper_call(
+            HelperSig::R6,
+            jit_vload_slow as *const () as usize,
             &[self.cpu_ptr, self.board_ptr, va, size_v, rt_v, user_v],
         );
-        let status = self.b.inst_results(call)[0];
-        let zero = self.b.ins().iconst(I64, 0);
-        let is_fault = self.b.ins().icmp(IntCC::NotEqual, status, zero);
-        let fault_pc = self.insn_pc(idx);
-        let extra = self.b.ins().iconst(I64, retired_before + 1);
-        let fault_code = self.b.ins().iconst(I64, EXIT_FAULT as i64);
-        self.b.ins().brif(
-            is_fault,
-            self.exit_blk,
-            &[fault_pc.into(), extra.into(), fault_code.into()],
-            merge_blk,
-            &[],
-        );
+        self.emit_fault_check(status, pos, merge_blk);
 
         self.b.switch_to_block(merge_blk);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_vstore(
         &mut self,
         va: Value,
@@ -1820,8 +1738,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         rt: u8,
         user: bool,
         writeback: Option<(u8, Value)>,
-        idx: usize,
-        retired_before: i64,
+        pos: InsnPos,
     ) {
         let bytes = 1i64 << size;
         let hit_blk = self.b.create_block();
@@ -1866,18 +1783,12 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         let size_v = self.b.ins().iconst(I64, bytes);
         let rt_v = self.b.ins().iconst(I64, rt as i64);
         let user_v = self.b.ins().iconst(I64, user as i64);
-        let f = self
-            .b
-            .ins()
-            .iconst(I64, jit_vstore_slow as *const () as usize as i64);
-        let sig = self.sig(HelperSig::R6);
-        let call = self.b.ins().call_indirect(
-            sig,
-            f,
+        let status = self.emit_helper_call(
+            HelperSig::R6,
+            jit_vstore_slow as *const () as usize,
             &[self.cpu_ptr, self.board_ptr, va, size_v, rt_v, user_v],
         );
-        let status = self.b.inst_results(call)[0];
-        self.emit_store_slow_epilogue(status, writeback, idx, retired_before, merge_blk);
+        self.emit_store_slow_epilogue(status, writeback, pos, merge_blk);
 
         self.b.switch_to_block(merge_blk);
         if let Some((rn, wb)) = writeback {
@@ -1885,15 +1796,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         }
     }
 
-    fn emit_vload_pair(
-        &mut self,
-        va: Value,
-        size: u8,
-        rt: u8,
-        rt2: u8,
-        idx: usize,
-        retired_before: i64,
-    ) {
+    fn emit_vload_pair(&mut self, va: Value, size: u8, rt: u8, rt2: u8, pos: InsnPos) {
         let total = 2i64 << size;
         let user = self.user();
         let hit_blk = self.b.create_block();
@@ -1947,14 +1850,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         let rt_v = self.b.ins().iconst(I64, rt as i64);
         let rt2_v = self.b.ins().iconst(I64, rt2 as i64);
         let user_v = self.b.ins().iconst(I64, user as i64);
-        let f = self
-            .b
-            .ins()
-            .iconst(I64, jit_vldp_slow as *const () as usize as i64);
-        let sig = self.sig(HelperSig::R7);
-        let call = self.b.ins().call_indirect(
-            sig,
-            f,
+        let status = self.emit_helper_call(
+            HelperSig::R7,
+            jit_vldp_slow as *const () as usize,
             &[
                 self.cpu_ptr,
                 self.board_ptr,
@@ -1965,24 +1863,11 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 user_v,
             ],
         );
-        let status = self.b.inst_results(call)[0];
-        let zero = self.b.ins().iconst(I64, 0);
-        let is_fault = self.b.ins().icmp(IntCC::NotEqual, status, zero);
-        let fault_pc = self.insn_pc(idx);
-        let extra = self.b.ins().iconst(I64, retired_before + 1);
-        let fault_code = self.b.ins().iconst(I64, EXIT_FAULT as i64);
-        self.b.ins().brif(
-            is_fault,
-            self.exit_blk,
-            &[fault_pc.into(), extra.into(), fault_code.into()],
-            merge_blk,
-            &[],
-        );
+        self.emit_fault_check(status, pos, merge_blk);
 
         self.b.switch_to_block(merge_blk);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_vstore_pair(
         &mut self,
         va: Value,
@@ -1990,8 +1875,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         rt: u8,
         rt2: u8,
         writeback: Option<(u8, Value)>,
-        idx: usize,
-        retired_before: i64,
+        pos: InsnPos,
     ) {
         let total = 2i64 << size;
         let user = self.user();
@@ -2039,14 +1923,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         let rt_v = self.b.ins().iconst(I64, rt as i64);
         let rt2_v = self.b.ins().iconst(I64, rt2 as i64);
         let user_v = self.b.ins().iconst(I64, user as i64);
-        let f = self
-            .b
-            .ins()
-            .iconst(I64, jit_vstp_slow as *const () as usize as i64);
-        let sig = self.sig(HelperSig::R7);
-        let call = self.b.ins().call_indirect(
-            sig,
-            f,
+        let status = self.emit_helper_call(
+            HelperSig::R7,
+            jit_vstp_slow as *const () as usize,
             &[
                 self.cpu_ptr,
                 self.board_ptr,
@@ -2057,8 +1936,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 user_v,
             ],
         );
-        let status = self.b.inst_results(call)[0];
-        self.emit_store_slow_epilogue(status, writeback, idx, retired_before, merge_blk);
+        self.emit_store_slow_epilogue(status, writeback, pos, merge_blk);
 
         self.b.switch_to_block(merge_blk);
         if let Some((rn, wb)) = writeback {
@@ -2069,13 +1947,11 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     /// Updates `retired_var` and `countdown_var` by `count` instructions.
     fn advance_counters(&mut self, count: i64) {
         let ret = self.b.use_var(self.retired_var);
-        let add = self.b.ins().iconst(I64, count);
-        let new_ret = self.b.ins().iadd(ret, add);
+        let new_ret = self.b.ins().iadd_imm_s(ret, count);
         self.b.def_var(self.retired_var, new_ret);
 
         let cd = self.b.use_var(self.countdown_var);
-        let sub = self.b.ins().iconst(I32, count);
-        let new_cd = self.b.ins().isub(cd, sub);
+        let new_cd = self.b.ins().iadd_imm_s(cd, -count);
         self.b.def_var(self.countdown_var, new_cd);
     }
 
@@ -2157,18 +2033,17 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.emit_jump_or_exit(idx, fall_idx, fall_pc, clif_blocks, insns);
     }
 
-    /// Lifts one instruction at `idx` (`retired_before` instructions completed in
-    /// the current basic block so far). Returns `true` if the instruction
-    /// terminated the Cranelift basic block (branches).
+    /// Lifts one instruction at `pos` inside a basic block of length
+    /// `block_insns`. Returns `true` if the instruction terminated the block.
     fn lift_insn(
         &mut self,
         insn: Insn,
-        idx: usize,
-        retired_before: i64,
+        pos: InsnPos,
         block_insns: i64,
         clif_blocks: &RegionBlocks,
         insns: &[Insn; 1024],
     ) -> bool {
+        let idx = pos.idx;
         match insn {
             Insn::AddSubImm {
                 wide,
@@ -2602,16 +2477,11 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     Binary::Crc { size, castagnoli } => {
                         let bytes = self.b.ins().iconst(I64, 1i64 << size);
                         let cast = self.b.ins().iconst(I64, castagnoli as i64);
-                        let f = self
-                            .b
-                            .ins()
-                            .iconst(I64, jit_crc as *const () as usize as i64);
-                        let sig = self.sig(HelperSig::R4);
-                        let call = self
-                            .b
-                            .ins()
-                            .call_indirect(sig, f, &[a, rm_raw, bytes, cast]);
-                        self.b.inst_results(call)[0]
+                        self.emit_helper_call(
+                            HelperSig::R4,
+                            jit_crc as *const () as usize,
+                            &[a, rm_raw, bytes, cast],
+                        )
                     }
                 };
                 let res = self.trim(res, wide);
@@ -2758,12 +2628,12 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 address,
                 unprivileged,
             } => {
-                let (va, writeback) = self.emit_address(rn, address, idx, retired_before);
+                let (va, writeback) = self.emit_address(rn, address, pos);
                 let user = self.user() || unprivileged;
                 if data == Data::Vector {
-                    self.emit_vload(va, size, rt, user, idx, retired_before);
+                    self.emit_vload(va, size, rt, user, pos);
                 } else {
-                    let value = self.emit_load_value(va, size, data, user, idx, retired_before);
+                    let value = self.emit_load_value(va, size, data, user, pos);
                     self.set_reg(rt, value);
                 }
                 if let Some(wb) = writeback {
@@ -2778,14 +2648,14 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 address,
                 unprivileged,
             } => {
-                let (va, writeback) = self.emit_address(rn, address, idx, retired_before);
+                let (va, writeback) = self.emit_address(rn, address, pos);
                 let user = self.user() || unprivileged;
                 let wb_pair = writeback.map(|wb| (rn, wb));
                 if vector {
-                    self.emit_vstore(va, size, rt, user, wb_pair, idx, retired_before);
+                    self.emit_vstore(va, size, rt, user, wb_pair, pos);
                 } else {
                     let value = self.get_reg(rt);
-                    self.emit_store_value(va, size, value, user, wb_pair, idx, retired_before);
+                    self.emit_store_value(va, size, value, user, wb_pair, pos);
                 }
             }
             Insn::LoadPair {
@@ -2797,16 +2667,12 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 offset,
                 index,
             } => {
-                let (va, writeback) = self.emit_address(
-                    rn,
-                    Address::Immediate { offset, index },
-                    idx,
-                    retired_before,
-                );
+                let (va, writeback) =
+                    self.emit_address(rn, Address::Immediate { offset, index }, pos);
                 if data == Data::Vector {
-                    self.emit_vload_pair(va, size, rt, rt2, idx, retired_before);
+                    self.emit_vload_pair(va, size, rt, rt2, pos);
                 } else {
-                    let (v1, v2) = self.emit_load_pair(va, size, data, idx, retired_before);
+                    let (v1, v2) = self.emit_load_pair(va, size, data, pos);
                     self.set_reg(rt, v1);
                     self.set_reg(rt2, v2);
                 }
@@ -2823,19 +2689,15 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 offset,
                 index,
             } => {
-                let (va, writeback) = self.emit_address(
-                    rn,
-                    Address::Immediate { offset, index },
-                    idx,
-                    retired_before,
-                );
+                let (va, writeback) =
+                    self.emit_address(rn, Address::Immediate { offset, index }, pos);
                 let wb_pair = writeback.map(|wb| (rn, wb));
                 if vector {
-                    self.emit_vstore_pair(va, size, rt, rt2, wb_pair, idx, retired_before);
+                    self.emit_vstore_pair(va, size, rt, rt2, wb_pair, pos);
                 } else {
                     let v1 = self.get_reg(rt);
                     let v2 = self.get_reg(rt2);
-                    self.emit_store_pair(va, size, v1, v2, wb_pair, idx, retired_before);
+                    self.emit_store_pair(va, size, v1, v2, wb_pair, pos);
                 }
             }
             Insn::System {
@@ -2853,24 +2715,18 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     DAIF => {
                         let d = self.b.ins().load(I8, mem, self.cpu_ptr, OFF_DAIF);
                         let d64 = self.b.ins().uextend(I64, d);
-                        let s6 = self.b.ins().iconst(I64, 6);
-                        self.b.ins().ishl(d64, s6)
+                        self.b.ins().ishl_imm_u(d64, 6)
                     }
                     NZCV => {
                         let n = self.get_nzcv();
                         let n64 = self.b.ins().uextend(I64, n);
-                        let s28 = self.b.ins().iconst(I64, 28);
-                        self.b.ins().ishl(n64, s28)
+                        self.b.ins().ishl_imm_u(n64, 28)
                     }
-                    CNTVCT_EL0 | CNTPCT_EL0 => {
-                        let f = self
-                            .b
-                            .ins()
-                            .iconst(I64, jit_clock_now as *const () as usize as i64);
-                        let sig = self.sig(HelperSig::R1);
-                        let call = self.b.ins().call_indirect(sig, f, &[self.board_ptr]);
-                        self.b.inst_results(call)[0]
-                    }
+                    CNTVCT_EL0 | CNTPCT_EL0 => self.emit_helper_call(
+                        HelperSig::R1,
+                        jit_clock_now as *const () as usize,
+                        &[self.board_ptr],
+                    ),
                     _ => unreachable!("non-lifted MRS key"),
                 };
                 self.set_reg(rt, val);
@@ -2885,8 +2741,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     DC_CVAC | DC_CVAU | DC_CIVAC => (),
                     DC_ZVA => {
                         let va = self.get_reg(rt);
-                        let mask = self.b.ins().iconst(I64, !63i64);
-                        let aligned = self.b.ins().band(va, mask);
+                        let aligned = self.b.ins().band_imm_s(va, !63i64);
                         let user = self.user();
                         let hit_blk = self.b.create_block();
                         self.b.append_block_param(hit_blk, I64);
@@ -2905,46 +2760,21 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
 
                         self.b.switch_to_block(miss_blk);
                         let user_v = self.b.ins().iconst(I64, user as i64);
-                        let f = self
-                            .b
-                            .ins()
-                            .iconst(I64, jit_dc_zva_slow as *const () as usize as i64);
-                        let sig = self.sig(HelperSig::R4);
-                        let call = self.b.ins().call_indirect(
-                            sig,
-                            f,
+                        let status = self.emit_helper_call(
+                            HelperSig::R4,
+                            jit_dc_zva_slow as *const () as usize,
                             &[self.cpu_ptr, self.board_ptr, va, user_v],
                         );
-                        let status = self.b.inst_results(call)[0];
-                        self.emit_store_slow_epilogue(status, None, idx, retired_before, merge_blk);
+                        self.emit_store_slow_epilogue(status, None, pos, merge_blk);
                         self.b.switch_to_block(merge_blk);
                     }
                     DAIF => {
                         let val = self.get_reg(rt);
-                        let s6 = self.b.ins().iconst(I64, 6);
-                        let sh = self.b.ins().ushr(val, s6);
-                        let m15 = self.b.ins().iconst(I64, 15);
-                        let masked = self.b.ins().band(sh, m15);
+                        let sh = self.b.ins().ushr_imm_u(val, 6);
+                        let masked = self.b.ins().band_imm_u(sh, 15);
                         let new_daif = self.b.ins().ireduce(I8, masked);
                         self.b.ins().store(mem, new_daif, self.cpu_ptr, OFF_DAIF);
-                        // If an IRQ is pending and I was just unmasked, zero countdown and exit.
-                        let irq = self.b.ins().load(I8, mem, self.cpu_ptr, OFF_CPU_IRQ);
-                        let zero8 = self.b.ins().iconst(I8, 0);
-                        let two8 = self.b.ins().iconst(I8, 2);
-                        let has_irq = self.b.ins().icmp(IntCC::NotEqual, irq, zero8);
-                        let i_bit = self.b.ins().band(new_daif, two8);
-                        let unmasked = self.b.ins().icmp(IntCC::Equal, i_bit, zero8);
-                        let deliver = self.b.ins().band(has_irq, unmasked);
-                        let deliver_blk = self.b.create_block();
-                        let cont_blk = self.b.create_block();
-                        self.b.set_cold_block(deliver_blk);
-                        self.b.ins().brif(deliver, deliver_blk, &[], cont_blk, &[]);
-                        self.b.switch_to_block(deliver_blk);
-                        let z32 = self.b.ins().iconst(I32, 0);
-                        self.b.def_var(self.countdown_var, z32);
-                        let next_pc = self.insn_pc(idx + 1);
-                        self.emit_exit(next_pc, retired_before + 1, EXIT_CONTINUE);
-                        self.b.switch_to_block(cont_blk);
+                        self.emit_irq_unmask_exit(new_daif, pos);
                     }
                     _ => {
                         let val = self.get_reg(rt);
@@ -2962,10 +2792,8 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                                 self.b.ins().store(mem, val, self.cpu_ptr, OFF_BANKED_SP0);
                             }
                             NZCV => {
-                                let s28 = self.b.ins().iconst(I64, 28);
-                                let sh = self.b.ins().ushr(val, s28);
-                                let m15 = self.b.ins().iconst(I64, 15);
-                                let masked = self.b.ins().band(sh, m15);
+                                let sh = self.b.ins().ushr_imm_u(val, 28);
+                                let masked = self.b.ins().band_imm_u(sh, 15);
                                 let n32 = self.b.ins().ireduce(I32, masked);
                                 self.set_nzcv(n32);
                             }
@@ -2978,30 +2806,12 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 let mem = MemFlagsData::trusted();
                 let cur = self.b.ins().load(I8, mem, self.cpu_ptr, OFF_DAIF);
                 if op2 == 6 {
-                    let mask = self.b.ins().iconst(I8, crm as i64);
-                    let next = self.b.ins().bor(cur, mask);
+                    let next = self.b.ins().bor_imm_u(cur, crm as i64);
                     self.b.ins().store(mem, next, self.cpu_ptr, OFF_DAIF);
                 } else {
-                    let mask = self.b.ins().iconst(I8, (!crm) as i64);
-                    let next = self.b.ins().band(cur, mask);
+                    let next = self.b.ins().band_imm_u(cur, (!crm) as i64);
                     self.b.ins().store(mem, next, self.cpu_ptr, OFF_DAIF);
-                    let irq = self.b.ins().load(I8, mem, self.cpu_ptr, OFF_CPU_IRQ);
-                    let zero8 = self.b.ins().iconst(I8, 0);
-                    let two8 = self.b.ins().iconst(I8, 2);
-                    let has_irq = self.b.ins().icmp(IntCC::NotEqual, irq, zero8);
-                    let i_bit = self.b.ins().band(next, two8);
-                    let unmasked = self.b.ins().icmp(IntCC::Equal, i_bit, zero8);
-                    let deliver = self.b.ins().band(has_irq, unmasked);
-                    let deliver_blk = self.b.create_block();
-                    let cont_blk = self.b.create_block();
-                    self.b.set_cold_block(deliver_blk);
-                    self.b.ins().brif(deliver, deliver_blk, &[], cont_blk, &[]);
-                    self.b.switch_to_block(deliver_blk);
-                    let z32 = self.b.ins().iconst(I32, 0);
-                    self.b.def_var(self.countdown_var, z32);
-                    let next_pc = self.insn_pc(idx + 1);
-                    self.emit_exit(next_pc, retired_before + 1, EXIT_CONTINUE);
-                    self.b.switch_to_block(cont_blk);
+                    self.emit_irq_unmask_exit(next, pos);
                 }
             }
             Insn::Barrier => {
@@ -3018,27 +2828,23 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 self.b.set_cold_block(sync_blk);
                 self.b.ins().brif(stale, sync_blk, &[], cont_blk, &[]);
                 self.b.switch_to_block(sync_blk);
-                let f = self
-                    .b
-                    .ins()
-                    .iconst(I64, jit_sync_tlb as *const () as usize as i64);
-                let sig = self.sig(HelperSig::V2);
-                self.b
-                    .ins()
-                    .call_indirect(sig, f, &[self.cpu_ptr, self.board_ptr]);
+                self.emit_helper_void(
+                    HelperSig::V2,
+                    jit_sync_tlb as *const () as usize,
+                    &[self.cpu_ptr, self.board_ptr],
+                );
                 // A remote TLBI or CodeSync shootdown may have invalidated this page;
                 // exit cleanly past the barrier so the next fetch re-validates.
                 let next_pc = self.insn_pc(idx + 1);
-                self.emit_exit(next_pc, retired_before + 1, EXIT_CONTINUE);
+                self.emit_exit(next_pc, pos.retired_before + 1, EXIT_CONTINUE);
                 self.b.switch_to_block(cont_blk);
             }
             Insn::Clrex => {
-                let f = self
-                    .b
-                    .ins()
-                    .iconst(I64, jit_clrex as *const () as usize as i64);
-                let sig = self.sig(HelperSig::V1);
-                self.b.ins().call_indirect(sig, f, &[self.cpu_ptr]);
+                self.emit_helper_void(
+                    HelperSig::V1,
+                    jit_clrex as *const () as usize,
+                    &[self.cpu_ptr],
+                );
             }
             Insn::LoadExclusive {
                 size,
@@ -3048,35 +2854,18 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 rt2,
                 rn,
             } => {
-                let va = self.emit_base(rn, idx, retired_before);
+                let va = self.emit_base(rn, pos);
                 let slot = self.out_slot();
                 let out_ptr = self.b.ins().stack_addr(I64, slot, 0);
                 let packed = (size as i64) | ((pair as i64) << 8) | ((exclusive as i64) << 16);
                 let packed_v = self.b.ins().iconst(I64, packed);
-                let f = self
-                    .b
-                    .ins()
-                    .iconst(I64, jit_ldxr as *const () as usize as i64);
-                let sig = self.sig(HelperSig::R5);
-                let call = self.b.ins().call_indirect(
-                    sig,
-                    f,
+                let status = self.emit_helper_call(
+                    HelperSig::R5,
+                    jit_ldxr as *const () as usize,
                     &[self.cpu_ptr, self.board_ptr, va, packed_v, out_ptr],
                 );
-                let status = self.b.inst_results(call)[0];
-                let zero = self.b.ins().iconst(I64, 0);
-                let is_fault = self.b.ins().icmp(IntCC::NotEqual, status, zero);
                 let ok_blk = self.b.create_block();
-                let fault_pc = self.insn_pc(idx);
-                let extra = self.b.ins().iconst(I64, retired_before + 1);
-                let fault_code = self.b.ins().iconst(I64, EXIT_FAULT as i64);
-                self.b.ins().brif(
-                    is_fault,
-                    self.exit_blk,
-                    &[fault_pc.into(), extra.into(), fault_code.into()],
-                    ok_blk,
-                    &[],
-                );
+                self.emit_fault_check(status, pos, ok_blk);
                 self.b.switch_to_block(ok_blk);
                 let v1 = self.b.ins().stack_load(I64, I64, slot, 0);
                 self.set_reg(rt, v1);
@@ -3094,7 +2883,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 rt2,
                 rn,
             } => {
-                let va = self.emit_base(rn, idx, retired_before);
+                let va = self.emit_base(rn, pos);
                 let v1 = self.get_reg(rt);
                 let v2 = if pair {
                     self.get_reg(rt2)
@@ -3103,17 +2892,11 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 };
                 let packed = (size as i64) | ((pair as i64) << 8) | ((exclusive as i64) << 16);
                 let packed_v = self.b.ins().iconst(I64, packed);
-                let f = self
-                    .b
-                    .ins()
-                    .iconst(I64, jit_stxr as *const () as usize as i64);
-                let sig = self.sig(HelperSig::R6);
-                let call = self.b.ins().call_indirect(
-                    sig,
-                    f,
+                let status = self.emit_helper_call(
+                    HelperSig::R6,
+                    jit_stxr as *const () as usize,
                     &[self.cpu_ptr, self.board_ptr, va, packed_v, v1, v2],
                 );
-                let status = self.b.inst_results(call)[0];
                 let ok_blk = self.b.create_block();
                 let non_ok_blk = self.b.create_block();
                 self.b.set_cold_block(non_ok_blk);
@@ -3131,13 +2914,14 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 self.b.switch_to_block(non_ok_blk);
                 let fault_pc = self.insn_pc(idx);
                 let next_pc = self.insn_pc(idx + 1);
-                let extra = self.b.ins().iconst(I64, retired_before + 1);
+                let extra = self.b.ins().iconst(I64, pos.retired_before + 1);
                 let fault_code = self.b.ins().iconst(I64, EXIT_FAULT as i64);
                 let cont_code = self.b.ins().iconst(I64, EXIT_CONTINUE as i64);
-                let smc_c = self.b.ins().iconst(I64, STATUS_SMC as i64);
                 if exclusive {
-                    let excl_c = self.b.ins().iconst(I64, STATUS_EXCL_FAIL as i64);
-                    let is_fail = self.b.ins().icmp(IntCC::Equal, status, excl_c);
+                    let is_fail =
+                        self.b
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, status, STATUS_EXCL_FAIL as i64);
                     let one = self.b.ins().iconst(I64, 1);
                     let fault_or_smc = self.b.create_block();
                     self.b.set_cold_block(fault_or_smc);
@@ -3145,7 +2929,10 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         .ins()
                         .brif(is_fail, ok_blk, &[one.into()], fault_or_smc, &[]);
                     self.b.switch_to_block(fault_or_smc);
-                    let is_smc = self.b.ins().icmp(IntCC::Equal, status, smc_c);
+                    let is_smc = self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, status, STATUS_SMC as i64);
                     let smc_blk = self.b.create_block();
                     self.b.set_cold_block(smc_blk);
                     self.b.ins().brif(
@@ -3162,7 +2949,10 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         &[next_pc.into(), extra.into(), cont_code.into()],
                     );
                 } else {
-                    let is_smc = self.b.ins().icmp(IntCC::Equal, status, smc_c);
+                    let is_smc = self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, status, STATUS_SMC as i64);
                     let pc = self.b.ins().select(is_smc, next_pc, fault_pc);
                     let code = self.b.ins().select(is_smc, cont_code, fault_code);
                     self.b
@@ -3183,7 +2973,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 rt,
                 rn,
             } => {
-                let va = self.emit_base(rn, idx, retired_before);
+                let va = self.emit_base(rn, pos);
                 let slot = self.out_slot();
                 let exp0 = self.get_reg(rs);
                 let new0 = self.get_reg(rt);
@@ -3199,56 +2989,19 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 let new_ptr = self.b.ins().stack_addr(I64, slot, 16);
                 let packed = (size as i64) | ((pair as i64) << 8);
                 let packed_v = self.b.ins().iconst(I64, packed);
-                let f = self
-                    .b
-                    .ins()
-                    .iconst(I64, jit_cas as *const () as usize as i64);
-                let sig = self.sig(HelperSig::R6);
-                let call = self.b.ins().call_indirect(
-                    sig,
-                    f,
+                let status = self.emit_helper_call(
+                    HelperSig::R6,
+                    jit_cas as *const () as usize,
                     &[self.cpu_ptr, self.board_ptr, va, packed_v, exp_ptr, new_ptr],
                 );
-                let status = self.b.inst_results(call)[0];
-                let zero = self.b.ins().iconst(I64, 0);
-                let is_ok = self.b.ins().icmp(IntCC::Equal, status, zero);
-                let ok_blk = self.b.create_block();
-                let non_ok_blk = self.b.create_block();
-                self.b.set_cold_block(non_ok_blk);
-                self.b.ins().brif(is_ok, ok_blk, &[], non_ok_blk, &[]);
-
-                self.b.switch_to_block(non_ok_blk);
-                let smc_c = self.b.ins().iconst(I64, STATUS_SMC as i64);
-                let is_smc = self.b.ins().icmp(IntCC::Equal, status, smc_c);
-                let fault_pc = self.insn_pc(idx);
-                let extra = self.b.ins().iconst(I64, retired_before + 1);
-                let fault_code = self.b.ins().iconst(I64, EXIT_FAULT as i64);
-                let smc_blk = self.b.create_block();
-                self.b.set_cold_block(smc_blk);
-                self.b.ins().brif(
-                    is_smc,
-                    smc_blk,
-                    &[],
-                    self.exit_blk,
-                    &[fault_pc.into(), extra.into(), fault_code.into()],
-                );
-                self.b.switch_to_block(smc_blk);
-                let old0_s = self.b.ins().stack_load(I64, I64, slot, 0);
-                self.set_reg(rs, old0_s);
-                if pair {
-                    let old1_s = self.b.ins().stack_load(I64, I64, slot, 8);
-                    self.set_reg(rs + 1, old1_s);
-                }
-                let next_pc = self.insn_pc(idx + 1);
-                self.emit_exit(next_pc, retired_before + 1, EXIT_CONTINUE);
-
-                self.b.switch_to_block(ok_blk);
-                let old0 = self.b.ins().stack_load(I64, I64, slot, 0);
-                self.set_reg(rs, old0);
-                if pair {
-                    let old1 = self.b.ins().stack_load(I64, I64, slot, 8);
-                    self.set_reg(rs + 1, old1);
-                }
+                self.emit_status_with_commit(status, pos, |this| {
+                    let old0 = this.b.ins().stack_load(I64, I64, slot, 0);
+                    this.set_reg(rs, old0);
+                    if pair {
+                        let old1 = this.b.ins().stack_load(I64, I64, slot, 8);
+                        this.set_reg(rs + 1, old1);
+                    }
+                });
             }
             Insn::Atomic {
                 size,
@@ -3257,7 +3010,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 rt,
                 rn,
             } => {
-                let va = self.emit_base(rn, idx, retired_before);
+                let va = self.emit_base(rn, pos);
                 let operand = self.get_reg(rs);
                 let slot = self.out_slot();
                 let out_ptr = self.b.ins().stack_addr(I64, slot, 0);
@@ -3274,48 +3027,15 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 };
                 let packed = (size as i64) | (op_code << 8);
                 let packed_v = self.b.ins().iconst(I64, packed);
-                let f = self
-                    .b
-                    .ins()
-                    .iconst(I64, jit_atomic_rmw as *const () as usize as i64);
-                let sig = self.sig(HelperSig::R6);
-                let call = self.b.ins().call_indirect(
-                    sig,
-                    f,
+                let status = self.emit_helper_call(
+                    HelperSig::R6,
+                    jit_atomic_rmw as *const () as usize,
                     &[self.cpu_ptr, self.board_ptr, va, packed_v, operand, out_ptr],
                 );
-                let status = self.b.inst_results(call)[0];
-                let zero = self.b.ins().iconst(I64, 0);
-                let is_ok = self.b.ins().icmp(IntCC::Equal, status, zero);
-                let ok_blk = self.b.create_block();
-                let non_ok_blk = self.b.create_block();
-                self.b.set_cold_block(non_ok_blk);
-                self.b.ins().brif(is_ok, ok_blk, &[], non_ok_blk, &[]);
-
-                self.b.switch_to_block(non_ok_blk);
-                let smc_c = self.b.ins().iconst(I64, STATUS_SMC as i64);
-                let is_smc = self.b.ins().icmp(IntCC::Equal, status, smc_c);
-                let fault_pc = self.insn_pc(idx);
-                let extra = self.b.ins().iconst(I64, retired_before + 1);
-                let fault_code = self.b.ins().iconst(I64, EXIT_FAULT as i64);
-                let smc_blk = self.b.create_block();
-                self.b.set_cold_block(smc_blk);
-                self.b.ins().brif(
-                    is_smc,
-                    smc_blk,
-                    &[],
-                    self.exit_blk,
-                    &[fault_pc.into(), extra.into(), fault_code.into()],
-                );
-                self.b.switch_to_block(smc_blk);
-                let old_s = self.b.ins().stack_load(I64, I64, slot, 0);
-                self.set_reg(rt, old_s);
-                let next_pc = self.insn_pc(idx + 1);
-                self.emit_exit(next_pc, retired_before + 1, EXIT_CONTINUE);
-
-                self.b.switch_to_block(ok_blk);
-                let old = self.b.ins().stack_load(I64, I64, slot, 0);
-                self.set_reg(rt, old);
+                self.emit_status_with_commit(status, pos, |this| {
+                    let old = this.b.ins().stack_load(I64, I64, slot, 0);
+                    this.set_reg(rt, old);
+                });
             }
             Insn::Hint(_) | Insn::Prefetch => (),
             _ => unreachable!("non-lifted instruction reached lifter"),
@@ -3456,14 +3176,11 @@ impl Compiler {
                 let block_insns = (blk.end - blk.start) as i64;
                 let mut terminated = false;
                 for (offset_i, idx) in (blk.start..blk.end).enumerate() {
-                    if env.lift_insn(
-                        insns[idx],
+                    let pos = InsnPos {
                         idx,
-                        offset_i as i64,
-                        block_insns,
-                        &clif_blocks,
-                        insns,
-                    ) {
+                        retired_before: offset_i as i64,
+                    };
+                    if env.lift_insn(insns[idx], pos, block_insns, &clif_blocks, insns) {
                         terminated = true;
                         break;
                     }
@@ -3488,31 +3205,25 @@ impl Compiler {
             let ret_blk = env.b.create_block();
             let probe_blk = env.b.create_block();
             let chain_blk = env.b.create_block();
-            let zero64 = env.b.ins().iconst(I64, 0);
-            let zero32 = env.b.ins().iconst(I32, 0);
-            let is_cont = env.b.ins().icmp(IntCC::Equal, ret_code, zero64);
+            let is_cont = env.b.ins().icmp_imm_s(IntCC::Equal, ret_code, 0);
             let has_budget = env
                 .b
                 .ins()
-                .icmp(IntCC::SignedGreaterThan, cd_clamped, zero32);
+                .icmp_imm_s(IntCC::SignedGreaterThan, cd_clamped, 0);
             let try_chain = env.b.ins().band(is_cont, has_budget);
             env.b.ins().brif(try_chain, probe_blk, &[], ret_blk, &[]);
 
             env.b.switch_to_block(probe_blk);
             let mem = MemFlagsData::trusted();
             let l1_ptr = env.b.ins().load(I64, mem, env.cpu_ptr, OFF_L1_PTR);
-            let s2 = env.b.ins().iconst(I64, 2);
-            let shifted = env.b.ins().ushr(next_pc, s2);
-            let l1_mask = env.b.ins().iconst(I64, (L1_SLOTS - 1) as i64);
-            let slot_idx = env.b.ins().band(shifted, l1_mask);
-            let s4 = env.b.ins().iconst(I64, 4);
-            let slot_off = env.b.ins().ishl(slot_idx, s4);
+            let shifted = env.b.ins().ushr_imm_u(next_pc, 2);
+            let slot_idx = env.b.ins().band_imm_u(shifted, (L1_SLOTS - 1) as i64);
+            let slot_off = env.b.ins().ishl_imm_u(slot_idx, 4);
             let slot_ptr = env.b.ins().iadd(l1_ptr, slot_off);
             let slot_va = env.b.ins().load(I64, mem, slot_ptr, 0);
             let slot_meta = env.b.ins().load(I32, mem, slot_ptr, 8);
             let epoch_sh = env.b.ins().load(I32, mem, env.cpu_ptr, OFF_L1_EPOCH);
-            let flags32 = env.b.ins().iconst(I32, flags as i64);
-            let want_meta = env.b.ins().bor(epoch_sh, flags32);
+            let want_meta = env.b.ins().bor_imm_u(epoch_sh, flags as i64);
             let va_ok = env.b.ins().icmp(IntCC::Equal, slot_va, next_pc);
             let meta_ok = env.b.ins().icmp(IntCC::Equal, slot_meta, want_meta);
             let hit = env.b.ins().band(va_ok, meta_ok);

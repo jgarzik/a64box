@@ -941,6 +941,16 @@ impl Cpu {
         }
     }
 
+    #[cold]
+    fn finish_stop(board: &Board, stop: Stop) -> Stop {
+        if stop != Stop::CpuOff {
+            board.request_stop(stop);
+            Stop::PowerOff
+        } else {
+            Stop::CpuOff
+        }
+    }
+
     fn run_loop(&mut self, board: &Board) -> Stop {
         loop {
             self.poll(board);
@@ -959,11 +969,7 @@ impl Cpu {
                     self.countdown -= 1;
                     self.instructions += 1;
                     if let Err(stop) = self.step(board) {
-                        if stop != Stop::CpuOff {
-                            board.request_stop(stop);
-                            return Stop::PowerOff;
-                        }
-                        return Stop::CpuOff;
+                        return Self::finish_stop(board, stop);
                     }
                 }
                 continue;
@@ -1000,11 +1006,7 @@ impl Cpu {
                                                 .expect("JIT fault exit without pending fault")
                                         };
                                         if let Err(stop) = self.handle_fault(board, fault) {
-                                            if stop != Stop::CpuOff {
-                                                board.request_stop(stop);
-                                                return Stop::PowerOff;
-                                            }
-                                            return Stop::CpuOff;
+                                            return Self::finish_stop(board, stop);
                                         }
                                         if board.is_stopped() {
                                             return Stop::PowerOff;
@@ -1028,11 +1030,7 @@ impl Cpu {
                                 loop {
                                     let prev_pc = self.arch.pc;
                                     if let Err(stop) = self.step_t0(board) {
-                                        if stop != Stop::CpuOff {
-                                            board.request_stop(stop);
-                                            return Stop::PowerOff;
-                                        }
-                                        return Stop::CpuOff;
+                                        return Self::finish_stop(board, stop);
                                     }
                                     let next_pc = self.arch.pc;
                                     if self.countdown == 0
@@ -1048,11 +1046,7 @@ impl Cpu {
                         }
                     }
                     if let Err(stop) = self.step_t0(board) {
-                        if stop != Stop::CpuOff {
-                            board.request_stop(stop);
-                            return Stop::PowerOff;
-                        }
-                        return Stop::CpuOff;
+                        return Self::finish_stop(board, stop);
                     }
                 }
                 continue;
@@ -1060,11 +1054,7 @@ impl Cpu {
             // T0-only fallback loop (`ARMEMU_JIT=0`).
             while self.countdown > 0 {
                 if let Err(stop) = self.step_t0(board) {
-                    if stop != Stop::CpuOff {
-                        board.request_stop(stop);
-                        return Stop::PowerOff;
-                    }
-                    return Stop::CpuOff;
+                    return Self::finish_stop(board, stop);
                 }
             }
         }
