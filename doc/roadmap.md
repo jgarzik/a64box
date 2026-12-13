@@ -11,7 +11,6 @@ the performance and reliability milestones as well.
 
 - Boot the live-server ISO through systemd to the installer or a login on
   the serial console.
-- Add a PL031 real-time clock so the guest starts with the correct date.
 
 ### Architecture core
 

@@ -1,6 +1,7 @@
 //! Device tree for the single-core virt board.
 use crate::board::{
-    GIC_BASE, RAM_BASE, UART_BASE, UART_SIZE, UART_SPI, VIRTIO_BASE, VIRTIO_SIZE, VIRTIO_SPI,
+    GIC_BASE, RAM_BASE, RTC_BASE, RTC_SIZE, RTC_SPI, UART_BASE, UART_SIZE, UART_SPI, VIRTIO_BASE,
+    VIRTIO_SIZE, VIRTIO_SPI,
 };
 use vm_fdt::{Error, FdtWriter};
 
@@ -82,6 +83,14 @@ pub fn build(
     fdt.property("clock-names", b"uartclk\0apb_pclk\0")?;
     fdt.end_node(node)?;
 
+    let node = fdt.begin_node("pl031@9010000")?;
+    fdt.property("compatible", b"arm,pl031\0arm,primecell\0")?;
+    fdt.property_array_u64("reg", &[RTC_BASE, RTC_SIZE])?;
+    fdt.property_array_u32("interrupts", &[0, RTC_SPI as u32, 4])?;
+    fdt.property_u32("clocks", 2)?;
+    fdt.property_string("clock-names", "apb_pclk")?;
+    fdt.end_node(node)?;
+
     if disk {
         let node = fdt.begin_node("virtio_mmio@a000000")?;
         fdt.property_string("compatible", "virtio,mmio")?;
@@ -110,7 +119,7 @@ mod tests {
         assert_eq!(tree[..4], [0xd0, 0x0d, 0xfe, 0xed]);
         let expected: [&[u8]; 5] = [
             b"arm,pl011",
-            b"arm,cortex-a15-gic",
+            b"arm,pl031",
             b"arm,psci-0.2",
             b"quiet",
             b"linux,initrd-end",

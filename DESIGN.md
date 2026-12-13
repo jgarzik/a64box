@@ -231,9 +231,9 @@ once ARM rules make it invalid.
 
 ## Board
 
-The board exposes a GICv2, the generic timers, a PL011 console, an optional
-VirtIO block device on the MMIO transport and PSCI over `HVC` for power-off
-and reset. The device tree describes exactly the devices present.
+The board exposes a GICv2, the generic timers, a PL011 console, a PL031
+real-time clock that follows host time, an optional VirtIO block device on
+the MMIO transport and PSCI over `HVC` for power-off and reset. The device tree describes exactly the devices present.
 
 The block device completes each request inside the guest's notify write.
 That keeps device state on the CPU thread and the run deterministic, at

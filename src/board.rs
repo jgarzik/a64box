@@ -3,11 +3,11 @@
 //! The layout follows QEMU's `virt` machine so its device trees and guest
 //! kernels apply unchanged.
 
-use crate::dev::{gic::Gic, pl011::Pl011, virtio::VirtioBlock};
+use crate::dev::{gic::Gic, pl011::Pl011, pl031::Pl031, virtio::VirtioBlock};
 use crate::ram::Ram;
 use std::io::Write;
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const RAM_BASE: u64 = 0x4000_0000;
 pub const GIC_BASE: u64 = 0x0800_0000;
@@ -16,6 +16,9 @@ pub const UART_BASE: u64 = 0x0900_0000;
 pub const UART_SIZE: u64 = 0x1000;
 /// Shared peripheral interrupt number of the UART.
 pub const UART_SPI: usize = 1;
+pub const RTC_BASE: u64 = 0x0901_0000;
+pub const RTC_SIZE: u64 = 0x1000;
+pub const RTC_SPI: usize = 2;
 /// The first VirtIO MMIO transport of the virt board.
 pub const VIRTIO_BASE: u64 = 0x0a00_0000;
 pub const VIRTIO_SIZE: u64 = 0x200;
@@ -34,11 +37,19 @@ impl Clock {
     }
 }
 
+/// Host wall-clock time in seconds since the Unix epoch.
+fn wall_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
 pub struct Board {
     pub ram: Ram,
     pub clock: Clock,
     pub gic: Gic,
     pub uart: Pl011,
+    pub rtc: Pl031,
     pub disk: Option<VirtioBlock>,
     /// Console input, sent by a reader thread that unparks this thread.
     input: Option<Receiver<u8>>,
@@ -54,6 +65,7 @@ impl Board {
             },
             gic: Gic::new(),
             uart: Pl011::default(),
+            rtc: Pl031::default(),
             disk: None,
             input,
             output: Box::new(std::io::stdout()),
@@ -72,6 +84,8 @@ impl Board {
             Some(self.gic.read(pa - GIC_BASE, size))
         } else if pa.wrapping_sub(UART_BASE) < UART_SIZE {
             Some(self.uart.read(pa - UART_BASE))
+        } else if pa.wrapping_sub(RTC_BASE) < RTC_SIZE {
+            Some(self.rtc.read(pa - RTC_BASE, wall_seconds()))
         } else if pa.wrapping_sub(VIRTIO_BASE) < VIRTIO_SIZE {
             self.disk
                 .as_ref()
@@ -86,6 +100,8 @@ impl Board {
             self.gic.write(pa - GIC_BASE, size, value);
         } else if pa.wrapping_sub(UART_BASE) < UART_SIZE {
             self.uart.write(pa - UART_BASE, value);
+        } else if pa.wrapping_sub(RTC_BASE) < RTC_SIZE {
+            self.rtc.write(pa - RTC_BASE, value, wall_seconds());
         } else if pa.wrapping_sub(VIRTIO_BASE) < VIRTIO_SIZE {
             let disk = self.disk.as_mut()?;
             disk.write(pa - VIRTIO_BASE, value, &mut self.ram);
@@ -116,6 +132,8 @@ impl Board {
             }
         }
         self.gic.set_shared(UART_SPI, self.uart.interrupt());
+        self.rtc.poll(wall_seconds());
+        self.gic.set_shared(RTC_SPI, self.rtc.interrupt());
         if let Some(disk) = &self.disk {
             self.gic.set_shared(VIRTIO_SPI, disk.interrupt());
         }
@@ -171,6 +189,23 @@ mod tests {
         drop(tx);
         board.poll();
         assert!(board.input.is_none());
+    }
+
+    #[test]
+    fn real_time_clock_reads_host_time() {
+        let mut board = Board::new(Ram::new(RAM_BASE, 4096).unwrap(), None).unwrap();
+        let before = wall_seconds();
+        let guest = board.read(RTC_BASE, 4).unwrap();
+        assert!((before..=before + 2).contains(&guest));
+        // An alarm in the past raises the RTC interrupt at the next poll.
+        board.write(RTC_BASE + 0x10, 4, 1).unwrap();
+        board.write(RTC_BASE + 4, 4, guest - 1).unwrap();
+        board.write(GIC_BASE, 4, 1).unwrap();
+        board.write(GIC_BASE + 0x1_0000, 4, 1).unwrap();
+        board.write(GIC_BASE + 0x1_0004, 4, 0xff).unwrap();
+        board.write(GIC_BASE + 0x104, 4, 1 << RTC_SPI).unwrap();
+        board.poll();
+        assert!(board.gic.pending());
     }
 
     #[test]

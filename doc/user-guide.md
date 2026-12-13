@@ -32,6 +32,7 @@ error; armemu never ignores an argument.
 | Interrupts | GICv2 |
 | Timers | ARM generic timers on host wall-clock time |
 | Console | PL011 at `ttyAMA0` |
+| Clock | PL031 real-time clock that follows host time |
 | Storage | One VirtIO block device over MMIO, when `-drive` is given |
 | Power | PSCI power-off and reset; both end the process |
 
@@ -102,7 +103,6 @@ unchanged. A guest `poweroff -f` also ends the process.
   guests fall back to generic code.
 - Execution is interpreted. Expect it to be slower than QEMU.
 - One vCPU, one raw disk, no network, no UEFI.
-- No real-time clock. The guest starts in 1970 until it sets the time.
 
 The [roadmap](roadmap.md) tracks each of these.
 
