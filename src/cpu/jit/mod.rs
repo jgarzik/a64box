@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Error;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 
@@ -50,6 +50,18 @@ pub const STATUS_EXCL_FAIL: u64 = 3;
 /// ABI: SysV AMD64 (`rdi = *mut Cpu`, `rsi = *const Board`), returning one of
 /// `EXIT_CONTINUE`, `EXIT_FALLBACK`, `EXIT_FAULT`, or `EXIT_SP_ALIGN`.
 pub type JitFn = unsafe extern "C" fn(*mut Cpu, *const Board) -> u64;
+
+/// Converts a verified executable code address inside [`WxArena::rx`] into a
+/// [`JitFn`] function pointer.
+///
+/// # Safety
+/// `addr` must point to a valid published x86-64 function in `WxArena::rx`
+/// obeying the [`JitFn`] SysV AMD64 ABI.
+#[inline]
+unsafe fn code_addr_to_fn(addr: usize) -> JitFn {
+    // SAFETY: caller guarantees `addr` is a published `JitFn` entry point.
+    unsafe { std::mem::transmute::<usize, JitFn>(addr) }
+}
 
 /// Dual-mapped W^X anonymous memory arena backed by one Linux `memfd`.
 struct WxArena {
@@ -239,7 +251,7 @@ impl JitInner {
         std::sync::atomic::fence(Ordering::Release);
         // SAFETY: `rx + offset` aliases the just-written x86-64 function in the
         // `PROT_READ | PROT_EXEC` mapping and matches the `JitFn` SysV ABI.
-        let func: JitFn = unsafe { std::mem::transmute(self.arena.rx.as_ptr().add(offset)) };
+        let func = unsafe { code_addr_to_fn(self.arena.rx.as_ptr().add(offset) as usize) };
         let key = block_key(phys_addr, flags);
         let mut shard = self.shards[shard_index(key)].write().unwrap();
         shard.insert(
@@ -289,7 +301,7 @@ impl JitInner {
                             job.pfn,
                             job.page_epoch,
                             job.ic_all_epoch,
-                            &code,
+                            code,
                         );
                     }
                 }
@@ -304,6 +316,7 @@ impl JitInner {
 /// lazily spawned background Cranelift compiler pool.
 pub struct JitCache {
     inner: Arc<JitInner>,
+    workers_started: AtomicBool,
     workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -340,6 +353,7 @@ impl JitCache {
                 compile_ns: AtomicU64::new(0),
                 used_bytes: AtomicUsize::new(0),
             }),
+            workers_started: AtomicBool::new(false),
             workers: Mutex::new(Vec::new()),
         })
     }
@@ -399,23 +413,34 @@ impl JitCache {
             true
         };
         if spawn {
-            let mut workers = self.workers.lock().unwrap();
-            if workers.is_empty() {
-                let n = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(2)
-                    .clamp(1, 8);
-                for i in 0..n {
-                    let inner = Arc::clone(&self.inner);
-                    if let Ok(h) = std::thread::Builder::new()
-                        .name(format!("armemu-jit-{i}"))
-                        .spawn(move || inner.worker_loop())
-                    {
-                        workers.push(h);
-                    }
-                }
+            if !self.workers_started.load(Ordering::Acquire) {
+                self.start_workers();
             }
             self.inner.cvar.notify_one();
+        }
+    }
+
+    #[cold]
+    fn start_workers(&self) {
+        let mut workers = self.workers.lock().unwrap();
+        if workers.is_empty() {
+            let n = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                .clamp(1, 8);
+            workers.reserve_exact(n);
+            for i in 0..n {
+                let inner = Arc::clone(&self.inner);
+                if let Ok(h) = std::thread::Builder::new()
+                    .name(format!("armemu-jit-{i}"))
+                    .spawn(move || inner.worker_loop())
+                {
+                    workers.push(h);
+                }
+            }
+            if !workers.is_empty() {
+                self.workers_started.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -538,7 +563,7 @@ impl JitL1 {
         if slot.va == va && slot.meta == want {
             let addr = (self.rx_base as usize) + (slot.rx_off as usize);
             // SAFETY: `rx_base + rx_off` was stored from a valid `JitFn` in `Self::insert`.
-            Some(unsafe { std::mem::transmute::<usize, JitFn>(addr) })
+            Some(unsafe { code_addr_to_fn(addr) })
         } else {
             None
         }

@@ -851,7 +851,7 @@ impl Cpu {
         {
             return JitLookup::Cold;
         }
-        let Some(func) = board.jit.publish(pa, flags, pfn, page_epoch, ic_all, &code) else {
+        let Some(func) = board.jit.publish(pa, flags, pfn, page_epoch, ic_all, code) else {
             return JitLookup::Cold;
         };
         if self.jit.code_epoch != code_epoch {

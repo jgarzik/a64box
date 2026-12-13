@@ -38,7 +38,6 @@ use cranelift_codegen::isa::{CallConv, TargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, control::ControlPlane};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use std::collections::{BTreeMap, VecDeque};
 use std::mem::offset_of;
 use std::sync::{Arc, OnceLock};
 
@@ -88,6 +87,11 @@ pub fn host_isa() -> &'static Arc<dyn TargetIsa> {
         flags.set("opt_level", opt_level).unwrap();
         // Required by Cranelift's x86-64 `CallConv::Tail` `return_call_indirect` emitter.
         flags.set("preserve_frame_pointers", "true").unwrap();
+        // Our W^X code cache never registers DWARF unwind tables.
+        flags.set("unwind_info", "false").unwrap();
+        // Run Cranelift's full CLIF verifier in debug/test builds; skip in release.
+        #[cfg(not(debug_assertions))]
+        flags.set("enable_verifier", "false").unwrap();
         cranelift_native::builder()
             .expect("host x86-64 ISA supported by Cranelift")
             .finish(settings::Flags::new(flags))
@@ -495,30 +499,64 @@ fn scan_regs(insn: Insn, read: &mut RegMask, write: &mut RegMask) {
     }
 }
 
+#[derive(Clone, Copy, Default)]
 struct DiscoveredBlock {
     start: usize,
     /// Exclusive end index (`start < end <= 1024`).
     end: usize,
 }
 
-/// Discovers a bounded intra-page multi-block region starting at `start_idx`.
-/// Returns `None` if the entry instruction itself is not lifted.
-fn discover_region(
-    insns: &[Insn; 1024],
-    start_idx: usize,
-    flags: u8,
-) -> Option<BTreeMap<usize, DiscoveredBlock>> {
+/// Stack-allocated list of discovered basic blocks (`len <= MAX_BLOCKS`).
+struct DiscoveredRegion {
+    blocks: [DiscoveredBlock; MAX_BLOCKS],
+    len: usize,
+}
+
+impl DiscoveredRegion {
+    #[inline]
+    fn as_slice(&self) -> &[DiscoveredBlock] {
+        &self.blocks[..self.len]
+    }
+}
+
+/// Stack-allocated map from guest block start index to Cranelift [`Block`].
+struct RegionBlocks {
+    entries: [(usize, Block); MAX_BLOCKS],
+    len: usize,
+}
+
+impl RegionBlocks {
+    #[inline]
+    fn get(&self, start: usize) -> Option<Block> {
+        self.entries[..self.len]
+            .iter()
+            .find_map(|&(s, blk)| (s == start).then_some(blk))
+    }
+}
+
+/// Discovers a bounded intra-page multi-block region starting at `start_idx`
+/// without heap allocation. Returns `None` if `insns[start_idx]` is not lifted.
+fn discover_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Option<DiscoveredRegion> {
     if !is_lifted(insns[start_idx], flags) {
         return None;
     }
-    // Pass 1: find all block start indices reachable inside this 4 KiB page.
-    let mut leaders: BTreeMap<usize, ()> = BTreeMap::new();
-    let mut queue = VecDeque::new();
-    leaders.insert(start_idx, ());
-    queue.push_back(start_idx);
+    // Pass 1: BFS over reachable intra-page leaders using a fixed stack queue.
+    let mut leaders = [0usize; MAX_BLOCKS];
+    leaders[0] = start_idx;
+    let mut n_leaders = 1usize;
+    let mut head = 0usize;
     let mut visited_insns = 0usize;
 
-    while let Some(mut idx) = queue.pop_front() {
+    let push_leader = |leaders: &mut [usize; MAX_BLOCKS], n: &mut usize, t: usize| {
+        if *n < MAX_BLOCKS && is_lifted(insns[t], flags) && !leaders[..*n].contains(&t) {
+            leaders[*n] = t;
+            *n += 1;
+        }
+    };
+
+    while head < n_leaders {
+        let mut idx = leaders[head];
+        head += 1;
         while idx < 1024 && visited_insns < MAX_INSNS {
             let insn = insns[idx];
             if !is_lifted(insn, flags) {
@@ -530,13 +568,8 @@ fn discover_region(
                     link: false,
                     offset,
                 } => {
-                    if let Some(t) = intra_page_target(idx, offset)
-                        && is_lifted(insns[t], flags)
-                        && leaders.len() < MAX_BLOCKS
-                        && !leaders.contains_key(&t)
-                    {
-                        leaders.insert(t, ());
-                        queue.push_back(t);
+                    if let Some(t) = intra_page_target(idx, offset) {
+                        push_leader(&mut leaders, &mut n_leaders, t);
                     }
                     break;
                 }
@@ -544,28 +577,18 @@ fn discover_region(
                 Insn::BranchCond { offset, .. }
                 | Insn::CompareBranch { offset, .. }
                 | Insn::TestBranch { offset, .. } => {
-                    if let Some(t) = intra_page_target(idx, offset)
-                        && is_lifted(insns[t], flags)
-                        && leaders.len() < MAX_BLOCKS
-                        && !leaders.contains_key(&t)
-                    {
-                        leaders.insert(t, ());
-                        queue.push_back(t);
+                    if let Some(t) = intra_page_target(idx, offset) {
+                        push_leader(&mut leaders, &mut n_leaders, t);
                     }
                     let fall = idx + 1;
-                    if fall < 1024
-                        && is_lifted(insns[fall], flags)
-                        && leaders.len() < MAX_BLOCKS
-                        && !leaders.contains_key(&fall)
-                    {
-                        leaders.insert(fall, ());
-                        queue.push_back(fall);
+                    if fall < 1024 {
+                        push_leader(&mut leaders, &mut n_leaders, fall);
                     }
                     break;
                 }
                 _ => {
                     idx += 1;
-                    if idx < 1024 && leaders.contains_key(&idx) {
+                    if idx < 1024 && leaders[..n_leaders].contains(&idx) {
                         break;
                     }
                 }
@@ -573,11 +596,13 @@ fn discover_region(
         }
     }
 
-    // Pass 2: build non-overlapping block spans ending at terminators, unlifted
-    // instructions, page end, or the next leader.
-    let leader_list: Vec<usize> = leaders.keys().copied().collect();
-    let mut blocks = BTreeMap::new();
-    for &start in &leader_list {
+    // Pass 2: build sorted non-overlapping block spans ending at terminators,
+    // unlifted instructions, page end, or the next leader.
+    leaders[..n_leaders].sort_unstable();
+    let mut blocks = [DiscoveredBlock::default(); MAX_BLOCKS];
+    let mut n_blocks = 0usize;
+    let mut has_entry = false;
+    for &start in &leaders[..n_leaders] {
         let mut idx = start;
         let mut count = 0usize;
         while idx < 1024 && count < MAX_INSNS {
@@ -597,18 +622,48 @@ fn discover_region(
             ) {
                 break;
             }
-            if leaders.contains_key(&idx) {
+            if leaders[..n_leaders].contains(&idx) {
                 break;
             }
         }
         if idx > start {
-            blocks.insert(start, DiscoveredBlock { start, end: idx });
+            if start == start_idx {
+                has_entry = true;
+            }
+            blocks[n_blocks] = DiscoveredBlock { start, end: idx };
+            n_blocks += 1;
         }
     }
-    if blocks.contains_key(&start_idx) {
-        Some(blocks)
-    } else {
-        None
+    has_entry.then_some(DiscoveredRegion {
+        blocks,
+        len: n_blocks,
+    })
+}
+
+/// Indirect helper call signatures imported lazily into each region.
+#[derive(Clone, Copy)]
+enum HelperSig {
+    V1 = 0,
+    R1 = 1,
+    V2 = 2,
+    R4 = 3,
+    R5 = 4,
+    R6 = 5,
+    R7 = 6,
+}
+
+impl HelperSig {
+    #[inline]
+    fn shape(self) -> (usize, bool) {
+        match self {
+            Self::V1 => (1, false),
+            Self::R1 => (1, true),
+            Self::V2 => (2, false),
+            Self::R4 => (4, true),
+            Self::R5 => (5, true),
+            Self::R6 => (6, true),
+            Self::R7 => (7, true),
+        }
     }
 }
 
@@ -630,17 +685,29 @@ struct LiftEnv<'a, 'b> {
     /// changes inside a JIT block and cannot match high-half (`bit 55 == 1`) VAs.
     user_tlb0: Option<Value>,
     exit_blk: Block,
-    sig_1v: SigRef,
-    sig_1r: SigRef,
-    sig_2v: SigRef,
-    sig_4r: SigRef,
-    sig_5r: SigRef,
-    sig_6r: SigRef,
-    sig_7r: SigRef,
+    helper_cc: CallConv,
+    sigs: [Option<SigRef>; 7],
     _marker: std::marker::PhantomData<&'b ()>,
 }
 
 impl<'a, 'b> LiftEnv<'a, 'b> {
+    #[inline]
+    fn sig(&mut self, kind: HelperSig) -> SigRef {
+        if let Some(s) = self.sigs[kind as usize] {
+            return s;
+        }
+        let (n_params, has_ret) = kind.shape();
+        let mut s = Signature::new(self.helper_cc);
+        for _ in 0..n_params {
+            s.params.push(AbiParam::new(I64));
+        }
+        if has_ret {
+            s.returns.push(AbiParam::new(I64));
+        }
+        let sig_ref = self.b.import_signature(s);
+        self.sigs[kind as usize] = Some(sig_ref);
+        sig_ref
+    }
     #[inline]
     fn user(&self) -> bool {
         self.flags & FLAG_USER != 0
@@ -1337,8 +1404,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             .b
             .ins()
             .iconst(I64, jit_load_slow as *const () as usize as i64);
+        let sig = self.sig(HelperSig::R6);
         let call = self.b.ins().call_indirect(
-            self.sig_6r,
+            sig,
             f,
             &[self.cpu_ptr, self.board_ptr, va, size_v, user_v, out_ptr],
         );
@@ -1449,8 +1517,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             .b
             .ins()
             .iconst(I64, jit_store_slow as *const () as usize as i64);
+        let sig = self.sig(HelperSig::R6);
         let call = self.b.ins().call_indirect(
-            self.sig_6r,
+            sig,
             f,
             &[self.cpu_ptr, self.board_ptr, va, size_v, value, user_v],
         );
@@ -1559,8 +1628,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             .b
             .ins()
             .iconst(I64, jit_ldp_slow as *const () as usize as i64);
+        let sig = self.sig(HelperSig::R7);
         let call = self.b.ins().call_indirect(
-            self.sig_7r,
+            sig,
             f,
             &[
                 self.cpu_ptr,
@@ -1640,8 +1710,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             .b
             .ins()
             .iconst(I64, jit_stp_slow as *const () as usize as i64);
+        let sig = self.sig(HelperSig::R7);
         let call = self.b.ins().call_indirect(
-            self.sig_7r,
+            sig,
             f,
             &[self.cpu_ptr, self.board_ptr, va, size_v, v1, v2, user_v],
         );
@@ -1718,8 +1789,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             .b
             .ins()
             .iconst(I64, jit_vload_slow as *const () as usize as i64);
+        let sig = self.sig(HelperSig::R6);
         let call = self.b.ins().call_indirect(
-            self.sig_6r,
+            sig,
             f,
             &[self.cpu_ptr, self.board_ptr, va, size_v, rt_v, user_v],
         );
@@ -1798,8 +1870,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             .b
             .ins()
             .iconst(I64, jit_vstore_slow as *const () as usize as i64);
+        let sig = self.sig(HelperSig::R6);
         let call = self.b.ins().call_indirect(
-            self.sig_6r,
+            sig,
             f,
             &[self.cpu_ptr, self.board_ptr, va, size_v, rt_v, user_v],
         );
@@ -1878,8 +1951,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             .b
             .ins()
             .iconst(I64, jit_vldp_slow as *const () as usize as i64);
+        let sig = self.sig(HelperSig::R7);
         let call = self.b.ins().call_indirect(
-            self.sig_7r,
+            sig,
             f,
             &[
                 self.cpu_ptr,
@@ -1969,8 +2043,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             .b
             .ins()
             .iconst(I64, jit_vstp_slow as *const () as usize as i64);
+        let sig = self.sig(HelperSig::R7);
         let call = self.b.ins().call_indirect(
-            self.sig_7r,
+            sig,
             f,
             &[
                 self.cpu_ptr,
@@ -2012,11 +2087,11 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         from_idx: usize,
         target_idx: Option<usize>,
         target_pc: Value,
-        clif_blocks: &BTreeMap<usize, Block>,
+        clif_blocks: &RegionBlocks,
         insns: &[Insn; 1024],
     ) {
         if let Some(t_idx) = target_idx
-            && let Some(&dest_blk) = clif_blocks.get(&t_idx)
+            && let Some(dest_blk) = clif_blocks.get(t_idx)
         {
             if t_idx <= from_idx {
                 // Backward edge (loop): yield to the vCPU loop when countdown expires
@@ -2057,7 +2132,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         idx: usize,
         offset: i32,
         block_insns: i64,
-        clif_blocks: &BTreeMap<usize, Block>,
+        clif_blocks: &RegionBlocks,
         insns: &[Insn; 1024],
     ) {
         self.advance_counters(block_insns);
@@ -2091,7 +2166,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         idx: usize,
         retired_before: i64,
         block_insns: i64,
-        clif_blocks: &BTreeMap<usize, Block>,
+        clif_blocks: &RegionBlocks,
         insns: &[Insn; 1024],
     ) -> bool {
         match insn {
@@ -2531,10 +2606,11 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                             .b
                             .ins()
                             .iconst(I64, jit_crc as *const () as usize as i64);
-                        let call =
-                            self.b
-                                .ins()
-                                .call_indirect(self.sig_4r, f, &[a, rm_raw, bytes, cast]);
+                        let sig = self.sig(HelperSig::R4);
+                        let call = self
+                            .b
+                            .ins()
+                            .call_indirect(sig, f, &[a, rm_raw, bytes, cast]);
                         self.b.inst_results(call)[0]
                     }
                 };
@@ -2791,10 +2867,8 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                             .b
                             .ins()
                             .iconst(I64, jit_clock_now as *const () as usize as i64);
-                        let call = self
-                            .b
-                            .ins()
-                            .call_indirect(self.sig_1r, f, &[self.board_ptr]);
+                        let sig = self.sig(HelperSig::R1);
+                        let call = self.b.ins().call_indirect(sig, f, &[self.board_ptr]);
                         self.b.inst_results(call)[0]
                     }
                     _ => unreachable!("non-lifted MRS key"),
@@ -2835,8 +2909,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                             .b
                             .ins()
                             .iconst(I64, jit_dc_zva_slow as *const () as usize as i64);
+                        let sig = self.sig(HelperSig::R4);
                         let call = self.b.ins().call_indirect(
-                            self.sig_4r,
+                            sig,
                             f,
                             &[self.cpu_ptr, self.board_ptr, va, user_v],
                         );
@@ -2947,9 +3022,10 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     .b
                     .ins()
                     .iconst(I64, jit_sync_tlb as *const () as usize as i64);
+                let sig = self.sig(HelperSig::V2);
                 self.b
                     .ins()
-                    .call_indirect(self.sig_2v, f, &[self.cpu_ptr, self.board_ptr]);
+                    .call_indirect(sig, f, &[self.cpu_ptr, self.board_ptr]);
                 // A remote TLBI or CodeSync shootdown may have invalidated this page;
                 // exit cleanly past the barrier so the next fetch re-validates.
                 let next_pc = self.insn_pc(idx + 1);
@@ -2961,7 +3037,8 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     .b
                     .ins()
                     .iconst(I64, jit_clrex as *const () as usize as i64);
-                self.b.ins().call_indirect(self.sig_1v, f, &[self.cpu_ptr]);
+                let sig = self.sig(HelperSig::V1);
+                self.b.ins().call_indirect(sig, f, &[self.cpu_ptr]);
             }
             Insn::LoadExclusive {
                 size,
@@ -2980,8 +3057,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     .b
                     .ins()
                     .iconst(I64, jit_ldxr as *const () as usize as i64);
+                let sig = self.sig(HelperSig::R5);
                 let call = self.b.ins().call_indirect(
-                    self.sig_5r,
+                    sig,
                     f,
                     &[self.cpu_ptr, self.board_ptr, va, packed_v, out_ptr],
                 );
@@ -3029,8 +3107,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     .b
                     .ins()
                     .iconst(I64, jit_stxr as *const () as usize as i64);
+                let sig = self.sig(HelperSig::R6);
                 let call = self.b.ins().call_indirect(
-                    self.sig_6r,
+                    sig,
                     f,
                     &[self.cpu_ptr, self.board_ptr, va, packed_v, v1, v2],
                 );
@@ -3124,8 +3203,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     .b
                     .ins()
                     .iconst(I64, jit_cas as *const () as usize as i64);
+                let sig = self.sig(HelperSig::R6);
                 let call = self.b.ins().call_indirect(
-                    self.sig_6r,
+                    sig,
                     f,
                     &[self.cpu_ptr, self.board_ptr, va, packed_v, exp_ptr, new_ptr],
                 );
@@ -3198,8 +3278,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     .b
                     .ins()
                     .iconst(I64, jit_atomic_rmw as *const () as usize as i64);
+                let sig = self.sig(HelperSig::R6);
                 let call = self.b.ins().call_indirect(
-                    self.sig_6r,
+                    sig,
                     f,
                     &[self.cpu_ptr, self.board_ptr, va, packed_v, operand, out_ptr],
                 );
@@ -3246,19 +3327,20 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
 impl Compiler {
     /// Compiles an intra-page multi-block region starting at `start_idx` into
     /// native x86-64 machine code matching the [`super::JitFn`] ABI.
+    /// Borrows Cranelift's internal code buffer directly (zero intermediate copy).
     /// Returns `None` if `insns[start_idx]` is not lifted or compilation fails.
     pub fn compile_region(
         &mut self,
         insns: &[Insn; 1024],
         start_idx: usize,
         flags: u8,
-    ) -> Option<Vec<u8>> {
-        let blocks = discover_region(insns, start_idx, flags)?;
+    ) -> Option<&[u8]> {
+        let region = discover_region(insns, start_idx, flags)?;
 
         // Scan registers read and written across the entire discovered region.
         let mut read = RegMask::EMPTY;
         let mut written = RegMask::EMPTY;
-        for blk in blocks.values() {
+        for blk in region.as_slice() {
             for &insn in &insns[blk.start..blk.end] {
                 scan_regs(insn, &mut read, &mut written);
             }
@@ -3269,7 +3351,7 @@ impl Compiler {
 
         let isa = host_isa();
         self.ctx.clear();
-        let cc = isa.default_call_conv();
+        let helper_cc = isa.default_call_conv();
         // Use Cranelift's `Tail` calling convention (ABI-identical to SysV AMD64
         // for 2 register args `(cpu_ptr, board_ptr) -> u64`) so epilogues can
         // tail-call directly into the next `JitL1`-cached block via `JMP reg`.
@@ -3278,24 +3360,6 @@ impl Compiler {
         self.ctx.func.signature.params.push(AbiParam::new(I64)); // board_ptr
         self.ctx.func.signature.returns.push(AbiParam::new(I64));
 
-        // Declare reusable indirect helper signatures (zero relocations in emitted code).
-        let make_sig = |n_params: usize, has_ret: bool| -> Signature {
-            let mut s = Signature::new(cc);
-            for _ in 0..n_params {
-                s.params.push(AbiParam::new(I64));
-            }
-            if has_ret {
-                s.returns.push(AbiParam::new(I64));
-            }
-            s
-        };
-        let sig_1v = self.ctx.func.import_signature(make_sig(1, false));
-        let sig_1r = self.ctx.func.import_signature(make_sig(1, true));
-        let sig_2v = self.ctx.func.import_signature(make_sig(2, false));
-        let sig_4r = self.ctx.func.import_signature(make_sig(4, true));
-        let sig_5r = self.ctx.func.import_signature(make_sig(5, true));
-        let sig_6r = self.ctx.func.import_signature(make_sig(6, true));
-        let sig_7r = self.ctx.func.import_signature(make_sig(7, true));
         let mut tail_sig = Signature::new(CallConv::Tail);
         tail_sig.params.push(AbiParam::new(I64));
         tail_sig.params.push(AbiParam::new(I64));
@@ -3356,11 +3420,15 @@ impl Compiler {
             b.append_block_param(exit_blk, I64);
 
             // Create a Cranelift block for each discovered guest basic block.
-            let mut clif_blocks: BTreeMap<usize, Block> = BTreeMap::new();
-            for &start in blocks.keys() {
-                clif_blocks.insert(start, b.create_block());
+            let mut entries = [(0usize, exit_blk); MAX_BLOCKS];
+            for (i, blk) in region.as_slice().iter().enumerate() {
+                entries[i] = (blk.start, b.create_block());
             }
-            b.ins().jump(clif_blocks[&start_idx], &[]);
+            let clif_blocks = RegionBlocks {
+                entries,
+                len: region.len,
+            };
+            b.ins().jump(clif_blocks.get(start_idx).unwrap(), &[]);
 
             let mut env = LiftEnv {
                 b,
@@ -3378,18 +3446,13 @@ impl Compiler {
                 out_slot: None,
                 user_tlb0,
                 exit_blk,
-                sig_1v,
-                sig_1r,
-                sig_2v,
-                sig_4r,
-                sig_5r,
-                sig_6r,
-                sig_7r,
+                helper_cc,
+                sigs: [None; 7],
                 _marker: std::marker::PhantomData,
             };
 
-            for (&start, blk) in &blocks {
-                env.b.switch_to_block(clif_blocks[&start]);
+            for (i, blk) in region.as_slice().iter().enumerate() {
+                env.b.switch_to_block(clif_blocks.entries[i].1);
                 let block_insns = (blk.end - blk.start) as i64;
                 let mut terminated = false;
                 for (offset_i, idx) in (blk.start..blk.end).enumerate() {
@@ -3475,6 +3538,6 @@ impl Compiler {
             .ctx
             .compile(&**isa, &mut ControlPlane::default())
             .ok()?;
-        Some(compiled.code_buffer().to_vec())
+        Some(compiled.code_buffer())
     }
 }
