@@ -66,13 +66,18 @@ pub enum Profile {
     /// ARMv8.0 Cortex-A57 r1p0 (FP, AdvSIMD, CRC32).
     #[default]
     CortexA57,
-    /// ARMv8.2 Neoverse-N1 r1p0 (adds ARMv8.1 LSE atomics).
+    /// ARMv8.2 Neoverse-N1 r1p0 (adds ARMv8.1 LSE atomics and FEAT_PAN).
     NeoverseN1,
 }
 
 impl Profile {
     #[inline]
     pub fn has_lse(self) -> bool {
+        matches!(self, Self::NeoverseN1)
+    }
+
+    #[inline]
+    pub fn has_pan(self) -> bool {
         matches!(self, Self::NeoverseN1)
     }
 }
@@ -408,8 +413,18 @@ impl Cpu {
         }
     }
 
+    #[inline]
+    pub(super) fn set_pan(&mut self, pan: bool) {
+        let old = self.regime.pan;
+        self.regime.pan = pan;
+        if pan && !old {
+            self.tlb.flush_el1_data_if_needed();
+        }
+    }
+
     pub fn pstate(&self) -> u64 {
         (self.nzcv as u64) << 28
+            | (self.regime.pan as u64) << 22
             | (self.illegal as u64) << 20
             | (self.daif as u64) << 6
             | (self.el as u64) << 2
@@ -422,6 +437,9 @@ impl Cpu {
         let sp_sel = spsr & 1 != 0;
         self.nzcv = (spsr >> 28) as u8 & 15;
         self.daif = (spsr >> 6) as u8 & 15;
+        if self.profile.has_pan() {
+            self.set_pan(spsr >> 22 & 1 != 0);
+        }
         self.exclusive = None;
         self.pc = self.sys.elr;
         // AArch32, a higher level, a reserved mode or EL0 with SP_EL1.
@@ -446,6 +464,9 @@ impl Cpu {
         self.sys.spsr = self.pstate();
         self.sys.elr = return_pc;
         self.set_mode(1, true);
+        if self.profile.has_pan() && self.regime.sctlr & sysreg::SCTLR_SPAN == 0 {
+            self.set_pan(true);
+        }
         self.daif = 15;
         self.illegal = false;
         self.exclusive = None;
