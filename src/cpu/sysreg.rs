@@ -529,8 +529,14 @@ impl Cpu {
                 };
             }
             (0, 8, 3 | 7, 0) => self.tlb.flush(),
-            (0, 8, 3 | 7, 2) => self.tlb.flush_asid((value >> 48) as u16),
-            (0, 8, 3 | 7, 1 | 3 | 5 | 7) => self.tlb.flush_page(page),
+            (0, 8, 3 | 7, 2) => self
+                .tlb
+                .flush_asid(self.regime.mask_asid((value >> 48) as u16)),
+            // VAE1/VALE1 carry an ASID in bits 63:48; VAAE1/VAALE1 match all ASIDs.
+            (0, 8, 3 | 7, 1 | 5) => self
+                .tlb
+                .flush_page(page, Some(self.regime.mask_asid((value >> 48) as u16))),
+            (0, 8, 3 | 7, 3 | 7) => self.tlb.flush_page(page, None),
             (0..=3, 7 | 8, ..) => return Err(Fault::Undefined),
             _ => return Err(Fault::Unimplemented),
         }
