@@ -6,8 +6,12 @@
 //! host address of the page and its guest virtual address. Only RAM pages
 //! are cached; device pages always take the slow path.
 
+use super::decode::AtomicOp;
 use super::{Cpu, Fault};
 use crate::board::Board;
+use std::sync::atomic::{
+    AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -556,6 +560,191 @@ impl Regime {
     }
 }
 
+/// Atomic 128-bit compare-exchange on a 16-byte-aligned pointer using
+/// x86-64 `lock cmpxchg16b`. Returns `Ok(expected)` on match or `Err(actual)`
+/// on mismatch.
+///
+/// # Safety
+/// `ptr` must point to 16 writable, 16-byte-aligned bytes of guest RAM and
+/// the host must support `cmpxchg16b` (checked at startup by `host_supported`).
+#[inline]
+pub unsafe fn cas128(ptr: *mut u128, expected: u128, new: u128) -> Result<u128, u128> {
+    let mut exp_lo = expected as u64;
+    let mut exp_hi = (expected >> 64) as u64;
+    let new_lo = new as u64;
+    let new_hi = (new >> 64) as u64;
+    let success: u8;
+    // SAFETY: `rdi` holds `ptr` and `r8` swaps with `rbx` so `rbx` is
+    // preserved (LLVM may reserve it) and cannot alias `ptr`.
+    unsafe {
+        std::arch::asm!(
+            "xchg rbx, r8",
+            "lock cmpxchg16b [rdi]",
+            "xchg rbx, r8",
+            "sete {success}",
+            in("rdi") ptr,
+            inout("r8") new_lo => _,
+            inout("rax") exp_lo,
+            inout("rdx") exp_hi,
+            in("rcx") new_hi,
+            success = out(reg_byte) success,
+            options(nostack),
+        );
+    }
+    let actual = (exp_lo as u128) | ((exp_hi as u128) << 64);
+    if success != 0 {
+        Ok(actual)
+    } else {
+        Err(actual)
+    }
+}
+
+/// Atomic acquire load from an aligned guest RAM pointer (`bytes` in 1,2,4,8,16).
+#[inline]
+unsafe fn atomic_load_ram(host: *mut u8, bytes: usize) -> u128 {
+    // SAFETY: caller ensures `host` is aligned to `bytes` and points into guest RAM.
+    unsafe {
+        match bytes {
+            1 => AtomicU8::from_ptr(host).load(Ordering::Acquire) as u128,
+            2 => AtomicU16::from_ptr(host.cast()).load(Ordering::Acquire) as u128,
+            4 => AtomicU32::from_ptr(host.cast()).load(Ordering::Acquire) as u128,
+            8 => AtomicU64::from_ptr(host.cast()).load(Ordering::Acquire) as u128,
+            16 => match cas128(host.cast(), 0, 0) {
+                Ok(v) | Err(v) => v,
+            },
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Atomic release store to an aligned guest RAM pointer (`bytes` in 1,2,4,8).
+#[inline]
+unsafe fn atomic_store_ram(host: *mut u8, bytes: usize, value: u128) {
+    // SAFETY: caller ensures `host` is aligned to `bytes` and points into guest RAM.
+    unsafe {
+        match bytes {
+            1 => AtomicU8::from_ptr(host).store(value as u8, Ordering::Release),
+            2 => AtomicU16::from_ptr(host.cast()).store(value as u16, Ordering::Release),
+            4 => AtomicU32::from_ptr(host.cast()).store(value as u32, Ordering::Release),
+            8 => AtomicU64::from_ptr(host.cast()).store(value as u64, Ordering::Release),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Atomic compare-exchange on an aligned guest RAM pointer (`bytes` in 1,2,4,8,16).
+#[inline]
+unsafe fn atomic_cas_ram(host: *mut u8, bytes: usize, expected: u128, new: u128) -> (bool, u128) {
+    // SAFETY: caller ensures `host` is aligned to `bytes` and points into guest RAM.
+    unsafe {
+        match bytes {
+            1 => match AtomicU8::from_ptr(host).compare_exchange(
+                expected as u8,
+                new as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(v) => (true, v as u128),
+                Err(v) => (false, v as u128),
+            },
+            2 => match AtomicU16::from_ptr(host.cast()).compare_exchange(
+                expected as u16,
+                new as u16,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(v) => (true, v as u128),
+                Err(v) => (false, v as u128),
+            },
+            4 => match AtomicU32::from_ptr(host.cast()).compare_exchange(
+                expected as u32,
+                new as u32,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(v) => (true, v as u128),
+                Err(v) => (false, v as u128),
+            },
+            8 => match AtomicU64::from_ptr(host.cast()).compare_exchange(
+                expected as u64,
+                new as u64,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(v) => (true, v as u128),
+                Err(v) => (false, v as u128),
+            },
+            16 => match cas128(host.cast(), expected, new) {
+                Ok(v) => (true, v),
+                Err(v) => (false, v),
+            },
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Atomic read-modify-write on an aligned guest RAM pointer (`bytes` in 1,2,4,8).
+#[inline]
+unsafe fn atomic_rmw_ram(host: *mut u8, bytes: usize, op: AtomicOp, operand: u64) -> u64 {
+    macro_rules! do_rmw {
+        ($u:ty, $i:ty, $au:ty, $ai:ty) => {{
+            let val = operand as $u;
+            let old: $u = match op {
+                AtomicOp::Add => (<$au>::from_ptr(host.cast())).fetch_add(val, Ordering::AcqRel),
+                AtomicOp::Clr => (<$au>::from_ptr(host.cast())).fetch_and(!val, Ordering::AcqRel),
+                AtomicOp::Eor => (<$au>::from_ptr(host.cast())).fetch_xor(val, Ordering::AcqRel),
+                AtomicOp::Set => (<$au>::from_ptr(host.cast())).fetch_or(val, Ordering::AcqRel),
+                AtomicOp::Smax => {
+                    (<$ai>::from_ptr(host.cast())).fetch_max(val as $i, Ordering::AcqRel) as $u
+                }
+                AtomicOp::Smin => {
+                    (<$ai>::from_ptr(host.cast())).fetch_min(val as $i, Ordering::AcqRel) as $u
+                }
+                AtomicOp::Umax => (<$au>::from_ptr(host.cast())).fetch_max(val, Ordering::AcqRel),
+                AtomicOp::Umin => (<$au>::from_ptr(host.cast())).fetch_min(val, Ordering::AcqRel),
+                AtomicOp::Swp => (<$au>::from_ptr(host.cast())).swap(val, Ordering::AcqRel),
+            };
+            old as u64
+        }};
+    }
+    // SAFETY: caller ensures `host` is aligned to `bytes` and points into guest RAM.
+    unsafe {
+        match bytes {
+            1 => do_rmw!(u8, i8, AtomicU8, AtomicI8),
+            2 => do_rmw!(u16, i16, AtomicU16, AtomicI16),
+            4 => do_rmw!(u32, i32, AtomicU32, AtomicI32),
+            8 => do_rmw!(u64, i64, AtomicU64, AtomicI64),
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn apply_rmw_value(bytes: usize, op: AtomicOp, old: u64, operand: u64) -> u64 {
+    macro_rules! eval {
+        ($u:ty, $i:ty) => {{
+            let (a, b) = (old as $u, operand as $u);
+            (match op {
+                AtomicOp::Add => a.wrapping_add(b),
+                AtomicOp::Clr => a & !b,
+                AtomicOp::Eor => a ^ b,
+                AtomicOp::Set => a | b,
+                AtomicOp::Smax => (a as $i).max(b as $i) as $u,
+                AtomicOp::Smin => (a as $i).min(b as $i) as $u,
+                AtomicOp::Umax => a.max(b),
+                AtomicOp::Umin => a.min(b),
+                AtomicOp::Swp => b,
+            }) as u64
+        }};
+    }
+    match bytes {
+        1 => eval!(u8, i8),
+        2 => eval!(u16, i16),
+        4 => eval!(u32, i32),
+        8 => eval!(u64, i64),
+        _ => unreachable!(),
+    }
+}
+
 impl Cpu {
     /// Translates without touching the TLB. The error is a status code.
     pub fn walk(&self, va: u64, access: Access, user: bool) -> Result<u64, u8> {
@@ -610,7 +799,7 @@ impl Cpu {
     #[cold]
     fn load_slow(
         &mut self,
-        board: &mut Board,
+        board: &Board,
         va: u64,
         size: usize,
         user: bool,
@@ -648,7 +837,7 @@ impl Cpu {
     #[cold]
     fn store_slow(
         &mut self,
-        board: &mut Board,
+        board: &Board,
         va: u64,
         size: usize,
         value: u128,
@@ -691,7 +880,7 @@ impl Cpu {
     /// raising the exact abort it would take without modifying state.
     pub(super) fn probe_write_address(
         &mut self,
-        board: &mut Board,
+        board: &Board,
         va: u64,
         user: bool,
     ) -> Result<(), Fault> {
@@ -710,7 +899,7 @@ impl Cpu {
     /// faulting address and writes nothing before aborting.
     pub(super) fn probe_write_range(
         &mut self,
-        board: &mut Board,
+        board: &Board,
         va: u64,
         size: usize,
         user: bool,
@@ -726,13 +915,7 @@ impl Cpu {
 
     /// Loads `size` bytes, at most 16, little-endian.
     #[inline]
-    pub fn load(
-        &mut self,
-        board: &mut Board,
-        va: u64,
-        size: usize,
-        user: bool,
-    ) -> Result<u128, Fault> {
+    pub fn load(&mut self, board: &Board, va: u64, size: usize, user: bool) -> Result<u128, Fault> {
         debug_assert!(matches!(size, 1 | 2 | 4 | 8 | 16));
         if (va & 4095) as usize + size <= 4096
             && let Some(host) = self.tlb.lookup(va, Access::Read, user)
@@ -755,7 +938,7 @@ impl Cpu {
     #[inline]
     pub fn store(
         &mut self,
-        board: &mut Board,
+        board: &Board,
         va: u64,
         size: usize,
         value: u128,
@@ -780,10 +963,142 @@ impl Cpu {
         self.store_slow(board, va, size, value, user)
     }
 
+    /// Aligned atomic acquire load (`bytes` in 1,2,4,8,16), returning `(value, pa)`.
+    #[inline]
+    pub fn atomic_load(
+        &mut self,
+        board: &Board,
+        va: u64,
+        bytes: usize,
+        user: bool,
+    ) -> Result<(u128, u64), Fault> {
+        debug_assert!(matches!(bytes, 1 | 2 | 4 | 8 | 16) && va.is_multiple_of(bytes as u64));
+        if let Some(host) = self.tlb.lookup(va, Access::Read, user) {
+            // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
+            let value = unsafe { atomic_load_ram(host, bytes) };
+            return Ok((value, self.ram.pa_of_host_ptr(host)));
+        }
+        match self.resolve(va, Access::Read, user)? {
+            Ok(host) => {
+                // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
+                let value = unsafe { atomic_load_ram(host, bytes) };
+                Ok((value, self.ram.pa_of_host_ptr(host)))
+            }
+            Err(pa) => {
+                let value = self.load_slow(board, va, bytes, user)?;
+                Ok((value, pa))
+            }
+        }
+    }
+
+    /// Aligned atomic release store (`bytes` in 1,2,4,8).
+    #[inline]
+    pub fn atomic_store_release(
+        &mut self,
+        board: &Board,
+        va: u64,
+        bytes: usize,
+        value: u128,
+        user: bool,
+    ) -> Result<(), Fault> {
+        debug_assert!(matches!(bytes, 1 | 2 | 4 | 8) && va.is_multiple_of(bytes as u64));
+        if let Some(host) = self.tlb.lookup(va, Access::Write, user) {
+            // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
+            unsafe { atomic_store_ram(host, bytes, value) };
+            return Ok(());
+        }
+        match self.resolve(va, Access::Write, user)? {
+            Ok(host) => {
+                // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
+                unsafe { atomic_store_ram(host, bytes, value) };
+                Ok(())
+            }
+            Err(_) => self.store_slow(board, va, bytes, value, user),
+        }
+    }
+
+    /// Aligned atomic compare-exchange (`bytes` in 1,2,4,8,16). When `expected_pa`
+    /// is `Some(pa)`, fails without modifying memory if `va` now maps elsewhere.
+    /// Returns `(succeeded, prior_value)`.
+    #[inline]
+    pub fn atomic_cas(
+        &mut self,
+        board: &Board,
+        va: u64,
+        bytes: usize,
+        expected_pa: Option<u64>,
+        expected: u128,
+        new: u128,
+    ) -> Result<(bool, u128), Fault> {
+        debug_assert!(matches!(bytes, 1 | 2 | 4 | 8 | 16) && va.is_multiple_of(bytes as u64));
+        let user = self.el == 0;
+        let host = if let Some(host) = self.tlb.lookup(va, Access::Write, user) {
+            Ok(host)
+        } else {
+            self.resolve(va, Access::Write, user)?
+        };
+        match host {
+            Ok(host) => {
+                if expected_pa.is_some_and(|pa| pa != self.ram.pa_of_host_ptr(host)) {
+                    return Ok((false, expected));
+                }
+                // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
+                Ok(unsafe { atomic_cas_ram(host, bytes, expected, new) })
+            }
+            Err(pa) => {
+                if expected_pa.is_some_and(|want| want != pa) {
+                    return Ok((false, expected));
+                }
+                if expected_pa.is_some() {
+                    self.store_slow(board, va, bytes, new, user)?;
+                    Ok((true, expected))
+                } else {
+                    let cur = self.load_slow(board, va, bytes, user)?;
+                    if cur == expected {
+                        self.store_slow(board, va, bytes, new, user)?;
+                        Ok((true, cur))
+                    } else {
+                        Ok((false, cur))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Aligned atomic read-modify-write (`bytes` in 1,2,4,8) for ARMv8.1 LSE
+    /// `LD<op>`/`ST<op>`/`SWP`, returning the zero-extended old value.
+    #[inline]
+    pub fn atomic_rmw(
+        &mut self,
+        board: &Board,
+        va: u64,
+        bytes: usize,
+        op: AtomicOp,
+        operand: u64,
+    ) -> Result<u64, Fault> {
+        debug_assert!(matches!(bytes, 1 | 2 | 4 | 8) && va.is_multiple_of(bytes as u64));
+        let user = self.el == 0;
+        let host = if let Some(host) = self.tlb.lookup(va, Access::Write, user) {
+            Ok(host)
+        } else {
+            self.resolve(va, Access::Write, user)?
+        };
+        match host {
+            // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
+            Ok(host) => Ok(unsafe { atomic_rmw_ram(host, bytes, op, operand) }),
+            Err(_) => {
+                let old = self.load_slow(board, va, bytes, user)? as u64;
+                let new = apply_rmw_value(bytes, op, old, operand);
+                self.store_slow(board, va, bytes, new as u128, user)?;
+                Ok(old)
+            }
+        }
+    }
+
     /// Fetches the raw 32-bit instruction word at `self.pc` (used on cold
     /// trace and unimplemented-instruction reporting paths).
     #[cold]
-    pub fn fetch_word(&mut self, board: &mut Board) -> Result<u32, Fault> {
+    pub fn fetch_word(&mut self, board: &Board) -> Result<u32, Fault> {
         let (pc, user) = (self.pc, self.el == 0);
         if let Some(host) = self.tlb.lookup(pc, Access::Fetch, user) {
             // SAFETY: the PC is 4-byte aligned, so the word lies in the page.
@@ -803,10 +1118,7 @@ impl Cpu {
     /// `self.fetch_page` cursor for RAM pages or returning a directly decoded
     /// instruction for rare non-RAM fetches.
     #[cold]
-    pub(super) fn fetch_insn_slow(
-        &mut self,
-        board: &mut Board,
-    ) -> Result<super::decode::Insn, Fault> {
+    pub(super) fn fetch_insn_slow(&mut self, board: &Board) -> Result<super::decode::Insn, Fault> {
         let (pc, user) = (self.pc, self.el == 0);
         let page_va = pc & !4095;
         let host_page = if let Some(host) = self.tlb.lookup(page_va, Access::Fetch, user) {

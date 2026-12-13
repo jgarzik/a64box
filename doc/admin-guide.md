@@ -5,8 +5,9 @@ the [user guide](user-guide.md).
 
 ## Host requirements
 
-- x86-64 Linux on a CPU with FMA support (x86-64-v3 or newer). No other
-  host builds. Ubuntu on Intel and AMD CPUs is the tested configuration.
+- x86-64 Linux on a CPU with FMA and `CMPXCHG16B` support (x86-64-v3 or
+  newer). No other host builds. Ubuntu on Intel and AMD CPUs is the tested
+  configuration.
 - A stable Rust toolchain with 2024 edition support.
 - No privileges, kernel modules or `/dev/kvm` access.
 
@@ -26,8 +27,8 @@ install -m 755 target/release/armemu /usr/local/bin/
   populated on first touch. Budget the full size plus bounded emulator
   caches (up to ~40 MiB lazily allocated for the decode cache and software
   TLB).
-- **CPU.** One thread runs the guest and consumes a full core while the
-  guest is busy. An idle guest sleeps in `WFI`. A second thread blocks on
+- **CPU.** One host thread per online vCPU (`-smp 1..=8`) consumes a core
+  while busy and sleeps in `WFI` when idle. One extra thread blocks on
   stdin.
 - **Files.** The kernel and initramfs are read once at start and closed.
   Writable `-drive` images and `ARMEMU_STATS` logs are the only files

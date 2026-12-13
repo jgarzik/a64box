@@ -13,7 +13,7 @@ mod simd;
 mod stats;
 mod sysreg;
 
-use crate::board::Board;
+use crate::board::{Board, TlbOp};
 use crate::ram::Ram;
 use cache::DecodeCache;
 use mmu::{Access, Regime, Tlb};
@@ -52,13 +52,33 @@ pub enum Fault {
     PcAlignment,
     SpAlignment,
     IllegalState,
+    CpuOff,
     PowerOff,
     Reset,
 }
 
-/// Why the machine stopped.
+/// Virtual CPU profile advertised through identification registers and
+/// enforced on optional architectural extensions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Profile {
+    /// ARMv8.0 Cortex-A57 r1p0 (FP, AdvSIMD, CRC32).
+    #[default]
+    CortexA57,
+    /// ARMv8.2 Neoverse-N1 r1p0 (adds ARMv8.1 LSE atomics).
+    NeoverseN1,
+}
+
+impl Profile {
+    #[inline]
+    pub fn has_lse(self) -> bool {
+        matches!(self, Self::NeoverseN1)
+    }
+}
+
+/// Why the machine or a vCPU stopped.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Stop {
+    CpuOff,
     PowerOff,
     Reset,
     /// The guest executed something armemu lacks.
@@ -149,6 +169,16 @@ impl FetchPage {
     }
 }
 
+/// Per-vCPU exclusive reservation captured by `LDXR`/`LDXP` and validated
+/// atomically on `STXR`/`STXP` via `LOCK CMPXCHG` / `CMPXCHG16B`.
+#[derive(Clone, Copy)]
+pub(super) struct Exclusive {
+    pub va: u64,
+    pub pa: u64,
+    pub bytes: u8,
+    pub value: u128,
+}
+
 pub struct Cpu {
     pub arch: ArchState,
     /// Current decoded fetch page for the hot run loop.
@@ -163,11 +193,18 @@ pub struct Cpu {
     /// Shared guest RAM owned alongside the TLB so cached host pointers
     /// can never outlive the underlying mapping.
     ram: Arc<Ram>,
-    /// Address marked by the last exclusive load.
-    exclusive: Option<u64>,
+    /// Reservation marked by the last exclusive load.
+    exclusive: Option<Exclusive>,
+    /// Last cross-vCPU TLB/IC shootdown epoch applied to this vCPU.
+    tlb_epoch: u64,
     /// An interrupt was pending at the last poll.
     irq: bool,
+    /// Last virtual/physical timer output levels pushed to the GIC, so steady-state
+    /// polls skip the GIC mutex unless a timer line changes.
+    timer_state: [bool; 2],
     countdown: u32,
+    /// Virtual CPU feature profile (`-cpu`).
+    pub profile: Profile,
     /// Report armemu gaps to the guest as undefined instructions. Tests
     /// use this to collect every gap in one run.
     pub lenient: bool,
@@ -224,8 +261,11 @@ impl Cpu {
             decode_cache: DecodeCache::default(),
             ram,
             exclusive: None,
+            tlb_epoch: 0,
             irq: false,
+            timer_state: [false; 2],
             countdown: 0,
+            profile: Profile::default(),
             lenient: false,
             trace: false,
             instructions: 0,
@@ -385,7 +425,7 @@ impl Cpu {
             }
             Fault::SpAlignment => (0x26, 0),
             Fault::IllegalState => (0x0e, 0),
-            Fault::PowerOff | Fault::Reset => unreachable!(),
+            Fault::CpuOff | Fault::PowerOff | Fault::Reset => unreachable!(),
         };
         self.sys.esr = class << 26 | 1 << 25 | iss;
         self.diag.taken[class as usize] += 1;
@@ -397,8 +437,72 @@ impl Cpu {
         [self.sys.cntv, self.sys.cntp].map(|t| t.fired(now))
     }
 
-    fn poll(&mut self, board: &mut Board) {
+    /// Applies any pending inner-shareable TLB or IC shootdowns broadcast by
+    /// other vCPUs. Lock-free single atomic load in the steady state.
+    #[inline]
+    pub(super) fn sync_tlb(&mut self, board: &Board) {
+        if self.tlb_epoch != board.tlb_epoch() {
+            self.sync_tlb_slow(board);
+        }
+    }
+
+    #[cold]
+    fn sync_tlb_slow(&mut self, board: &Board) {
+        let mut ops = [TlbOp::All; 64];
+        let (latest, count) = board.collect_tlbi(self.tlb_epoch, &mut ops);
+        match count {
+            None => {
+                self.tlb.flush();
+                self.invalidate_fetch();
+            }
+            Some(n) => {
+                for &op in &ops[..n] {
+                    match op {
+                        TlbOp::All => self.tlb.flush(),
+                        TlbOp::Asid(asid) => self.tlb.flush_asid(asid),
+                        TlbOp::Page { va, asid } => self.tlb.flush_page(va, asid),
+                        TlbOp::CodeSync => (),
+                    }
+                }
+                if n > 0 {
+                    self.invalidate_fetch();
+                }
+            }
+        }
+        self.tlb_epoch = latest;
+        board.ack_tlbi(self.vcpu_index(), latest);
+    }
+
+    /// Broadcasts an inner-shareable TLB/IC maintenance op (already applied
+    /// locally) and waits for all other online, non-sleeping vCPUs to observe
+    /// it while draining any concurrent incoming shootdowns to prevent deadlock.
+    pub(super) fn shootdown_tlb(&mut self, board: &Board, op: TlbOp) {
+        if board.vcpus() <= 1 {
+            return;
+        }
+        let me = self.vcpu_index();
+        let target = board.broadcast_tlbi(op);
+        if self.tlb_epoch + 1 == target {
+            self.tlb_epoch = target;
+            board.ack_tlbi(me, target);
+        } else {
+            self.sync_tlb(board);
+        }
+        let mut spins = 0u32;
+        while !board.all_vcpus_acked(me, target) {
+            self.sync_tlb(board);
+            if spins < 64 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    fn poll(&mut self, board: &Board) {
         self.countdown = POLL_INTERVAL;
+        self.sync_tlb(board);
         let now = board.clock.now();
         let el = self.arch.el;
         let pc = self.arch.pc;
@@ -411,11 +515,13 @@ impl Cpu {
             self.report(now);
         }
         let vcpu = self.vcpu_index();
-        let [virt, phys] = self.timer_lines(now);
-        board.gic.set_private(vcpu, 27, virt);
-        board.gic.set_private(vcpu, 30, phys);
+        let lines = self.timer_lines(now);
+        if lines != self.timer_state {
+            self.timer_state = lines;
+            board.set_timers(vcpu, lines[0], lines[1]);
+        }
         board.poll();
-        self.irq = board.gic.pending(vcpu);
+        self.irq = board.irq_pending(vcpu);
         if self.fetch_page.code_epoch != self.ram.code_epoch() {
             self.invalidate_fetch();
         }
@@ -443,11 +549,12 @@ impl Cpu {
     }
 
     /// Sleeps until an interrupt is pending or a timer can fire.
-    fn wait(&mut self, board: &mut Board) {
+    fn wait(&mut self, board: &Board) {
         self.diag.waits += 1;
+        let vcpu = self.vcpu_index();
         loop {
             self.poll(board);
-            if self.irq || board.quit_requested() {
+            if self.irq || board.is_stopped() {
                 // Deliver a waking interrupt or exit before running more instructions.
                 self.countdown = 0;
                 return;
@@ -460,9 +567,22 @@ impl Cpu {
                 .filter(|t| t.control & 3 == 1 && !t.fired(now))
                 .map(|t| t.compare.wrapping_sub(now))
                 .min();
+            // Mark sleeping before parking so cross-vCPU TLBI shootdowns do not
+            // wait on a parked vCPU; re-sync TLB before and immediately after.
+            board.set_sleeping(vcpu, true);
+            self.sync_tlb(board);
+            if board.irq_pending(vcpu) || board.is_stopped() {
+                board.set_sleeping(vcpu, false);
+                self.sync_tlb(board);
+                self.irq = board.irq_pending(vcpu);
+                self.countdown = 0;
+                return;
+            }
             board.wait(deadline.map(|ticks| {
                 std::time::Duration::from_nanos(ticks.saturating_mul(1_000_000_000 / TIMER_HZ))
             }));
+            board.set_sleeping(vcpu, false);
+            self.sync_tlb(board);
         }
     }
 
@@ -480,8 +600,9 @@ impl Cpu {
     }
 
     #[cold]
-    fn handle_fault(&mut self, board: &mut Board, fault: Fault) -> Result<(), Stop> {
+    fn handle_fault(&mut self, board: &Board, fault: Fault) -> Result<(), Stop> {
         match fault {
+            Fault::CpuOff => Err(Stop::CpuOff),
             Fault::PowerOff => Err(Stop::PowerOff),
             Fault::Reset => Err(Stop::Reset),
             Fault::Unimplemented if !self.lenient => {
@@ -501,7 +622,7 @@ impl Cpu {
 
     /// Executes one instruction, taking any exception it raises.
     #[inline]
-    fn step(&mut self, board: &mut Board) -> Result<(), Stop> {
+    fn step(&mut self, board: &Board) -> Result<(), Stop> {
         let result = if self.illegal {
             Err(Fault::IllegalState)
         } else if self.pc & 3 != 0 {
@@ -532,15 +653,31 @@ impl Cpu {
         }
     }
 
-    /// Runs until the guest powers off or hits an unimplemented instruction.
-    pub fn run(&mut self, board: &mut Board) -> Stop {
+    /// Runs until the guest powers off, turns off this vCPU, or hits an
+    /// unimplemented instruction.
+    pub fn run(&mut self, board: &Board) -> Stop {
+        let vcpu = self.vcpu_index();
+        self.tlb_epoch = board.register_vcpu(vcpu);
+        let stop = self.run_loop(board);
+        if self.timer_state != [false; 2] {
+            self.timer_state = [false; 2];
+            board.set_timers(vcpu, false, false);
+        }
+        board.unregister_vcpu(vcpu);
+        if stop == Stop::CpuOff {
+            board.cpu_off(vcpu);
+        }
+        stop
+    }
+
+    fn run_loop(&mut self, board: &Board) -> Stop {
         loop {
             self.poll(board);
-            if board.quit_requested() {
+            if board.is_stopped() {
                 return Stop::PowerOff;
             }
             if self.irq && self.daif & MASK_I == 0 {
-                if board.gic.pending(self.vcpu_index()) {
+                if board.irq_pending(self.vcpu_index()) {
                     self.diag.taken[64] += 1;
                     self.enter(0x80, self.pc);
                 }
@@ -551,7 +688,11 @@ impl Cpu {
                     self.countdown -= 1;
                     self.instructions += 1;
                     if let Err(stop) = self.step(board) {
-                        return stop;
+                        if stop != Stop::CpuOff {
+                            board.request_stop(stop);
+                            return Stop::PowerOff;
+                        }
+                        return Stop::CpuOff;
                     }
                 }
                 continue;
@@ -583,11 +724,82 @@ impl Cpu {
                 if let Err(fault) = result
                     && let Err(stop) = self.handle_fault(board, fault)
                 {
-                    return stop;
+                    if stop != Stop::CpuOff {
+                        board.request_stop(stop);
+                        return Stop::PowerOff;
+                    }
+                    return Stop::CpuOff;
                 }
             }
         }
     }
+}
+
+/// Runs vCPU 0 on the calling thread and manages secondary vCPU threads
+/// (`1..board.vcpus()`) powered on/off via PSCI until the machine stops.
+/// Returns `(stop_reason, total_instructions_across_vcpus)`.
+pub fn run_machine(
+    board: &Arc<Board>,
+    entry: u64,
+    tree: u64,
+    profile: Profile,
+    lenient: bool,
+    trace: bool,
+    stats: Option<Stats>,
+) -> (Stop, u64) {
+    let vcpus = board.vcpus();
+    let total = std::sync::atomic::AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for id in 1..vcpus {
+            let b = Arc::clone(board);
+            let total_ref = &total;
+            scope.spawn(move || {
+                while let Some(start) = b.wait_for_cpu_on(id) {
+                    let mut cpu = Cpu::new(Arc::clone(&b.ram), start.entry, start.context);
+                    cpu.arch.vcpu_id = id as u64;
+                    cpu.profile = profile;
+                    cpu.lenient = lenient;
+                    cpu.trace = trace;
+                    let stop = cpu.run(&b);
+                    total_ref.fetch_add(cpu.instructions, std::sync::atomic::Ordering::Relaxed);
+                    if stop != Stop::CpuOff || b.is_stopped() {
+                        break;
+                    }
+                }
+            });
+        }
+
+        let mut cpu0 = Cpu::new(Arc::clone(&board.ram), entry, tree);
+        cpu0.profile = profile;
+        cpu0.lenient = lenient;
+        cpu0.trace = trace;
+        if let Some(s) = stats {
+            cpu0.set_stats(s);
+        }
+        loop {
+            let stop = cpu0.run(board);
+            total.fetch_add(cpu0.instructions, std::sync::atomic::Ordering::Relaxed);
+            if stop != Stop::CpuOff || board.is_stopped() {
+                break;
+            }
+            let Some(start) = board.wait_for_cpu_on(0) else {
+                break;
+            };
+            let stats = cpu0.diag.stats.take();
+            cpu0 = Cpu::new(Arc::clone(&board.ram), start.entry, start.context);
+            cpu0.profile = profile;
+            cpu0.lenient = lenient;
+            cpu0.trace = trace;
+            if let Some(s) = stats {
+                cpu0.set_stats(s);
+            }
+        }
+        if !board.is_stopped() {
+            board.request_stop(Stop::PowerOff);
+        }
+    });
+    let stop = board.take_stop().unwrap_or(Stop::PowerOff);
+    (stop, total.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 #[cfg(test)]
@@ -597,12 +809,12 @@ pub mod tests {
     /// A CPU at EL1 and a board with RAM at 1 GiB.
     pub fn machine() -> (Cpu, Board) {
         let ram = Arc::new(Ram::new(0x4000_0000, 1 << 20).unwrap());
-        let board = Board::new(Arc::clone(&ram), None).unwrap();
+        let board = Board::new(Arc::clone(&ram), 1, None);
         (Cpu::new(ram, 0x4000_0000, 0), board)
     }
 
     /// Places `words` at the PC and executes them in order.
-    pub fn run(cpu: &mut Cpu, board: &mut Board, words: &[u32]) {
+    pub fn run(cpu: &mut Cpu, board: &Board, words: &[u32]) {
         for (i, word) in words.iter().enumerate() {
             let pa = cpu.pc + 4 * i as u64;
             board.ram.write_bytes(pa, &word.to_le_bytes()).unwrap();
@@ -636,13 +848,13 @@ pub mod tests {
 
     #[test]
     fn svc_from_el0_and_return() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.sys.vbar = 0x4000_8000;
         cpu.sys.spsr = 0x6000_0000;
         cpu.sys.elr = 0x4000_0100;
         cpu.exception_return();
         assert_eq!((cpu.el, cpu.nzcv, cpu.daif, cpu.pc), (0, 6, 0, 0x4000_0100));
-        run(&mut cpu, &mut board, &[0xd4000541]);
+        run(&mut cpu, &board, &[0xd4000541]);
         assert_eq!((cpu.el, cpu.daif, cpu.pc), (1, 15, 0x4000_8400));
         assert_eq!(cpu.sys.esr, 0x15 << 26 | 1 << 25 | 0x2a);
         assert_eq!((cpu.sys.elr, cpu.sys.spsr), (0x4000_0104, 0x6000_0000));
@@ -650,49 +862,49 @@ pub mod tests {
 
     #[test]
     fn illegal_return_sets_il() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.sys.vbar = 0x4000_8000;
         cpu.sys.spsr = 0x10;
         cpu.sys.elr = 0x4000_0100;
         cpu.exception_return();
         assert!(cpu.illegal && cpu.el == 1);
-        run(&mut cpu, &mut board, &[0xd503201f]);
+        run(&mut cpu, &board, &[0xd503201f]);
         assert_eq!(cpu.sys.esr >> 26, 0x0e);
         assert_eq!(cpu.pc, 0x4000_8200);
     }
 
     #[test]
     fn undefined_and_alignment() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.sys.vbar = 0x4000_8000;
-        run(&mut cpu, &mut board, &[0]);
+        run(&mut cpu, &board, &[0]);
         assert_eq!((cpu.sys.esr, cpu.sys.elr), (1 << 25, 0x4000_0000));
         cpu.pc = 0x4000_0002;
-        cpu.step(&mut board).unwrap();
+        cpu.step(&board).unwrap();
         assert_eq!((cpu.sys.esr >> 26, cpu.sys.far), (0x22, 0x4000_0002));
     }
 
     #[test]
     fn data_abort_reports_address() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.sys.vbar = 0x4000_8000;
         cpu.x[1] = 0x9000_0000;
         cpu.x[2] = 0x55;
         // str x2, [x1], #8 faults on unmapped memory and leaves x1 alone.
-        run(&mut cpu, &mut board, &[0xf8008422]);
+        run(&mut cpu, &board, &[0xf8008422]);
         assert_eq!(cpu.sys.esr, 0x25 << 26 | 1 << 25 | 1 << 6 | 0x10);
         assert_eq!((cpu.sys.far, cpu.x[1]), (0x9000_0000, 0x9000_0000));
     }
 
     #[test]
     fn unimplemented_stops_unless_lenient() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.sys.vbar = 0x4000_8000;
         // mrs x0, s3_0_c15_c0_0: a register armemu does not model.
         let word = 0xd538f000u32;
         board.ram.write_bytes(cpu.pc, &word.to_le_bytes()).unwrap();
         assert_eq!(
-            cpu.step(&mut board),
+            cpu.step(&board),
             Err(Stop::Unimplemented {
                 word,
                 pc: 0x4000_0000
@@ -700,7 +912,7 @@ pub mod tests {
         );
         // Lenient runs report the gap to the guest as undefined.
         cpu.lenient = true;
-        cpu.step(&mut board).unwrap();
+        cpu.step(&board).unwrap();
         assert_eq!(cpu.pc, 0x4000_8200);
         assert_eq!(cpu.sys.esr >> 26, 0);
         assert_eq!(cpu.sys.elr, 0x4000_0000);
@@ -708,7 +920,7 @@ pub mod tests {
 
     #[test]
     fn self_modifying_code_invalidates_decode_cache_immediately() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         // Program on one 4 KiB page:
         //   0x00: str w1, [x2]         (overwrites instruction at 0x04 with movz x0, #42)
         //   0x04: movz x0, #1          (original instruction, already decoded in page cache!)
@@ -717,7 +929,7 @@ pub mod tests {
         //   0x10: hvc #0
         // First prime the write TLB on this page BEFORE decoding it, so we also
         // test that decoding evicts pre-existing Write-TLB entries!
-        cpu.store(&mut board, 0x4000_0100, 4, 0, false).unwrap();
+        cpu.store(&board, 0x4000_0100, 4, 0, false).unwrap();
         assert!(cpu.tlb.lookup(0x4000_0100, Access::Write, false).is_some());
 
         let words = [
@@ -740,7 +952,190 @@ pub mod tests {
         // decoded it while this vCPU still holds a cached Write-TLB entry.
         let pfn = board.ram.pfn(0x4000_0000).unwrap();
         board.ram.mark_code_page(pfn);
-        assert_eq!(cpu.run(&mut board), Stop::PowerOff);
+        assert_eq!(cpu.run(&board), Stop::PowerOff);
         assert_eq!(cpu.x[3], 42);
+    }
+
+    #[test]
+    fn smp_llsc_64bit_and_128bit_counters_are_atomic() {
+        let ram = Arc::new(Ram::new(0x4000_0000, 1 << 20).unwrap());
+        let board = Arc::new(Board::new(Arc::clone(&ram), 2, None));
+        let counter_pa = 0x4000_2000u64;
+        let pair_pa = 0x4000_2010u64;
+        let iters = 2000u64;
+
+        // Program at 0x4000_0000:
+        //   0x00: ldaxr x2, [x1]
+        //   0x04: add   x2, x2, #1
+        //   0x08: stlxr w3, x2, [x1]
+        //   0x0c: cbnz  w3, -12 (0x00)
+        //   0x10: ldaxp x4, x5, [x6]
+        //   0x14: add   x4, x4, #1
+        //   0x18: add   x5, x5, #1
+        //   0x1c: stlxp w3, x4, x5, [x6]
+        //   0x20: cbnz  w3, -16 (0x10)
+        //   0x24: subs  x0, x0, #1
+        //   0x28: b.ne  -40 (0x00)
+        let prog: [u32; 11] = [
+            0xc85f_fc22, // 0x00: ldaxr x2, [x1]
+            0x9100_0442, // 0x04: add   x2, x2, #1
+            0xc803_fc22, // 0x08: stlxr w3, x2, [x1]
+            0x35ff_ffa3, // 0x0c: cbnz  w3, -12 (0x00)
+            0xc87f_94c4, // 0x10: ldaxp x4, x5, [x6]
+            0x9100_0484, // 0x14: add   x4, x4, #1
+            0x9100_04a5, // 0x18: add   x5, x5, #1
+            0xc823_94c4, // 0x1c: stlxp w3, x4, x5, [x6]
+            0x35ff_ff83, // 0x20: cbnz  w3, -16 (0x10)
+            0xf100_0400, // 0x24: subs  x0, x0, #1
+            0x54ff_fec1, // 0x28: b.ne  -40 (0x00)
+        ];
+        for (i, w) in prog.iter().enumerate() {
+            ram.write_bytes(0x4000_0000 + 4 * i as u64, &w.to_le_bytes())
+                .unwrap();
+        }
+        let end_pc = 0x4000_0000 + 4 * prog.len() as u64;
+        let handles: Vec<_> = (0..2)
+            .map(|id| {
+                let r = Arc::clone(&ram);
+                let b = Arc::clone(&board);
+                std::thread::spawn(move || {
+                    let mut cpu = Cpu::new(r, 0x4000_0000, iters);
+                    cpu.vcpu_id = id;
+                    cpu.x[1] = counter_pa;
+                    cpu.x[6] = pair_pa;
+                    while cpu.pc != end_pc {
+                        cpu.step(&b).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(ram.read_u64(counter_pa), Some(iters * 2));
+        assert_eq!(ram.read_u64(pair_pa), Some(iters * 2));
+        assert_eq!(ram.read_u64(pair_pa + 8), Some(iters * 2));
+    }
+
+    #[test]
+    fn concurrent_tlbi_is_shootdown_is_deadlock_free_and_evicts_remote_tlb() {
+        let ram = Arc::new(Ram::new(0x4000_0000, 1 << 20).unwrap());
+        let board = Arc::new(Board::new(Arc::clone(&ram), 2, None));
+        let start = Arc::new(std::sync::Barrier::new(2));
+
+        let b0 = Arc::clone(&board);
+        let r0 = Arc::clone(&ram);
+        let s0 = Arc::clone(&start);
+        let t0 = std::thread::spawn(move || {
+            let mut cpu = Cpu::new(r0, 0x4000_0000, 0);
+            cpu.vcpu_id = 0;
+            cpu.tlb_epoch = b0.register_vcpu(0);
+            s0.wait();
+            for _ in 0..20 {
+                cpu.shootdown_tlb(&b0, TlbOp::All);
+            }
+            b0.unregister_vcpu(0);
+        });
+
+        let b1 = Arc::clone(&board);
+        let r1 = Arc::clone(&ram);
+        let s1 = Arc::clone(&start);
+        let t1 = std::thread::spawn(move || {
+            let mut cpu = Cpu::new(r1, 0x4000_0000, 0);
+            cpu.vcpu_id = 1;
+            cpu.tlb_epoch = b1.register_vcpu(1);
+            // Prime a TLB entry on vCPU 1 before concurrent shootdowns begin.
+            cpu.load(&b1, 0x4000_1000, 8, false).unwrap();
+            assert!(cpu.tlb.lookup(0x4000_1000, Access::Read, false).is_some());
+            s1.wait();
+            for _ in 0..20 {
+                cpu.shootdown_tlb(&b1, TlbOp::All);
+            }
+            cpu.sync_tlb(&b1);
+            assert!(cpu.tlb.lookup(0x4000_1000, Access::Read, false).is_none());
+            b1.unregister_vcpu(1);
+        });
+
+        t0.join().unwrap();
+        t1.join().unwrap();
+    }
+
+    #[test]
+    fn psci_cpu_on_brings_up_secondary_vcpu() {
+        let ram = Arc::new(Ram::new(0x4000_0000, 1 << 20).unwrap());
+        let board = Arc::new(Board::new(Arc::clone(&ram), 2, None));
+        // CPU 0: PSCI_CPU_ON_64(target=1, entry=0x4000_0100, context=0x4000_2000),
+        // spin-wait on LDAR [0x4000_2000], then PSCI_SYSTEM_OFF.
+        let cpu0: [u32; 13] = [
+            0xd2b8_8000, // movz x0, #0xc400, lsl #16
+            0xf280_0060, // movk x0, #0x0003
+            0xd280_0021, // movz x1, #1
+            0xd2a8_0002, // movz x2, #0x4000, lsl #16
+            0xf280_2002, // movk x2, #0x0100
+            0xd2a8_0003, // movz x3, #0x4000, lsl #16
+            0xf284_0003, // movk x3, #0x2000
+            0xd400_0002, // hvc  #0
+            0xc8df_fc64, // ldar x4, [x3]
+            0xb4ff_ffe4, // cbz  x4, -4
+            0xd2b0_8000, // movz x0, #0x8400, lsl #16
+            0xf280_0100, // movk x0, #0x0008
+            0xd400_0002, // hvc  #0
+        ];
+        // CPU 1 at 0x4000_0100: read MPIDR_EL1, store (Aff0 + 0x550) via STLR [x0],
+        // then PSCI_CPU_OFF.
+        let cpu1: [u32; 7] = [
+            0xd538_00a1, // mrs  x1, mpidr_el1
+            0x9240_1c21, // and  x1, x1, #0xff
+            0x9115_4021, // add  x1, x1, #0x550
+            0xc89f_fc01, // stlr x1, [x0]
+            0xd2b0_8000, // movz x0, #0x8400, lsl #16
+            0xf280_0040, // movk x0, #0x0002
+            0xd400_0002, // hvc  #0
+        ];
+        for (i, w) in cpu0.iter().enumerate() {
+            ram.write_bytes(0x4000_0000 + 4 * i as u64, &w.to_le_bytes())
+                .unwrap();
+        }
+        for (i, w) in cpu1.iter().enumerate() {
+            ram.write_bytes(0x4000_0100 + 4 * i as u64, &w.to_le_bytes())
+                .unwrap();
+        }
+        let (stop, insns) = run_machine(
+            &board,
+            0x4000_0000,
+            0,
+            Profile::CortexA57,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(stop, Stop::PowerOff);
+        assert!(insns > 13);
+        assert_eq!(ram.read_u64(0x4000_2000), Some(0x551));
+    }
+
+    #[test]
+    fn psci_cpu_off_on_last_online_vcpu_stops_machine_cleanly() {
+        let ram = Arc::new(Ram::new(0x4000_0000, 1 << 20).unwrap());
+        let board = Arc::new(Board::new(Arc::clone(&ram), 1, None));
+        let prog: [u32; 3] = [
+            0xd2b0_8000, // movz x0, #0x8400, lsl #16
+            0xf280_0040, // movk x0, #0x0002 (PSCI_CPU_OFF)
+            0xd400_0002, // hvc  #0
+        ];
+        for (i, w) in prog.iter().enumerate() {
+            ram.write_bytes(0x4000_0000 + 4 * i as u64, &w.to_le_bytes())
+                .unwrap();
+        }
+        let (stop, _) = run_machine(
+            &board,
+            0x4000_0000,
+            0,
+            Profile::CortexA57,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(stop, Stop::PowerOff);
     }
 }

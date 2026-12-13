@@ -90,6 +90,14 @@ impl Ram {
         offset >> 12
     }
 
+    /// Guest physical address for a host pointer inside this RAM mapping.
+    #[inline]
+    pub fn pa_of_host_ptr(&self, host: *const u8) -> u64 {
+        let offset = (host as usize).wrapping_sub(self.ptr.as_ptr() as usize);
+        debug_assert!(offset < self.len);
+        self.base + offset as u64
+    }
+
     #[inline]
     pub fn is_code_page(&self, pfn: usize) -> bool {
         self.code_pages

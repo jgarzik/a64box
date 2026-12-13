@@ -17,6 +17,19 @@ pub enum Logic {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomicOp {
+    Add,
+    Clr,
+    Eor,
+    Set,
+    Smax,
+    Smin,
+    Umax,
+    Umin,
+    Swp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shift {
     Lsl,
     Lsr,
@@ -372,6 +385,22 @@ pub enum Insn {
         rs: Reg,
         rt: Reg,
         rt2: Reg,
+        rn: Reg,
+    },
+    /// ARMv8.1 LSE compare-and-swap (`CAS`/`CASB`/`CASH`/`CASP`).
+    Cas {
+        size: u8,
+        pair: bool,
+        rs: Reg,
+        rt: Reg,
+        rn: Reg,
+    },
+    /// ARMv8.1 LSE atomic memory read-modify-write (`LD<op>`/`ST<op>`/`SWP`).
+    Atomic {
+        size: u8,
+        op: AtomicOp,
+        rs: Reg,
+        rt: Reg,
         rn: Reg,
     },
     Prefetch,
@@ -743,6 +772,25 @@ fn memory(word: u32) -> Insn {
                         }
                     }
                 }
+                // ARMv8.1 LSE CASP: size in {0 (32-bit pair), 1 (64-bit pair)},
+                // Rt2 == 31, and both Rs and Rt must be even registers.
+                (false, true, _) if size < 2 && rt2 == 31 && rs & 1 == 0 && rt & 1 == 0 => {
+                    Insn::Cas {
+                        size: size + 2,
+                        pair: true,
+                        rs,
+                        rt,
+                        rn,
+                    }
+                }
+                // ARMv8.1 LSE CAS / CASB / CASH: bit 23 = 1, bit 21 = 1, Rt2 == 31.
+                (true, true, _) if rt2 == 31 => Insn::Cas {
+                    size,
+                    pair: false,
+                    rs,
+                    rt,
+                    rn,
+                },
                 // Ordered accesses: Rs and Rt2 must be all ones.
                 (true, false, true) if rs == 31 && rt2 == 31 => {
                     if load {
@@ -830,6 +878,29 @@ fn memory(word: u32) -> Insn {
         0b111 if !bit(word, 25) => {
             let mut unprivileged = false;
             let scaled = bit(word, 24);
+            // ARMv8.1 LSE atomic memory operations (LD<op>/ST<op>/SWP):
+            // size 111 0 00 A R 1 Rs o3 opc 00 Rn Rt.
+            if !vector && !scaled && bit(word, 21) && bits(word, 10, 2) == 0 {
+                let op = match bits(word, 12, 4) {
+                    0 => AtomicOp::Add,
+                    1 => AtomicOp::Clr,
+                    2 => AtomicOp::Eor,
+                    3 => AtomicOp::Set,
+                    4 => AtomicOp::Smax,
+                    5 => AtomicOp::Smin,
+                    6 => AtomicOp::Umax,
+                    7 => AtomicOp::Umin,
+                    8 => AtomicOp::Swp,
+                    _ => return Insn::Undefined,
+                };
+                return Insn::Atomic {
+                    size,
+                    op,
+                    rs: reg(word, 16),
+                    rt,
+                    rn,
+                };
+            }
             let (size, load, data) = match (vector, opc) {
                 (false, 0) => (size, false, Data::Zero),
                 (false, 1) => (size, true, Data::Zero),
@@ -1347,9 +1418,9 @@ mod tests {
     #[test]
     fn unallocated_encodings() {
         // Reserved top-level groups, MOVN with opc 01, 32-bit SBFM with N,
-        // ADDG, CASP, LDRAA, RETAA and the half-precision FADD.
+        // ADDG, odd-register CASP, LDRAA, RETAA and the half-precision FADD.
         for word in [
-            0x00000000, 0x32800000, 0x13400000, 0x91800000, 0x08207c00, 0xf8200400, 0xd65f0bff,
+            0x00000000, 0x32800000, 0x13400000, 0x91800000, 0x08217c00, 0xf8200400, 0xd65f0bff,
             0x1ee02800,
         ] {
             assert_eq!(decode(word), Insn::Undefined, "{word:08x}");

@@ -333,7 +333,7 @@ fn host(op: Host, double: bool, mut a: u64, b: u64, c: u64, mxcsr: u32) -> (u64,
 
 /// Whether this host can run the floating-point instructions armemu emits.
 pub fn host_supported() -> bool {
-    std::arch::is_x86_feature_detected!("fma")
+    std::arch::is_x86_feature_detected!("fma") && std::arch::is_x86_feature_detected!("cmpxchg16b")
 }
 
 /// Runs a host operation on non-NaN operands and applies ARM's result rules.

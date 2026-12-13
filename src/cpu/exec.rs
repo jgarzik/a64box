@@ -16,10 +16,19 @@ const C: u8 = 2;
 const V: u8 = 1;
 
 const PSCI_VERSION: u32 = 0x8400_0000;
+const PSCI_CPU_OFF: u32 = 0x8400_0002;
+const PSCI_CPU_ON_32: u32 = 0x8400_0003;
+const PSCI_CPU_ON_64: u32 = 0xc400_0003;
+const PSCI_AFFINITY_INFO_32: u32 = 0x8400_0004;
+const PSCI_AFFINITY_INFO_64: u32 = 0xc400_0004;
 const PSCI_MIGRATE_INFO_TYPE: u32 = 0x8400_0006;
 const PSCI_SYSTEM_OFF: u32 = 0x8400_0008;
 const PSCI_SYSTEM_RESET: u32 = 0x8400_0009;
+const PSCI_FEATURES: u32 = 0x8400_000a;
+const PSCI_SUCCESS: u64 = 0;
 const PSCI_NOT_SUPPORTED: u64 = -1i64 as u64;
+const PSCI_INVALID_PARAMETERS: u64 = -2i64 as u64;
+const PSCI_ALREADY_ON: u64 = -4i64 as u64;
 /// Fault status code for an alignment fault.
 const ALIGNMENT: u8 = 0x21;
 
@@ -263,12 +272,59 @@ impl Cpu {
         }
     }
 
-    fn firmware_call(&mut self) -> Result<(), Fault> {
-        self.x[0] = match self.x[0] as u32 {
+    /// PSCI over HVC, supporting SMP bring-up, hotplug and system shutdown.
+    fn firmware_call(&mut self, board: &Board) -> Result<(), Fault> {
+        let function = self.x[0] as u32;
+        self.x[0] = match function {
             PSCI_VERSION => 2,
+            PSCI_CPU_OFF => return Err(Fault::CpuOff),
+            PSCI_CPU_ON_32 | PSCI_CPU_ON_64 => {
+                let is_32 = function == PSCI_CPU_ON_32;
+                let mask = |v: u64| if is_32 { v as u32 as u64 } else { v };
+                let target = mask(self.x[1]);
+                let entry = mask(self.x[2]);
+                let context = mask(self.x[3]);
+                if let Ok(id) = usize::try_from(target) {
+                    match board.cpu_on(id, entry, context) {
+                        Ok(()) => PSCI_SUCCESS,
+                        Err(true) => PSCI_ALREADY_ON,
+                        Err(false) => PSCI_INVALID_PARAMETERS,
+                    }
+                } else {
+                    PSCI_INVALID_PARAMETERS
+                }
+            }
+            PSCI_AFFINITY_INFO_32 | PSCI_AFFINITY_INFO_64 => {
+                let target = if function == PSCI_AFFINITY_INFO_32 {
+                    self.x[1] as u32 as u64
+                } else {
+                    self.x[1]
+                };
+                match usize::try_from(target)
+                    .ok()
+                    .and_then(|id| board.cpu_is_on(id))
+                {
+                    Some(true) => 0,  // ON
+                    Some(false) => 1, // OFF
+                    None => PSCI_INVALID_PARAMETERS,
+                }
+            }
             PSCI_MIGRATE_INFO_TYPE => 2,
             PSCI_SYSTEM_OFF => return Err(Fault::PowerOff),
             PSCI_SYSTEM_RESET => return Err(Fault::Reset),
+            PSCI_FEATURES => match self.x[1] as u32 {
+                PSCI_VERSION
+                | PSCI_CPU_OFF
+                | PSCI_CPU_ON_32
+                | PSCI_CPU_ON_64
+                | PSCI_AFFINITY_INFO_32
+                | PSCI_AFFINITY_INFO_64
+                | PSCI_MIGRATE_INFO_TYPE
+                | PSCI_SYSTEM_OFF
+                | PSCI_SYSTEM_RESET
+                | PSCI_FEATURES => PSCI_SUCCESS,
+                _ => PSCI_NOT_SUPPORTED,
+            },
             _ => PSCI_NOT_SUPPORTED,
         };
         Ok(())
@@ -276,7 +332,7 @@ impl Cpu {
 
     /// Executes one decoded instruction.
     #[inline]
-    pub fn execute(&mut self, board: &mut Board, insn: Insn) -> Result<(), Fault> {
+    pub fn execute(&mut self, board: &Board, insn: Insn) -> Result<(), Fault> {
         let pc = self.pc;
         let next = pc.wrapping_add(4);
         let target = |offset: i32| pc.wrapping_add(offset as i64 as u64);
@@ -616,7 +672,7 @@ impl Cpu {
             Insn::Svc(imm) => return Err(Fault::Svc(imm)),
             Insn::Brk(imm) => return Err(Fault::Brk(imm)),
             // PSCI uses the HVC conduit. No EL2 or EL3 exists otherwise.
-            Insn::Hvc(_) if self.el == 1 => self.firmware_call()?,
+            Insn::Hvc(_) if self.el == 1 => self.firmware_call(board)?,
             Insn::Hvc(_) | Insn::Smc(_) => return Err(Fault::Undefined),
             Insn::Eret => {
                 if self.el == 0 {
@@ -625,7 +681,15 @@ impl Cpu {
                 self.exception_return();
                 return Ok(());
             }
-            Insn::Hint(_) | Insn::Barrier | Insn::Prefetch => (),
+            Insn::Hint(1 | 2) => {
+                std::hint::spin_loop();
+                self.sync_tlb(board);
+            }
+            Insn::Hint(_) | Insn::Prefetch => (),
+            Insn::Barrier => {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                self.sync_tlb(board);
+            }
             Insn::Wfi => {
                 self.pc = next;
                 self.wait(board);
@@ -758,9 +822,14 @@ impl Cpu {
                         cache: false,
                     });
                 }
-                let value = self.load(board, va, bytes, self.el == 0)?;
+                let (value, pa) = self.atomic_load(board, va, bytes, self.el == 0)?;
                 if exclusive {
-                    self.exclusive = Some(va);
+                    self.exclusive = Some(super::Exclusive {
+                        va,
+                        pa,
+                        bytes: bytes as u8,
+                        value,
+                    });
                 }
                 if pair {
                     let half = 8 << size;
@@ -782,13 +851,20 @@ impl Cpu {
             } => {
                 let va = self.base(rn)?;
                 let bytes = 1usize << (size + pair as u8);
-                // A store that fails the monitor check touches no memory
-                // and so reports no fault, as on the reference.
-                if exclusive && self.exclusive.take() != Some(va) {
-                    self.set_reg(rs, 1);
-                    self.pc = next;
-                    return Ok(());
-                }
+                let mon = if exclusive {
+                    match self.exclusive.take() {
+                        Some(m) if m.va == va && m.bytes == bytes as u8 => Some(m),
+                        _ => {
+                            // A store that fails the monitor check touches no memory
+                            // and so reports no fault, as on the reference.
+                            self.set_reg(rs, 1);
+                            self.pc = next;
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    None
+                };
                 if va % bytes as u64 != 0 {
                     return Err(Fault::Abort {
                         va,
@@ -803,10 +879,79 @@ impl Cpu {
                 } else {
                     self.reg(rt) as u128
                 };
-                self.store(board, va, bytes, value, self.el == 0)?;
-                if exclusive {
-                    self.set_reg(rs, 0);
+                if let Some(mon) = mon {
+                    let (ok, _) =
+                        self.atomic_cas(board, va, bytes, Some(mon.pa), mon.value, value)?;
+                    self.set_reg(rs, u64::from(!ok));
+                } else {
+                    self.atomic_store_release(board, va, bytes, value, self.el == 0)?;
                 }
+            }
+            Insn::Cas {
+                size,
+                pair,
+                rs,
+                rt,
+                rn,
+            } => {
+                if !self.profile.has_lse() {
+                    return Err(Fault::Undefined);
+                }
+                let va = self.base(rn)?;
+                let bytes = 1usize << (size + pair as u8);
+                if va % bytes as u64 != 0 {
+                    return Err(Fault::Abort {
+                        va,
+                        code: ALIGNMENT,
+                        access: super::mmu::Access::Write,
+                        cache: false,
+                    });
+                }
+                if pair {
+                    let half = 8 << size;
+                    let mask = (1u128 << half) - 1;
+                    let expected =
+                        (self.reg(rs) as u128 & mask) | ((self.reg(rs + 1) as u128 & mask) << half);
+                    let new =
+                        (self.reg(rt) as u128 & mask) | ((self.reg(rt + 1) as u128 & mask) << half);
+                    let (_, old) = self.atomic_cas(board, va, bytes, None, expected, new)?;
+                    self.set_reg(rs, (old & mask) as u64);
+                    self.set_reg(rs + 1, (old >> half) as u64);
+                } else {
+                    let mask = if bytes == 8 {
+                        u64::MAX as u128
+                    } else {
+                        (1u128 << (8 * bytes)) - 1
+                    };
+                    let expected = self.reg(rs) as u128 & mask;
+                    let new = self.reg(rt) as u128 & mask;
+                    let (_, old) = self.atomic_cas(board, va, bytes, None, expected, new)?;
+                    self.set_reg(rs, old as u64);
+                }
+            }
+            Insn::Atomic {
+                size,
+                op,
+                rs,
+                rt,
+                rn,
+            } => {
+                if !self.profile.has_lse() {
+                    return Err(Fault::Undefined);
+                }
+                let va = self.base(rn)?;
+                let bytes = 1usize << size;
+                if va % bytes as u64 != 0 {
+                    return Err(Fault::Abort {
+                        va,
+                        code: ALIGNMENT,
+                        access: super::mmu::Access::Write,
+                        cache: false,
+                    });
+                }
+                let operand = self.reg(rs);
+                let old = self.atomic_rmw(board, va, bytes, op, operand)?;
+                self.set_reg(rt, old);
             }
 
             Insn::FpUnary { .. }
@@ -1042,11 +1187,11 @@ mod tests {
 
     #[test]
     fn stack_pointer_and_zero_register() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         // add sp, sp, #32; mov x0, sp; cmp x0, x0; cset x1, eq; adds xzr.
         run(
             &mut cpu,
-            &mut board,
+            &board,
             &[0x910083ff, 0x910003e0, 0xeb00001f, 0x9a9f17e1],
         );
         assert_eq!((cpu.sp, cpu.x[0], cpu.x[1], cpu.reg(31)), (32, 32, 1, 0));
@@ -1054,13 +1199,13 @@ mod tests {
 
     #[test]
     fn arithmetic() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.x[1] = 7;
         cpu.x[2] = (-3i64) as u64;
         // sdiv x0, x1, x2; udiv w3, w1, wzr; smulh x4, x2, x2; madd x5, x1, x1, x1.
         run(
             &mut cpu,
-            &mut board,
+            &board,
             &[0x9ac20c20, 0x1adf0823, 0x9b427c44, 0x9b010425],
         );
         assert_eq!(
@@ -1070,13 +1215,13 @@ mod tests {
         cpu.x[1] = 1 << 63;
         cpu.x[2] = u64::MAX;
         // sdiv x0, x1, x2 overflows to the dividend; clz and cls.
-        run(&mut cpu, &mut board, &[0x9ac20c20, 0xdac01043, 0xdac01424]);
+        run(&mut cpu, &board, &[0x9ac20c20, 0xdac01043, 0xdac01424]);
         assert_eq!((cpu.x[0], cpu.x[3], cpu.x[4]), (1 << 63, 0, 0));
         cpu.x[1] = 0x0123_4567_89ab_cdef;
         // rev x0, x1; rev16 w2, w1; rbit w3, w1; extr x4, x1, x1, #8.
         run(
             &mut cpu,
-            &mut board,
+            &board,
             &[0xdac00c20, 0x5ac00422, 0x5ac00023, 0x93c12024],
         );
         assert_eq!(cpu.x[0], 0xefcd_ab89_6745_2301);
@@ -1086,24 +1231,24 @@ mod tests {
 
     #[test]
     fn branches_link_and_test() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         let start = cpu.pc;
-        run(&mut cpu, &mut board, &[0x94000004]);
+        run(&mut cpu, &board, &[0x94000004]);
         assert_eq!((cpu.pc, cpu.x[30]), (start + 16, start + 4));
         cpu.x[3] = 1 << 40;
         // tbnz x3, #40, +8 taken; then cbz w3, +8 taken because W3 is zero.
-        run(&mut cpu, &mut board, &[0xb7400043]);
+        run(&mut cpu, &board, &[0xb7400043]);
         assert_eq!(cpu.pc, start + 24);
-        run(&mut cpu, &mut board, &[0x34000043]);
+        run(&mut cpu, &board, &[0x34000043]);
         assert_eq!(cpu.pc, start + 32);
         cpu.x[5] = start;
-        run(&mut cpu, &mut board, &[0xd63f00a0]);
+        run(&mut cpu, &board, &[0xd63f00a0]);
         assert_eq!((cpu.pc, cpu.x[30]), (start, start + 36));
     }
 
     #[test]
     fn loads_extend_and_write_back() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         let data = 0x4000_2000;
         board
             .ram
@@ -1113,7 +1258,7 @@ mod tests {
         // ldrsb w0, [x1]; ldrsh x2, [x1]; ldrsw x3, [x1, #4]; ldr x4, [x1], #8.
         run(
             &mut cpu,
-            &mut board,
+            &board,
             &[0x39c00020, 0x79800022, 0xb9800423, 0xf8408424],
         );
         assert_eq!((cpu.x[0], cpu.x[2]), (0xffff_ff80, 0xffff_ffff_ffff_8080));
@@ -1126,20 +1271,20 @@ mod tests {
         cpu.x[29] = 1;
         cpu.x[30] = 2;
         // stp x29, x30, [sp, #-16]!; ldp x5, x6, [sp], #16.
-        run(&mut cpu, &mut board, &[0xa9bf7bfd, 0xa8c11be5]);
+        run(&mut cpu, &board, &[0xa9bf7bfd, 0xa8c11be5]);
         assert_eq!((cpu.x[5], cpu.x[6], cpu.sp), (1, 2, data + 0x100));
     }
 
     #[test]
     fn exclusive_pairs() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.x[1] = 0x4000_3000;
         cpu.x[2] = 0x1234;
         // stxr w3, x2, [x1] fails with no reservation.
-        run(&mut cpu, &mut board, &[0xc8037c22]);
+        run(&mut cpu, &board, &[0xc8037c22]);
         assert_eq!((cpu.x[3], board.ram.read_u64(0x4000_3000)), (1, Some(0)));
         // ldxr x4, [x1]; stxr w3, x2, [x1] succeeds once.
-        run(&mut cpu, &mut board, &[0xc85f7c24, 0xc8037c22, 0xc8037c22]);
+        run(&mut cpu, &board, &[0xc85f7c24, 0xc8037c22, 0xc8037c22]);
         assert_eq!(
             (cpu.x[3], board.ram.read_u64(0x4000_3000)),
             (1, Some(0x1234))
@@ -1147,38 +1292,38 @@ mod tests {
         // An unaligned exclusive access takes an alignment fault.
         cpu.sys.vbar = 0x4000_8000;
         cpu.x[1] = 0x4000_3001;
-        run(&mut cpu, &mut board, &[0xc85f7c24]);
+        run(&mut cpu, &board, &[0xc85f7c24]);
         assert_eq!(cpu.sys.esr & 0x3f, ALIGNMENT as u64);
     }
 
     #[test]
     fn stack_alignment_check() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.sys.vbar = 0x4000_8000;
         cpu.regime.sctlr |= 1 << 3;
         cpu.sp = 0x4000_4008;
-        run(&mut cpu, &mut board, &[0xf94003e0]);
+        run(&mut cpu, &board, &[0xf94003e0]);
         assert_eq!(cpu.sys.esr >> 26, 0x26);
     }
 
     #[test]
     fn firmware_interface() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.x[0] = PSCI_VERSION as u64;
-        run(&mut cpu, &mut board, &[0xd4000002]);
+        run(&mut cpu, &board, &[0xd4000002]);
         assert_eq!(cpu.x[0], 2);
         cpu.x[0] = 0x1234;
-        run(&mut cpu, &mut board, &[0xd4000002]);
+        run(&mut cpu, &board, &[0xd4000002]);
         assert_eq!(cpu.x[0], u64::MAX);
         cpu.x[0] = PSCI_SYSTEM_OFF as u64;
-        assert_eq!(cpu.execute(&mut board, Insn::Hvc(0)), Err(Fault::PowerOff));
+        assert_eq!(cpu.execute(&board, Insn::Hvc(0)), Err(Fault::PowerOff));
         cpu.el = 0;
-        assert_eq!(cpu.execute(&mut board, Insn::Hvc(0)), Err(Fault::Undefined));
+        assert_eq!(cpu.execute(&board, Insn::Hvc(0)), Err(Fault::Undefined));
     }
 
     #[test]
     fn cross_page_stores_abort_precisely() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.sys.cpacr = 3 << 20;
         cpu.sys.vbar = 0x4000_8000;
         // Last page of the 1 MiB RAM ends at 0x4010_0000; 0x4010_0000 is unmapped.
@@ -1187,7 +1332,7 @@ mod tests {
         cpu.x[1] = end - 4;
         cpu.x[2] = 0xdead_beef_cafe_babe;
         // str x2, [x1]
-        run(&mut cpu, &mut board, &[0xf900_0022]);
+        run(&mut cpu, &board, &[0xf900_0022]);
         assert_eq!(cpu.sys.esr >> 26, 0x25);
         assert_eq!(cpu.sys.far, end);
         let mut tail = [0u8; 4];
@@ -1201,7 +1346,7 @@ mod tests {
         cpu.v[1] = u128::MAX;
         cpu.x[1] = end - 16;
         // stp q0, q1, [x1]
-        run(&mut cpu, &mut board, &[0xad00_0420]);
+        run(&mut cpu, &board, &[0xad00_0420]);
         assert_eq!(cpu.sys.esr >> 26, 0x25);
         assert_eq!(cpu.sys.far, end);
         let mut tail16 = [0u8; 16];
@@ -1212,8 +1357,47 @@ mod tests {
         //    the first faulting address (va), not va + 31.
         cpu.pc = 0x4000_0000;
         cpu.x[1] = 0x9000_0ff0;
-        run(&mut cpu, &mut board, &[0xad00_0420]);
+        run(&mut cpu, &board, &[0xad00_0420]);
         assert_eq!(cpu.sys.esr >> 26, 0x25);
         assert_eq!(cpu.sys.far, 0x9000_0ff0);
+    }
+
+    #[test]
+    fn lse_atomics_and_profile_gating() {
+        let (mut cpu, board) = machine();
+        cpu.sys.vbar = 0x4000_8000;
+        let data = 0x4000_2000u64;
+        cpu.x[2] = data;
+        // cas x0, x1, [x2] (0xc8a0_7c41) is Undefined on Cortex-A57.
+        run(&mut cpu, &board, &[0xc8a0_7c41]);
+        assert_eq!(cpu.sys.esr >> 26, 0x00);
+
+        // Enable Neoverse-N1 (ARMv8.1 LSE).
+        cpu.profile = super::super::Profile::NeoverseN1;
+        cpu.pc = 0x4000_0000;
+        board.ram.write_bytes(data, &10u64.to_le_bytes()).unwrap();
+        cpu.x[0] = 99; // wrong expected
+        cpu.x[1] = 42;
+        run(&mut cpu, &board, &[0xc8a0_7c41]);
+        assert_eq!(cpu.x[0], 10);
+        assert_eq!(board.ram.read_u64(data), Some(10));
+
+        // Now x0 == 10 matches: CAS replaces memory with 42 and returns old value 10.
+        cpu.pc = 0x4000_0000;
+        run(&mut cpu, &board, &[0xc8a0_7c41]);
+        assert_eq!(cpu.x[0], 10);
+        assert_eq!(board.ram.read_u64(data), Some(42));
+
+        // ldadd x0, x1, [x2] (0xf820_0041): adds 10 to 42 -> 52, returns 42 in x1.
+        cpu.pc = 0x4000_0000;
+        run(&mut cpu, &board, &[0xf820_0041]);
+        assert_eq!(cpu.x[1], 42);
+        assert_eq!(board.ram.read_u64(data), Some(52));
+
+        // swp x0, x1, [x2] (0xf820_8041): swaps 10 into memory, returns 52 in x1.
+        cpu.pc = 0x4000_0000;
+        run(&mut cpu, &board, &[0xf820_8041]);
+        assert_eq!(cpu.x[1], 52);
+        assert_eq!(board.ram.read_u64(data), Some(10));
     }
 }

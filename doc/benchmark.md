@@ -6,10 +6,11 @@ QEMU's TCG with matched machine configurations.
 ## Configuration
 
 Both engines boot the same Ubuntu Server 26.04.1 kernel and initramfs with
-one vCPU, 2048 MiB, a GICv2, a serial console and the command line
-`console=ttyAMA0 break=pre-multipath quiet`. QEMU runs `virt-8.2` with
-`cortex-a57`. armemu exposes fewer peripherals, so boot times compare the
-complete configurations, device discovery included.
+matching `-smp` (default 1, up to 8), `-cpu` (`cortex-a57` or
+`neoverse-n1`), 2048 MiB RAM, a GICv2, a serial console and the command
+line `console=ttyAMA0 break=pre-multipath quiet`. QEMU runs `virt-8.2`.
+armemu exposes fewer peripherals, so boot times compare the complete
+configurations, device discovery included.
 
 Compare against a pinned QEMU release built with its default TCG backend.
 
@@ -32,9 +33,10 @@ taskset -c 2 tools/bench target/ubuntu --runs 6 \
 ```
 
 Each run starts a fresh process with an empty translation cache and a warm
-host file cache. Engines alternate order between rounds. Pass
-`--only qemu` or `--only armemu` to measure one engine and `--armemu PATH`
-to select a binary.
+host file cache. Engines alternate order between rounds. Pass `--smp N`
+(1–8) to benchmark parallel workloads across vCPUs, `--cpu cortex-a57` or
+`--cpu neoverse-n1` to compare profiles, `--only qemu` or `--only armemu`
+to measure one engine, and `--armemu PATH` to select a binary.
 
 ## Measurements
 

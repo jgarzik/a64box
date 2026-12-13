@@ -1181,7 +1181,7 @@ fn transfer(word: u32) -> Result<Transfer, Fault> {
 }
 
 /// LD1 to LD4, ST1 to ST4 and the replicating loads.
-fn structure(cpu: &mut Cpu, board: &mut Board, word: u32) -> Result<(), Fault> {
+fn structure(cpu: &mut Cpu, board: &Board, word: u32) -> Result<(), Fault> {
     let shape = transfer(word)?;
     cpu.check_fp()?;
     let (rn, rm, rt) = (
@@ -1243,7 +1243,7 @@ fn structure(cpu: &mut Cpu, board: &mut Board, word: u32) -> Result<(), Fault> {
     Ok(())
 }
 
-pub fn execute(cpu: &mut Cpu, board: &mut Board, word: u32) -> Result<(), Fault> {
+pub fn execute(cpu: &mut Cpu, board: &Board, word: u32) -> Result<(), Fault> {
     if word & 0xbe00_0000 == 0x0c00_0000 {
         return structure(cpu, board, word);
     }
@@ -1276,10 +1276,10 @@ mod tests {
 
     /// Runs one instruction with `v1` and `v2` as operands.
     fn one(word: u32, v0: u128, v1: u128, v2: u128) -> Cpu {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.sys.cpacr = 3 << 20;
         cpu.v[..3].copy_from_slice(&[v0, v1, v2]);
-        run(&mut cpu, &mut board, &[word]);
+        run(&mut cpu, &board, &[word]);
         cpu
     }
 
@@ -1375,10 +1375,10 @@ mod tests {
         assert_eq!(one(0x0e143c20, 0, a, 0).x[0], 0x0b0a_0908);
         assert_eq!(one(0x6e0c6420, 0, a, 0).v[0], 0x0f0e_0d0c << 32);
         // dup v0.4s, w3 reads a general register.
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.sys.cpacr = 3 << 20;
         cpu.x[3] = 0x1_2345_6789;
-        run(&mut cpu, &mut board, &[0x4e040c60]);
+        run(&mut cpu, &board, &[0x4e040c60]);
         assert_eq!(cpu.v[0], vector([0x2345_6789; 4]));
     }
 
@@ -1444,44 +1444,44 @@ mod tests {
 
     #[test]
     fn structure_transfers() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.sys.cpacr = 3 << 20;
         let base = 0x4000_1000;
         cpu.x[1] = base;
         cpu.v[0] = vector([1, 2, 3, 4]);
         cpu.v[1] = vector([5, 6, 7, 8]);
         // st2 {v0.4s, v1.4s}, [x1], #32 interleaves; ld1 reads it back flat.
-        run(&mut cpu, &mut board, &[0x4c9f8820]);
+        run(&mut cpu, &board, &[0x4c9f8820]);
         assert_eq!(cpu.x[1], base + 32);
         cpu.x[1] = base;
         // ld1 {v2.16b, v3.16b}, [x1]
-        run(&mut cpu, &mut board, &[0x4c40a022]);
+        run(&mut cpu, &board, &[0x4c40a022]);
         assert_eq!(cpu.v[2], vector([1, 5, 2, 6]));
         assert_eq!(cpu.v[3], vector([3, 7, 4, 8]));
         // ld1r {v4.4s}, [x1] and ld1 {v5.s}[3], [x1]
         cpu.v[5] = u128::MAX;
-        run(&mut cpu, &mut board, &[0x4d40c824, 0x4d409025]);
+        run(&mut cpu, &board, &[0x4d40c824, 0x4d409025]);
         assert_eq!(cpu.v[4], vector([1; 4]));
         assert_eq!(cpu.v[5], vector([u32::MAX, u32::MAX, u32::MAX, 1]));
         // A faulting load leaves the registers alone.
         cpu.x[1] = 0x9000_0000;
         cpu.sys.vbar = 0x4000_2000;
-        run(&mut cpu, &mut board, &[0x4c40a022]);
+        run(&mut cpu, &board, &[0x4c40a022]);
         assert_eq!(cpu.v[2], vector([1, 5, 2, 6]));
         assert_eq!(cpu.pc, 0x4000_2200);
     }
 
     #[test]
     fn unallocated_encodings_precede_the_access_trap() {
-        let (mut cpu, mut board) = machine();
+        let (mut cpu, board) = machine();
         cpu.sys.vbar = 0x4000_2000;
         // SIMD disabled: an allocated encoding traps with class 0x07.
-        run(&mut cpu, &mut board, &[0x4ea28420]);
+        run(&mut cpu, &board, &[0x4ea28420]);
         assert_eq!(cpu.sys.esr >> 26, 0x07);
         // An unallocated one is undefined regardless: mul v0.2d.
         cpu.pc = 0x4000_0000;
         cpu.set_mode(1, true);
-        run(&mut cpu, &mut board, &[0x4ee29c20]);
+        run(&mut cpu, &board, &[0x4ee29c20]);
         assert_eq!(cpu.sys.esr >> 26, 0);
     }
 }

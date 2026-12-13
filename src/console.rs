@@ -92,13 +92,12 @@ pub struct Console {
     pub quit: Arc<AtomicBool>,
 }
 
-/// Starts the reader thread. It unparks the calling thread for each byte
-/// or quit request.
-pub fn start() -> Console {
+/// Starts the reader thread. It invokes `wake` for each received byte or
+/// cooperative quit request.
+pub fn start(wake: impl Fn() + Send + 'static) -> Console {
     let (tx, rx) = sync_channel(256);
     let quit = Arc::new(AtomicBool::new(false));
     let quit_flag = Arc::clone(&quit);
-    let cpu_thread = std::thread::current();
     let mut escape = raw_mode().then(Escape::default);
     std::thread::spawn(move || {
         for byte in std::io::stdin().lock().bytes().map_while(Result::ok) {
@@ -107,14 +106,14 @@ pub fn start() -> Console {
                 .map_or(Key::Send(byte), |escape| escape.feed(byte));
             match key {
                 Key::Send(byte) if tx.send(byte).is_err() => break,
-                Key::Send(_) => cpu_thread.unpark(),
+                Key::Send(_) => wake(),
                 Key::Nothing => (),
                 Key::Quit => {
                     // First Ctrl-A x requests a clean shutdown; a second one forces exit.
                     if quit_flag.swap(true, Ordering::SeqCst) {
                         std::process::exit(0);
                     }
-                    cpu_thread.unpark();
+                    wake();
                 }
             }
         }
