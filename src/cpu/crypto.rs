@@ -1,201 +1,518 @@
 //! ARMv8.0 Cryptographic Extensions (`AES`, `PMULL`, `SHA1`, `SHA256`).
 //!
-//! Dispatches to x86-64 hardware offload (`AES-NI`, `PCLMULQDQ`, `SHA-NI`)
-//! when available on the host CPU, with bit-exact pure-Rust software
-//! fallbacks for hosts lacking any extension.
+//! Provides:
+//! - Hand-coded `#[unsafe(naked)]` x86-64 hardware asm leaf stubs (`AES-NI`,
+//!   `PCLMULQDQ`, `SHA-NI`) selected once at JIT compile time with zero runtime
+//!   feature dispatch, zero stack frame, and fused `AESE+AESMC` (`aesenc`) /
+//!   `AESD+AESIMC` (`aesdec`) round pairs.
+//! - Bit-exact pure-Rust software fallbacks for hosts lacking any extension.
 
 use super::decode::CryptoOp;
+use std::arch::naked_asm;
 
 /// Executes one ARMv8.0 Cryptographic Extension instruction on `(vd, vn, vm)`,
 /// returning the 128-bit value to write back to `vd`.
 #[inline]
 pub fn execute(op: CryptoOp, vd: u128, vn: u128, vm: u128) -> u128 {
+    let mut dst = vd;
+    let stub = jit_stub(op);
+    if is_three_reg(op) {
+        // SAFETY: `stub` is a valid `extern "C" fn(*mut u128, *const u128, *const u128)`
+        // selected for the current host CPU's verified instruction set.
+        let f: unsafe extern "C" fn(*mut u128, *const u128, *const u128) =
+            unsafe { std::mem::transmute(stub) };
+        unsafe { f(&mut dst, &vn, &vm) };
+    } else {
+        // SAFETY: `stub` is a valid `extern "C" fn(*mut u128, *const u128)`
+        // selected for the current host CPU's verified instruction set.
+        let f: unsafe extern "C" fn(*mut u128, *const u128) = unsafe { std::mem::transmute(stub) };
+        unsafe { f(&mut dst, &vn) };
+    }
+    dst
+}
+
+/// Whether `op` takes 3 vector operands (`vd`, `vn`, `vm`) rather than 2 (`vd`, `vn`).
+#[inline]
+pub const fn is_three_reg(op: CryptoOp) -> bool {
+    matches!(
+        op,
+        CryptoOp::Pmull
+            | CryptoOp::Pmull2
+            | CryptoOp::Sha1c
+            | CryptoOp::Sha1p
+            | CryptoOp::Sha1m
+            | CryptoOp::Sha1su0
+            | CryptoOp::Sha256h
+            | CryptoOp::Sha256h2
+            | CryptoOp::Sha256su1
+    )
+}
+
+/// Resolves the direct x86-64 leaf stub address for `op` once at JIT compile
+/// time based on host CPU features (hardware asm when supported, else SW).
+#[inline]
+pub fn jit_stub(op: CryptoOp) -> usize {
     match op {
-        CryptoOp::Aese | CryptoOp::Aesd | CryptoOp::Aesmc | CryptoOp::Aesimc => {
+        CryptoOp::Aese => {
             if std::is_x86_feature_detected!("aes") {
-                // SAFETY: `aes` feature verified above.
-                unsafe { aes_hw(op, vd, vn) }
+                asm_aese as *const () as usize
             } else {
-                aes_sw(op, vd, vn)
+                sw_aese as *const () as usize
             }
         }
-        CryptoOp::Pmull | CryptoOp::Pmull2 => {
+        CryptoOp::Aesd => {
+            if std::is_x86_feature_detected!("aes") {
+                asm_aesd as *const () as usize
+            } else {
+                sw_aesd as *const () as usize
+            }
+        }
+        CryptoOp::Aesmc => {
+            if std::is_x86_feature_detected!("aes") {
+                asm_aesmc as *const () as usize
+            } else {
+                sw_aesmc as *const () as usize
+            }
+        }
+        CryptoOp::Aesimc => {
+            if std::is_x86_feature_detected!("aes") {
+                asm_aesimc as *const () as usize
+            } else {
+                sw_aesimc as *const () as usize
+            }
+        }
+        CryptoOp::Pmull => {
             if std::is_x86_feature_detected!("pclmulqdq") {
-                // SAFETY: `pclmulqdq` feature verified above.
-                unsafe { pmull_hw(op == CryptoOp::Pmull2, vn, vm) }
+                asm_pmull as *const () as usize
             } else {
-                pmull_sw(op == CryptoOp::Pmull2, vn, vm)
+                sw_pmull as *const () as usize
             }
         }
-        CryptoOp::Sha1h => (vn as u32).rotate_left(30) as u128,
-        CryptoOp::Sha1c
-        | CryptoOp::Sha1p
-        | CryptoOp::Sha1m
-        | CryptoOp::Sha1su0
-        | CryptoOp::Sha1su1 => {
-            if std::is_x86_feature_detected!("sha") && std::is_x86_feature_detected!("ssse3") {
-                // SAFETY: `sha` and `ssse3` features verified above.
-                unsafe { sha1_hw(op, vd, vn, vm) }
+        CryptoOp::Pmull2 => {
+            if std::is_x86_feature_detected!("pclmulqdq") {
+                asm_pmull2 as *const () as usize
             } else {
-                sha1_sw(op, vd, vn, vm)
+                sw_pmull2 as *const () as usize
             }
         }
-        CryptoOp::Sha256h | CryptoOp::Sha256h2 | CryptoOp::Sha256su0 | CryptoOp::Sha256su1 => {
+        CryptoOp::Sha1h => asm_sha1h as *const () as usize,
+        CryptoOp::Sha1c => {
             if std::is_x86_feature_detected!("sha") && std::is_x86_feature_detected!("ssse3") {
-                // SAFETY: `sha` and `ssse3` features verified above.
-                unsafe { sha256_hw(op, vd, vn, vm) }
+                asm_sha1c as *const () as usize
             } else {
-                sha256_sw(op, vd, vn, vm)
+                sw_sha1c as *const () as usize
+            }
+        }
+        CryptoOp::Sha1p => {
+            if std::is_x86_feature_detected!("sha") && std::is_x86_feature_detected!("ssse3") {
+                asm_sha1p as *const () as usize
+            } else {
+                sw_sha1p as *const () as usize
+            }
+        }
+        CryptoOp::Sha1m => {
+            if std::is_x86_feature_detected!("sha") && std::is_x86_feature_detected!("ssse3") {
+                asm_sha1m as *const () as usize
+            } else {
+                sw_sha1m as *const () as usize
+            }
+        }
+        CryptoOp::Sha1su0 => {
+            if std::is_x86_feature_detected!("ssse3") {
+                asm_sha1su0 as *const () as usize
+            } else {
+                sw_sha1su0 as *const () as usize
+            }
+        }
+        CryptoOp::Sha1su1 => {
+            if std::is_x86_feature_detected!("sha") && std::is_x86_feature_detected!("ssse3") {
+                asm_sha1su1 as *const () as usize
+            } else {
+                sw_sha1su1 as *const () as usize
+            }
+        }
+        CryptoOp::Sha256h => {
+            if std::is_x86_feature_detected!("sha") && std::is_x86_feature_detected!("ssse3") {
+                asm_sha256h as *const () as usize
+            } else {
+                sw_sha256h as *const () as usize
+            }
+        }
+        CryptoOp::Sha256h2 => {
+            if std::is_x86_feature_detected!("sha") && std::is_x86_feature_detected!("ssse3") {
+                asm_sha256h2 as *const () as usize
+            } else {
+                sw_sha256h2 as *const () as usize
+            }
+        }
+        CryptoOp::Sha256su0 => {
+            if std::is_x86_feature_detected!("sha") {
+                asm_sha256su0 as *const () as usize
+            } else {
+                sw_sha256su0 as *const () as usize
+            }
+        }
+        CryptoOp::Sha256su1 => {
+            if std::is_x86_feature_detected!("sha") && std::is_x86_feature_detected!("ssse3") {
+                asm_sha256su1 as *const () as usize
+            } else {
+                sw_sha256su1 as *const () as usize
             }
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// x86-64 hardware offload (AES-NI, PCLMULQDQ, SHA-NI)
-// ---------------------------------------------------------------------------
-
-#[inline(always)]
-fn u128_to_m128i(v: u128) -> std::arch::x86_64::__m128i {
-    // SAFETY: `__m128i` and `u128` are both 16-byte POD values; on little-endian
-    // x86-64 byte 0 is bits [7:0] in both representations.
-    unsafe { std::mem::transmute(v) }
-}
-
-#[inline(always)]
-fn m128i_to_u128(v: std::arch::x86_64::__m128i) -> u128 {
-    // SAFETY: same as above.
-    unsafe { std::mem::transmute(v) }
-}
-
-#[target_feature(enable = "aes")]
-unsafe fn aes_hw(op: CryptoOp, vd: u128, vn: u128) -> u128 {
-    use std::arch::x86_64::*;
-    let zero = _mm_setzero_si128();
-    let d = u128_to_m128i(vd);
-    let n = u128_to_m128i(vn);
-    let out = match op {
-        // AESE: SubBytes(ShiftRows(Vd ^ Vn)) == AESENCLAST(Vd ^ Vn, 0)
-        CryptoOp::Aese => _mm_aesenclast_si128(_mm_xor_si128(d, n), zero),
-        // AESD: InvSubBytes(InvShiftRows(Vd ^ Vn)) == AESDECLAST(Vd ^ Vn, 0)
-        CryptoOp::Aesd => _mm_aesdeclast_si128(_mm_xor_si128(d, n), zero),
-        // AESMC: MixColumns(Vn) == AESENC(AESDECLAST(Vn, 0), 0)
-        CryptoOp::Aesmc => _mm_aesenc_si128(_mm_aesdeclast_si128(n, zero), zero),
-        // AESIMC: InvMixColumns(Vn) == AESIMC(Vn)
-        CryptoOp::Aesimc => _mm_aesimc_si128(n),
-        _ => unreachable!(),
-    };
-    m128i_to_u128(out)
-}
-
-#[target_feature(enable = "pclmulqdq")]
-unsafe fn pmull_hw(high: bool, vn: u128, vm: u128) -> u128 {
-    use std::arch::x86_64::*;
-    let n = u128_to_m128i(vn);
-    let m = u128_to_m128i(vm);
-    let out = if high {
-        _mm_clmulepi64_si128::<0x11>(n, m)
+/// Resolves the fused AES round stub (`aese; aesmc` -> single `aesenc`,
+/// `aesd; aesimc` -> single `aesdec`) once at JIT compile time.
+#[inline]
+pub fn jit_fused_aes_stub(encrypt: bool) -> usize {
+    if std::is_x86_feature_detected!("aes") {
+        if encrypt {
+            asm_aese_aesmc as *const () as usize
+        } else {
+            asm_aesd_aesimc as *const () as usize
+        }
+    } else if encrypt {
+        sw_aese_aesmc as *const () as usize
     } else {
-        _mm_clmulepi64_si128::<0x00>(n, m)
-    };
-    m128i_to_u128(out)
+        sw_aesd_aesimc as *const () as usize
+    }
 }
 
-#[target_feature(enable = "sha,ssse3")]
-unsafe fn sha1_hw(op: CryptoOp, vd: u128, vn: u128, vm: u128) -> u128 {
-    use std::arch::x86_64::*;
-    let d = u128_to_m128i(vd);
-    let n = u128_to_m128i(vn);
-    let m = u128_to_m128i(vm);
-    let out = match op {
-        CryptoOp::Sha1c | CryptoOp::Sha1p | CryptoOp::Sha1m => {
-            // ARM lanes are [A, B, C, D]; x86 SHA1RNDS4 expects [D, C, B, A]
-            // and adds the SHA-1 round constant K inside the instruction,
-            // whereas ARM software pre-adds K into Vm. Subtract K before
-            // invoking SHA1RNDS4 and place E in the top lane with w0.
-            let abcd = _mm_shuffle_epi32::<0x1b>(d);
-            let w_rev = _mm_shuffle_epi32::<0x1b>(m);
-            let e_top = _mm_slli_si128::<12>(n);
-            let w_plus_e = _mm_add_epi32(w_rev, e_top);
-            let res = match op {
-                CryptoOp::Sha1c => {
-                    let k = _mm_set1_epi32(0x5a82_7999u32 as i32);
-                    _mm_sha1rnds4_epu32::<0>(abcd, _mm_sub_epi32(w_plus_e, k))
-                }
-                CryptoOp::Sha1p => {
-                    let k = _mm_set1_epi32(0x6ed9_eba1u32 as i32);
-                    _mm_sha1rnds4_epu32::<1>(abcd, _mm_sub_epi32(w_plus_e, k))
-                }
-                CryptoOp::Sha1m => {
-                    let k = _mm_set1_epi32(0x8f1b_bcdcu32 as i32);
-                    _mm_sha1rnds4_epu32::<2>(abcd, _mm_sub_epi32(w_plus_e, k))
-                }
-                _ => unreachable!(),
-            };
-            _mm_shuffle_epi32::<0x1b>(res)
-        }
-        CryptoOp::Sha1su0 => {
-            // [d2, d3, n0, n1] ^ d ^ m
-            let t = _mm_alignr_epi8::<8>(n, d);
-            _mm_xor_si128(_mm_xor_si128(t, d), m)
-        }
-        CryptoOp::Sha1su1 => {
-            let d_rev = _mm_shuffle_epi32::<0x1b>(d);
-            let n_rev = _mm_shuffle_epi32::<0x1b>(n);
-            let r_rev = _mm_sha1msg2_epu32(d_rev, n_rev);
-            _mm_shuffle_epi32::<0x1b>(r_rev)
-        }
-        _ => unreachable!(),
-    };
-    m128i_to_u128(out)
+// ---------------------------------------------------------------------------
+// Hand-coded naked x86-64 hardware asm leaf stubs (SysV ABI: rdi=vd, rsi=vn, rdx=vm)
+// Zero stack frame, zero runtime dispatch, zero callee-saved register clobbers.
+// ---------------------------------------------------------------------------
+
+#[unsafe(naked)]
+unsafe extern "C" fn asm_aese(_vd: *mut u128, _vn: *const u128) {
+    naked_asm!(
+        "movdqu xmm0, [rdi]",
+        "movdqu xmm1, [rsi]",
+        "pxor xmm0, xmm1",
+        "pxor xmm1, xmm1",
+        "aesenclast xmm0, xmm1",
+        "movdqu [rdi], xmm0",
+        "ret",
+    );
 }
 
-#[target_feature(enable = "sha,ssse3")]
-unsafe fn sha256_hw(op: CryptoOp, vd: u128, vn: u128, vm: u128) -> u128 {
-    use std::arch::x86_64::*;
-    let d = u128_to_m128i(vd);
-    let n = u128_to_m128i(vn);
-    let m = u128_to_m128i(vm);
-    let out = match op {
-        CryptoOp::Sha256h | CryptoOp::Sha256h2 => {
-            // For SHA256H:  abcd = Vd, efgh = Vn, returns new abcd.
-            // For SHA256H2: efgh = Vd, abcd = Vn, returns new efgh.
-            let (abcd, efgh) = if op == CryptoOp::Sha256h {
-                (d, n)
-            } else {
-                (n, d)
-            };
-            // Intel SHA256RNDS2 packs abef = [F, E, B, A] and cdgh = [H, G, D, C].
-            // abcd = [A, B, C, D], efgh = [E, F, G, H].
-            // unpacklo_epi64(efgh, abcd) = [E, F, A, B] -> shuffle(0xb1) = [F, E, B, A]
-            // unpackhi_epi64(efgh, abcd) = [G, H, C, D] -> shuffle(0xb1) = [H, G, D, C]
-            let abef0 = _mm_shuffle_epi32::<0xb1>(_mm_unpacklo_epi64(efgh, abcd));
-            let cdgh0 = _mm_shuffle_epi32::<0xb1>(_mm_unpackhi_epi64(efgh, abcd));
-            // 2 rounds using wk[0..2], then 2 rounds using wk[2..4].
-            let abef2 = _mm_sha256rnds2_epu32(cdgh0, abef0, m);
-            let wk_hi = _mm_srli_si128::<8>(m);
-            let abef4 = _mm_sha256rnds2_epu32(abef0, abef2, wk_hi);
-            // After 4 rounds:
-            // abef4 = [F4, E4, B4, A4], abef2 = [H4, G4, D4, C4].
-            if op == CryptoOp::Sha256h {
-                // unpackhi_epi64(abef4, abef2) = [B4, A4, D4, C4] -> shuffle(0xb1) = [A4, B4, C4, D4]
-                _mm_shuffle_epi32::<0xb1>(_mm_unpackhi_epi64(abef4, abef2))
-            } else {
-                // unpacklo_epi64(abef4, abef2) = [F4, E4, H4, G4] -> shuffle(0xb1) = [E4, F4, G4, H4]
-                _mm_shuffle_epi32::<0xb1>(_mm_unpacklo_epi64(abef4, abef2))
-            }
-        }
-        // ARM SHA256SU0 == Intel SHA256MSG1 in the exact same lane order.
-        CryptoOp::Sha256su0 => _mm_sha256msg1_epu32(d, n),
-        // ARM SHA256SU1: a = Vd + [Vn[1], Vn[2], Vn[3], Vm[0]]; SHA256MSG2(a, Vm).
-        CryptoOp::Sha256su1 => {
-            let t0 = _mm_alignr_epi8::<4>(m, n);
-            let sum = _mm_add_epi32(d, t0);
-            _mm_sha256msg2_epu32(sum, m)
-        }
-        _ => unreachable!(),
-    };
-    m128i_to_u128(out)
+#[unsafe(naked)]
+unsafe extern "C" fn asm_aesd(_vd: *mut u128, _vn: *const u128) {
+    naked_asm!(
+        "movdqu xmm0, [rdi]",
+        "movdqu xmm1, [rsi]",
+        "pxor xmm0, xmm1",
+        "pxor xmm1, xmm1",
+        "aesdeclast xmm0, xmm1",
+        "movdqu [rdi], xmm0",
+        "ret",
+    );
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn asm_aesmc(_vd: *mut u128, _vn: *const u128) {
+    naked_asm!(
+        "movdqu xmm0, [rsi]",
+        "pxor xmm1, xmm1",
+        "aesdeclast xmm0, xmm1",
+        "aesenc xmm0, xmm1",
+        "movdqu [rdi], xmm0",
+        "ret",
+    );
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn asm_aesimc(_vd: *mut u128, _vn: *const u128) {
+    naked_asm!(
+        "movdqu xmm0, [rsi]",
+        "aesimc xmm0, xmm0",
+        "movdqu [rdi], xmm0",
+        "ret",
+    );
+}
+
+/// Fused `AESE Vd, Vn` + `AESMC Vd, Vd` -> single hardware `aesenc` round!
+#[unsafe(naked)]
+unsafe extern "C" fn asm_aese_aesmc(_vd: *mut u128, _vn: *const u128) {
+    naked_asm!(
+        "movdqu xmm0, [rdi]",
+        "movdqu xmm1, [rsi]",
+        "pxor xmm0, xmm1",
+        "pxor xmm1, xmm1",
+        "aesenc xmm0, xmm1",
+        "movdqu [rdi], xmm0",
+        "ret",
+    );
+}
+
+/// Fused `AESD Vd, Vn` + `AESIMC Vd, Vd` -> single hardware `aesdec` round!
+#[unsafe(naked)]
+unsafe extern "C" fn asm_aesd_aesimc(_vd: *mut u128, _vn: *const u128) {
+    naked_asm!(
+        "movdqu xmm0, [rdi]",
+        "movdqu xmm1, [rsi]",
+        "pxor xmm0, xmm1",
+        "pxor xmm1, xmm1",
+        "aesdec xmm0, xmm1",
+        "movdqu [rdi], xmm0",
+        "ret",
+    );
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn asm_pmull(_vd: *mut u128, _vn: *const u128, _vm: *const u128) {
+    naked_asm!(
+        "movdqu xmm0, [rsi]",
+        "movdqu xmm1, [rdx]",
+        "pclmulqdq xmm0, xmm1, 0x00",
+        "movdqu [rdi], xmm0",
+        "ret",
+    );
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn asm_pmull2(_vd: *mut u128, _vn: *const u128, _vm: *const u128) {
+    naked_asm!(
+        "movdqu xmm0, [rsi]",
+        "movdqu xmm1, [rdx]",
+        "pclmulqdq xmm0, xmm1, 0x11",
+        "movdqu [rdi], xmm0",
+        "ret",
+    );
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn asm_sha1h(_vd: *mut u128, _vn: *const u128) {
+    naked_asm!(
+        "mov eax, dword ptr [rsi]",
+        "rol eax, 30",
+        "xor ecx, ecx",
+        "mov qword ptr [rdi], rax",
+        "mov qword ptr [rdi + 8], rcx",
+        "ret",
+    );
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn asm_sha1c(_vd: *mut u128, _vn: *const u128, _vm: *const u128) {
+    naked_asm!(
+        "movdqu xmm0, [rdi]",
+        "pshufd xmm0, xmm0, 0x1b",
+        "movdqu xmm1, [rdx]",
+        "pshufd xmm1, xmm1, 0x1b",
+        "movd xmm2, dword ptr [rsi]",
+        "pslldq xmm2, 12",
+        "paddd xmm1, xmm2",
+        "mov eax, 0x5a827999",
+        "movd xmm2, eax",
+        "pshufd xmm2, xmm2, 0x00",
+        "psubd xmm1, xmm2",
+        "sha1rnds4 xmm0, xmm1, 0",
+        "pshufd xmm0, xmm0, 0x1b",
+        "movdqu [rdi], xmm0",
+        "ret",
+    );
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn asm_sha1p(_vd: *mut u128, _vn: *const u128, _vm: *const u128) {
+    naked_asm!(
+        "movdqu xmm0, [rdi]",
+        "pshufd xmm0, xmm0, 0x1b",
+        "movdqu xmm1, [rdx]",
+        "pshufd xmm1, xmm1, 0x1b",
+        "movd xmm2, dword ptr [rsi]",
+        "pslldq xmm2, 12",
+        "paddd xmm1, xmm2",
+        "mov eax, 0x6ed9eba1",
+        "movd xmm2, eax",
+        "pshufd xmm2, xmm2, 0x00",
+        "psubd xmm1, xmm2",
+        "sha1rnds4 xmm0, xmm1, 1",
+        "pshufd xmm0, xmm0, 0x1b",
+        "movdqu [rdi], xmm0",
+        "ret",
+    );
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn asm_sha1m(_vd: *mut u128, _vn: *const u128, _vm: *const u128) {
+    naked_asm!(
+        "movdqu xmm0, [rdi]",
+        "pshufd xmm0, xmm0, 0x1b",
+        "movdqu xmm1, [rdx]",
+        "pshufd xmm1, xmm1, 0x1b",
+        "movd xmm2, dword ptr [rsi]",
+        "pslldq xmm2, 12",
+        "paddd xmm1, xmm2",
+        "mov eax, 0x8f1bbcdc",
+        "movd xmm2, eax",
+        "pshufd xmm2, xmm2, 0x00",
+        "psubd xmm1, xmm2",
+        "sha1rnds4 xmm0, xmm1, 2",
+        "pshufd xmm0, xmm0, 0x1b",
+        "movdqu [rdi], xmm0",
+        "ret",
+    );
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn asm_sha1su0(_vd: *mut u128, _vn: *const u128, _vm: *const u128) {
+    naked_asm!(
+        "movdqu xmm0, [rsi]",
+        "movdqu xmm1, [rdi]",
+        "palignr xmm0, xmm1, 8",
+        "pxor xmm0, xmm1",
+        "movdqu xmm2, [rdx]",
+        "pxor xmm0, xmm2",
+        "movdqu [rdi], xmm0",
+        "ret",
+    );
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn asm_sha1su1(_vd: *mut u128, _vn: *const u128) {
+    naked_asm!(
+        "movdqu xmm0, [rdi]",
+        "movdqu xmm1, [rsi]",
+        "pshufd xmm0, xmm0, 0x1b",
+        "pshufd xmm1, xmm1, 0x1b",
+        "sha1msg2 xmm0, xmm1",
+        "pshufd xmm0, xmm0, 0x1b",
+        "movdqu [rdi], xmm0",
+        "ret",
+    );
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn asm_sha256h(_vd: *mut u128, _vn: *const u128, _vm: *const u128) {
+    naked_asm!(
+        "movdqu xmm1, [rdi]",
+        "movdqu xmm2, [rsi]",
+        "movdqa xmm3, xmm2",
+        "punpcklqdq xmm2, xmm1",
+        "punpckhqdq xmm3, xmm1",
+        "pshufd xmm2, xmm2, 0xb1",
+        "pshufd xmm3, xmm3, 0xb1",
+        "movdqu xmm0, [rdx]",
+        "sha256rnds2 xmm3, xmm2, xmm0",
+        "psrldq xmm0, 8",
+        "sha256rnds2 xmm2, xmm3, xmm0",
+        "punpckhqdq xmm2, xmm3",
+        "pshufd xmm2, xmm2, 0xb1",
+        "movdqu [rdi], xmm2",
+        "ret",
+    );
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn asm_sha256h2(_vd: *mut u128, _vn: *const u128, _vm: *const u128) {
+    naked_asm!(
+        "movdqu xmm1, [rsi]",
+        "movdqu xmm2, [rdi]",
+        "movdqa xmm3, xmm2",
+        "punpcklqdq xmm2, xmm1",
+        "punpckhqdq xmm3, xmm1",
+        "pshufd xmm2, xmm2, 0xb1",
+        "pshufd xmm3, xmm3, 0xb1",
+        "movdqu xmm0, [rdx]",
+        "sha256rnds2 xmm3, xmm2, xmm0",
+        "psrldq xmm0, 8",
+        "sha256rnds2 xmm2, xmm3, xmm0",
+        "punpcklqdq xmm2, xmm3",
+        "pshufd xmm2, xmm2, 0xb1",
+        "movdqu [rdi], xmm2",
+        "ret",
+    );
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn asm_sha256su0(_vd: *mut u128, _vn: *const u128) {
+    naked_asm!(
+        "movdqu xmm0, [rdi]",
+        "movdqu xmm1, [rsi]",
+        "sha256msg1 xmm0, xmm1",
+        "movdqu [rdi], xmm0",
+        "ret",
+    );
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn asm_sha256su1(_vd: *mut u128, _vn: *const u128, _vm: *const u128) {
+    naked_asm!(
+        "movdqu xmm0, [rdx]",
+        "movdqu xmm1, [rsi]",
+        "movdqu xmm2, [rdi]",
+        "palignr xmm0, xmm1, 4",
+        "paddd xmm2, xmm0",
+        "movdqu xmm0, [rdx]",
+        "sha256msg2 xmm2, xmm0",
+        "movdqu [rdi], xmm2",
+        "ret",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Software fallback `extern "C"` stubs (matching naked-asm ABI)
+// ---------------------------------------------------------------------------
+
+unsafe extern "C" fn sw_aese(vd: *mut u128, vn: *const u128) {
+    unsafe { *vd = aes_sw(CryptoOp::Aese, *vd, *vn) };
+}
+unsafe extern "C" fn sw_aesd(vd: *mut u128, vn: *const u128) {
+    unsafe { *vd = aes_sw(CryptoOp::Aesd, *vd, *vn) };
+}
+unsafe extern "C" fn sw_aesmc(vd: *mut u128, vn: *const u128) {
+    unsafe { *vd = aes_sw(CryptoOp::Aesmc, *vd, *vn) };
+}
+unsafe extern "C" fn sw_aesimc(vd: *mut u128, vn: *const u128) {
+    unsafe { *vd = aes_sw(CryptoOp::Aesimc, *vd, *vn) };
+}
+unsafe extern "C" fn sw_aese_aesmc(vd: *mut u128, vn: *const u128) {
+    unsafe {
+        let mid = aes_sw(CryptoOp::Aese, *vd, *vn);
+        *vd = aes_sw(CryptoOp::Aesmc, mid, mid);
+    }
+}
+unsafe extern "C" fn sw_aesd_aesimc(vd: *mut u128, vn: *const u128) {
+    unsafe {
+        let mid = aes_sw(CryptoOp::Aesd, *vd, *vn);
+        *vd = aes_sw(CryptoOp::Aesimc, mid, mid);
+    }
+}
+unsafe extern "C" fn sw_pmull(vd: *mut u128, vn: *const u128, vm: *const u128) {
+    unsafe { *vd = pmull_sw(false, *vn, *vm) };
+}
+unsafe extern "C" fn sw_pmull2(vd: *mut u128, vn: *const u128, vm: *const u128) {
+    unsafe { *vd = pmull_sw(true, *vn, *vm) };
+}
+unsafe extern "C" fn sw_sha1c(vd: *mut u128, vn: *const u128, vm: *const u128) {
+    unsafe { *vd = sha1_sw(CryptoOp::Sha1c, *vd, *vn, *vm) };
+}
+unsafe extern "C" fn sw_sha1p(vd: *mut u128, vn: *const u128, vm: *const u128) {
+    unsafe { *vd = sha1_sw(CryptoOp::Sha1p, *vd, *vn, *vm) };
+}
+unsafe extern "C" fn sw_sha1m(vd: *mut u128, vn: *const u128, vm: *const u128) {
+    unsafe { *vd = sha1_sw(CryptoOp::Sha1m, *vd, *vn, *vm) };
+}
+unsafe extern "C" fn sw_sha1su0(vd: *mut u128, vn: *const u128, vm: *const u128) {
+    unsafe { *vd = sha1_sw(CryptoOp::Sha1su0, *vd, *vn, *vm) };
+}
+unsafe extern "C" fn sw_sha1su1(vd: *mut u128, vn: *const u128) {
+    unsafe { *vd = sha1_sw(CryptoOp::Sha1su1, *vd, *vn, 0) };
+}
+unsafe extern "C" fn sw_sha256h(vd: *mut u128, vn: *const u128, vm: *const u128) {
+    unsafe { *vd = sha256_sw(CryptoOp::Sha256h, *vd, *vn, *vm) };
+}
+unsafe extern "C" fn sw_sha256h2(vd: *mut u128, vn: *const u128, vm: *const u128) {
+    unsafe { *vd = sha256_sw(CryptoOp::Sha256h2, *vd, *vn, *vm) };
+}
+unsafe extern "C" fn sw_sha256su0(vd: *mut u128, vn: *const u128) {
+    unsafe { *vd = sha256_sw(CryptoOp::Sha256su0, *vd, *vn, 0) };
+}
+unsafe extern "C" fn sw_sha256su1(vd: *mut u128, vn: *const u128, vm: *const u128) {
+    unsafe { *vd = sha256_sw(CryptoOp::Sha256su1, *vd, *vn, *vm) };
 }
 
 // ---------------------------------------------------------------------------
@@ -486,7 +803,36 @@ mod tests {
                     got, sw,
                     "mismatch for {op:?}: vd={vd:#x} vn={vn:#x} vm={vm:#x}"
                 );
+                // Also verify aliasing (`vd == vn == vm` pointing to the same slot).
+                let mut aliased = vd;
+                let stub = jit_stub(op);
+                if is_three_reg(op) {
+                    let f: unsafe extern "C" fn(*mut u128, *const u128, *const u128) =
+                        unsafe { std::mem::transmute(stub) };
+                    let p = &mut aliased as *mut u128;
+                    unsafe { f(p, p, p) };
+                } else {
+                    let f: unsafe extern "C" fn(*mut u128, *const u128) =
+                        unsafe { std::mem::transmute(stub) };
+                    let p = &mut aliased as *mut u128;
+                    unsafe { f(p, p) };
+                }
+                assert_eq!(aliased, execute(op, vd, vd, vd), "aliasing {op:?}");
             }
+            // Verify fused `aese; aesmc` and `aesd; aesimc` naked asm stubs.
+            let enc_f: unsafe extern "C" fn(*mut u128, *const u128) =
+                unsafe { std::mem::transmute(jit_fused_aes_stub(true)) };
+            let mut fused_enc = vd;
+            unsafe { enc_f(&mut fused_enc, &vn) };
+            let ref_enc = aes_sw(CryptoOp::Aesmc, 0, aes_sw(CryptoOp::Aese, vd, vn));
+            assert_eq!(fused_enc, ref_enc);
+
+            let dec_f: unsafe extern "C" fn(*mut u128, *const u128) =
+                unsafe { std::mem::transmute(jit_fused_aes_stub(false)) };
+            let mut fused_dec = vd;
+            unsafe { dec_f(&mut fused_dec, &vn) };
+            let ref_dec = aes_sw(CryptoOp::Aesimc, 0, aes_sw(CryptoOp::Aesd, vd, vn));
+            assert_eq!(fused_dec, ref_dec);
         }
     }
 

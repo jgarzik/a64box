@@ -183,30 +183,6 @@ pub enum CryptoOp {
     Sha256su1 = 15,
 }
 
-impl CryptoOp {
-    #[inline]
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            0 => Self::Aese,
-            1 => Self::Aesd,
-            2 => Self::Aesmc,
-            3 => Self::Aesimc,
-            4 => Self::Pmull,
-            5 => Self::Pmull2,
-            6 => Self::Sha1c,
-            7 => Self::Sha1p,
-            8 => Self::Sha1m,
-            9 => Self::Sha1su0,
-            10 => Self::Sha1h,
-            11 => Self::Sha1su1,
-            12 => Self::Sha256h,
-            13 => Self::Sha256h2,
-            14 => Self::Sha256su0,
-            _ => Self::Sha256su1,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Insn {
     AddSubImm {

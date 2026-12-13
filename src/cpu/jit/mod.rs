@@ -12,9 +12,9 @@
 
 mod lift;
 
-use super::decode::{AtomicOp, CryptoOp, Insn};
+use super::decode::{AtomicOp, Insn};
 use super::mmu::Access;
-use super::{Cpu, Exclusive, Fault, crypto, exec};
+use super::{Cpu, Exclusive, Fault, exec};
 use crate::board::Board;
 use crate::ram::Ram;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -927,21 +927,6 @@ pub(super) unsafe extern "C" fn jit_stp_slow(
 /// Helper for `CRC32*` / `CRC32C*` instructions (reuses SSE4.2 hardware path).
 pub(super) extern "C" fn jit_crc(value: u64, data: u64, bytes: u64, castagnoli: u64) -> u64 {
     exec::crc(value as u32, data, bytes as u32, castagnoli != 0) as u64
-}
-
-/// Helper for ARMv8.0 Crypto instructions (`AES`, `PMULL`, `SHA1`, `SHA256`),
-/// offloading to host `AES-NI`/`PCLMULQDQ`/`SHA-NI` directly on `cpu.arch.v`.
-pub(super) unsafe extern "C" fn jit_crypto(cpu: *mut Cpu, desc: u64) {
-    // SAFETY: `cpu` is a valid pointer passed from JIT code; registers are masked to 0..31.
-    let cpu = unsafe { &mut *cpu };
-    let op = CryptoOp::from_u8(desc as u8);
-    let rd = ((desc >> 8) as usize) & 31;
-    let rn = ((desc >> 16) as usize) & 31;
-    let rm = ((desc >> 24) as usize) & 31;
-    let d = cpu.arch.v[rd];
-    let n = cpu.arch.v[rn];
-    let m = cpu.arch.v[rm];
-    cpu.arch.v[rd] = crypto::execute(op, d, n, m);
 }
 
 /// Cold helper: slow vector load (`LDR b/h/s/d/q`) writing directly to `cpu.arch.v[rt]`.
