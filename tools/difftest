@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""Compare single A64 instructions on armemu and QEMU.
+
+Each case loads a full register state, runs one random encoding from an
+instruction class and hashes every register plus a memory window. Cases
+whose hashes differ rerun verbosely and print the differing state.
+"""
+
+import argparse
+from pathlib import Path
+import random
+import struct
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+LOAD = 0x40080000
+TEST_SP = 0x44000000
+CENTER = 0x45000000
+SET_SIZE = 0x300
+OUT_SIZE = 0x340
+MASK64 = (1 << 64) - 1
+
+F64 = [0x0000000000000000, 0x8000000000000000, 0x3ff0000000000000,
+       0xbff0000000000000, 0x7ff0000000000000, 0xfff0000000000000,
+       0x7ff8000000000000, 0xfff8000000000001, 0x7ff0000000000001,
+       0xfff4000000000000, 0x0000000000000001, 0x800fffffffffffff,
+       0x0010000000000000, 0x7fefffffffffffff, 0x3fe0000000000000,
+       0x4000000000000000, 0x43e0000000000000, 0xc3e0000000000000,
+       0x41dfffffffc00000, 0x3ff8000000000000, 0x4004000000000000,
+       0x001fffffffffffff, 0x3ca0000000000000, 0x4340000000000000]
+F32 = [0x00000000, 0x80000000, 0x3f800000, 0xbf800000, 0x7f800000,
+       0xff800000, 0x7fc00000, 0xffc00001, 0x7f800001, 0xffa00000,
+       0x00000001, 0x807fffff, 0x00800000, 0x7f7fffff, 0x3f000000,
+       0x40000000, 0x5f000000, 0xdf000000, 0x4f000000, 0x3fc00000,
+       0x40200000, 0x00ffffff, 0x33800000, 0x4b800000]
+F16 = [0x0000, 0x8000, 0x3c00, 0xbc00, 0x7c00, 0xfc00, 0x7e00, 0xfe01,
+       0x7c01, 0x0001, 0x83ff, 0x0400, 0x7bff, 0x3800, 0x4000]
+
+
+def integer(rng):
+    kind = rng.randrange(8)
+    if kind == 0:
+        return rng.choice([0, 1, 2, MASK64, MASK64 - 1, 1 << 63, (1 << 63) - 1,
+                           1 << 31, (1 << 31) - 1, 1 << 32, (1 << 32) - 1])
+    if kind == 1:
+        return rng.getrandbits(8)
+    if kind == 2:
+        return rng.getrandbits(32)
+    if kind == 3:
+        return (-rng.getrandbits(16)) & MASK64
+    if kind == 4:
+        return 1 << rng.randrange(64)
+    return rng.getrandbits(64)
+
+
+def lane(rng):
+    kind = rng.randrange(8)
+    if kind < 2:
+        return rng.choice(F64) ^ (rng.getrandbits(2) if kind else 0)
+    if kind < 4:
+        return rng.choice(F32) | rng.choice(F32) << 32
+    if kind == 4:
+        return sum(rng.choice(F16) << s for s in (0, 16, 32, 48))
+    if kind == 5:
+        return integer(rng)
+    return rng.getrandbits(64)
+
+
+def make_set(rng):
+    words = [integer(rng) for _ in range(31)] + [rng.getrandbits(4) << 28]
+    words += [lane(rng) for _ in range(64)]
+    return struct.pack("<96Q", *words)
+
+
+def field(word, low, bits):
+    return word >> low & ((1 << bits) - 1)
+
+
+class Pattern:
+    """Fixed bits as 0 and 1, random bits as any other character."""
+
+    def __init__(self, text):
+        text = text.replace(" ", "")
+        assert len(text) == 32, text
+        self.mask = int("".join("1" if c in "01" else "0" for c in text), 2)
+        self.value = int("".join(c if c in "01" else "0" for c in text), 2)
+
+    def draw(self, rng):
+        return rng.getrandbits(32) & ~self.mask | self.value
+
+
+# Destination register 31 names SP in these classes. A random SP would
+# send the runner's save frame anywhere.
+def keep_sp(word):
+    return None if field(word, 0, 5) == 31 else (word, [])
+
+
+def plain(word):
+    return word, []
+
+
+def near(rng):
+    return CENTER + 8 * rng.randrange(-8, 8)
+
+
+def patch(reg, value):
+    return [] if reg == 31 else [(reg, value & MASK64)]
+
+
+def branch_reg(slot):
+    def fix(word, rng):
+        if field(word, 21, 4) in (4, 5):    # ERET and DRPS leave the runner
+            return None
+        if field(word, 5, 5) == 31:         # xzr: address 0 is board flash
+            return None
+        return word, patch(field(word, 5, 5), slot + 8)
+    return fix
+
+
+def mem_imm12(word, rng):
+    vector, opc, size = field(word, 26, 1), field(word, 22, 2), field(word, 30, 2)
+    scale = 4 if vector and opc & 2 else size
+    return word, patch(field(word, 5, 5), near(rng) - (field(word, 10, 12) << scale))
+
+
+def sign(value, bits):
+    return value - (1 << bits) if value >> (bits - 1) else value
+
+
+def mem_imm9(word, rng):
+    rn, rt, mode = field(word, 5, 5), field(word, 0, 5), field(word, 10, 2)
+    writeback = mode in (1, 3)
+    if writeback and rn == rt and not field(word, 26, 1):
+        return None
+    offset = 0 if mode == 1 else sign(field(word, 12, 9), 9)
+    return word, patch(rn, near(rng) - offset)
+
+
+def mem_reg(word, rng):
+    rn, rm = field(word, 5, 5), field(word, 16, 5)
+    if rn == rm:
+        return None
+    index = rng.randrange(8)
+    return word, patch(rm, index) + patch(rn, near(rng) - (index << 4))
+
+
+def mem_pair(word, rng):
+    rn, rt, rt2 = field(word, 5, 5), field(word, 0, 5), field(word, 10, 5)
+    vector, load, mode = field(word, 26, 1), field(word, 22, 1), field(word, 23, 2)
+    if load and rt == rt2 or mode & 1 and not vector and rn in (rt, rt2):
+        return None
+    scale = 2 + field(word, 30, 2) if vector else 2 + field(word, 31, 1)
+    offset = 0 if mode == 1 else sign(field(word, 15, 7), 7) << scale
+    return word, patch(rn, near(rng) - offset)
+
+
+def mem_literal(word, rng):
+    return word & ~(0x7ffff << 5) | rng.randrange(64) << 5, []
+
+
+def mem_exclusive(word, rng):
+    rn, rt, rt2, rs = (field(word, 5, 5), field(word, 0, 5),
+                       field(word, 10, 5), field(word, 16, 5))
+    load, pair = field(word, 22, 1), field(word, 21, 1)
+    exclusive = not field(word, 23, 1)
+    if load and pair and exclusive and rt == rt2:
+        return None
+    if not load and exclusive and rs in (rt, rn) or pair and rs == rt2:
+        return None
+    return word, patch(rn, near(rng))
+
+
+def simd_long(word, rng):
+    # PMULL on 64-bit lanes belongs to the cryptographic extension.
+    if field(word, 22, 2) == 3 and field(word, 12, 4) == 14:
+        return None
+    return word, []
+
+
+def simd_struct(word, rng):
+    rn, rm, post = field(word, 5, 5), field(word, 16, 5), field(word, 23, 1)
+    if post and (rn == 31 or rm == rn):
+        return None
+    step = patch(rm, 8 * rng.randrange(-4, 4)) if post else []
+    return word, patch(rn, near(rng)) + step
+
+
+def hint(word, rng):
+    # WFI and WFE wait for an interrupt that never arrives.
+    return None if field(word, 5, 7) in (2, 3) else (word, [])
+
+
+def classes(slot):
+    return {
+        "addsub-imm": ("xxx100010x xxxxxxxxxxxx xxxxx xxxxx", keep_sp),
+        "logical-imm": ("xxx100100x xxxxxx xxxxxx xxxxx xxxxx", keep_sp),
+        "movewide": ("xxx100101xx xxxxxxxxxxxxxxxx xxxxx", plain),
+        "bitfield": ("xxx100110x xxxxxx xxxxxx xxxxx xxxxx", plain),
+        "extract": ("xxx100111xx xxxxx xxxxxx xxxxx xxxxx", plain),
+        "adr": ("xxx10000 xxxxxxxxxxxxxxxxxxx xxxxx", plain),
+        "logical-reg": ("xxx01010xxx xxxxx xxxxxx xxxxx xxxxx", plain),
+        "addsub-shift": ("xxx01011xx0 xxxxx xxxxxx xxxxx xxxxx", plain),
+        "addsub-ext": ("xxx01011xx1 xxxxx xxx xxx xxxxx xxxxx", keep_sp),
+        "addsub-carry": ("xxx11010000 xxxxx xxxxxx xxxxx xxxxx", plain),
+        "condcmp": ("xxx11010010 xxxxx xxxx xx xxxxx x xxxx", plain),
+        "condsel": ("xxx11010100 xxxxx xxxx xx xxxxx xxxxx", plain),
+        "dp3": ("xxx11011xxx xxxxx x xxxxx xxxxx xxxxx", plain),
+        "dp2": ("x0x11010110 xxxxx xxxxxx xxxxx xxxxx", plain),
+        "dp1": ("x1x11010110 xxxxx xxxxxx xxxxx xxxxx", plain),
+        "b": ("x00101 00000000000000000000000010", plain),
+        "bcond": ("0101010x 0000000000000000010 x xxxx", plain),
+        "cbz": ("x011010x 0000000000000000010 xxxxx", plain),
+        "tbz": ("x011011x xxxxx 00000000000010 xxxxx", plain),
+        "br": ("1101011 0 0 xx 11111 0000 0 0 xxxxx 00000", branch_reg(slot)),
+        "br-all": ("1101011 x x xx xxxxx xxxx x x xxxxx xxxxx", branch_reg(slot)),
+        "svc": ("11010100 000 xxxxxxxxxxxxxxxx 000 01", plain),
+        "brk": ("11010100 001 xxxxxxxxxxxxxxxx 000 00", plain),
+        "hint": ("11010101000000110010 xxxx xxx 11111", hint),
+        "mem-imm12": ("xx111x01xx xxxxxxxxxxxx xxxxx xxxxx", mem_imm12),
+        "mem-imm9": ("xx111x00xx0 xxxxxxxxx xx xxxxx xxxxx", mem_imm9),
+        "mem-reg": ("xx111x00xx1 xxxxx xxx x 10 xxxxx xxxxx", mem_reg),
+        "mem-pair": ("xx101x0xxx xxxxxxx xxxxx xxxxx xxxxx", mem_pair),
+        "mem-literal": ("xx011x00 xxxxxxxxxxxxxxxxxxx xxxxx", mem_literal),
+        "mem-excl": ("xx001000xxx xxxxx x xxxxx xxxxx xxxxx", mem_exclusive),
+        "fp-dp1": ("00011110 xx 1 xxxxxx 10000 xxxxx xxxxx", plain),
+        "fp-dp2": ("00011110 xx 1 xxxxx xxxx 10 xxxxx xxxxx", plain),
+        "fp-dp3": ("00011111 xx x xxxxx x xxxxx xxxxx xxxxx", plain),
+        "fp-cmp": ("00011110 xx 1 xxxxx 00 1000 xxxxx xxxxx", plain),
+        "fp-ccmp": ("00011110 xx 1 xxxxx xxxx 01 xxxxx xxxxx", plain),
+        "fp-csel": ("00011110 xx 1 xxxxx xxxx 11 xxxxx xxxxx", plain),
+        "fp-imm": ("00011110 xx 1 xxxxxxxx 100 xxxxx xxxxx", plain),
+        "fp-int": ("x0011110 xx 1 xx xxx 000000 xxxxx xxxxx", plain),
+        "fp-fixed": ("x0011110 xx 0 xx xxx xxxxxx xxxxx xxxxx", plain),
+        "simd-3same": ("0xx01110 xx 1 xxxxx xxxxx 1 xxxxx xxxxx", plain),
+        "simd-3diff": ("0xx01110 xx 1 xxxxx xxxx 00 xxxxx xxxxx", simd_long),
+        "simd-2reg": ("0xx01110 xx 10000 xxxxx 10 xxxxx xxxxx", plain),
+        "simd-across": ("0xx01110 xx 11000 xxxxx 10 xxxxx xxxxx", plain),
+        "simd-copy": ("0xx01110 000 xxxxx 0 xxxx 1 xxxxx xxxxx", plain),
+        "simd-permute": ("0xx01110 xx 0 xxxxx 0 xxxx 0 xxxxx xxxxx", plain),
+        "simd-imm": ("0xx0111100000 xxx xxxx x 1 xxxxx xxxxx", plain),
+        "simd-shift": ("0xx011110 xxxx xxx xxxxx 1 xxxxx xxxxx", plain),
+        "simd-index": ("0xx01111 xx x x xxxx xxxx x 0 xxxxx xxxxx", plain),
+        "simd-s3same": ("01x11110 xx 1 xxxxx xxxxx 1 xxxxx xxxxx", plain),
+        "simd-s3diff": ("01x11110 xx 1 xxxxx xxxx 00 xxxxx xxxxx", plain),
+        "simd-s2reg": ("01x11110 xx 10000 xxxxx 10 xxxxx xxxxx", plain),
+        "simd-spair": ("01x11110 xx 11000 xxxxx 10 xxxxx xxxxx", plain),
+        "simd-scopy": ("01x11110 000 xxxxx 0 xxxx 1 xxxxx xxxxx", plain),
+        "simd-sshift": ("01x111110 xxxx xxx xxxxx 1 xxxxx xxxxx", plain),
+        "simd-sindex": ("01x11111 xx x x xxxx xxxx x 0 xxxxx xxxxx", plain),
+        "simd-multi": ("0x001100 x x 0 xxxxx xxxx xx xxxxx xxxxx", simd_struct),
+        "simd-single": ("0x001101 x x x xxxxx xxx x xx xxxxx xxxxx", simd_struct),
+    }
+
+
+def generate(rng, table, names, count, sets):
+    cases = []
+    for name in names:
+        text, fix = table[name]
+        pattern = Pattern(text)
+        made = 0
+        while made < count:
+            word = pattern.draw(rng)
+            result = fix(word) if fix in (plain, keep_sp) else fix(word, rng)
+            if result is None:
+                continue
+            word, patches = result
+            fpcr = rng.choice([0, 0, 0, 1 << 22, 2 << 22, 3 << 22, 1 << 24,
+                               1 << 25, 3 << 24, 1 << 22 | 1 << 24])
+            cases.append((name, word, rng.randrange(sets), fpcr, patches))
+            made += 1
+    return cases
+
+
+def pack(case):
+    _, word, index, fpcr, patches = case
+    data = struct.pack("<4I", word, index, fpcr, len(patches))
+    for reg, value in patches:
+        data += struct.pack("<2Q", reg, value)
+    return data.ljust(64, b"\0")
+
+
+def build(work):
+    obj, binary = work / "difftest.o", work / "difftest.bin"
+    subprocess.run(["aarch64-linux-gnu-as", ROOT / "tests/difftest.S", "-o", obj],
+                   check=True)
+    subprocess.run(["aarch64-linux-gnu-objcopy", "-O", "binary", obj, binary],
+                   check=True)
+    symbols = subprocess.run(["aarch64-linux-gnu-nm", obj], check=True,
+                             capture_output=True, text=True).stdout
+    slot = next(int(line.split()[0], 16) for line in symbols.splitlines()
+                if line.endswith(" slot"))
+    return binary.read_bytes(), LOAD + slot
+
+
+def image(runner, sets, cases, first, count, verbose):
+    blob = bytearray(runner) + b"".join(sets) + b"".join(pack(c) for c in cases)
+    struct.pack_into("<Q", blob, 16, len(blob) + (1 << 20))
+    struct.pack_into("<4Q", blob, 64, first, count, verbose, len(sets))
+    return bytes(blob)
+
+
+def run(engine, args, blob, work, expect):
+    path = work / "Image"
+    path.write_bytes(blob)
+    initrd = work / "initrd"
+    initrd.write_bytes(b"\0")
+    if engine == "qemu":
+        command = [args.qemu, "-accel", "tcg", "-machine", "virt-8.2,gic-version=2",
+                   "-cpu", "cortex-a57", "-nodefaults", "-display", "none",
+                   "-serial", "stdio", "-m", "256", "-kernel", path]
+    else:
+        command = [args.armemu, "--lenient", "-m", "256", "-kernel", path]
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=args.timeout)
+        out, err = result.stdout, result.stderr.decode(errors="replace")
+    except subprocess.TimeoutExpired as error:
+        out, err = error.stdout or b"", "timeout"
+    if len(out) != expect:
+        tail = err.strip().splitlines()[-1][:300] if err.strip() else ""
+        print(f"{engine}: {len(out)} of {expect} bytes. {tail}", file=sys.stderr)
+    return out
+
+
+def disassemble(word, work):
+    path = work / "insn.bin"
+    path.write_bytes(struct.pack("<I", word))
+    out = subprocess.run(["aarch64-linux-gnu-objdump", "-D", "-b", "binary",
+                          "-maarch64", path], capture_output=True, text=True).stdout
+    return out.strip().splitlines()[-1].split("\t", 2)[-1].strip()
+
+
+def names():
+    result = [f"x{i}" for i in range(31)]
+    result += ["sp", "nzcv", "fpsr", "esr", "exceptions", "taken", "", "", ""]
+    for i in range(32):
+        result += [f"v{i}.lo", f"v{i}.hi"]
+    return result + [f"mem{8 * i - 256:+d}" for i in range(64)]
+
+
+def explain(args, runner, sets, cases, index, work):
+    states = {}
+    for engine in ("qemu", "armemu"):
+        blob = image(runner, sets, cases, index, 1, 1)
+        out = run(engine, args, blob, work, OUT_SIZE + 512)
+        states[engine] = struct.unpack(f"<{len(out) // 8}Q", out[:len(out) // 8 * 8])
+    name, word, _, fpcr, _ = cases[index]
+    print(f"\n{name} #{index}: {word:08x}  {disassemble(word, work)}  fpcr={fpcr:08x}")
+    q, a = states["qemu"], states["armemu"]
+    if len(q) != len(a):
+        print(f"  output length qemu={len(q)} armemu={len(a)} words")
+    for label, x, y in zip(names(), q, a):
+        if x != y:
+            print(f"  {label:12} qemu={x:016x} armemu={y:016x}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("classes", nargs="*", help="classes to run; default all")
+    parser.add_argument("--qemu", default="qemu-system-aarch64")
+    parser.add_argument("--armemu", default=str(ROOT / "target/release/armemu"))
+    parser.add_argument("--count", type=int, default=2000, help="cases per class")
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--show", type=int, default=5, help="mismatches to explain")
+    parser.add_argument("--timeout", type=int, default=60)
+    parser.add_argument("--list", action="store_true")
+    args = parser.parse_args()
+
+    with tempfile.TemporaryDirectory() as directory:
+        work = Path(directory)
+        runner, slot = build(work)
+        table = classes(slot)
+        if args.list:
+            print("\n".join(table))
+            return 0
+        chosen = args.classes or list(table)
+        unknown = [name for name in chosen if name not in table]
+        if unknown:
+            parser.error(f"unknown classes {unknown}")
+        rng = random.Random(args.seed)
+        sets = [make_set(rng) for _ in range(64)]
+        cases = generate(rng, table, chosen, args.count, len(sets))
+        blob = image(runner, sets, cases, 0, len(cases), 0)
+        hashes = {engine: run(engine, args, blob, work, 8 * len(cases))
+                  for engine in ("qemu", "armemu")}
+        bad = [i for i in range(len(cases))
+               if hashes["qemu"][8 * i:8 * i + 8] != hashes["armemu"][8 * i:8 * i + 8]
+               or len(hashes["qemu"]) < 8 * i + 8]
+        failed = {}
+        for i in bad:
+            failed.setdefault(cases[i][0], []).append(i)
+        for name in chosen:
+            status = f"{len(failed[name])} mismatches" if name in failed else "ok"
+            print(f"{name:16} {args.count:5} cases  {status}")
+        shown = 0
+        for name, indexes in failed.items():
+            for i in indexes[:2]:
+                if shown < args.show:
+                    explain(args, runner, sets, cases, i, work)
+                    shown += 1
+        return int(bool(bad))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

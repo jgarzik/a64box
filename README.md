@@ -1,39 +1,88 @@
 # armemu
 
-armemu boots AArch64 Linux on x86-64 Linux using dynamic translation. The
-direct-boot machine runs one vCPU with a GICv2, architected timer, PL011
-serial console and PSCI. It targets kernel development and rescue work.
-The [roadmap](doc/roadmap.md) covers the general-purpose server target.
+armemu is a full-system AArch64 emulator for x86-64 Linux hosts. It aims to
+replace `qemu-system-aarch64` for common ARM guest, kernel development,
+server and CI runner workloads, and to run them substantially faster than
+QEMU's TCG.
 
-## Boot Ubuntu Server
+QEMU pays for host portability. armemu supports one host ISA, so every x86-64
+instruction, CPU feature and MMU technique is available to it:
 
-Install Rust, a C compiler, Python 3.11 or later, `xorriso`, `zstd` and
-`binutils-aarch64-linux-gnu`. Use the standard [Ubuntu Server 26.04.1 arm64
-ISO](https://cdimage.ubuntu.com/ubuntu/releases/26.04.1/release/).
-The extraction tool verifies its SHA-256 and creates a new boot directory.
+- Dynamic translation specialized for the AArch64-to-x86-64 pair.
+- Guest address translation on the x86 MMU, optionally inside KVM.
+- Adaptive compilation with guest registers held across blocks.
+- Scalable guest SMP and modern VirtIO devices.
+
+The yardstick is an unmodified Ubuntu AArch64 server running PostgreSQL
+under mixed load for months.
+
+## Goals
+
+- Run unmodified AArch64 operating systems and their applications under
+  sustained, parallel load for weeks.
+- Stay architecturally correct: precise exceptions, SMP memory ordering and
+  floating-point semantics come before speed.
+- Accept common QEMU `virt` command lines and boot flows.
+- Beat contemporary QEMU on matched, reproducible end-to-end workloads.
+
+## Non-goals
+
+- Hosts other than x86-64, and guests other than AArch64. The first
+  supported host is Ubuntu on Intel and AMD CPUs.
+- User-mode emulation in the style of `qemu-user`.
+- A kernel-boot demo. Booting Linux is a milestone, not the product.
+
+## Status
+
+armemu is an early prototype. A Rust interpreter executes one vCPU at EL0 and
+EL1 on a minimal `virt` board with a GICv2, generic timer and PL011 console.
+It boots the Ubuntu Server 26.04.1 live ISO through systemd to the
+installer on the serial console, with no failed unit, in about 43 minutes;
+QEMU takes 7. Differential tests check every implemented instruction class
+against QEMU. A VirtIO block device attaches one raw disk image. The guest has no network device yet, and native translation
+does not exist. The [roadmap](doc/roadmap.md) lists what remains.
+
+## Quick start
+
+Install a stable Rust toolchain, then build and boot an uncompressed arm64
+`Image`, usually with an initramfs.
 
 ```bash
-cargo build --release --locked
-tools/ubuntu ~/tmp/ubuntu-26.04.1-live-server-arm64.iso* target/ubuntu
-target/release/armemu -machine virt -smp 1 -m 2048 -nographic \
-    -kernel target/ubuntu/Image -initrd target/ubuntu/initrd \
-    -append 'console=ttyAMA0 break=pre-multipath quiet'
+cargo build --release
+target/release/armemu -kernel Image -initrd initrd \
+    -append "console=ttyAMA0" -m 2048
 ```
 
-Wait for the `(initramfs)` prompt. Run `uname -a` and `cat /proc/1/comm`.
-Type `poweroff -f` to shut down or press Ctrl-A then X to quit. To start the
-shell directly as PID 1, replace `break=pre-multipath` with `rdinit=/bin/sh`.
+The serial console uses stdin and stdout. The
+[user guide](doc/user-guide.md) covers every option and shows how to
+extract Ubuntu boot files with `tools/ubuntu`.
 
-The CLI requires an uncompressed little-endian arm64 Linux `Image` and an
-initramfs. RAM ranges from 128 to 3072 MiB and defaults to 2048. The guest
-uses 4 KiB pages. Use trusted guest images during development.
+## Development
 
-Run `cargo test --locked` for loader tests. See [design](DESIGN.md) for
-runtime boundaries, [research](doc/research.md) for compiler measurements
-and the [Ubuntu benchmark](doc/benchmark.md) for guest performance.
+```bash
+cargo fmt --check
+cargo test --release --locked
+tools/check-entry
+tools/difftest
+```
+
+`tools/check-entry` runs the same bare-metal guest on QEMU and armemu.
+`tools/difftest` runs random instructions on both and compares the results.
+Set `ARMEMU_TRACE=1` to log every executed instruction with register state.
+[CONTRIBUTING.md](CONTRIBUTING.md) covers setup and debugging in full.
+
+## Documentation
+
+| Reader | Start here |
+|---|---|
+| Users | [doc/user-guide.md](doc/user-guide.md): options, boot files, limits |
+| Admins | [doc/admin-guide.md](doc/admin-guide.md): install, resources, security |
+| Developers and agents | [CONTRIBUTING.md](CONTRIBUTING.md): setup, checks, debugging |
+| Architects | [DESIGN.md](DESIGN.md): layers, invariants, trade-offs |
+
+[doc/roadmap.md](doc/roadmap.md) lists milestones and open research.
+[doc/benchmark.md](doc/benchmark.md) covers measurement against QEMU.
 
 ## License
 
-Original armemu code uses [GPL-3.0-only](LICENSE). The imported CPU and
-device library retains its [Apache-2.0 license](vendor/arm64emu/LICENSE)
-and [notices](vendor/arm64emu/NOTICE).
+Original armemu code uses [GPL-3.0-only](LICENSE).
