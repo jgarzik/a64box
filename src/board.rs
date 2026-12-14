@@ -175,6 +175,8 @@ pub struct Board {
     wakes: Box<[VcpuWake]>,
     /// Monotonic counter and bounded ring of inner-shareable TLB/IC broadcasts.
     pub(crate) tlb_epoch: AtomicU64,
+    /// Highest `Ram::code_epoch()` already propagated across all vCPUs via `CodeSync`.
+    synced_code_epoch: AtomicU64,
     tlb_log: Mutex<[TlbOp; TLB_LOG]>,
     quit: OnceLock<Arc<AtomicBool>>,
     stopped: AtomicBool,
@@ -200,6 +202,7 @@ impl Board {
             .into_iter()
             .map(|dev| Arc::new(Mutex::new(dev)))
             .collect();
+        let synced_code_epoch = AtomicU64::new(ram.code_epoch());
         Self {
             ram,
             clock: Clock {
@@ -220,6 +223,7 @@ impl Board {
             rtc_armed: AtomicBool::new(false),
             wakes: (0..vcpus).map(|id| VcpuWake::new(id == 0)).collect(),
             tlb_epoch: AtomicU64::new(0),
+            synced_code_epoch,
             tlb_log: Mutex::new([TlbOp::All; TLB_LOG]),
             quit: OnceLock::new(),
             stopped: AtomicBool::new(false),
@@ -364,6 +368,20 @@ impl Board {
     #[inline]
     pub fn tlb_epoch(&self) -> u64 {
         self.tlb_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns whether any code-page invalidation since the last completed
+    /// `TlbOp::CodeSync` shootdown has not yet been broadcast to all vCPUs.
+    #[inline]
+    pub fn code_sync_needed(&self, code_epoch: u64) -> bool {
+        self.synced_code_epoch.load(Ordering::Acquire) < code_epoch
+    }
+
+    /// Records that every vCPU has observed all code invalidations through `code_epoch`.
+    #[inline]
+    pub fn mark_code_synced(&self, code_epoch: u64) {
+        self.synced_code_epoch
+            .fetch_max(code_epoch, Ordering::AcqRel);
     }
 
     #[inline]

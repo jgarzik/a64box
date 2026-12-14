@@ -556,38 +556,51 @@ impl Cpu {
             // cached decoded or translated pages refresh. `crm == 1` is
             // inner-shareable (`IC IALLUIS`) and synchronizes across vCPUs.
             (0, 7, 1 | 5, 0) => {
+                let ep = self.ram.code_epoch();
                 self.ram.bump_ic_all_epoch();
                 self.invalidate_fetch();
                 if crm == 1 {
                     self.shootdown_tlb(board, TlbOp::CodeSync);
+                    board.mark_code_synced(ep);
                 }
             }
             (3, 7, 5, 1) => {
-                let pa = self
-                    .walk_ignoring_pan(value, Access::Read, self.el == 0)
-                    .map_err(|code| Fault::Abort {
-                        va: value,
-                        code,
-                        access: Access::Read,
-                        cache: true,
-                    })?;
-                if let Some(pfn) = self.ram.pfn(pa) {
-                    self.decode_cache.invalidate_pfn(pfn);
+                let pa = if let Some(host) = self.tlb.lookup(value, Access::Read, self.el == 0) {
+                    self.ram.pa_of_host_ptr(host)
+                } else {
+                    self.walk_ignoring_pan(value, Access::Read, self.el == 0)
+                        .map_err(|code| Fault::Abort {
+                            va: value,
+                            code,
+                            access: Access::Read,
+                            cache: true,
+                        })?
+                };
+                let invalidated = self.ram.invalidate_code_range(pa & !4095, 4096);
+                let ep = self.ram.code_epoch();
+                if invalidated || board.code_sync_needed(ep) {
+                    if let Some(pfn) = self.ram.pfn(pa) {
+                        self.decode_cache.invalidate_pfn(pfn);
+                    }
+                    self.invalidate_fetch();
+                    self.shootdown_tlb(board, TlbOp::CodeSync);
+                    board.mark_code_synced(ep);
                 }
-                self.ram.invalidate_code_range(pa & !4095, 4096);
-                self.invalidate_fetch();
-                self.shootdown_tlb(board, TlbOp::CodeSync);
             }
             // Data cache maintenance by VA validates translation/read permissions
-            // (raising a CM=1 Data Abort on unmapped/inaccessible VAs).
+            // (raising a CM=1 Data Abort on unmapped/inaccessible VAs). A Read-TLB
+            // hit already proves stage-1 read permission (even under PAN, which is
+            // strictly narrower than `walk_ignoring_pan`).
             (3, 7, 10 | 11 | 14, 1) => {
-                self.walk_ignoring_pan(value, Access::Read, self.el == 0)
-                    .map_err(|code| Fault::Abort {
-                        va: value,
-                        code,
-                        access: Access::Read,
-                        cache: true,
-                    })?;
+                if self.tlb.lookup(value, Access::Read, self.el == 0).is_none() {
+                    self.walk_ignoring_pan(value, Access::Read, self.el == 0)
+                        .map_err(|code| Fault::Abort {
+                            va: value,
+                            code,
+                            access: Access::Read,
+                            cache: true,
+                        })?;
+                }
             }
             // `DC IVAC` (EL1 data cache invalidate by VA) requires stage-1 write permission.
             (0, 7, 6, 1) => {
@@ -1071,6 +1084,60 @@ mod tests {
         assert_eq!(
             cpu.system_write(&board, key(1, 0, 7, 10, 1), 0),
             Err(Fault::Undefined)
+        );
+    }
+
+    #[test]
+    fn ic_ivau_coalesces_redundant_smp_code_sync_and_preserves_smc_coherence() {
+        use crate::ram::Ram;
+        use std::sync::Arc;
+
+        let ram = Arc::new(Ram::new(0x4000_0000, 1 << 20).unwrap());
+        let board = Board::new(Arc::clone(&ram), 2, None);
+        let mut cpu = Cpu::new(Arc::clone(&ram), 0x4000_0000, 0);
+
+        let page_pa = 0x4001_0000u64;
+        let pfn = ram.pfn(page_pa).unwrap();
+
+        // 1. 64 cache lines of `IC IVAU` on a non-code page trigger ZERO shootdowns.
+        for off in (0..4096u64).step_by(64) {
+            cpu.x[0] = page_pa + off;
+            assert_eq!(cpu.system_write(&board, IC_IVAU, 0), Ok(()));
+            assert_eq!(cpu.system_write(&board, DC_CVAU, 0), Ok(()));
+        }
+        assert_eq!(
+            board.tlb_epoch(),
+            0,
+            "non-code page IC IVAU must not broadcast redundant CodeSync shootdowns"
+        );
+
+        // 2. After marking & modifying a code page (`clear_code_page` bumps `code_epoch`),
+        //    the first `IC IVAU` broadcasts exactly ONE `CodeSync`, and the remaining 63
+        //    cache lines on that page broadcast ZERO additional shootdowns.
+        ram.mark_code_page(pfn);
+        assert!(ram.clear_code_page(pfn));
+        for off in (0..4096u64).step_by(64) {
+            cpu.x[0] = page_pa + off;
+            assert_eq!(cpu.system_write(&board, IC_IVAU, 0), Ok(()));
+        }
+        assert_eq!(
+            board.tlb_epoch(),
+            1,
+            "64x IC IVAU across one modified code page must broadcast exactly 1 CodeSync"
+        );
+
+        // 3. If the page is still marked as a code page when `IC IVAU` arrives (e.g.
+        //    written via non-SMC path or unmarked alias), iteration 0 invalidates it and
+        //    broadcasts exactly ONE `CodeSync`; iterations 1..63 broadcast zero.
+        ram.mark_code_page(pfn);
+        for off in (0..4096u64).step_by(64) {
+            cpu.x[0] = page_pa + off;
+            assert_eq!(cpu.system_write(&board, IC_IVAU, 0), Ok(()));
+        }
+        assert_eq!(
+            board.tlb_epoch(),
+            2,
+            "64x IC IVAU on a live code page must invalidate and broadcast exactly 1 CodeSync"
         );
     }
 }
