@@ -17,10 +17,11 @@ use super::super::decode::{
     Address, AtomicOp, BarrierKind, Binary, Bitfield, CryptoOp, Data, FpBinary, FpUnary, Index,
     Insn, Logic, MoveWide, Multiply, Round, Select, Shift, Unary,
 };
-use super::super::mmu::Access;
+use super::super::mmu::{Access, Regime};
 use super::super::sysreg::{
-    CNTFRQ_EL0, CNTPCT_EL0, CNTVCT_EL0, CURRENT_EL, DAIF, DC_ZVA, DCZID, DCZID_EL0, NZCV, SP_EL0,
-    Sys, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0,
+    CNTFRQ_EL0, CNTPCT_EL0, CNTVCT_EL0, CTR, CTR_EL0, CURRENT_EL, DAIF, DC_ZVA, DCZID, DCZID_EL0,
+    ELR_EL1, ESR_EL1, FAR_EL1, NZCV, SP_EL0, SPSR_EL1, Sys, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0,
+    TTBR0_EL1, TTBR1_EL1, VBAR_EL1,
 };
 use super::simd_lift;
 use super::{
@@ -90,7 +91,7 @@ pub(super) const OFF_V0: i32 =
 pub(super) const OFF_TLB_MASKS: i32 = offset_of!(Cpu, tlb) as i32;
 pub(super) const OFF_TLB_TABLES: i32 = OFF_TLB_MASKS + 16;
 pub(super) const OFF_COUNTDOWN: i32 = offset_of!(Cpu, countdown) as i32;
-const OFF_BANKED_SP0: i32 = offset_of!(Cpu, banked_sp) as i32;
+pub(super) const OFF_BANKED_SP0: i32 = offset_of!(Cpu, banked_sp) as i32;
 const OFF_CPU_TLB_EPOCH: i32 = offset_of!(Cpu, tlb_epoch) as i32;
 const OFF_CPU_CODE_EPOCH: i32 =
     (offset_of!(Cpu, jit) + offset_of!(super::JitState, code_epoch)) as i32;
@@ -100,6 +101,13 @@ pub(super) const OFF_TPIDR_EL0: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, tp
 pub(super) const OFF_TPIDRRO_EL0: i32 =
     (offset_of!(Cpu, sys) + offset_of!(Sys, tpidrro_el0)) as i32;
 pub(super) const OFF_TPIDR_EL1: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, tpidr_el1)) as i32;
+pub(super) const OFF_SPSR: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, spsr)) as i32;
+pub(super) const OFF_ELR: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, elr)) as i32;
+pub(super) const OFF_ESR: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, esr)) as i32;
+pub(super) const OFF_FAR: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, far)) as i32;
+pub(super) const OFF_VBAR: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, vbar)) as i32;
+pub(super) const OFF_TTBR0: i32 = (offset_of!(Cpu, regime) + offset_of!(Regime, ttbr)) as i32;
+pub(super) const OFF_TTBR1: i32 = OFF_TTBR0 + 8;
 pub(super) const OFF_L1_PTR: i32 = (offset_of!(Cpu, jit) + offset_of!(super::JitState, l1)) as i32;
 pub(super) const OFF_L1_RX_BASE: i32 = OFF_L1_PTR + 8;
 pub(super) const OFF_L1_EPOCH: i32 = OFF_L1_PTR + 16;
@@ -228,7 +236,8 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
             read: true, key, ..
         } => match key {
             TPIDR_EL0 | TPIDRRO_EL0 | NZCV | DCZID_EL0 => true,
-            TPIDR_EL1 | DAIF | CURRENT_EL | CNTPCT_EL0 => !user,
+            TPIDR_EL1 | DAIF | CURRENT_EL | CNTPCT_EL0 | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1
+            | VBAR_EL1 | TTBR0_EL1 | TTBR1_EL1 | CTR_EL0 => !user,
             CNTVCT_EL0 | CNTFRQ_EL0 => !user || el0_vct,
             SP_EL0 => !user && sp_sel,
             _ => false,
@@ -237,7 +246,9 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
             read: false, key, ..
         } => match key {
             TPIDR_EL0 | NZCV => true,
-            TPIDR_EL1 | TPIDRRO_EL0 | DAIF => !user,
+            TPIDR_EL1 | TPIDRRO_EL0 | DAIF | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1 => {
+                !user
+            }
             DC_ZVA => !user || dze,
             SP_EL0 => !user && sp_sel,
             _ => false,
@@ -4188,8 +4199,16 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     TPIDR_EL0 => self.b.ins().load(I64, mem, self.cpu_ptr, OFF_TPIDR_EL0),
                     TPIDRRO_EL0 => self.b.ins().load(I64, mem, self.cpu_ptr, OFF_TPIDRRO_EL0),
                     TPIDR_EL1 => self.b.ins().load(I64, mem, self.cpu_ptr, OFF_TPIDR_EL1),
+                    SPSR_EL1 => self.b.ins().load(I64, mem, self.cpu_ptr, OFF_SPSR),
+                    ELR_EL1 => self.b.ins().load(I64, mem, self.cpu_ptr, OFF_ELR),
+                    ESR_EL1 => self.b.ins().load(I64, mem, self.cpu_ptr, OFF_ESR),
+                    FAR_EL1 => self.b.ins().load(I64, mem, self.cpu_ptr, OFF_FAR),
+                    VBAR_EL1 => self.b.ins().load(I64, mem, self.cpu_ptr, OFF_VBAR),
+                    TTBR0_EL1 => self.b.ins().load(I64, mem, self.cpu_ptr, OFF_TTBR0),
+                    TTBR1_EL1 => self.b.ins().load(I64, mem, self.cpu_ptr, OFF_TTBR1),
                     SP_EL0 => self.b.ins().load(I64, mem, self.cpu_ptr, OFF_BANKED_SP0),
                     CURRENT_EL => self.b.ins().iconst(I64, 4),
+                    CTR_EL0 => self.b.ins().iconst(I64, CTR as i64),
                     DAIF => {
                         let d = self.b.ins().load(I8, mem, self.cpu_ptr, OFF_DAIF);
                         let d64 = self.b.ins().uextend(I64, d);
@@ -4266,6 +4285,22 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                             }
                             TPIDR_EL1 => {
                                 self.b.ins().store(mem, val, self.cpu_ptr, OFF_TPIDR_EL1);
+                            }
+                            SPSR_EL1 => {
+                                self.b.ins().store(mem, val, self.cpu_ptr, OFF_SPSR);
+                            }
+                            ELR_EL1 => {
+                                self.b.ins().store(mem, val, self.cpu_ptr, OFF_ELR);
+                            }
+                            ESR_EL1 => {
+                                self.b.ins().store(mem, val, self.cpu_ptr, OFF_ESR);
+                            }
+                            FAR_EL1 => {
+                                self.b.ins().store(mem, val, self.cpu_ptr, OFF_FAR);
+                            }
+                            VBAR_EL1 => {
+                                let masked = self.b.ins().band_imm_s(val, !0x7ffi64);
+                                self.b.ins().store(mem, masked, self.cpu_ptr, OFF_VBAR);
                             }
                             SP_EL0 => {
                                 self.b.ins().store(mem, val, self.cpu_ptr, OFF_BANKED_SP0);

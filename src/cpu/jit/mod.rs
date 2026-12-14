@@ -4076,4 +4076,109 @@ mod tests {
             "MemRunMiss after emit_base eviction must preserve all dirty registers"
         );
     }
+
+    #[test]
+    fn t1_and_t2_el1_sysregs_match_t0_and_trap_at_el0() {
+        use super::super::sysreg::{
+            CNTFRQ_EL0, CTR_EL0, CURRENT_EL, ELR_EL1, ESR_EL1, FAR_EL1, SP_EL0, SPSR_EL1,
+            TPIDRRO_EL0, TTBR0_EL1, TTBR1_EL1, VBAR_EL1,
+        };
+        let enc_sys = |read: bool, k: u16, rt: u8| -> u32 {
+            0xd500_0000 | ((read as u32) << 21) | ((k as u32) << 5) | (rt as u32 & 31)
+        };
+
+        // 1. EL1 round-trip of all newly lifted zero-side-effect sysregs across T0, T1, and T2.
+        let run_el1 = |mode: JitMode| {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.regime.ttbr[0] = 0x0001_0000_4123_4000;
+            cpu.regime.ttbr[1] = 0x0002_0000_4567_8000;
+            cpu.x[0] = 0x6000_03c5;
+            cpu.x[1] = 0xffff_8000_1234_5678;
+            cpu.x[2] = 0x9600_0045;
+            cpu.x[3] = 0x0000_dead_beef_cafe;
+            cpu.x[4] = 0x4000_97ff; // low 11 bits must be masked off by VBAR_EL1 write!
+            cpu.x[5] = 0x0000_7fff_1234_5000;
+            cpu.x[6] = 0x1122_3344_5566_7788;
+            let prog = [
+                enc_sys(false, SPSR_EL1, 0),
+                enc_sys(false, ELR_EL1, 1),
+                enc_sys(false, ESR_EL1, 2),
+                enc_sys(false, FAR_EL1, 3),
+                enc_sys(false, VBAR_EL1, 4),
+                enc_sys(false, SP_EL0, 5),
+                enc_sys(false, TPIDRRO_EL0, 6),
+                enc_sys(true, SPSR_EL1, 10),
+                enc_sys(true, ELR_EL1, 11),
+                enc_sys(true, ESR_EL1, 12),
+                enc_sys(true, FAR_EL1, 13),
+                enc_sys(true, VBAR_EL1, 14),
+                enc_sys(true, TTBR0_EL1, 15),
+                enc_sys(true, TTBR1_EL1, 16),
+                enc_sys(true, SP_EL0, 17),
+                enc_sys(true, TPIDRRO_EL0, 18),
+                enc_sys(true, CURRENT_EL, 19),
+                enc_sys(true, CTR_EL0, 20),
+                enc_sys(true, CNTFRQ_EL0, 21),
+                0xd2b0_8000, // PSCI_SYSTEM_OFF
+                0xf280_0100,
+                0xd400_0002,
+            ];
+            write_words(&board, 0x4000_0000, &prog);
+            cpu.run(&board);
+            (
+                cpu.x[10..=21].to_vec(),
+                cpu.sys.spsr,
+                cpu.sys.elr,
+                cpu.sys.esr,
+                cpu.sys.far,
+                cpu.sys.vbar,
+                cpu.sys.tpidrro_el0,
+                *cpu.sp_el0(),
+            )
+        };
+        let t0 = run_el1(JitMode::Off);
+        let t1 = run_el1(JitMode::T1Sync);
+        let t2 = run_el1(JitMode::Sync);
+        assert_eq!(t1, t0, "T1 EL1 sysregs must match T0 bit-for-bit");
+        assert_eq!(t2, t0, "T2 EL1 sysregs must match T0 bit-for-bit");
+        assert_eq!(t1.5, 0x4000_9000, "VBAR_EL1 write must mask low 11 bits");
+        assert_eq!(t1.0[9], 4, "CurrentEL at EL1 must read 4");
+
+        // 2. Verify EL0 cannot execute any lifted EL1-only sysreg (both T1 and T2 reject lifting).
+        for &(read, k) in &[
+            (true, SPSR_EL1),
+            (false, SPSR_EL1),
+            (true, ELR_EL1),
+            (false, ELR_EL1),
+            (true, ESR_EL1),
+            (false, ESR_EL1),
+            (true, FAR_EL1),
+            (false, FAR_EL1),
+            (true, VBAR_EL1),
+            (false, VBAR_EL1),
+            (true, TTBR0_EL1),
+            (true, TTBR1_EL1),
+            (false, TTBR1_EL1),
+            (true, CTR_EL0),
+            (true, SP_EL0),
+            (false, SP_EL0),
+        ] {
+            let insn = super::super::decode::decode(enc_sys(read, k, 0));
+            assert!(
+                !t1::is_lifted(insn, FLAG_USER),
+                "T1 must not lift privileged sysreg {k:#x} (read={read}) at EL0"
+            );
+            assert!(
+                !lift::is_lifted(insn, FLAG_USER),
+                "T2 must not lift privileged sysreg {k:#x} (read={read}) at EL0"
+            );
+        }
+        // SP_EL0 at EL1t (`sp_sel == false`) must also NOT be lifted.
+        for read in [true, false] {
+            let insn = super::super::decode::decode(enc_sys(read, SP_EL0, 0));
+            assert!(!t1::is_lifted(insn, 0));
+            assert!(!lift::is_lifted(insn, 0));
+        }
+    }
 }

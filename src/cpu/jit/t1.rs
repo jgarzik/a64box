@@ -8,16 +8,21 @@
 //! promotion) so T1 code stays tiny (~150–250 B/region) and never thrashes
 //! the W^X code cache.
 
+use super::super::TIMER_HZ;
 use super::super::decode::{
     Address, BarrierKind, Binary, Bitfield, Data, Index, Insn, Logic, MoveWide, Multiply, Select,
     Shift, Unary,
 };
 use super::super::mmu::Access;
-use super::super::sysreg::{DCZID, DCZID_EL0, NZCV, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0};
+use super::super::sysreg::{
+    CNTFRQ_EL0, CTR, CTR_EL0, CURRENT_EL, DCZID, DCZID_EL0, ELR_EL1, ESR_EL1, FAR_EL1, NZCV,
+    SP_EL0, SPSR_EL1, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0, TTBR0_EL1, TTBR1_EL1, VBAR_EL1,
+};
 use super::lift::{
-    FLAG_FP_ENABLED, FLAG_SP_ALIGN, FLAG_USER, OFF_COUNTDOWN, OFF_L1_EPOCH, OFF_L1_PTR,
-    OFF_L1_RX_BASE, OFF_NZCV, OFF_PC, OFF_RSB, OFF_RSB_TOP, OFF_SP, OFF_T1_HITS, OFF_TLB_MASKS,
-    OFF_TLB_TABLES, OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0, OFF_V0, OFF_X0,
+    FLAG_EL0_VCT, FLAG_FP_ENABLED, FLAG_SP_ALIGN, FLAG_SP_SEL, FLAG_USER, OFF_BANKED_SP0,
+    OFF_COUNTDOWN, OFF_ELR, OFF_ESR, OFF_FAR, OFF_L1_EPOCH, OFF_L1_PTR, OFF_L1_RX_BASE, OFF_NZCV,
+    OFF_PC, OFF_RSB, OFF_RSB_TOP, OFF_SP, OFF_SPSR, OFF_T1_HITS, OFF_TLB_MASKS, OFF_TLB_TABLES,
+    OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0, OFF_TTBR0, OFF_TTBR1, OFF_V0, OFF_VBAR, OFF_X0,
 };
 use super::x64_asm::{Asm, Cc, Label, Reg};
 use super::{
@@ -406,10 +411,22 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
         }
         | Insn::Barrier(BarrierKind::DmbLd | BarrierKind::DmbSt | BarrierKind::DmbFull) => true,
         Insn::Hint(h) => h != 1 && h != 2,
-        Insn::System { read, key, .. } => match key {
+        Insn::System {
+            read: true, key, ..
+        } => match key {
+            TPIDR_EL0 | TPIDRRO_EL0 | NZCV | DCZID_EL0 => true,
+            TPIDR_EL1 | CURRENT_EL | CTR_EL0 | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1
+            | VBAR_EL1 | TTBR0_EL1 | TTBR1_EL1 => !user,
+            CNTFRQ_EL0 => !user || (flags & FLAG_EL0_VCT != 0),
+            SP_EL0 => !user && (flags & FLAG_SP_SEL != 0),
+            _ => false,
+        },
+        Insn::System {
+            read: false, key, ..
+        } => match key {
             TPIDR_EL0 | NZCV => true,
-            TPIDRRO_EL0 | DCZID_EL0 => read,
-            TPIDR_EL1 => !user,
+            TPIDR_EL1 | TPIDRRO_EL0 | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1 => !user,
+            SP_EL0 => !user && (flags & FLAG_SP_SEL != 0),
             _ => false,
         },
         _ => false,
@@ -3255,28 +3272,51 @@ impl T1Env<'_> {
     }
 
     fn emit_move_sys(&mut self, reg: u16, rt: u8, write: bool) {
-        match reg {
-            TPIDR_EL0 => {
-                if write {
-                    self.read_zr_into(rt, Reg::Rax, None);
-                    self.a.mov_mr(true, CPU_REG, OFF_TPIDR_EL0, Reg::Rax);
-                } else {
-                    self.a.mov_rm(true, Reg::Rax, CPU_REG, OFF_TPIDR_EL0);
-                    self.write_zr(rt, Reg::Rax);
-                }
-            }
-            TPIDRRO_EL0 => {
-                self.a.mov_rm(true, Reg::Rax, CPU_REG, OFF_TPIDRRO_EL0);
+        let off = match reg {
+            TPIDR_EL0 => Some(OFF_TPIDR_EL0),
+            TPIDRRO_EL0 => Some(OFF_TPIDRRO_EL0),
+            TPIDR_EL1 => Some(OFF_TPIDR_EL1),
+            SPSR_EL1 => Some(OFF_SPSR),
+            ELR_EL1 => Some(OFF_ELR),
+            ESR_EL1 => Some(OFF_ESR),
+            FAR_EL1 => Some(OFF_FAR),
+            SP_EL0 => Some(OFF_BANKED_SP0),
+            TTBR0_EL1 if !write => Some(OFF_TTBR0),
+            TTBR1_EL1 if !write => Some(OFF_TTBR1),
+            _ => None,
+        };
+        if let Some(off) = off {
+            if write {
+                self.read_zr_into(rt, Reg::Rax, None);
+                self.a.mov_mr(true, CPU_REG, off, Reg::Rax);
+            } else {
+                self.a.mov_rm(true, Reg::Rax, CPU_REG, off);
                 self.write_zr(rt, Reg::Rax);
             }
-            TPIDR_EL1 => {
+            return;
+        }
+        match reg {
+            VBAR_EL1 => {
                 if write {
                     self.read_zr_into(rt, Reg::Rax, None);
-                    self.a.mov_mr(true, CPU_REG, OFF_TPIDR_EL1, Reg::Rax);
+                    self.a.and_ri(true, Reg::Rax, !0x7ff);
+                    self.a.mov_mr(true, CPU_REG, OFF_VBAR, Reg::Rax);
                 } else {
-                    self.a.mov_rm(true, Reg::Rax, CPU_REG, OFF_TPIDR_EL1);
+                    self.a.mov_rm(true, Reg::Rax, CPU_REG, OFF_VBAR);
                     self.write_zr(rt, Reg::Rax);
                 }
+            }
+            CURRENT_EL => {
+                self.a.mov_ri32(Reg::Rax, 4);
+                self.write_zr(rt, Reg::Rax);
+            }
+            CTR_EL0 => {
+                self.a.mov_ri64(Reg::Rax, CTR);
+                self.write_zr(rt, Reg::Rax);
+            }
+            CNTFRQ_EL0 => {
+                self.a.mov_ri64(Reg::Rax, TIMER_HZ);
+                self.write_zr(rt, Reg::Rax);
             }
             DCZID_EL0 => {
                 self.a.mov_ri64(Reg::Rax, DCZID);
