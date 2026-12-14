@@ -87,7 +87,7 @@ cargo fmt --check
 cargo test --release --locked
 tools/check-entry
 tools/difftest
-ARMEMU_JIT_THRESHOLD=1 tools/difftest --count 50
+ARMEMU_DEBUG=jit-sync tools/difftest --count 50
 tools/risu
 tools/archtest
 ```
@@ -95,8 +95,8 @@ tools/archtest
 `tools/check-entry` and `tools/archtest` run bare-metal architectural and
 4-vCPU SMP litmus guests on QEMU and armemu. `tools/difftest` and `tools/risu`
 differentially compare single instructions and multi-block/fault/SMC programs
-across QEMU, T0 and Cranelift T2. Set `ARMEMU_TRACE=1` to log every executed
-instruction with register state. [CONTRIBUTING.md](CONTRIBUTING.md) covers
+across QEMU, T0 and Cranelift T2. Set `ARMEMU_STATS=FILE` to log per-second
+counters and PC profiles. [CONTRIBUTING.md](CONTRIBUTING.md) covers
 setup, fuzzing (`tools/fuzz`), soak testing (`tools/soak`) and debugging.
 
 ## Documentation

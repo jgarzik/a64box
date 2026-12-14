@@ -3,9 +3,9 @@
 
 Assembles tests/archtest.S and executes the identical 4-vCPU binary image on:
   1. QEMU TCG (-cpu neoverse-n1 -smp 4)
-  2. armemu interpreter (ARMEMU_NO_JIT=1)
-  3. armemu Cranelift JIT (ARMEMU_JIT_THRESHOLD=1)
-  4. armemu Cranelift JIT with 1 MiB code-cache reclaim (ARMEMU_CODE_CACHE_MIB=1)
+  2. armemu interpreter (ARMEMU_DEBUG=nojit)
+  3. armemu Cranelift JIT (ARMEMU_DEBUG=jit-sync)
+  4. armemu Cranelift JIT with small code-cache reclaim (ARMEMU_DEBUG=jit-sync,small-cache)
 
 Verifies every test prints PASS and all engines produce identical output.
 """
@@ -60,8 +60,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         img = build_image(Path(tmp))
         base_env = os.environ.copy()
-        for k in ("ARMEMU_JIT", "ARMEMU_NO_JIT", "ARMEMU_JIT_THRESHOLD", "ARMEMU_CODE_CACHE_MIB"):
-            base_env.pop(k, None)
+        base_env.pop("ARMEMU_DEBUG", None)
 
         runs = [
             ("qemu", [args.qemu, "-accel", "tcg", "-machine", "virt-8.2,gic-version=2",
@@ -69,12 +68,12 @@ def main():
                       "-nodefaults", "-display", "none", "-serial", "stdio",
                       "-kernel", str(img)], base_env),
             ("armemu-t0", [args.armemu, "-cpu", "neoverse-n1", "-smp", "4", "-m", "256",
-                           "-kernel", str(img)], {**base_env, "ARMEMU_JIT": "0"}),
+                           "-kernel", str(img)], {**base_env, "ARMEMU_DEBUG": "nojit"}),
             ("armemu-t2", [args.armemu, "-cpu", "neoverse-n1", "-smp", "4", "-m", "256",
-                           "-kernel", str(img)], {**base_env, "ARMEMU_JIT_THRESHOLD": "1"}),
+                           "-kernel", str(img)], {**base_env, "ARMEMU_DEBUG": "jit-sync"}),
             ("armemu-reclaim", [args.armemu, "-cpu", "neoverse-n1", "-smp", "4", "-m", "256",
                                 "-kernel", str(img)],
-             {**base_env, "ARMEMU_JIT_THRESHOLD": "1", "ARMEMU_CODE_CACHE_MIB": "1"}),
+             {**base_env, "ARMEMU_DEBUG": "jit-sync,small-cache"}),
         ]
 
         failed = False

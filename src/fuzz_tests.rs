@@ -459,19 +459,8 @@ fn fuzz_loader_fdt_and_cli() {
 
     // 3. CLI parser fuzzing
     let flags = [
-        "-kernel",
-        "-initrd",
-        "-append",
-        "-m",
-        "-smp",
-        "-cpu",
-        "-drive",
-        "-netdev",
-        "-device",
-        "--lenient",
-        "--help",
-        "-bogus",
-        "",
+        "-kernel", "-initrd", "-append", "-m", "-smp", "-cpu", "-drive", "-netdev", "-device",
+        "--help", "-bogus", "",
     ];
     let values = [
         "Image",

@@ -333,7 +333,7 @@ def run(engine, args, blob, work, expect):
                    "-cpu", args.cpu, "-nodefaults", "-display", "none",
                    "-serial", "stdio", "-m", "256", "-kernel", path]
     else:
-        command = [args.armemu, "--lenient", "-cpu", args.cpu, "-m", "256", "-kernel", path]
+        command = [args.armemu, "-cpu", args.cpu, "-m", "256", "-kernel", path]
     try:
         result = subprocess.run(command, stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=args.timeout)

@@ -1537,83 +1537,50 @@ impl UserNet {
     }
 }
 
-/// Opens a non-blocking IPv4 TCP socket via raw Linux syscalls so unreachable
-/// destinations never stall the VirtIO-Net worker thread. Returns
-/// `(stream, true)` if connected immediately or `(stream, false)` on `EINPROGRESS`.
+/// Opens a non-blocking IPv4 TCP socket via libc so unreachable destinations
+/// never stall the VirtIO-Net worker thread. Returns `(stream, true)` if
+/// connected immediately or `(stream, false)` on `EINPROGRESS`.
 fn connect_tcp_nonblocking(ip: Ipv4Addr, port: u16) -> io::Result<(TcpStream, bool)> {
-    const SYS_SOCKET: isize = 41;
-    const SYS_CONNECT: isize = 42;
-    const SYS_CLOSE: isize = 3;
-    const AF_INET: isize = 2;
-    const SOCK_STREAM: isize = 1;
-    const SOCK_NONBLOCK: isize = 0o4000;
-    const SOCK_CLOEXEC: isize = 0o2000000;
-    const IPPROTO_TCP: isize = 6;
-    const EINPROGRESS: isize = 115;
-
-    #[repr(C)]
-    struct SockAddrIn {
-        sin_family: u16,
-        sin_port: u16,
-        sin_addr: [u8; 4],
-        sin_zero: [u8; 8],
-    }
-
-    let fd: isize;
-    // SAFETY: Linux x86-64 `socket(AF_INET, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, IPPROTO_TCP)`.
-    unsafe {
-        std::arch::asm!(
-            "syscall",
-            inlateout("rax") SYS_SOCKET => fd,
-            in("rdi") AF_INET,
-            in("rsi") SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
-            in("rdx") IPPROTO_TCP,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
-        );
-    }
+    // SAFETY: standard Linux `socket(2)` with valid domain/type/protocol constants.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_INET,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            libc::IPPROTO_TCP,
+        )
+    };
     if fd < 0 {
-        return Err(io::Error::from_raw_os_error((-fd) as i32));
+        return Err(io::Error::last_os_error());
     }
 
-    let sa = SockAddrIn {
-        sin_family: AF_INET as u16,
+    let sa = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
         sin_port: port.to_be(),
-        sin_addr: ip.octets(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_ne_bytes(ip.octets()),
+        },
         sin_zero: [0; 8],
     };
-    let ret: isize;
-    // SAFETY: `fd` is a valid open socket and `sa` is a valid 16-byte `sockaddr_in`.
-    unsafe {
-        std::arch::asm!(
-            "syscall",
-            inlateout("rax") SYS_CONNECT => ret,
-            in("rdi") fd,
-            in("rsi") (&sa as *const SockAddrIn) as usize,
-            in("rdx") std::mem::size_of::<SockAddrIn>(),
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
-        );
-    }
-    if ret == 0 || ret == -EINPROGRESS {
+    // SAFETY: `fd` is a valid open socket and `sa` is an initialized `sockaddr_in`.
+    let ret = unsafe {
+        libc::connect(
+            fd,
+            (&sa as *const libc::sockaddr_in).cast(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    if ret == 0 {
         // SAFETY: `fd` is an owned, valid non-blocking TCP socket descriptor.
-        let stream = unsafe { TcpStream::from_raw_fd(fd as RawFd) };
-        Ok((stream, ret == 0))
+        return Ok((unsafe { TcpStream::from_raw_fd(fd) }, true));
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EINPROGRESS) {
+        // SAFETY: `fd` is an owned, valid non-blocking TCP socket descriptor.
+        Ok((unsafe { TcpStream::from_raw_fd(fd) }, false))
     } else {
         // SAFETY: closing the newly created failed socket fd.
-        unsafe {
-            std::arch::asm!(
-                "syscall",
-                inlateout("rax") SYS_CLOSE => _,
-                in("rdi") fd,
-                lateout("rcx") _,
-                lateout("r11") _,
-                options(nostack),
-            );
-        }
-        Err(io::Error::from_raw_os_error((-ret) as i32))
+        unsafe { libc::close(fd) };
+        Err(err)
     }
 }
 

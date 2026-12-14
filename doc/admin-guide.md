@@ -29,15 +29,14 @@ install -m 755 target/release/armemu /usr/local/bin/
 - **Memory.** Guest RAM is one private anonymous mapping of the `-m` size,
   populated on first touch. Budget the full size plus bounded emulator
   caches: up to ~40 MiB lazily allocated for the decode cache and software
-  TLB, plus a bounded dual-mapped ping-pong W^X JIT code cache (default
-  128 MiB, configurable via `ARMEMU_CODE_CACHE_MIB=1..=512`, demand-paged
-  and automatically reclaimed across quiescent epochs).
+  TLB, plus a bounded dual-mapped ping-pong W^X JIT code cache (256 MiB,
+  demand-paged and automatically reclaimed across quiescent epochs).
 - **CPU.** One host thread per online vCPU (`-smp 1..=8`) consumes a core
   while busy and sleeps in `WFI` when idle. Up to 8 lazily-spawned
-  background compiler threads translate hot blocks asynchronously (when
-  JIT is enabled; disable with `ARMEMU_JIT=0`). Each attached VirtIO block
-  or network device runs one dedicated `io_uring` worker thread
-  (`armemu-blk` / `armemu-net`), and one thread reads stdin via `io_uring`.
+  background compiler threads translate hot blocks asynchronously. Each
+  attached VirtIO block or network device runs one dedicated `io_uring`
+  worker thread (`armemu-blk` / `armemu-net`), and one thread reads stdin
+  via `io_uring`.
 - **Files.** The kernel and initramfs are read once at start and closed.
   Writable `-drive` images and `ARMEMU_STATS` logs are the only files
   armemu writes.

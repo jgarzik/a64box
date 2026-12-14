@@ -103,6 +103,22 @@ fn rejects_bad_invocations() {
             .contains("unsupported argument")
     );
 
+    // Invalid ARMEMU_DEBUG flags must fail fast instead of silently acting as no-ops.
+    let kernel = write("bad-debug", &image(b""));
+    let bad_debug = Command::new(env!("CARGO_BIN_EXE_armemu"))
+        .args(["-m", "128", "-kernel", kernel.to_str().unwrap()])
+        .env("ARMEMU_DEBUG", "bogus")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    std::fs::remove_file(kernel).unwrap();
+    assert_eq!(bad_debug.status.code(), Some(1));
+    assert!(
+        String::from_utf8(bad_debug.stderr)
+            .unwrap()
+            .contains("unknown ARMEMU_DEBUG flag")
+    );
+
     let missing = armemu(&["-kernel", "/nonexistent/Image"]);
     assert_eq!(missing.status.code(), Some(1));
     assert!(

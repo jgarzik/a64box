@@ -94,9 +94,7 @@ static HOST_ISA: OnceLock<Arc<dyn TargetIsa>> = OnceLock::new();
 pub fn host_isa() -> &'static Arc<dyn TargetIsa> {
     HOST_ISA.get_or_init(|| {
         let mut flags = settings::builder();
-        let opt = std::env::var("ARMEMU_JIT_OPT").unwrap_or_else(|_| "none".to_owned());
-        let opt_level = if opt == "speed" { "speed" } else { "none" };
-        flags.set("opt_level", opt_level).unwrap();
+        flags.set("opt_level", "none").unwrap();
         // Required by Cranelift's x86-64 `CallConv::Tail` `return_call_indirect` emitter.
         flags.set("preserve_frame_pointers", "true").unwrap();
         // Our W^X code cache never registers DWARF unwind tables.
@@ -3749,18 +3747,24 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     .b
                     .ins()
                     .iadd_imm_s(self.cpu_ptr, (OFF_V0 + (rn as i32) * 16) as i64);
-                let stub = crypto::jit_stub(op);
-                if crypto::is_three_reg(op) {
-                    if rm != rd && rm != rn {
-                        self.flush_vec(rm);
+                match crypto::resolve_stub(op) {
+                    crypto::CryptoStub::Ternary(f) => {
+                        if rm != rd && rm != rn {
+                            self.flush_vec(rm);
+                        }
+                        let vm = self
+                            .b
+                            .ins()
+                            .iadd_imm_s(self.cpu_ptr, (OFF_V0 + (rm as i32) * 16) as i64);
+                        self.emit_helper_void(
+                            HelperSig::V3,
+                            f as *const () as usize,
+                            &[vd, vn, vm],
+                        );
                     }
-                    let vm = self
-                        .b
-                        .ins()
-                        .iadd_imm_s(self.cpu_ptr, (OFF_V0 + (rm as i32) * 16) as i64);
-                    self.emit_helper_void(HelperSig::V3, stub, &[vd, vn, vm]);
-                } else {
-                    self.emit_helper_void(HelperSig::V2, stub, &[vd, vn]);
+                    crypto::CryptoStub::Unary(f) => {
+                        self.emit_helper_void(HelperSig::V2, f as *const () as usize, &[vd, vn]);
+                    }
                 }
                 self.reload_vec(rd);
             }
@@ -4067,7 +4071,7 @@ impl Compiler {
                             .b
                             .ins()
                             .iadd_imm_s(env.cpu_ptr, (OFF_V0 + (rn as i32) * 16) as i64);
-                        let stub = crypto::jit_fused_aes_stub(encrypt);
+                        let stub = crypto::fused_aes_stub(encrypt) as *const () as usize;
                         env.emit_helper_void(HelperSig::V2, stub, &[vd, vn]);
                         env.reload_vec(rd);
                         idx += 2;

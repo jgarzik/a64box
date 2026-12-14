@@ -1,6 +1,6 @@
 //! Shared dual-mapped W^X JIT code cache and Cranelift execution backend.
 //!
-//! Native x86-64 code is allocated inside a bounded 128 MiB `memfd_create`
+//! Native x86-64 code is allocated inside a bounded 256 MiB `memfd_create`
 //! arena mapped twice: once `PROT_READ | PROT_WRITE` for emission and once
 //! `PROT_READ | PROT_EXEC` for execution across all vCPU threads. This
 //! maintains strict W^X without `mprotect` syscalls or host TLB shootdowns.
@@ -34,16 +34,88 @@ pub use lift::{
 
 /// Default W^X code cache size (256 MiB, split into two 128 MiB ping-pong halves
 /// for epoch-quiescent reclamation). Demand-paged via `memfd_create` so small
-/// guests only allocate what they emit. Configurable via `ARMEMU_CODE_CACHE_MIB`.
+/// guests only allocate what they emit.
 const CODE_CACHE_BYTES: usize = 256 << 20;
+/// Small W^X code cache size (`ARMEMU_DEBUG=small-cache`, two 1 MiB halves) used
+/// by `tools/archtest` and `tools/soak` to exercise live SMP arena reclamation.
+const SMALL_CODE_CACHE_BYTES: usize = 2 << 20;
 
-fn configured_code_cache_bytes() -> usize {
-    let mib = std::env::var("ARMEMU_CODE_CACHE_MIB")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .map(|m| m.clamp(1, 1024))
-        .unwrap_or(CODE_CACHE_BYTES >> 20);
-    mib << 20
+/// JIT execution mode selected once at startup (default: [`JitMode::Async`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JitMode {
+    /// Production default: async background workers with `JIT_THRESHOLD = 64`.
+    #[default]
+    Async,
+    /// Compile synchronously on first hit (`ARMEMU_DEBUG=jit-sync`).
+    Sync,
+    /// Pure T0 interpreter (`ARMEMU_DEBUG=nojit`).
+    Off,
+}
+
+/// Process-wide debug/test-harness flags parsed once from `ARMEMU_DEBUG`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DebugFlags {
+    pub jit_mode: JitMode,
+    pub small_cache: bool,
+    pub perfmap: bool,
+}
+
+static DEBUG_FLAGS: OnceLock<DebugFlags> = OnceLock::new();
+
+/// Parses a comma-separated `ARMEMU_DEBUG` flag list, failing fast on unknown
+/// or conflicting flags so typos never silently act as no-ops.
+pub fn parse_debug_flags(spec: &str) -> Result<DebugFlags, String> {
+    let mut flags = DebugFlags::default();
+    let mut saw_nojit = false;
+    let mut saw_sync = false;
+    for raw in spec.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        match token {
+            "nojit" => saw_nojit = true,
+            "jit-sync" => saw_sync = true,
+            "small-cache" => flags.small_cache = true,
+            "perfmap" => flags.perfmap = true,
+            other => {
+                return Err(format!(
+                    "unknown ARMEMU_DEBUG flag {other:?} (expected: nojit, jit-sync, small-cache, perfmap)"
+                ));
+            }
+        }
+    }
+    if saw_nojit && saw_sync {
+        return Err("conflicting ARMEMU_DEBUG flags: nojit and jit-sync".into());
+    }
+    flags.jit_mode = if saw_nojit {
+        JitMode::Off
+    } else if saw_sync {
+        JitMode::Sync
+    } else {
+        JitMode::Async
+    };
+    Ok(flags)
+}
+
+/// Reads and validates `ARMEMU_DEBUG` once at process startup.
+pub fn init_debug_from_env() -> Result<(), String> {
+    let flags = match std::env::var_os("ARMEMU_DEBUG") {
+        None => DebugFlags::default(),
+        Some(raw) => {
+            let text = raw
+                .into_string()
+                .map_err(|_| "ARMEMU_DEBUG must be valid UTF-8".to_owned())?;
+            parse_debug_flags(&text)?
+        }
+    };
+    let _ = DEBUG_FLAGS.set(flags);
+    Ok(())
+}
+
+#[inline]
+pub fn debug_flags() -> DebugFlags {
+    DEBUG_FLAGS.get().copied().unwrap_or_default()
 }
 const SHARDS: usize = 64;
 
@@ -256,15 +328,12 @@ struct JitInner {
     compiled: AtomicUsize,
     compile_ns: AtomicU64,
     used_bytes: AtomicUsize,
-    /// Optional `/tmp/perf-<pid>.map` handle when `ARMEMU_PERFMAP=1` is set.
+    /// Optional `/tmp/perf-<pid>.map` handle when `ARMEMU_DEBUG=perfmap` is set.
     perfmap: Option<Mutex<File>>,
 }
 
 fn open_perfmap() -> Option<Mutex<File>> {
-    let enabled = std::env::var("ARMEMU_PERFMAP")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    if !enabled {
+    if !debug_flags().perfmap {
         return None;
     }
     let path = format!("/tmp/perf-{}.map", std::process::id());
@@ -463,7 +532,12 @@ impl Drop for JitCache {
 
 impl JitCache {
     pub fn new(ram: Arc<Ram>, vcpus: usize) -> std::io::Result<Self> {
-        Self::with_capacity(ram, vcpus, configured_code_cache_bytes())
+        let bytes = if debug_flags().small_cache {
+            SMALL_CODE_CACHE_BYTES
+        } else {
+            CODE_CACHE_BYTES
+        };
+        Self::with_capacity(ram, vcpus, bytes)
     }
 
     pub fn with_capacity(ram: Arc<Ram>, vcpus: usize, bytes: usize) -> std::io::Result<Self> {
@@ -783,40 +857,7 @@ impl JitL1 {
     }
 }
 
-/// Global JIT configuration read once from `ARMEMU_JIT`, `ARMEMU_JIT_THRESHOLD`,
-/// and `ARMEMU_JIT_SYNC`.
-struct JitConfig {
-    enabled: bool,
-    threshold: u16,
-    sync: bool,
-}
-
-fn jit_config() -> &'static JitConfig {
-    static CONFIG: OnceLock<JitConfig> = OnceLock::new();
-    CONFIG.get_or_init(|| {
-        let disabled_by_no_jit = std::env::var("ARMEMU_NO_JIT")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        let enabled = !disabled_by_no_jit
-            && std::env::var("ARMEMU_JIT")
-                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-                .unwrap_or(true);
-        let threshold = std::env::var("ARMEMU_JIT_THRESHOLD")
-            .ok()
-            .and_then(|v| v.parse::<u16>().ok())
-            .map(|t| t.max(1))
-            .unwrap_or(64);
-        let sync = std::env::var("ARMEMU_JIT_SYNC")
-            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(threshold == 1);
-        JitConfig {
-            enabled,
-            threshold,
-            sync,
-        }
-    })
-}
-
+const JIT_THRESHOLD: u16 = 64;
 const HOT_SLOTS: usize = 16384;
 
 /// Per-vCPU JIT dispatch state: L1 cache, hotness counters, and reusable compiler.
@@ -830,32 +871,32 @@ pub struct JitState {
     /// `(va >> 2) & 0x3fff` to match all 62 bits of aligned `va`.
     hot: Box<[u64]>,
     compiler: Option<Box<Compiler>>,
-    pub enabled: bool,
-    pub threshold: u16,
-    pub sync: bool,
+    pub mode: JitMode,
 }
 
 impl Default for JitState {
     fn default() -> Self {
-        let cfg = jit_config();
         Self {
             l1: JitL1::default(),
             code_epoch: 0,
             reclaim_epoch: 0,
             hot: vec![0u64; HOT_SLOTS].into_boxed_slice(),
             compiler: None,
-            enabled: cfg.enabled,
-            threshold: cfg.threshold,
-            sync: cfg.sync,
+            mode: debug_flags().jit_mode,
         }
     }
 }
 
 impl JitState {
     /// Increments the hotness counter for `va` and returns `true` when it
-    /// reaches `self.threshold` (resetting the counter afterwards).
+    /// reaches `JIT_THRESHOLD` (resetting the counter afterwards).
     #[inline]
     pub fn bump_hot(&mut self, va: u64) -> bool {
+        self.bump_hot_at(va, JIT_THRESHOLD)
+    }
+
+    #[inline]
+    fn bump_hot_at(&mut self, va: u64, threshold: u16) -> bool {
         let idx = ((va >> 2) as usize) & (HOT_SLOTS - 1);
         let tag = va & !0xffff;
         let slot = self.hot[idx];
@@ -864,7 +905,7 @@ impl JitState {
         } else {
             1
         };
-        if c >= self.threshold {
+        if c >= threshold {
             self.hot[idx] = 0;
             true
         } else {
@@ -1749,9 +1790,7 @@ mod tests {
     #[test]
     fn jit_tail_call_chaining_across_pages_without_stack_growth() {
         let (mut cpu, board) = machine();
-        cpu.jit.enabled = true;
-        cpu.jit.threshold = 1;
-        cpu.jit.sync = true;
+        cpu.jit.mode = JitMode::Sync;
 
         // Page 0 (0x4000_0000): x1 += 1; b 0x4000_1000 (+0xffc = +1023 insns)
         let page0 = [0x9100_0421u32, 0x1400_03ff];
@@ -1781,9 +1820,7 @@ mod tests {
     #[test]
     fn jit_precise_data_abort_preserves_post_index_base() {
         let (mut cpu, board) = machine();
-        cpu.jit.enabled = true;
-        cpu.jit.threshold = 1;
-        cpu.jit.sync = true;
+        cpu.jit.mode = JitMode::Sync;
         cpu.sys.vbar = 0x4000_8000;
         cpu.x[1] = 0x9000_0000; // unmapped address
         cpu.x[2] = 0x55;
@@ -1814,9 +1851,7 @@ mod tests {
         // Part 1: SP alignment fault raised inside JIT when SCTLR.SA=1.
         {
             let (mut cpu, board) = machine();
-            cpu.jit.enabled = true;
-            cpu.jit.threshold = 1;
-            cpu.jit.sync = true;
+            cpu.jit.mode = JitMode::Sync;
             cpu.sys.vbar = 0x4000_8000;
             cpu.regime.sctlr |= 1 << 3; // SA
             cpu.sp = 0x4001_0008; // misaligned (mod 16 == 8)
@@ -1836,9 +1871,7 @@ mod tests {
         // AND preserves the post-index writeback on x2.
         {
             let (mut cpu, board) = machine();
-            cpu.jit.enabled = true;
-            cpu.jit.threshold = 1;
-            cpu.jit.sync = true;
+            cpu.jit.mode = JitMode::Sync;
             let prog = [
                 0xb800_4441u32, // str  w1, [x2], #4 (patches 0x4000_0004, writes x2 += 4)
                 0xd280_0023,    // movz x3, #1 (overwritten with movz x3, #77)
@@ -1859,9 +1892,7 @@ mod tests {
     fn jit_vector_pairs_dc_zva_sysregs_and_lse_atomics() {
         let (mut cpu, board) = machine();
         cpu.profile = crate::cpu::Profile::NeoverseN1;
-        cpu.jit.enabled = true;
-        cpu.jit.threshold = 1;
-        cpu.jit.sync = true;
+        cpu.jit.mode = JitMode::Sync;
         cpu.sys.cpacr = 3 << 20; // enable FP/AdvSIMD
 
         let data_va = 0x4002_0000u64;
@@ -1971,23 +2002,44 @@ mod tests {
 
     #[test]
     fn bump_hot_is_exact_tagged_against_modulo_collisions() {
-        let mut st = JitState {
-            threshold: 4,
-            ..Default::default()
-        };
+        let mut st = JitState::default();
         // Two VAs separated by HOT_SLOTS * 4 (64 KiB) map to the same slot index.
         let va_a = 0xffff_8000_0000_0100u64;
         let va_b = va_a + (HOT_SLOTS as u64) * 4;
         for _ in 0..32 {
-            assert!(!st.bump_hot(va_a));
-            assert!(!st.bump_hot(va_b));
+            assert!(!st.bump_hot_at(va_a, 4));
+            assert!(!st.bump_hot_at(va_b, 4));
         }
         // Repeated hits on one VA must trigger cleanly on the 4th hit.
-        assert!(!st.bump_hot(va_a)); // 1
-        assert!(!st.bump_hot(va_a)); // 2
-        assert!(!st.bump_hot(va_a)); // 3
-        assert!(st.bump_hot(va_a)); // 4 -> hot
-        assert!(!st.bump_hot(va_a)); // reset -> 1
+        assert!(!st.bump_hot_at(va_a, 4)); // 1
+        assert!(!st.bump_hot_at(va_a, 4)); // 2
+        assert!(!st.bump_hot_at(va_a, 4)); // 3
+        assert!(st.bump_hot_at(va_a, 4)); // 4 -> hot
+        assert!(!st.bump_hot_at(va_a, 4)); // reset -> 1
+    }
+
+    #[test]
+    fn debug_flags_parser_accepts_valid_and_rejects_unknown_or_conflicting() {
+        assert_eq!(parse_debug_flags(""), Ok(DebugFlags::default()));
+        assert_eq!(parse_debug_flags(" , "), Ok(DebugFlags::default()));
+        assert_eq!(
+            parse_debug_flags("jit-sync,small-cache,perfmap"),
+            Ok(DebugFlags {
+                jit_mode: JitMode::Sync,
+                small_cache: true,
+                perfmap: true,
+            })
+        );
+        assert_eq!(
+            parse_debug_flags(" nojit "),
+            Ok(DebugFlags {
+                jit_mode: JitMode::Off,
+                small_cache: false,
+                perfmap: false,
+            })
+        );
+        assert!(parse_debug_flags("bogus").is_err());
+        assert!(parse_debug_flags("nojit,jit-sync").is_err());
     }
 
     #[test]
@@ -2018,9 +2070,7 @@ mod tests {
 
         // Execute YIELD, WFE, MRS CNTVCT_EL0, MRS CNTFRQ_EL0 in sync JIT mode at EL1.
         let (mut cpu, board) = crate::cpu::tests::machine();
-        cpu.jit.enabled = true;
-        cpu.jit.threshold = 1;
-        cpu.jit.sync = true;
+        cpu.jit.mode = JitMode::Sync;
         cpu.arch.pc = 0x4000_0000;
         let prog = [
             0xd503_203fu32, // yield
@@ -2043,9 +2093,7 @@ mod tests {
         // exact same PC (0x4000_0000): JIT L1/shared cache must NOT reuse the EL0_VCT=1 block,
         // and MRS CNTFRQ_EL0 must trap with EC=0x18.
         let (mut cpu, board) = crate::cpu::tests::machine();
-        cpu.jit.enabled = true;
-        cpu.jit.threshold = 1;
-        cpu.jit.sync = true;
+        cpu.jit.mode = JitMode::Sync;
         cpu.sys.vbar = 0x4001_0000;
         // Vector at EL0 Sync (0x4001_0400):
         //   mrs x10, esr_el1
@@ -2108,9 +2156,7 @@ mod tests {
     #[test]
     fn jit_lifts_hot_neon_and_bitexact_fp_with_ssa_vectors() {
         let (mut cpu, board) = crate::cpu::tests::machine();
-        cpu.jit.enabled = true;
-        cpu.jit.threshold = 1;
-        cpu.jit.sync = true;
+        cpu.jit.mode = JitMode::Sync;
         cpu.sys.cpacr = 3 << 20; // FP/SIMD enabled
         cpu.arch.pc = 0x4000_0000;
         let data_va = 0x4000_2000u64;
@@ -2188,9 +2234,7 @@ mod tests {
         }
         fn run_case(jit: bool, inp: &FpInputs) -> ([u128; 18], [u64; 5], u8, u32) {
             let (mut cpu, board) = crate::cpu::tests::machine();
-            cpu.jit.enabled = jit;
-            cpu.jit.threshold = 1;
-            cpu.jit.sync = true;
+            cpu.jit.mode = if jit { JitMode::Sync } else { JitMode::Off };
             cpu.sys.cpacr = 3 << 20;
             cpu.fpcr = inp.fpcr;
             cpu.fpsr = inp.fpsr;
@@ -2332,9 +2376,7 @@ mod tests {
         // intermediate blocks kill NZCV) must match the interpreter bit-for-bit.
         fn run_alu(jit: bool, x1: u64, x2: u64) -> ([u64; 10], u8) {
             let (mut cpu, board) = crate::cpu::tests::machine();
-            cpu.jit.enabled = jit;
-            cpu.jit.threshold = 1;
-            cpu.jit.sync = true;
+            cpu.jit.mode = if jit { JitMode::Sync } else { JitMode::Off };
             cpu.arch.pc = 0x4000_0000;
             cpu.x[1] = x1;
             cpu.x[2] = x2;
@@ -2384,9 +2426,7 @@ mod tests {
         // Part 2: CMP followed by a faulting LDR must materialize exact NZCV into
         // SPSR_EL1 when taking the synchronous Data Abort.
         let (mut cpu, board) = crate::cpu::tests::machine();
-        cpu.jit.enabled = true;
-        cpu.jit.threshold = 1;
-        cpu.jit.sync = true;
+        cpu.jit.mode = JitMode::Sync;
         cpu.sys.vbar = 0x4000_8000;
         cpu.x[1] = i64::MIN as u64;
         cpu.x[2] = 1;
@@ -2443,9 +2483,7 @@ mod tests {
         // (and never panic in Cranelift on byte-lane MUL/MLA/MLS).
         fn run_neon_mix(jit: bool) -> [u128; 14] {
             let (mut cpu, board) = crate::cpu::tests::machine();
-            cpu.jit.enabled = jit;
-            cpu.jit.threshold = 1;
-            cpu.jit.sync = true;
+            cpu.jit.mode = if jit { JitMode::Sync } else { JitMode::Off };
             cpu.sys.cpacr = 3 << 20;
             cpu.arch.pc = 0x4000_0000;
             cpu.v[0] =
@@ -2493,9 +2531,7 @@ mod tests {
         // `ADD SP, SP, #8`, and triggers `EXIT_SP_ALIGN` with live deferred CMP flags.
         {
             let (mut cpu, board) = crate::cpu::tests::machine();
-            cpu.jit.enabled = true;
-            cpu.jit.threshold = 1;
-            cpu.jit.sync = true;
+            cpu.jit.mode = JitMode::Sync;
             cpu.sys.vbar = 0x4000_8000;
             cpu.regime.sctlr |= 1 << 3; // SA
             cpu.sp = 0x4001_0000; // aligned
@@ -2526,9 +2562,7 @@ mod tests {
         // next page must fault via EXIT_FALLBACK without mutating Rn or V0..V3.
         {
             let (mut cpu, board) = crate::cpu::tests::machine();
-            cpu.jit.enabled = true;
-            cpu.jit.threshold = 1;
-            cpu.jit.sync = true;
+            cpu.jit.mode = JitMode::Sync;
             cpu.sys.cpacr = 3 << 20;
             cpu.sys.vbar = 0x4000_8000;
             // Machine RAM is 1 MiB (`0x4000_0000..0x4010_0000`); place X1 16 bytes

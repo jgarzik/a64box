@@ -10,23 +10,24 @@
 use super::decode::CryptoOp;
 use std::arch::naked_asm;
 
+/// Typed ARMv8.0 Crypto leaf stub matching the SysV AMD64 ABI
+/// (`rdi = *mut u128`, `rsi = *const u128`, optional `rdx = *const u128`).
+#[derive(Clone, Copy)]
+pub enum CryptoStub {
+    Unary(unsafe extern "C" fn(*mut u128, *const u128)),
+    Ternary(unsafe extern "C" fn(*mut u128, *const u128, *const u128)),
+}
+
 /// Executes one ARMv8.0 Cryptographic Extension instruction on `(vd, vn, vm)`,
 /// returning the 128-bit value to write back to `vd`.
 #[inline]
 pub fn execute(op: CryptoOp, vd: u128, vn: u128, vm: u128) -> u128 {
     let mut dst = vd;
-    let stub = jit_stub(op);
-    if is_three_reg(op) {
-        // SAFETY: `stub` is a valid `extern "C" fn(*mut u128, *const u128, *const u128)`
-        // selected for the current host CPU's verified instruction set.
-        let f: unsafe extern "C" fn(*mut u128, *const u128, *const u128) =
-            unsafe { std::mem::transmute(stub) };
-        unsafe { f(&mut dst, &vn, &vm) };
-    } else {
-        // SAFETY: `stub` is a valid `extern "C" fn(*mut u128, *const u128)`
-        // selected for the current host CPU's verified instruction set.
-        let f: unsafe extern "C" fn(*mut u128, *const u128) = unsafe { std::mem::transmute(stub) };
-        unsafe { f(&mut dst, &vn) };
+    match resolve_stub(op) {
+        // SAFETY: `resolve_stub` returns a valid leaf stub for the host's
+        // verified CPU features; `&mut dst`, `&vn`, `&vm` are valid 16-byte slots.
+        CryptoStub::Unary(f) => unsafe { f(&mut dst, &vn) },
+        CryptoStub::Ternary(f) => unsafe { f(&mut dst, &vn, &vm) },
     }
     dst
 }
@@ -48,129 +49,101 @@ pub const fn is_three_reg(op: CryptoOp) -> bool {
     )
 }
 
-/// Resolves the direct x86-64 leaf stub address for `op` once at JIT compile
-/// time based on host CPU features (hardware asm when supported, else SW).
+/// Resolves the typed x86-64 leaf stub for `op` based on host CPU features
+/// (hardware asm when supported, else software fallback).
 #[inline]
-pub fn jit_stub(op: CryptoOp) -> usize {
+pub fn resolve_stub(op: CryptoOp) -> CryptoStub {
     match op {
-        CryptoOp::Aese => {
-            if std::is_x86_feature_detected!("aes") {
-                asm_aese as *const () as usize
-            } else {
-                sw_aese as *const () as usize
-            }
-        }
-        CryptoOp::Aesd => {
-            if std::is_x86_feature_detected!("aes") {
-                asm_aesd as *const () as usize
-            } else {
-                sw_aesd as *const () as usize
-            }
-        }
-        CryptoOp::Aesmc => {
-            if std::is_x86_feature_detected!("aes") {
-                asm_aesmc as *const () as usize
-            } else {
-                sw_aesmc as *const () as usize
-            }
-        }
-        CryptoOp::Aesimc => {
-            if std::is_x86_feature_detected!("aes") {
-                asm_aesimc as *const () as usize
-            } else {
-                sw_aesimc as *const () as usize
-            }
-        }
-        CryptoOp::Pmull => {
-            if std::is_x86_feature_detected!("pclmulqdq") {
-                asm_pmull as *const () as usize
-            } else {
-                sw_pmull as *const () as usize
-            }
-        }
-        CryptoOp::Pmull2 => {
-            if std::is_x86_feature_detected!("pclmulqdq") {
-                asm_pmull2 as *const () as usize
-            } else {
-                sw_pmull2 as *const () as usize
-            }
-        }
-        CryptoOp::Sha1h => asm_sha1h as *const () as usize,
-        CryptoOp::Sha1c => {
-            if std::is_x86_feature_detected!("sha") {
-                asm_sha1c as *const () as usize
-            } else {
-                sw_sha1c as *const () as usize
-            }
-        }
-        CryptoOp::Sha1p => {
-            if std::is_x86_feature_detected!("sha") {
-                asm_sha1p as *const () as usize
-            } else {
-                sw_sha1p as *const () as usize
-            }
-        }
-        CryptoOp::Sha1m => {
-            if std::is_x86_feature_detected!("sha") {
-                asm_sha1m as *const () as usize
-            } else {
-                sw_sha1m as *const () as usize
-            }
-        }
+        CryptoOp::Aese => CryptoStub::Unary(if std::is_x86_feature_detected!("aes") {
+            asm_aese
+        } else {
+            sw_aese
+        }),
+        CryptoOp::Aesd => CryptoStub::Unary(if std::is_x86_feature_detected!("aes") {
+            asm_aesd
+        } else {
+            sw_aesd
+        }),
+        CryptoOp::Aesmc => CryptoStub::Unary(if std::is_x86_feature_detected!("aes") {
+            asm_aesmc
+        } else {
+            sw_aesmc
+        }),
+        CryptoOp::Aesimc => CryptoStub::Unary(if std::is_x86_feature_detected!("aes") {
+            asm_aesimc
+        } else {
+            sw_aesimc
+        }),
+        CryptoOp::Pmull => CryptoStub::Ternary(if std::is_x86_feature_detected!("pclmulqdq") {
+            asm_pmull
+        } else {
+            sw_pmull
+        }),
+        CryptoOp::Pmull2 => CryptoStub::Ternary(if std::is_x86_feature_detected!("pclmulqdq") {
+            asm_pmull2
+        } else {
+            sw_pmull2
+        }),
+        CryptoOp::Sha1h => CryptoStub::Unary(asm_sha1h),
+        CryptoOp::Sha1c => CryptoStub::Ternary(if std::is_x86_feature_detected!("sha") {
+            asm_sha1c
+        } else {
+            sw_sha1c
+        }),
+        CryptoOp::Sha1p => CryptoStub::Ternary(if std::is_x86_feature_detected!("sha") {
+            asm_sha1p
+        } else {
+            sw_sha1p
+        }),
+        CryptoOp::Sha1m => CryptoStub::Ternary(if std::is_x86_feature_detected!("sha") {
+            asm_sha1m
+        } else {
+            sw_sha1m
+        }),
         // SSSE3 is guaranteed by armemu's x86-64-v3 baseline.
-        CryptoOp::Sha1su0 => asm_sha1su0 as *const () as usize,
-        CryptoOp::Sha1su1 => {
-            if std::is_x86_feature_detected!("sha") {
-                asm_sha1su1 as *const () as usize
-            } else {
-                sw_sha1su1 as *const () as usize
-            }
-        }
-        CryptoOp::Sha256h => {
-            if std::is_x86_feature_detected!("sha") {
-                asm_sha256h as *const () as usize
-            } else {
-                sw_sha256h as *const () as usize
-            }
-        }
-        CryptoOp::Sha256h2 => {
-            if std::is_x86_feature_detected!("sha") {
-                asm_sha256h2 as *const () as usize
-            } else {
-                sw_sha256h2 as *const () as usize
-            }
-        }
-        CryptoOp::Sha256su0 => {
-            if std::is_x86_feature_detected!("sha") {
-                asm_sha256su0 as *const () as usize
-            } else {
-                sw_sha256su0 as *const () as usize
-            }
-        }
-        CryptoOp::Sha256su1 => {
-            if std::is_x86_feature_detected!("sha") {
-                asm_sha256su1 as *const () as usize
-            } else {
-                sw_sha256su1 as *const () as usize
-            }
-        }
+        CryptoOp::Sha1su0 => CryptoStub::Ternary(asm_sha1su0),
+        CryptoOp::Sha1su1 => CryptoStub::Unary(if std::is_x86_feature_detected!("sha") {
+            asm_sha1su1
+        } else {
+            sw_sha1su1
+        }),
+        CryptoOp::Sha256h => CryptoStub::Ternary(if std::is_x86_feature_detected!("sha") {
+            asm_sha256h
+        } else {
+            sw_sha256h
+        }),
+        CryptoOp::Sha256h2 => CryptoStub::Ternary(if std::is_x86_feature_detected!("sha") {
+            asm_sha256h2
+        } else {
+            sw_sha256h2
+        }),
+        CryptoOp::Sha256su0 => CryptoStub::Unary(if std::is_x86_feature_detected!("sha") {
+            asm_sha256su0
+        } else {
+            sw_sha256su0
+        }),
+        CryptoOp::Sha256su1 => CryptoStub::Ternary(if std::is_x86_feature_detected!("sha") {
+            asm_sha256su1
+        } else {
+            sw_sha256su1
+        }),
     }
 }
 
-/// Resolves the fused AES round stub (`aese; aesmc` -> single `aesenc`,
-/// `aesd; aesimc` -> single `aesdec`) once at JIT compile time.
+/// Resolves the typed fused AES round stub (`aese; aesmc` -> single `aesenc`,
+/// `aesd; aesimc` -> single `aesdec`).
 #[inline]
-pub fn jit_fused_aes_stub(encrypt: bool) -> usize {
+pub fn fused_aes_stub(encrypt: bool) -> unsafe extern "C" fn(*mut u128, *const u128) {
     if std::is_x86_feature_detected!("aes") {
         if encrypt {
-            asm_aese_aesmc as *const () as usize
+            asm_aese_aesmc
         } else {
-            asm_aesd_aesimc as *const () as usize
+            asm_aesd_aesimc
         }
     } else if encrypt {
-        sw_aese_aesmc as *const () as usize
+        sw_aese_aesmc
     } else {
-        sw_aesd_aesimc as *const () as usize
+        sw_aesd_aesimc
     }
 }
 
@@ -795,32 +768,30 @@ mod tests {
                     got, sw,
                     "mismatch for {op:?}: vd={vd:#x} vn={vn:#x} vm={vm:#x}"
                 );
-                // Also verify aliasing (`vd == vn == vm` pointing to the same slot).
+                // Also verify aliasing (`vd == vn == vm` pointing to the same slot)
+                // and agreement between `is_three_reg(op)` and `resolve_stub(op)`.
                 let mut aliased = vd;
-                let stub = jit_stub(op);
-                if is_three_reg(op) {
-                    let f: unsafe extern "C" fn(*mut u128, *const u128, *const u128) =
-                        unsafe { std::mem::transmute(stub) };
-                    let p = &mut aliased as *mut u128;
-                    unsafe { f(p, p, p) };
-                } else {
-                    let f: unsafe extern "C" fn(*mut u128, *const u128) =
-                        unsafe { std::mem::transmute(stub) };
-                    let p = &mut aliased as *mut u128;
-                    unsafe { f(p, p) };
+                let p = &mut aliased as *mut u128;
+                match resolve_stub(op) {
+                    CryptoStub::Ternary(f) => {
+                        assert!(is_three_reg(op));
+                        unsafe { f(p, p, p) };
+                    }
+                    CryptoStub::Unary(f) => {
+                        assert!(!is_three_reg(op));
+                        unsafe { f(p, p) };
+                    }
                 }
                 assert_eq!(aliased, execute(op, vd, vd, vd), "aliasing {op:?}");
             }
             // Verify fused `aese; aesmc` and `aesd; aesimc` naked asm stubs.
-            let enc_f: unsafe extern "C" fn(*mut u128, *const u128) =
-                unsafe { std::mem::transmute(jit_fused_aes_stub(true)) };
+            let enc_f = fused_aes_stub(true);
             let mut fused_enc = vd;
             unsafe { enc_f(&mut fused_enc, &vn) };
             let ref_enc = aes_sw(CryptoOp::Aesmc, 0, aes_sw(CryptoOp::Aese, vd, vn));
             assert_eq!(fused_enc, ref_enc);
 
-            let dec_f: unsafe extern "C" fn(*mut u128, *const u128) =
-                unsafe { std::mem::transmute(jit_fused_aes_stub(false)) };
+            let dec_f = fused_aes_stub(false);
             let mut fused_dec = vd;
             unsafe { dec_f(&mut fused_dec, &vn) };
             let ref_dec = aes_sw(CryptoOp::Aesimc, 0, aes_sw(CryptoOp::Aesd, vd, vn));

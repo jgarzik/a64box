@@ -146,9 +146,11 @@ const _: () = {
 };
 
 /// Cold telemetry and profiling state kept off the hot CPU cache lines.
+/// Allocated only when `ARMEMU_STATS` is configured (`Cpu::diag` is `None` in
+/// production runs and on secondary vCPUs).
 struct Diagnostics {
     /// Where to append one line of counters each second.
-    stats: Option<Stats>,
+    stats: Stats,
     /// Exceptions taken, by ESR class; class 64 counts interrupts.
     taken: [u64; 65],
     waits: u64,
@@ -160,10 +162,10 @@ struct Diagnostics {
     fb_kinds: [u64; 12],
 }
 
-impl Default for Diagnostics {
-    fn default() -> Self {
+impl Diagnostics {
+    fn new(stats: Stats) -> Self {
         Self {
-            stats: None,
+            stats,
             taken: [0; 65],
             waits: 0,
             jit_execs: 0,
@@ -247,12 +249,7 @@ pub struct Cpu {
     timer_state: [bool; 2],
     /// Virtual CPU feature profile (`-cpu`).
     pub profile: Profile,
-    /// Report armemu gaps to the guest as undefined instructions. Tests
-    /// use this to collect every gap in one run.
-    pub lenient: bool,
-    /// Log every instruction and the state it starts from to stderr.
-    pub trace: bool,
-    diag: Box<Diagnostics>,
+    diag: Option<Box<Diagnostics>>,
 }
 
 const _: () = {
@@ -317,10 +314,8 @@ impl Cpu {
             timer_state: [false; 2],
             countdown: 0,
             profile: Profile::default(),
-            lenient: false,
-            trace: false,
             instructions: 0,
-            diag: Box::default(),
+            diag: None,
         }
     }
 
@@ -364,7 +359,7 @@ impl Cpu {
     }
 
     pub fn set_stats(&mut self, stats: Stats) {
-        self.diag.stats = Some(stats);
+        self.diag = Some(Box::new(Diagnostics::new(stats)));
     }
 
     #[inline]
@@ -492,7 +487,7 @@ impl Cpu {
         let lower = self.el == 0;
         let mut return_pc = self.pc;
         let (class, iss) = match fault {
-            Fault::Undefined | Fault::Unimplemented => (0x00, 0),
+            Fault::Undefined => (0x00, 0),
             Fault::Svc(imm) => {
                 return_pc = return_pc.wrapping_add(4);
                 (0x15, imm as u64)
@@ -527,10 +522,12 @@ impl Cpu {
             }
             Fault::SpAlignment => (0x26, 0),
             Fault::IllegalState => (0x0e, 0),
-            Fault::CpuOff | Fault::PowerOff | Fault::Reset => unreachable!(),
+            Fault::CpuOff | Fault::PowerOff | Fault::Reset | Fault::Unimplemented => unreachable!(),
         };
         self.sys.esr = class << 26 | 1 << 25 | iss;
-        self.diag.taken[class as usize] += 1;
+        if let Some(diag) = self.diag.as_deref_mut() {
+            diag.taken[class as usize] += 1;
+        }
         self.enter(0, return_pc);
     }
 
@@ -629,9 +626,8 @@ impl Cpu {
         let pc = self.arch.pc;
         if self
             .diag
-            .stats
-            .as_mut()
-            .is_some_and(|stats| stats.sample(now, el, pc))
+            .as_deref_mut()
+            .is_some_and(|diag| diag.stats.sample(now, el, pc))
         {
             self.report(board, now);
         }
@@ -654,20 +650,20 @@ impl Cpu {
 
     /// Formats the counter line for `ARMEMU_STATS`.
     #[cold]
-    fn format_counters(&self, board: &Board) -> String {
+    fn format_counters(&self, diag: &Diagnostics, board: &Board) -> String {
         let (jit_n, jit_ms, jit_kb) = board.jit.stats();
-        let fb = &self.diag.fb_kinds;
+        let fb = &diag.fb_kinds;
         let mut counters = String::with_capacity(384);
         let _ = write!(
             counters,
             "insns={} waits={} irqs={} jit={jit_n}({jit_ms}ms,{jit_kb}KiB) jex={} jl1m={} jfb={} t0={} fb=[vld={},fp={},simd={},excl={},lse={},bar={},sys={},msr={},exc={},wfi={},hnt={},oth={}] {:?}",
             self.instructions,
-            self.diag.waits,
-            self.diag.taken[64],
-            self.diag.jit_execs,
-            self.diag.jit_l1_misses,
-            self.diag.jit_fallbacks,
-            self.diag.t0_steps,
+            diag.waits,
+            diag.taken[64],
+            diag.jit_execs,
+            diag.jit_l1_misses,
+            diag.jit_fallbacks,
+            diag.t0_steps,
             fb[0],
             fb[1],
             fb[2],
@@ -682,7 +678,7 @@ impl Cpu {
             fb[11],
             self.tlb.counts,
         );
-        for (class, &count) in self.diag.taken[..64].iter().enumerate() {
+        for (class, &count) in diag.taken[..64].iter().enumerate() {
             if count != 0 {
                 let _ = write!(counters, " ec{class:02x}={count}");
             }
@@ -694,25 +690,29 @@ impl Cpu {
     /// interrupts, TLB slow paths, then exceptions by class.
     #[cold]
     fn report(&mut self, board: &Board, now: u64) {
-        let counters = self.format_counters(board);
-        if let Some(stats) = &mut self.diag.stats {
-            stats.write(now, &counters);
+        if let Some(diag) = self.diag.as_deref() {
+            let counters = self.format_counters(diag, board);
+            if let Some(diag) = self.diag.as_deref_mut() {
+                diag.stats.write(now, &counters);
+            }
         }
     }
 
     #[cold]
     fn report_final(&mut self, board: &Board) {
-        if self.diag.stats.is_some() {
-            let counters = self.format_counters(board);
-            if let Some(stats) = &mut self.diag.stats {
-                stats.write_final(&counters);
+        if let Some(diag) = self.diag.as_deref() {
+            let counters = self.format_counters(diag, board);
+            if let Some(diag) = self.diag.as_deref_mut() {
+                diag.stats.write_final(&counters);
             }
         }
     }
 
     /// Sleeps until an interrupt is pending or a timer can fire.
     fn wait(&mut self, board: &Board) {
-        self.diag.waits += 1;
+        if let Some(diag) = self.diag.as_deref_mut() {
+            diag.waits += 1;
+        }
         let vcpu = self.vcpu_index();
         loop {
             self.poll(board);
@@ -764,36 +764,17 @@ impl Cpu {
         }
     }
 
-    /// One trace record: PC, encoding, level, flags, SP and X0 to X30.
-    #[cold]
-    fn trace_line(&self, word: u32) -> String {
-        let mut line = String::with_capacity(512);
-        let _ = write!(
-            line,
-            "{:016x} {word:08x} el{} nzcv={:x} sp={:x}",
-            self.pc, self.el, self.nzcv, self.sp
-        );
-        for (i, value) in self.x.iter().enumerate() {
-            let _ = write!(line, " x{i}={value:x}");
-        }
-        line
-    }
-
     #[cold]
     fn handle_fault(&mut self, board: &Board, fault: Fault) -> Result<(), Stop> {
         match fault {
             Fault::CpuOff => Err(Stop::CpuOff),
             Fault::PowerOff => Err(Stop::PowerOff),
             Fault::Reset => Err(Stop::Reset),
-            Fault::Unimplemented if !self.lenient => {
+            Fault::Unimplemented => {
                 let word = self.fetch_word(board).unwrap_or(0);
                 Err(Stop::Unimplemented { word, pc: self.pc })
             }
             fault => {
-                if fault == Fault::Unimplemented {
-                    let word = self.fetch_word(board).unwrap_or(0);
-                    eprintln!("armemu: unimplemented {word:08x} at {:x}", self.pc);
-                }
                 self.exception(fault);
                 Ok(())
             }
@@ -801,6 +782,7 @@ impl Cpu {
     }
 
     /// Executes one instruction, taking any exception it raises.
+    #[cfg(test)]
     #[inline]
     fn step(&mut self, board: &Board) -> Result<(), Stop> {
         let result = if self.illegal {
@@ -808,12 +790,6 @@ impl Cpu {
         } else if self.pc & 3 != 0 {
             Err(Fault::PcAlignment)
         } else {
-            if self.trace {
-                match self.fetch_word(board) {
-                    Ok(word) => eprintln!("{}", self.trace_line(word)),
-                    Err(fault) => return self.handle_fault(board, fault),
-                }
-            }
             let pc = self.arch.pc;
             let user = self.arch.el == 0;
             let insn = if (pc & !4095) == self.fetch_page.va
@@ -960,7 +936,7 @@ impl Cpu {
             self.jit.l1.insert(pc, flags, board.jit.rx_base(), func);
             return JitLookup::Hit(func);
         }
-        if !self.jit.bump_hot(pc) {
+        if self.jit.mode == jit::JitMode::Async && !self.jit.bump_hot(pc) {
             return JitLookup::Cold;
         }
         // SAFETY: `page` is a valid 4 KiB page inside `self.ram`.
@@ -975,7 +951,7 @@ impl Cpu {
         if !jit::is_lifted(insns_arc[start_idx], flags) {
             return JitLookup::Unlifted;
         }
-        if !self.jit.sync {
+        if self.jit.mode == jit::JitMode::Async {
             board.jit.enqueue(jit::CompileJob {
                 phys_addr: pa,
                 flags,
@@ -1013,11 +989,9 @@ impl Cpu {
         JitLookup::Hit(func)
     }
 
-    #[inline]
-    fn record_fallback_kind(&mut self, insn: decode::Insn) {
-        let Some(stats) = &mut self.diag.stats else {
-            return;
-        };
+    #[cold]
+    fn record_fallback_kind(diag: &mut Diagnostics, insn: decode::Insn) {
+        let stats = &mut diag.stats;
         let idx = match insn {
             decode::Insn::Load { .. }
             | decode::Insn::Store { .. }
@@ -1119,14 +1093,16 @@ impl Cpu {
             decode::Insn::Hint(_) => 10,
             _ => 11,
         };
-        self.diag.fb_kinds[idx] += 1;
+        diag.fb_kinds[idx] += 1;
     }
 
     #[inline]
     fn step_t0(&mut self, board: &Board) -> Result<(), Stop> {
         self.countdown -= 1;
         self.instructions += 1;
-        self.diag.t0_steps += 1;
+        if let Some(diag) = self.diag.as_deref_mut() {
+            diag.t0_steps += 1;
+        }
         let pc = self.arch.pc;
         let result = if !self.arch.illegal && (pc & 3) == 0 {
             let user = self.arch.el == 0;
@@ -1141,11 +1117,11 @@ impl Cpu {
             };
             match insn {
                 Ok(insn) => {
-                    if self.diag.stats.is_some()
-                        && self.jit.enabled
+                    if self.diag.is_some()
+                        && self.jit.mode != jit::JitMode::Off
                         && !jit::is_lifted(insn, self.jit_flags())
                     {
-                        self.record_fallback_kind(insn);
+                        Self::record_fallback_kind(self.diag.as_deref_mut().unwrap(), insn);
                     }
                     self.execute(board, insn)
                 }
@@ -1179,22 +1155,14 @@ impl Cpu {
             }
             if self.irq && self.daif & MASK_I == 0 {
                 if board.irq_pending(self.vcpu_index()) {
-                    self.diag.taken[64] += 1;
+                    if let Some(diag) = self.diag.as_deref_mut() {
+                        diag.taken[64] += 1;
+                    }
                     self.enter(0x80, self.pc);
                 }
                 self.irq = false;
             }
-            if self.trace {
-                while self.countdown > 0 {
-                    self.countdown -= 1;
-                    self.instructions += 1;
-                    if let Err(stop) = self.step(board) {
-                        return Self::finish_stop(board, stop);
-                    }
-                }
-                continue;
-            }
-            if self.jit.enabled {
+            if self.jit.mode != jit::JitMode::Off {
                 while self.countdown > 0 {
                     let pc = self.arch.pc;
                     if !self.arch.illegal && (pc & 3) == 0 {
@@ -1202,12 +1170,16 @@ impl Cpu {
                         let lookup = if let Some(f) = self.jit.l1.lookup(pc, flags) {
                             JitLookup::Hit(f)
                         } else {
-                            self.diag.jit_l1_misses += 1;
+                            if let Some(diag) = self.diag.as_deref_mut() {
+                                diag.jit_l1_misses += 1;
+                            }
                             self.jit_lookup_or_compile(board, pc)
                         };
                         match lookup {
                             JitLookup::Hit(f) => {
-                                self.diag.jit_execs += 1;
+                                if let Some(diag) = self.diag.as_deref_mut() {
+                                    diag.jit_execs += 1;
+                                }
                                 // SAFETY: `f` lives in `board.jit`'s RX arena and obeys `JitFn`.
                                 let status = unsafe { f(self as *mut Cpu, board as *const Board) };
                                 match status {
@@ -1235,7 +1207,9 @@ impl Cpu {
                                     }
                                     _ => {
                                         // `EXIT_FALLBACK`: execute the non-lifted instruction in T0.
-                                        self.diag.jit_fallbacks += 1;
+                                        if let Some(diag) = self.diag.as_deref_mut() {
+                                            diag.jit_fallbacks += 1;
+                                        }
                                         if self.countdown == 0 {
                                             break;
                                         }
@@ -1271,7 +1245,7 @@ impl Cpu {
                 }
                 continue;
             }
-            // T0-only fallback loop (`ARMEMU_JIT=0`).
+            // T0-only fallback loop (`ARMEMU_DEBUG=nojit`).
             while self.countdown > 0 {
                 if let Err(stop) = self.step_t0(board) {
                     return Self::finish_stop(board, stop);
@@ -1289,8 +1263,6 @@ pub fn run_machine(
     entry: u64,
     tree: u64,
     profile: Profile,
-    lenient: bool,
-    trace: bool,
     stats: Option<Stats>,
 ) -> (Stop, u64) {
     let vcpus = board.vcpus();
@@ -1304,8 +1276,6 @@ pub fn run_machine(
                     let mut cpu = Cpu::new(Arc::clone(&b.ram), start.entry, start.context);
                     cpu.arch.vcpu_id = id as u64;
                     cpu.profile = profile;
-                    cpu.lenient = lenient;
-                    cpu.trace = trace;
                     let stop = cpu.run(&b);
                     total_ref.fetch_add(cpu.instructions, std::sync::atomic::Ordering::Relaxed);
                     if stop != Stop::CpuOff || b.is_stopped() {
@@ -1317,8 +1287,6 @@ pub fn run_machine(
 
         let mut cpu0 = Cpu::new(Arc::clone(&board.ram), entry, tree);
         cpu0.profile = profile;
-        cpu0.lenient = lenient;
-        cpu0.trace = trace;
         if let Some(s) = stats {
             cpu0.set_stats(s);
         }
@@ -1331,14 +1299,10 @@ pub fn run_machine(
             let Some(start) = board.wait_for_cpu_on(0) else {
                 break;
             };
-            let stats = cpu0.diag.stats.take();
+            let diag = cpu0.diag.take();
             cpu0 = Cpu::new(Arc::clone(&board.ram), start.entry, start.context);
             cpu0.profile = profile;
-            cpu0.lenient = lenient;
-            cpu0.trace = trace;
-            if let Some(s) = stats {
-                cpu0.set_stats(s);
-            }
+            cpu0.diag = diag;
         }
         if !board.is_stopped() {
             board.request_stop(Stop::PowerOff);
@@ -1427,16 +1391,6 @@ pub mod tests {
     }
 
     #[test]
-    fn trace_record() {
-        let (mut cpu, _) = machine();
-        cpu.x[30] = 0xabc;
-        cpu.nzcv = 6;
-        let line = cpu.trace_line(0xd503201f);
-        assert!(line.starts_with("0000000040000000 d503201f el1 nzcv=6 sp=0 x0=0 "));
-        assert!(line.ends_with(" x30=abc"));
-    }
-
-    #[test]
     fn stack_pointer_banking() {
         let (mut cpu, _) = machine();
         cpu.sp = 0x1000;
@@ -1499,7 +1453,7 @@ pub mod tests {
     }
 
     #[test]
-    fn unimplemented_stops_unless_lenient() {
+    fn unimplemented_always_stops_the_machine() {
         let (mut cpu, board) = machine();
         cpu.sys.vbar = 0x4000_8000;
         // mrs x0, s3_0_c15_c0_0: a register armemu does not model.
@@ -1512,12 +1466,6 @@ pub mod tests {
                 pc: 0x4000_0000
             })
         );
-        // Lenient runs report the gap to the guest as undefined.
-        cpu.lenient = true;
-        cpu.step(&board).unwrap();
-        assert_eq!(cpu.pc, 0x4000_8200);
-        assert_eq!(cpu.sys.esr >> 26, 0);
-        assert_eq!(cpu.sys.elr, 0x4000_0000);
     }
 
     #[test]
@@ -1702,15 +1650,7 @@ pub mod tests {
             ram.write_bytes(0x4000_0100 + 4 * i as u64, &w.to_le_bytes())
                 .unwrap();
         }
-        let (stop, insns) = run_machine(
-            &board,
-            0x4000_0000,
-            0,
-            Profile::CortexA57,
-            false,
-            false,
-            None,
-        );
+        let (stop, insns) = run_machine(&board, 0x4000_0000, 0, Profile::CortexA57, None);
         assert_eq!(stop, Stop::PowerOff);
         assert!(insns > 13);
         assert_eq!(ram.read_u64(0x4000_2000), Some(0x551));
@@ -1729,15 +1669,7 @@ pub mod tests {
             ram.write_bytes(0x4000_0000 + 4 * i as u64, &w.to_le_bytes())
                 .unwrap();
         }
-        let (stop, _) = run_machine(
-            &board,
-            0x4000_0000,
-            0,
-            Profile::CortexA57,
-            false,
-            false,
-            None,
-        );
+        let (stop, _) = run_machine(&board, 0x4000_0000, 0, Profile::CortexA57, None);
         assert_eq!(stop, Stop::PowerOff);
     }
 
@@ -1760,7 +1692,7 @@ pub mod tests {
         assert_eq!(cpu.sys.elr, 0x4000_0000);
         assert_eq!(cpu.sys.esr >> 26, 0x01);
         assert_eq!(cpu.sys.esr & 1, 0); // TI=0 (WFI)
-        assert_eq!(cpu.diag.waits, 0);
+        assert_eq!(cpu.diag.as_deref().map_or(0, |d| d.waits), 0);
 
         cpu.pc = 0x4000_0004;
         cpu.set_mode(0, false);

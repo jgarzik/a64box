@@ -840,7 +840,7 @@ impl Qcow2Disk {
         let mut io_segs: Vec<IoSegment> = Vec::with_capacity(segs.len());
         let mut scratch: Vec<u8> = Vec::new();
         for &(pa, len, file_offset) in segs {
-            let base_ptr = ram.host_range(pa, len)?;
+            ram.host_range(pa, len)?;
             if len == 0 {
                 continue;
             }
@@ -876,8 +876,7 @@ impl Qcow2Disk {
                             return Some(false);
                         };
                         io_segs.push(IoSegment {
-                            // SAFETY: `done + take <= len` and `base_ptr` came from `ram.host_range`.
-                            ptr: unsafe { base_ptr.add(done) },
+                            ptr: ram.host_range(pa + done as u64, take)?,
                             len: take,
                             file_offset: pos,
                         });
@@ -957,7 +956,6 @@ impl Qcow2Disk {
         let mut cow_scratch: Vec<u8> = Vec::new();
 
         for &(pa, len, file_offset) in segs {
-            let base_ptr = ram.host_range(pa, len)?;
             let mut done = 0usize;
             while done < len {
                 let off = file_offset.checked_add(done as u64)?;
@@ -968,8 +966,7 @@ impl Qcow2Disk {
                 // Reuse cluster already allocated earlier in this same scatter-gather request.
                 if let Some(&new_off) = pending_offsets.get(&gc) {
                     data_segs.push(IoSegment {
-                        // SAFETY: `done + take <= len` and `base_ptr` lies in `ram`.
-                        ptr: unsafe { base_ptr.add(done) },
+                        ptr: ram.host_range(pa + done as u64, take)?,
                         len: take,
                         file_offset: new_off + in_c as u64,
                     });
@@ -996,8 +993,7 @@ impl Qcow2Disk {
                         return Some(false);
                     }
                     data_segs.push(IoSegment {
-                        // SAFETY: `done + take <= len` and `base_ptr` lies in `ram`.
-                        ptr: unsafe { base_ptr.add(done) },
+                        ptr: ram.host_range(pa + done as u64, take)?,
                         len: take,
                         file_offset: host_offset + in_c as u64,
                     });
@@ -1008,8 +1004,7 @@ impl Qcow2Disk {
                     pending_allocs.push((gc, new_offset, l2_offset, l2_idx, cur_l2, cluster_idx));
                     pending_offsets.insert(gc, new_offset);
                     data_segs.push(IoSegment {
-                        // SAFETY: `done + take <= len` and `base_ptr` lies in `ram`.
-                        ptr: unsafe { base_ptr.add(done) },
+                        ptr: ram.host_range(pa + done as u64, take)?,
                         len: take,
                         file_offset: new_offset + in_c as u64,
                     });
