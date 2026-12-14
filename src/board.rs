@@ -535,8 +535,15 @@ impl Board {
     pub fn read(&self, vcpu: usize, pa: u64, size: usize) -> Option<u64> {
         if pa.wrapping_sub(GIC_BASE) < GIC_SIZE {
             let mut gic = self.gic.lock().unwrap();
-            let value = gic.read(vcpu, pa - GIC_BASE, size);
-            self.refresh_vcpu_irq(&gic, vcpu);
+            let offset = pa - GIC_BASE;
+            let value = gic.read(vcpu, offset, size);
+            // Acknowledging an SPI via GICC_IAR marks it active globally, so refresh
+            // all vCPUs' IRQ hints to avoid leaving sibling targets with stale pending state.
+            if offset == 0x1_000c && (32..1023).contains(&value) {
+                self.refresh_all_irqs(&gic);
+            } else {
+                self.refresh_vcpu_irq(&gic, vcpu);
+            }
             Some(value)
         } else if pa.wrapping_sub(UART_BASE) < UART_SIZE {
             let mut uart = self.uart.lock().unwrap();
@@ -781,6 +788,27 @@ mod tests {
         // CPU 0 sends SGI 4 to CPU 1, which must wake it immediately.
         board.write(0, GIC_BASE + 0xf00, 4, (1 << 24) | 4).unwrap();
         assert_eq!(handle.join().unwrap(), Some(4));
+        assert!(!board.irq_pending(1));
+    }
+
+    #[test]
+    fn gicc_iar_spi_ack_clears_sibling_vcpu_irq_pending() {
+        let board = Board::new(ram(), 2, None);
+        board.write(0, GIC_BASE, 4, 1).unwrap();
+        for cpu in 0..2 {
+            board.write(cpu, GIC_BASE + 0x1_0000, 4, 1).unwrap();
+            board.write(cpu, GIC_BASE + 0x1_0004, 4, 0xff).unwrap();
+        }
+        // Enable SPI 1 (IRQ 33) targeting both vCPU 0 and vCPU 1, and pend it.
+        board.write(0, GIC_BASE + 0x104, 4, 1 << 1).unwrap();
+        board.write(0, GIC_BASE + 0x800 + 33, 1, 0b11).unwrap();
+        board.write(0, GIC_BASE + 0x204, 4, 1 << 1).unwrap();
+        assert!(board.irq_pending(0));
+        assert!(board.irq_pending(1));
+
+        // vCPU 0 acknowledges IRQ 33: vCPU 1's cached irq_pending hint must clear immediately.
+        assert_eq!(board.read(0, GIC_BASE + 0x1_000c, 4), Some(33));
+        assert!(!board.irq_pending(0));
         assert!(!board.irq_pending(1));
     }
 }

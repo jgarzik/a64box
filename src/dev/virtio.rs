@@ -67,9 +67,16 @@ pub struct Virtqueue {
 impl Virtqueue {
     /// Peeks the next available descriptor-chain head without advancing `self.next`.
     pub fn peek_avail(&self, ram: &Ram) -> Result<Option<u16>, ()> {
+        if !self.ready || self.size == 0 {
+            return Err(());
+        }
         let avail_idx = u16_at(ram, self.available.checked_add(2).ok_or(())?).ok_or(())?;
-        if self.next == avail_idx {
+        let pending = avail_idx.wrapping_sub(self.next) as u32;
+        if pending == 0 {
             return Ok(None);
+        }
+        if pending > self.size {
+            return Err(());
         }
         let slot = self.next as u64 % self.size as u64;
         let head = u16_at(ram, self.available.checked_add(4 + 2 * slot).ok_or(())?).ok_or(())?;
@@ -117,6 +124,9 @@ impl Virtqueue {
 
     /// Writes `(head, written)` into the guest's used ring and advances `used_index`.
     pub fn push_used(&mut self, ram: &Ram, head: u16, written: u32) -> Option<()> {
+        if !self.ready || self.size == 0 {
+            return None;
+        }
         let size = self.size as u64;
         let element = self
             .used

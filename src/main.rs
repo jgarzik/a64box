@@ -101,7 +101,8 @@ fn parse_drive(text: &str) -> Result<Drive, String> {
             Some(("file", value)) if !value.is_empty() => path = Some(PathBuf::from(value)),
             Some(("format", "raw")) => format = DriveFormat::Raw,
             Some(("format", "qcow2")) => format = DriveFormat::Qcow2,
-            Some(("if", "virtio")) | Some(("media", "disk")) => (),
+            Some(("if", "virtio")) => detached = false,
+            Some(("media", "disk")) => (),
             Some(("readonly", "off")) => read_only = false,
             Some(("readonly", "on")) | Some(("media", "cdrom")) => read_only = true,
             Some(("if", "none")) => detached = true,
@@ -125,8 +126,16 @@ fn parse_mac(text: &str) -> Result<[u8; 6], String> {
     }
     let mut mac = [0u8; 6];
     for (slot, part) in mac.iter_mut().zip(parts) {
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid MAC address {text:?}"));
+        }
         *slot =
             u8::from_str_radix(part, 16).map_err(|_| format!("invalid MAC address {text:?}"))?;
+    }
+    if mac == [0; 6] || mac[0] & 1 != 0 {
+        return Err(format!(
+            "MAC address must be unicast and non-zero: {text:?}"
+        ));
     }
     Ok(mac)
 }
@@ -158,10 +167,12 @@ fn parse_netdev(text: &str) -> Result<NetdevSpec, String> {
                     Some(("id", v)) if !v.is_empty() => id = v.to_owned(),
                     Some(("ifname", v)) if !v.is_empty() => ifname = Some(v.to_owned()),
                     Some(("fd", v)) => {
-                        fd = Some(
-                            v.parse::<i32>()
-                                .map_err(|_| format!("invalid tap fd {v:?}"))?,
-                        );
+                        let parsed = v
+                            .parse::<i32>()
+                            .ok()
+                            .filter(|&n| n > 2)
+                            .ok_or_else(|| format!("invalid tap fd {v:?}"))?;
+                        fd = Some(parsed);
                     }
                     Some(("script", "no")) | Some(("downscript", "no")) => (),
                     _ => return Err(format!("unsupported netdev option {item:?}")),
@@ -615,5 +626,14 @@ mod tests {
         assert!(args(&["-kernel", "Image", "-m", "lots"]).is_err());
         assert!(args(&["-kernel", "Image", "-cpu", "max"]).is_err());
         assert!(args(&["-kernel", "Image", "-append", &"x".repeat(2048)]).is_err());
+        // Strict MAC, TAP fd, and drive option validation.
+        assert!(parse_mac("+1:02:03:04:05:06").is_err());
+        assert!(parse_mac("1:02:03:04:05:06").is_err());
+        assert!(parse_mac("01:00:00:00:00:00").is_err());
+        assert!(parse_mac("00:00:00:00:00:00").is_err());
+        assert!(args(&["-kernel", "Image", "-netdev", "tap,id=n0,fd=0"]).is_err());
+        assert!(args(&["-kernel", "Image", "-netdev", "tap,id=n0,fd=-1"]).is_err());
+        let d = parse_drive("file=a.img,if=none,id=d0,if=virtio").unwrap();
+        assert_eq!(d.detached, None);
     }
 }
