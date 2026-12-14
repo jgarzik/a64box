@@ -189,7 +189,6 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     // push r8..r11 (32B) + sub rsp, 40 -> 8 + 32 + 40 = 80 (0 mod 16).
     // [rsp+0]=arg7, [rsp+8..24]=out_slot, [rsp+24]=saved_va.
     const TRAMP_FRAME: i32 = 40;
-    const T_ARG7: i32 = 0;
     const T_OUT: i32 = 8;
     const T_VA: i32 = 24;
 
@@ -226,10 +225,10 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     let ldp_miss_off = a.pos();
     emit_save_cache_regs(&mut a, TRAMP_FRAME);
     a.mov_mr(true, Reg::Rsp, T_VA, Reg::Rdx);
+    a.shl_ri(false, Reg::Rsi, 8);
+    a.or_rr(false, Reg::Rcx, Reg::Rsi);
     a.mov_rr(true, Reg::R8, Reg::Rax);
-    a.mov_rr(true, Reg::R9, Reg::Rsi);
-    a.lea(Reg::Rax, Reg::Rsp, T_OUT);
-    a.mov_mr(true, Reg::Rsp, T_ARG7, Reg::Rax);
+    a.lea(Reg::R9, Reg::Rsp, T_OUT);
     a.mov_rr(true, Reg::Rdi, CPU_REG);
     a.mov_rr(true, Reg::Rsi, BOARD_REG);
     a.mov_ri64(Reg::Rax, jit_ldp_slow as *const () as usize as u64);
@@ -244,10 +243,6 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     let stp_miss_off = a.pos();
     emit_save_cache_regs(&mut a, TRAMP_FRAME);
     a.mov_mr(true, Reg::Rsp, T_VA, Reg::Rdx);
-    a.mov_rr(false, Reg::Rdi, Reg::Rcx);
-    a.shr_ri(false, Reg::Rdi, 8);
-    a.and_ri(false, Reg::Rcx, 0xff);
-    a.mov_mr(true, Reg::Rsp, T_ARG7, Reg::Rdi);
     a.mov_rr(true, Reg::R8, Reg::Rax);
     a.mov_rr(true, Reg::R9, Reg::Rsi);
     a.mov_rr(true, Reg::Rdi, CPU_REG);

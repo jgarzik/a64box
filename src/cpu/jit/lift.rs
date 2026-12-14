@@ -108,6 +108,8 @@ pub(super) const OFF_RSB_TOP: i32 =
 pub(super) const OFF_RSB: i32 = (offset_of!(Cpu, jit) + offset_of!(super::JitState, rsb)) as i32;
 pub(super) const OFF_T1_HITS: i32 =
     (offset_of!(Cpu, jit) + offset_of!(super::JitState, t1_hits)) as i32;
+pub(super) const OFF_HELPER_RET: i32 =
+    (offset_of!(Cpu, jit) + offset_of!(super::JitState, helper_ret)) as i32;
 const OFF_BOARD_TLB_EPOCH: i32 = offset_of!(Board, tlb_epoch) as i32;
 
 /// Shared immutable host TargetIsa (built once per process).
@@ -852,8 +854,7 @@ pub(super) enum HelperSig {
     R4 = 4,
     R5 = 5,
     R6 = 6,
-    R7 = 7,
-    R3 = 8,
+    R3 = 7,
 }
 
 impl HelperSig {
@@ -867,7 +868,6 @@ impl HelperSig {
             Self::R4 => (4, true),
             Self::R5 => (5, true),
             Self::R6 => (6, true),
-            Self::R7 => (7, true),
             Self::R3 => (3, true),
         }
     }
@@ -926,7 +926,8 @@ pub(super) struct LiftEnv<'a, 'b> {
     exit_blk: Block,
     sig_tail: SigRef,
     helper_cc: CallConv,
-    sigs: [Option<SigRef>; 9],
+    sigs: [Option<SigRef>; 8],
+    pa_sigs: [Option<SigRef>; 7],
     /// Direct intra-page exit targets (`(target_idx, FuncRef)`), capped at `MAX_DIRECT_EXITS`.
     direct_exits: [(usize, Option<FuncRef>); MAX_DIRECT_EXITS],
     n_direct_exits: usize,
@@ -977,6 +978,19 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         }
     }
 
+    fn pa_sig(&mut self, n_params: usize) -> SigRef {
+        if let Some(s) = self.pa_sigs[n_params] {
+            return s;
+        }
+        let mut s = Signature::new(CallConv::PreserveAll);
+        for _ in 0..n_params {
+            s.params.push(AbiParam::new(I64));
+        }
+        let sig_ref = self.b.import_signature(s);
+        self.pa_sigs[n_params] = Some(sig_ref);
+        sig_ref
+    }
+
     #[inline]
     pub(super) fn emit_helper_call(
         &mut self,
@@ -984,6 +998,15 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         ptr: usize,
         args: &[Value],
     ) -> Value {
+        if let Some(stub) = super::preserve_all_stub(ptr) {
+            let sig = self.pa_sig(args.len());
+            let f = self.b.ins().iconst(I64, stub as i64);
+            self.b.ins().call_indirect(sig, f, args);
+            return self
+                .b
+                .ins()
+                .load(I64, MemFlagsData::trusted(), self.cpu_ptr, OFF_HELPER_RET);
+        }
         let sig = self.sig(sig_kind);
         let f = self.b.ins().iconst(I64, ptr as i64);
         let call = self.b.ins().call_indirect(sig, f, args);
@@ -992,6 +1015,12 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
 
     #[inline]
     pub(super) fn emit_helper_void(&mut self, sig_kind: HelperSig, ptr: usize, args: &[Value]) {
+        if let Some(stub) = super::preserve_all_stub(ptr) {
+            let sig = self.pa_sig(args.len());
+            let f = self.b.ins().iconst(I64, stub as i64);
+            self.b.ins().call_indirect(sig, f, args);
+            return;
+        }
         let sig = self.sig(sig_kind);
         let f = self.b.ins().iconst(I64, ptr as i64);
         self.b.ins().call_indirect(sig, f, args);
@@ -2248,24 +2277,19 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     rt,
                     rt2,
                 } => {
-                    let size_v = self.b.ins().iconst(I64, size as i64);
+                    let size_user_v = self
+                        .b
+                        .ins()
+                        .iconst(I64, (size as i64) | ((user as i64) << 8));
                     let ok_blk = self.b.create_block();
                     self.b.set_cold_block(ok_blk);
                     if data == Data::Vector {
                         let rt_v = self.b.ins().iconst(I64, rt as i64);
                         let rt2_v = self.b.ins().iconst(I64, rt2 as i64);
                         let status = self.emit_helper_call(
-                            HelperSig::R7,
+                            HelperSig::R6,
                             jit_vldp_slow as *const () as usize,
-                            &[
-                                self.cpu_ptr,
-                                self.board_ptr,
-                                va_k,
-                                size_v,
-                                rt_v,
-                                rt2_v,
-                                user_v,
-                            ],
+                            &[self.cpu_ptr, self.board_ptr, va_k, size_user_v, rt_v, rt2_v],
                         );
                         self.emit_fault_check(status, pos_k, ok_blk);
                         self.b.switch_to_block(ok_blk);
@@ -2276,15 +2300,14 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         let out_ptr = self.b.ins().stack_addr(I64, slot, 0);
                         let sign_v = self.b.ins().iconst(I64, (data == Data::Sign64) as i64);
                         let status = self.emit_helper_call(
-                            HelperSig::R7,
+                            HelperSig::R6,
                             jit_ldp_slow as *const () as usize,
                             &[
                                 self.cpu_ptr,
                                 self.board_ptr,
                                 va_k,
-                                size_v,
+                                size_user_v,
                                 sign_v,
-                                user_v,
                                 out_ptr,
                             ],
                         );
@@ -2332,7 +2355,10 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     rt,
                     rt2,
                 } => {
-                    let size_v = self.b.ins().iconst(I64, size as i64);
+                    let size_user_v = self
+                        .b
+                        .ins()
+                        .iconst(I64, (size as i64) | ((user as i64) << 8));
                     let ok_blk = self.b.create_block();
                     self.b.set_cold_block(ok_blk);
                     let status = if vector {
@@ -2343,25 +2369,17 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         let rt_v = self.b.ins().iconst(I64, rt as i64);
                         let rt2_v = self.b.ins().iconst(I64, rt2 as i64);
                         self.emit_helper_call(
-                            HelperSig::R7,
+                            HelperSig::R6,
                             jit_vstp_slow as *const () as usize,
-                            &[
-                                self.cpu_ptr,
-                                self.board_ptr,
-                                va_k,
-                                size_v,
-                                rt_v,
-                                rt2_v,
-                                user_v,
-                            ],
+                            &[self.cpu_ptr, self.board_ptr, va_k, size_user_v, rt_v, rt2_v],
                         )
                     } else {
                         let v1 = self.get_reg(rt);
                         let v2 = self.get_reg(rt2);
                         self.emit_helper_call(
-                            HelperSig::R7,
+                            HelperSig::R6,
                             jit_stp_slow as *const () as usize,
-                            &[self.cpu_ptr, self.board_ptr, va_k, size_v, v1, v2, user_v],
+                            &[self.cpu_ptr, self.board_ptr, va_k, size_user_v, v1, v2],
                         )
                     };
                     self.emit_store_slow_epilogue(status, wb_k, pos_k, ok_blk);
@@ -2664,19 +2682,20 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.b.switch_to_block(miss_blk);
         let slot = self.out_slot();
         let out_ptr = self.b.ins().stack_addr(I64, slot, 0);
-        let size_v = self.b.ins().iconst(I64, size as i64);
+        let size_user_v = self
+            .b
+            .ins()
+            .iconst(I64, (size as i64) | ((user as i64) << 8));
         let sign_v = self.b.ins().iconst(I64, (data == Data::Sign64) as i64);
-        let user_v = self.b.ins().iconst(I64, user as i64);
         let status = self.emit_helper_call(
-            HelperSig::R7,
+            HelperSig::R6,
             jit_ldp_slow as *const () as usize,
             &[
                 self.cpu_ptr,
                 self.board_ptr,
                 va,
-                size_v,
+                size_user_v,
                 sign_v,
-                user_v,
                 out_ptr,
             ],
         );
@@ -2728,12 +2747,14 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.b.ins().jump(merge_blk, &[]);
 
         self.b.switch_to_block(miss_blk);
-        let size_v = self.b.ins().iconst(I64, size as i64);
-        let user_v = self.b.ins().iconst(I64, user as i64);
+        let size_user_v = self
+            .b
+            .ins()
+            .iconst(I64, (size as i64) | ((user as i64) << 8));
         let status = self.emit_helper_call(
-            HelperSig::R7,
+            HelperSig::R6,
             jit_stp_slow as *const () as usize,
-            &[self.cpu_ptr, self.board_ptr, va, size_v, v1, v2, user_v],
+            &[self.cpu_ptr, self.board_ptr, va, size_user_v, v1, v2],
         );
         self.emit_store_slow_epilogue(status, writeback, pos, merge_blk);
 
@@ -2920,22 +2941,16 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.b.ins().jump(merge_blk, &[h1.into(), h2.into()]);
 
         self.b.switch_to_block(miss_blk);
-        let size_v = self.b.ins().iconst(I64, size as i64);
+        let size_user_v = self
+            .b
+            .ins()
+            .iconst(I64, (size as i64) | ((user as i64) << 8));
         let rt_v = self.b.ins().iconst(I64, rt as i64);
         let rt2_v = self.b.ins().iconst(I64, rt2 as i64);
-        let user_v = self.b.ins().iconst(I64, user as i64);
         let status = self.emit_helper_call(
-            HelperSig::R7,
+            HelperSig::R6,
             jit_vldp_slow as *const () as usize,
-            &[
-                self.cpu_ptr,
-                self.board_ptr,
-                va,
-                size_v,
-                rt_v,
-                rt2_v,
-                user_v,
-            ],
+            &[self.cpu_ptr, self.board_ptr, va, size_user_v, rt_v, rt2_v],
         );
         self.emit_fault_check(status, pos, miss_ok_blk);
 
@@ -3012,22 +3027,16 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         if rt2 != rt {
             self.flush_vec(rt2);
         }
-        let size_v = self.b.ins().iconst(I64, size as i64);
+        let size_user_v = self
+            .b
+            .ins()
+            .iconst(I64, (size as i64) | ((user as i64) << 8));
         let rt_v = self.b.ins().iconst(I64, rt as i64);
         let rt2_v = self.b.ins().iconst(I64, rt2 as i64);
-        let user_v = self.b.ins().iconst(I64, user as i64);
         let status = self.emit_helper_call(
-            HelperSig::R7,
+            HelperSig::R6,
             jit_vstp_slow as *const () as usize,
-            &[
-                self.cpu_ptr,
-                self.board_ptr,
-                va,
-                size_v,
-                rt_v,
-                rt2_v,
-                user_v,
-            ],
+            &[self.cpu_ptr, self.board_ptr, va, size_user_v, rt_v, rt2_v],
         );
         self.emit_store_slow_epilogue(status, writeback, pos, merge_blk);
 
@@ -5076,7 +5085,8 @@ impl Compiler {
                 exit_blk,
                 sig_tail,
                 helper_cc,
-                sigs: [None; 9],
+                sigs: [None; 8],
+                pa_sigs: [None; 7],
                 direct_exits: [(0, None); MAX_DIRECT_EXITS],
                 n_direct_exits: 0,
                 n_rsb_slots: 0,

@@ -1134,6 +1134,9 @@ pub struct JitState {
     pub rsb: [RsbEntry; RSB_SLOTS],
     pub code_epoch: u64,
     pub reclaim_epoch: u64,
+    /// Scratch return slot populated by `PreserveAll` cold-helper trampolines
+    /// (since Cranelift's `CallConv::PreserveAll` is void-return).
+    pub helper_ret: u64,
     /// Direct-mapped exact-tagged hotness counters: each `u64` packs
     /// `(va & !0xffff) | (count as u64)`, pairing with the 14-bit index
     /// `(va >> 2) & 0x3fff` to match all 62 bits of aligned `va`.
@@ -1162,6 +1165,7 @@ impl Default for JitState {
             }; RSB_SLOTS],
             code_epoch: 0,
             reclaim_epoch: 0,
+            helper_ret: 0,
             hot: vec![0u64; HOT_SLOTS].into_boxed_slice(),
             compiler: None,
             t1_compiler: None,
@@ -1438,22 +1442,22 @@ pub(super) unsafe extern "C" fn jit_store_slow(
     }
 }
 
-/// Cold helper: slow guest integer `LDP`/`LDPSW`.
+/// Cold helper: slow guest integer `LDP`/`LDPSW` (`size_and_user = size | (user << 8)`).
 pub(super) unsafe extern "C" fn jit_ldp_slow(
     cpu: *mut Cpu,
     board: *const Board,
     va: u64,
-    size: u64,
+    size_and_user: u64,
     sign: u64,
-    user: u64,
     out_ptr: *mut [u64; 2],
 ) -> u64 {
     // SAFETY: `cpu`, `board`, and `out_ptr` are valid pointers passed from JIT code.
     unsafe {
         let cpu = &mut *cpu;
         let board = &*board;
+        let size = size_and_user & 0xff;
+        let u = (size_and_user >> 8) != 0;
         let bytes = 1u64 << size;
-        let u = user != 0;
         if let Err(fault) = cpu.probe_read_range(board, va, (2 * bytes) as usize, u) {
             cpu.pending_fault = Some(fault);
             return STATUS_FAULT;
@@ -1482,26 +1486,27 @@ pub(super) unsafe extern "C" fn jit_ldp_slow(
     }
 }
 
-/// Cold helper: slow guest integer `STP`.
+/// Cold helper: slow guest integer `STP` (`size_and_user = size | (user << 8)`).
 pub(super) unsafe extern "C" fn jit_stp_slow(
     cpu: *mut Cpu,
     board: *const Board,
     va: u64,
-    size: u64,
+    size_and_user: u64,
     v1: u64,
     v2: u64,
-    user: u64,
 ) -> u64 {
     // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
     unsafe {
         let cpu = &mut *cpu;
         let board = &*board;
+        let size = size_and_user & 0xff;
+        let user = (size_and_user >> 8) != 0;
         let bytes = 1u64 << size;
         let mask = (1u128 << (8 * bytes)) - 1;
         let both = (v1 as u128 & mask) | ((v2 as u128) << (8 * bytes));
         let before_code = cpu.ram.code_epoch();
         let before_l1 = cpu.jit.l1.epoch();
-        match cpu.store(board, va, (2 * bytes) as usize, both, user != 0) {
+        match cpu.store(board, va, (2 * bytes) as usize, both, user) {
             Ok(()) => {
                 if cpu.ram.code_epoch() != before_code || cpu.jit.l1.epoch() != before_l1 {
                     STATUS_SMC
@@ -1580,22 +1585,22 @@ pub(super) unsafe extern "C" fn jit_vstore_slow(
     }
 }
 
-/// Cold helper: slow vector pair load (`LDP s/d/q`).
+/// Cold helper: slow vector pair load (`LDP s/d/q`, `size_and_user = size | (user << 8)`).
 pub(super) unsafe extern "C" fn jit_vldp_slow(
     cpu: *mut Cpu,
     board: *const Board,
     va: u64,
-    size: u64,
+    size_and_user: u64,
     rt: u64,
     rt2: u64,
-    user: u64,
 ) -> u64 {
     // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
     unsafe {
         let cpu = &mut *cpu;
         let board = &*board;
+        let size = size_and_user & 0xff;
+        let u = (size_and_user >> 8) != 0;
         let bytes = 1u64 << size;
-        let u = user != 0;
         if let Err(fault) = cpu.probe_read_range(board, va, (2 * bytes) as usize, u) {
             cpu.pending_fault = Some(fault);
             return STATUS_FAULT;
@@ -1620,24 +1625,24 @@ pub(super) unsafe extern "C" fn jit_vldp_slow(
     }
 }
 
-/// Cold helper: slow vector pair store (`STP s/d/q`).
+/// Cold helper: slow vector pair store (`STP s/d/q`, `size_and_user = size | (user << 8)`).
 pub(super) unsafe extern "C" fn jit_vstp_slow(
     cpu: *mut Cpu,
     board: *const Board,
     va: u64,
-    size: u64,
+    size_and_user: u64,
     rt: u64,
     rt2: u64,
-    user: u64,
 ) -> u64 {
     // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
     unsafe {
         let cpu = &mut *cpu;
         let board = &*board;
+        let size = size_and_user & 0xff;
+        let u = (size_and_user >> 8) != 0;
         let first = cpu.arch.v[rt as usize];
         let second = cpu.arch.v[rt2 as usize];
         let bytes = 1u64 << size;
-        let u = user != 0;
         let before_code = cpu.ram.code_epoch();
         let before_l1 = cpu.jit.l1.epoch();
         let res = if size < 4 {
@@ -2134,6 +2139,138 @@ pub(super) unsafe extern "C" fn jit_simd_fp_slow(cpu: *mut Cpu, board: *const Bo
         let board = &*board;
         let _ = simd::execute(cpu, board, word as u32);
     }
+}
+
+/// Process-wide `CallConv::PreserveAll` cold-helper trampoline table.
+///
+/// Each cold Rust helper (all taking `cpu: *mut Cpu` in `rdi` and `<= 6` args)
+/// gets a 17-byte stub inside one permanent 4 KiB W^X page that saves all
+/// volatile GPRs and `xmm0..xmm15`, invokes the C-ABI helper, writes returning
+/// helpers' `rax` to `[cpu + OFF_HELPER_RET]`, and restores every register.
+/// Calling these stubs with `CallConv::PreserveAll` (`NO_CLOBBERS`) lets
+/// Cranelift keep all 14 GPRs and 16 XMMs live across cold TLB/FP miss paths.
+struct PreserveAllTable {
+    _arena: WxArena,
+    entries: [(usize, usize); 22],
+}
+
+static PRESERVE_ALL_TRAMPS: OnceLock<PreserveAllTable> = OnceLock::new();
+
+fn preserve_all_table() -> &'static PreserveAllTable {
+    PRESERVE_ALL_TRAMPS.get_or_init(|| {
+        use x64_asm::{Asm, Reg};
+        let helpers: [(usize, bool); 22] = [
+            (jit_load_slow as *const () as usize, true),
+            (jit_store_slow as *const () as usize, true),
+            (jit_ldp_slow as *const () as usize, true),
+            (jit_stp_slow as *const () as usize, true),
+            (jit_vload_slow as *const () as usize, true),
+            (jit_vstore_slow as *const () as usize, true),
+            (jit_vldp_slow as *const () as usize, true),
+            (jit_vstp_slow as *const () as usize, true),
+            (jit_dc_zva_slow as *const () as usize, true),
+            (jit_patch_rsb_slot as *const () as usize, true),
+            (jit_ldxr as *const () as usize, true),
+            (jit_stxr as *const () as usize, true),
+            (jit_cas as *const () as usize, true),
+            (jit_atomic_rmw as *const () as usize, true),
+            (jit_fp_sqrt_slow as *const () as usize, true),
+            (jit_fp_binary_slow as *const () as usize, true),
+            (jit_fp_fma_slow as *const () as usize, true),
+            (jit_fp_cmp_slow as *const () as usize, true),
+            (jit_fp_cvt_slow as *const () as usize, true),
+            (jit_sync_tlb as *const () as usize, false),
+            (jit_clrex as *const () as usize, false),
+            (jit_simd_fp_slow as *const () as usize, false),
+        ];
+
+        let mut a = Asm::with_capacity(1024);
+        let ret_body = a.label();
+        let void_body = a.label();
+        let restore_tail = a.label();
+
+        // Save all volatile GPRs (8 pushes after stub's `push r11` -> 16B aligned)
+        // and all 16 XMM registers (`sub rsp, 256` -> 16B aligned).
+        let emit_save = |a: &mut Asm| {
+            a.push(Reg::Rax);
+            a.push(Reg::Rdi);
+            a.push(Reg::Rsi);
+            a.push(Reg::Rdx);
+            a.push(Reg::Rcx);
+            a.push(Reg::R8);
+            a.push(Reg::R9);
+            a.push(Reg::R10);
+            a.sub_ri(true, Reg::Rsp, 256);
+            for xmm in 0..16u8 {
+                a.movdqu_mr(Reg::Rsp, (xmm as i32) * 16, xmm);
+            }
+        };
+
+        // Returning body: call helper, store `rax` into `[saved_rdi + OFF_HELPER_RET]`.
+        a.bind(ret_body);
+        emit_save(&mut a);
+        a.call_reg(Reg::R11);
+        // Saved `rdi` (`cpu_ptr`) sits at `[rsp + 256 + 6 * 8]` = `[rsp + 304]`.
+        a.mov_rm(true, Reg::Rcx, Reg::Rsp, 304);
+        a.mov_mr(true, Reg::Rcx, lift::OFF_HELPER_RET, Reg::Rax);
+
+        a.bind(restore_tail);
+        for xmm in 0..16u8 {
+            a.movdqu_rm(xmm, Reg::Rsp, (xmm as i32) * 16);
+        }
+        a.add_ri(true, Reg::Rsp, 256);
+        a.pop(Reg::R10);
+        a.pop(Reg::R9);
+        a.pop(Reg::R8);
+        a.pop(Reg::Rcx);
+        a.pop(Reg::Rdx);
+        a.pop(Reg::Rsi);
+        a.pop(Reg::Rdi);
+        a.pop(Reg::Rax);
+        a.pop(Reg::R11);
+        a.ret();
+
+        // Void body: call helper and restore everything without touching `helper_ret`.
+        a.bind(void_body);
+        emit_save(&mut a);
+        a.call_reg(Reg::R11);
+        a.jmp(restore_tail);
+
+        let mut stub_offs = [0usize; 22];
+        for (i, &(helper_ptr, has_ret)) in helpers.iter().enumerate() {
+            stub_offs[i] = a.pos();
+            a.push(Reg::R11);
+            a.mov_ri64(Reg::R11, helper_ptr as u64);
+            a.jmp(if has_ret { ret_body } else { void_body });
+        }
+
+        let code = a.finish();
+        assert!(code.len() <= 4096);
+        let arena = WxArena::new(4096).expect("allocate PreserveAll trampoline page");
+        // SAFETY: `code.len() <= 4096` fits in `arena.rw`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), arena.rw.as_ptr(), code.len());
+        }
+        std::sync::atomic::fence(Ordering::Release);
+        let rx_base = arena.rx.as_ptr() as usize;
+        let mut entries = [(0usize, 0usize); 22];
+        for (i, &(helper_ptr, _)) in helpers.iter().enumerate() {
+            entries[i] = (helper_ptr, rx_base + stub_offs[i]);
+        }
+        PreserveAllTable {
+            _arena: arena,
+            entries,
+        }
+    })
+}
+
+/// Returns the `CallConv::PreserveAll` trampoline address for `helper_ptr`, if wrapped.
+#[inline]
+pub(super) fn preserve_all_stub(helper_ptr: usize) -> Option<usize> {
+    preserve_all_table()
+        .entries
+        .iter()
+        .find_map(|&(h, s)| (h == helper_ptr).then_some(s))
 }
 
 #[cfg(test)]

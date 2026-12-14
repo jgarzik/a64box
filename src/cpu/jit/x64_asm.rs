@@ -401,6 +401,34 @@ impl Asm {
         self.modrm_mem(src.code(), base, disp);
     }
 
+    /// `movdqu [base + disp], xmm` (`xmm` in `0..16`).
+    pub fn movdqu_mr(&mut self, base: Reg, disp: i32, xmm: u8) {
+        debug_assert!(xmm < 16);
+        self.u8(0xf3);
+        let rex_r = u8::from(xmm >= 8);
+        let rex_b = base.hi();
+        if rex_r != 0 || rex_b != 0 {
+            self.u8(0x40 | (rex_r << 2) | rex_b);
+        }
+        self.u8(0x0f);
+        self.u8(0x7f);
+        self.modrm_mem(xmm & 7, base, disp);
+    }
+
+    /// `movdqu xmm, [base + disp]` (`xmm` in `0..16`).
+    pub fn movdqu_rm(&mut self, xmm: u8, base: Reg, disp: i32) {
+        debug_assert!(xmm < 16);
+        self.u8(0xf3);
+        let rex_r = u8::from(xmm >= 8);
+        let rex_b = base.hi();
+        if rex_r != 0 || rex_b != 0 {
+            self.u8(0x40 | (rex_r << 2) | rex_b);
+        }
+        self.u8(0x0f);
+        self.u8(0x6f);
+        self.modrm_mem(xmm & 7, base, disp);
+    }
+
     pub fn movzx_rm8(&mut self, dst: Reg, base: Reg, disp: i32) {
         self.rex_rr(false, dst, base);
         self.u8(0x0f);
@@ -858,5 +886,20 @@ mod tests {
         assert_eq!(code[7], 0xe9);
         assert_eq!(i32::from_le_bytes(code[8..12].try_into().unwrap()), -12);
         assert_eq!(code[12], 0xc3);
+    }
+
+    #[test]
+    fn encodes_movdqu_xmm_low_and_high() {
+        let mut a = Asm::default();
+        a.movdqu_mr(Reg::Rsp, 0, 0);
+        a.movdqu_rm(8, Reg::Rsp, 128);
+        assert_eq!(
+            a.finish(),
+            &[
+                0xf3, 0x0f, 0x7f, 0x04, 0x24, // movdqu [rsp], xmm0
+                0xf3, 0x44, 0x0f, 0x6f, 0x84, 0x24, 0x80, 0x00, 0x00,
+                0x00, // movdqu xmm8, [rsp+0x80]
+            ]
+        );
     }
 }

@@ -299,13 +299,18 @@ Current T2 architecture:
   guarded native SSE/FMA fast paths that verify `FPCR == 0`, finite
   operands, `FPSR.IXC == 1` (where inexactness is possible), and strict
   `min_normal < |res| < Inf` output bounds (catching before-rounding
-  underflow), delegating any edge case to cold C-ABI `fp::*`/`simd::execute`
+  underflow), delegating any edge case to cold `fp::*`/`simd::execute`
   helpers without exiting the JIT block.
-- **Inline software TLB, memory-run fusion & precise fault recovery.** Scalar
-  and vector loads/stores probe `Cpu.tlb` inline with a single branch checking
-  page match and end-of-access page-boundary containment, falling back to C-ABI
-  helpers on TLB misses, cross-page accesses, MMIO, code-page writes and
-  atomics. Consecutive same-base, same-direction `LDR`/`STR`/`LDP`/`STP` runs
+- **Inline software TLB, `PreserveAll` cold helpers, memory-run fusion & precise fault recovery.**
+  Scalar and vector loads/stores probe `Cpu.tlb` inline with a single branch checking
+  page match and end-of-access page-boundary containment, falling back to cold
+  helpers on TLB misses, cross-page accesses, MMIO, code-page writes, and
+  atomics. All 22 cold memory, atomic, RSB, barrier, and FP helpers route through
+  one process-wide 4 KiB W^X `CallConv::PreserveAll` trampoline page that saves
+  and restores volatile GPRs and `xmm0..xmm15` only on the cold path (returning
+  status via `Cpu.jit.helper_ret`), eliminating caller-saved register spills and
+  reducing callee-saved prologue/epilogue pushes across hot T2 loops. Consecutive
+  same-base, same-direction `LDR`/`STR`/`LDP`/`STP` runs
   (up to 8 instructions, including pre-index prologues and post-index
   epilogues) are fused in T2 under a single combined-span TLB probe, issuing
   direct host RAM accesses on hit and delegating sequentially to per-instruction
