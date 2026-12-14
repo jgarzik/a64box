@@ -220,10 +220,11 @@ impl Ram {
         self.ic_all_epoch.load(Ordering::Acquire)
     }
 
-    /// Bumps [`Self::ic_all_epoch`] and [`Self::code_epoch`] (for `IC IALLU`).
-    pub fn bump_ic_all_epoch(&self) {
+    /// Bumps [`Self::ic_all_epoch`] and [`Self::code_epoch`] (for `IC IALLU`),
+    /// returning the new `code_epoch` produced by this bump.
+    pub fn bump_ic_all_epoch(&self) -> u64 {
         self.ic_all_epoch.fetch_add(1, Ordering::Release);
-        self.code_epoch.fetch_add(1, Ordering::Release);
+        self.code_epoch.fetch_add(1, Ordering::Release) + 1
     }
 
     #[inline]

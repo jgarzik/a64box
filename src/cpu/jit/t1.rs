@@ -49,7 +49,7 @@ const USER_TLB_REG: Reg = Reg::R15;
 const COUNTDOWN_REG: Reg = Reg::Rbx;
 const SP_REG: Reg = Reg::Rbp;
 
-// Four-slot 1-pass dirty guest GPR cache (`X0..X30` and `SP = 31`).
+// Four-slot 1-pass dirty guest GPR cache (`X0..X30`; `SP` is pinned in `SP_REG`).
 const CACHE_REGS: [Reg; 4] = [Reg::R8, Reg::R9, Reg::R10, Reg::R11];
 
 /// Shared permanent T1 trampoline entry addresses (allocated once per `JitCache`).
@@ -1033,10 +1033,11 @@ impl Default for T1Compiler {
 }
 
 impl T1Compiler {
-    /// Compiles an intra-page multi-block region (up to 4 blocks / 64 insns)
-    /// starting at `start_idx` into x86-64-v3 code matching [`super::JitFn`].
-    /// When `promote_slot` is `Some(s)`, emits a deterministic 64-hit T1 → T2
-    /// tier-up counter on `cpu.jit.t1_hits[s]`.
+    /// Compiles an intra-page multi-block region (up to 16 blocks / 256 insns)
+    /// starting at `start_idx` into zero-prologue persistent-frame x86-64-v3 code
+    /// entered via `T1Trampolines::enter_t1`. When `promote_slot` is `Some(s)` and
+    /// the region reaches a T2-only instruction, emits a deterministic 256-hit
+    /// T1 → T2 promotion counter on `cpu.jit.t1_hits[s]`.
     pub fn compile_block(
         &mut self,
         insns: &[Insn; 1024],
@@ -1176,7 +1177,7 @@ impl T1Env<'_> {
     fn emit_prologue(&mut self, promote_slot: Option<usize>) {
         // Zero-prologue persistent T1 frame: `enter_t1` already saved callee-saved
         // registers and pinned `CPU_REG`, `BOARD_REG`, `ENTRY_PC_REG`, `COUNTDOWN_REG`,
-        // and `USER_TLB_REG` once for the entire execution slice.
+        // `USER_TLB_REG`, and `SP_REG` once for the entire execution slice.
         if let Some(slot) = promote_slot {
             let stub_lbl = self.a.label();
             let ret_lbl = self.a.label();
@@ -1745,7 +1746,7 @@ impl T1Env<'_> {
     /// Emits an edge from `src_idx` to an intra-page target `target_idx` (or
     /// region exit to `next_pc_idx` if `target_idx` is outside the region).
     fn try_emit_direct_exit(&mut self, target_idx: usize, block_insns: i64) -> bool {
-        if self.tramp.link_direct == 0
+        if self.tramp.link_direct_t1 == 0
             || self.direct_exits >= T1_MAX_DIRECT_EXITS
             || !super::is_lifted(self.insns[target_idx], self.flags)
         {

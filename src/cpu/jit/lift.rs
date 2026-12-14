@@ -5470,12 +5470,16 @@ impl Compiler {
                 .return_call_indirect(sig_tail, next_fn, &[env.cpu_ptr, env.board_ptr]);
 
             env.b.switch_to_block(t1_blk);
-            let enter_t1 = env.b.ins().iconst(I64, enter_t1_tramp as i64);
-            env.b.ins().return_call_indirect(
-                sig_tail3,
-                enter_t1,
-                &[env.cpu_ptr, env.board_ptr, next_fn],
-            );
+            if enter_t1_tramp == 0 {
+                env.b.ins().jump(ret_blk, &[]);
+            } else {
+                let enter_t1 = env.b.ins().iconst(I64, enter_t1_tramp as i64);
+                env.b.ins().return_call_indirect(
+                    sig_tail3,
+                    enter_t1,
+                    &[env.cpu_ptr, env.board_ptr, next_fn],
+                );
+            }
 
             env.b.switch_to_block(ret_blk);
             env.b.ins().return_(&[raw_status]);

@@ -556,8 +556,7 @@ impl Cpu {
             // cached decoded or translated pages refresh. `crm == 1` is
             // inner-shareable (`IC IALLUIS`) and synchronizes across vCPUs.
             (0, 7, 1 | 5, 0) => {
-                let ep = self.ram.code_epoch();
-                self.ram.bump_ic_all_epoch();
+                let ep = self.ram.bump_ic_all_epoch();
                 self.invalidate_fetch();
                 if crm == 1 {
                     self.shootdown_tlb(board, TlbOp::CodeSync);
@@ -1138,6 +1137,19 @@ mod tests {
             board.tlb_epoch(),
             2,
             "64x IC IVAU on a live code page must invalidate and broadcast exactly 1 CodeSync"
+        );
+
+        // 4. `IC IALLUIS` bumps `code_epoch` and syncs it, so subsequent non-code `IC IVAU`
+        //    does not emit an extra redundant `CodeSync`.
+        const IC_IALLUIS: u16 = key(1, 0, 7, 1, 0);
+        assert_eq!(cpu.system_write(&board, IC_IALLUIS, 0), Ok(()));
+        assert_eq!(board.tlb_epoch(), 3);
+        cpu.x[0] = page_pa;
+        assert_eq!(cpu.system_write(&board, IC_IVAU, 0), Ok(()));
+        assert_eq!(
+            board.tlb_epoch(),
+            3,
+            "IC IALLUIS must mark its bumped code_epoch synced"
         );
     }
 }
