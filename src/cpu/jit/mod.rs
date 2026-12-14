@@ -18,8 +18,9 @@ use super::{Cpu, Exclusive, Fault, exec};
 use crate::board::Board;
 use crate::ram::Ram;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::io::Error;
+use std::io::{Error, Write};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
@@ -254,6 +255,32 @@ struct JitInner {
     compiled: AtomicUsize,
     compile_ns: AtomicU64,
     used_bytes: AtomicUsize,
+    /// Optional `/tmp/perf-<pid>.map` handle when `ARMEMU_PERFMAP=1` is set.
+    perfmap: Option<Mutex<File>>,
+}
+
+fn open_perfmap() -> Option<Mutex<File>> {
+    let enabled = std::env::var("ARMEMU_PERFMAP")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if !enabled {
+        return None;
+    }
+    let path = format!("/tmp/perf-{}.map", std::process::id());
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+        .map(Mutex::new)
+}
+
+#[inline]
+fn write_perfmap_line(w: &mut impl Write, rx_addr: usize, len: usize, phys_addr: u64, flags: u8) {
+    let _ = writeln!(
+        w,
+        "{rx_addr:x} {len:x} armemu_jit_{phys_addr:012x}_f{flags:02x}"
+    );
 }
 
 impl JitInner {
@@ -318,7 +345,13 @@ impl JitInner {
         // Hold `arena_state` across `shard.insert` (preserving `arena_state -> shards`
         // lock order) so a concurrent arena flip cannot clear `shards` before we insert
         // a pointer from the retired half.
-        let func = unsafe { code_addr_to_fn(self.arena.rx.as_ptr().add(aligned) as usize) };
+        let rx_addr = unsafe { self.arena.rx.as_ptr().add(aligned) as usize };
+        let func = unsafe { code_addr_to_fn(rx_addr) };
+        if let Some(perfmap) = &self.perfmap
+            && let Ok(mut f) = perfmap.lock()
+        {
+            write_perfmap_line(&mut *f, rx_addr, machine_code.len(), phys_addr, flags);
+        }
         let key = block_key(phys_addr, flags);
         let mut shard = self.shards[shard_index(key)].write().unwrap();
         shard.insert(
@@ -460,6 +493,7 @@ impl JitCache {
                 compiled: AtomicUsize::new(0),
                 compile_ns: AtomicU64::new(0),
                 used_bytes: AtomicUsize::new(0),
+                perfmap: open_perfmap(),
             }),
             workers_started: AtomicBool::new(false),
             workers: Mutex::new(Vec::new()),
@@ -1922,6 +1956,16 @@ mod tests {
             cpu.sys.esr >> 26,
             0x18,
             "EL0 CNTFRQ_EL0 must trap after CNTKCTL_EL1 is cleared to 0"
+        );
+    }
+
+    #[test]
+    fn perfmap_line_format_matches_linux_perf() {
+        let mut buf = Vec::new();
+        write_perfmap_line(&mut buf, 0x7f12_3400_1000, 0x1a0, 0x4008_0120, 0x75);
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "7f1234001000 1a0 armemu_jit_000040080120_f75\n"
         );
     }
 }

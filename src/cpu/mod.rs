@@ -652,10 +652,9 @@ impl Cpu {
         self.sync_code_epoch();
     }
 
-    /// Writes the counters to the statistics log: instructions, waits,
-    /// interrupts, TLB slow paths, then exceptions by class.
+    /// Formats the counter line for `ARMEMU_STATS`.
     #[cold]
-    fn report(&mut self, board: &Board, now: u64) {
+    fn format_counters(&self, board: &Board) -> String {
         let (jit_n, jit_ms, jit_kb) = board.jit.stats();
         let fb = &self.diag.fb_kinds;
         let mut counters = String::with_capacity(384);
@@ -688,8 +687,26 @@ impl Cpu {
                 let _ = write!(counters, " ec{class:02x}={count}");
             }
         }
+        counters
+    }
+
+    /// Writes the counters to the statistics log: instructions, waits,
+    /// interrupts, TLB slow paths, then exceptions by class.
+    #[cold]
+    fn report(&mut self, board: &Board, now: u64) {
+        let counters = self.format_counters(board);
         if let Some(stats) = &mut self.diag.stats {
             stats.write(now, &counters);
+        }
+    }
+
+    #[cold]
+    fn report_final(&mut self, board: &Board) {
+        if self.diag.stats.is_some() {
+            let counters = self.format_counters(board);
+            if let Some(stats) = &mut self.diag.stats {
+                stats.write_final(&counters);
+            }
         }
     }
 
@@ -822,6 +839,7 @@ impl Cpu {
         let vcpu = self.vcpu_index();
         self.tlb_epoch = board.register_vcpu(vcpu);
         let stop = self.run_loop(board);
+        self.report_final(board);
         if self.timer_state != [false; 2] {
             self.timer_state = [false; 2];
             board.set_timers(vcpu, false, false);
@@ -997,32 +1015,100 @@ impl Cpu {
 
     #[inline]
     fn record_fallback_kind(&mut self, insn: decode::Insn) {
-        if self.diag.stats.is_none() {
+        let Some(stats) = &mut self.diag.stats else {
             return;
-        }
+        };
         let idx = match insn {
             decode::Insn::Load { .. }
             | decode::Insn::Store { .. }
             | decode::Insn::LoadPair { .. }
             | decode::Insn::StorePair { .. } => 0,
-            decode::Insn::FpUnary { .. }
-            | decode::Insn::FpBinary { .. }
-            | decode::Insn::FpMulAdd { .. }
-            | decode::Insn::FpCompare { .. }
-            | decode::Insn::FpCondCompare { .. }
-            | decode::Insn::FpCondSelect { .. }
-            | decode::Insn::FpImm { .. }
-            | decode::Insn::FpConvert { .. }
-            | decode::Insn::FpToInt { .. }
-            | decode::Insn::IntToFp { .. }
-            | decode::Insn::FpMoveGeneral { .. } => 1,
-            decode::Insn::Simd(_) => 2,
+            decode::Insn::FpUnary { op, double, .. } => {
+                let tag = match (op, double) {
+                    (decode::FpUnary::Mov, false) => "fp:fmov.s",
+                    (decode::FpUnary::Mov, true) => "fp:fmov.d",
+                    (decode::FpUnary::Abs, false) => "fp:fabs.s",
+                    (decode::FpUnary::Abs, true) => "fp:fabs.d",
+                    (decode::FpUnary::Neg, false) => "fp:fneg.s",
+                    (decode::FpUnary::Neg, true) => "fp:fneg.d",
+                    (decode::FpUnary::Sqrt, false) => "fp:fsqrt.s",
+                    (decode::FpUnary::Sqrt, true) => "fp:fsqrt.d",
+                    (_, false) => "fp:frint.s",
+                    (_, true) => "fp:frint.d",
+                };
+                stats.record_fb_op(tag, 0);
+                1
+            }
+            decode::Insn::FpBinary { op, double, .. } => {
+                let tag = match (op, double) {
+                    (decode::FpBinary::Add, false) => "fp:fadd.s",
+                    (decode::FpBinary::Add, true) => "fp:fadd.d",
+                    (decode::FpBinary::Sub, false) => "fp:fsub.s",
+                    (decode::FpBinary::Sub, true) => "fp:fsub.d",
+                    (decode::FpBinary::Mul, false) => "fp:fmul.s",
+                    (decode::FpBinary::Mul, true) => "fp:fmul.d",
+                    (decode::FpBinary::NegMul, false) => "fp:fnmul.s",
+                    (decode::FpBinary::NegMul, true) => "fp:fnmul.d",
+                    (decode::FpBinary::Div, false) => "fp:fdiv.s",
+                    (decode::FpBinary::Div, true) => "fp:fdiv.d",
+                    (decode::FpBinary::Max, _) => "fp:fmax",
+                    (decode::FpBinary::Min, _) => "fp:fmin",
+                    (decode::FpBinary::MaxNum, _) => "fp:fmaxnm",
+                    (decode::FpBinary::MinNum, _) => "fp:fminnm",
+                };
+                stats.record_fb_op(tag, 0);
+                1
+            }
+            decode::Insn::FpMulAdd { double, .. } => {
+                stats.record_fb_op(if double { "fp:fmadd.d" } else { "fp:fmadd.s" }, 0);
+                1
+            }
+            decode::Insn::FpCompare { double, .. } => {
+                stats.record_fb_op(if double { "fp:fcmp.d" } else { "fp:fcmp.s" }, 0);
+                1
+            }
+            decode::Insn::FpCondCompare { .. } => {
+                stats.record_fb_op("fp:fccmp", 0);
+                1
+            }
+            decode::Insn::FpCondSelect { .. } => {
+                stats.record_fb_op("fp:fcsel", 0);
+                1
+            }
+            decode::Insn::FpImm { .. } => {
+                stats.record_fb_op("fp:fmov.imm", 0);
+                1
+            }
+            decode::Insn::FpConvert { .. } => {
+                stats.record_fb_op("fp:fcvt", 0);
+                1
+            }
+            decode::Insn::FpToInt { .. } => {
+                stats.record_fb_op("fp:fcvti", 0);
+                1
+            }
+            decode::Insn::IntToFp { .. } => {
+                stats.record_fb_op("fp:icvtf", 0);
+                1
+            }
+            decode::Insn::FpMoveGeneral { .. } => {
+                stats.record_fb_op("fp:fmov.gpr", 0);
+                1
+            }
+            decode::Insn::Simd(word) => {
+                let (tag, masked) = simd::classify(word);
+                stats.record_fb_op(tag, masked);
+                2
+            }
             decode::Insn::LoadExclusive { .. }
             | decode::Insn::StoreExclusive { .. }
             | decode::Insn::Clrex => 3,
             decode::Insn::Cas { .. } | decode::Insn::Atomic { .. } => 4,
             decode::Insn::Barrier => 5,
-            decode::Insn::System { .. } => 6,
+            decode::Insn::System { key, read, .. } => {
+                stats.record_fb_op(if read { "sys:mrs" } else { "sys:msr" }, key as u32);
+                6
+            }
             decode::Insn::MsrImm { .. } => 7,
             decode::Insn::Svc(_)
             | decode::Insn::Hvc(_)

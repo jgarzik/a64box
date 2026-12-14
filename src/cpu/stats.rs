@@ -17,6 +17,8 @@ const PROFILE_PERIOD: u32 = 30;
 const PROFILE_FLOOR: f64 = 0.02;
 /// Hard cap on distinct EL1 profile buckets per window.
 const MAX_KERNEL_BUCKETS: usize = 65_536;
+/// Hard cap on distinct fallback opcode histogram buckets.
+const MAX_FB_BUCKETS: usize = 512;
 
 pub struct Stats {
     log: Box<dyn Write>,
@@ -28,6 +30,8 @@ pub struct Stats {
     levels: [u64; 2],
     /// The same for each sampled EL1 address, to 64 bytes.
     kernel: HashMap<u64, u64>,
+    /// Fallback opcode counts keyed by `(tag_label, masked_opcode)` when stats are enabled.
+    fb_ops: HashMap<(&'static str, u32), u64>,
 }
 
 impl Stats {
@@ -39,6 +43,48 @@ impl Stats {
             lines: 0,
             levels: [0; 2],
             kernel: HashMap::with_capacity(256),
+            fb_ops: HashMap::new(),
+        }
+    }
+
+    /// Records one unlifted fallback opcode in the bounded histogram.
+    #[inline]
+    pub fn record_fb_op(&mut self, tag: &'static str, op: u32) {
+        let key = (tag, op);
+        if let Some(cnt) = self.fb_ops.get_mut(&key) {
+            *cnt += 1;
+        } else if self.fb_ops.len() < MAX_FB_BUCKETS {
+            self.fb_ops.insert(key, 1);
+        }
+    }
+
+    /// Formats the top unlifted fallback opcodes (if any) without clearing them.
+    pub fn format_fb_top(&self, limit: usize) -> Option<String> {
+        if self.fb_ops.is_empty() {
+            return None;
+        }
+        let total: u64 = self.fb_ops.values().sum();
+        let mut entries: Vec<_> = self.fb_ops.iter().map(|(&k, &v)| (k, v)).collect();
+        entries.sort_unstable_by_key(|&(k, v)| (std::cmp::Reverse(v), k));
+        let mut out = String::with_capacity(256);
+        let _ = write!(out, "fb_top total={total}");
+        for &((tag, op), cnt) in entries.iter().take(limit) {
+            let pct = 100.0 * cnt as f64 / total.max(1) as f64;
+            if op == 0 {
+                let _ = write!(out, " {tag}={cnt}({pct:.1}%)");
+            } else {
+                let _ = write!(out, " {tag}:{op:08x}={cnt}({pct:.1}%)");
+            }
+        }
+        out.push('\n');
+        Some(out)
+    }
+
+    /// Flushes a final counter + fallback-top summary line (used at vCPU exit).
+    pub fn write_final(&mut self, counters: &str) {
+        let _ = writeln!(self.log, "{counters}");
+        if let Some(top) = self.format_fb_top(24) {
+            let _ = self.log.write_all(top.as_bytes());
         }
     }
 
@@ -71,6 +117,9 @@ impl Stats {
         let mut text = format!("{counters}\n");
         if self.lines.is_multiple_of(PROFILE_PERIOD) {
             text += &self.profile();
+            if let Some(top) = self.format_fb_top(20) {
+                text += &top;
+            }
         }
         text
     }
@@ -148,5 +197,21 @@ mod tests {
             stats.sample(i + 1, 1, i * 64);
         }
         assert_eq!(stats.kernel.len(), MAX_KERNEL_BUCKETS);
+    }
+
+    #[test]
+    fn fb_opcode_histogram_is_bounded_and_sorted() {
+        let mut stats = Stats::new(Box::new(std::io::sink()));
+        assert!(stats.format_fb_top(10).is_none());
+        for i in 0..(MAX_FB_BUCKETS as u32 + 50) {
+            stats.record_fb_op("simd:3same", i + 1);
+        }
+        assert_eq!(stats.fb_ops.len(), MAX_FB_BUCKETS);
+        for _ in 0..9 {
+            stats.record_fb_op("simd:3same", 42);
+        }
+        let line = stats.format_fb_top(3).unwrap();
+        assert!(line.starts_with("fb_top total="));
+        assert!(line.contains(" simd:3same:0000002a=10("));
     }
 }
