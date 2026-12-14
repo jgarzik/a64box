@@ -27,23 +27,26 @@ bare-metal architectural/SMP litmus tests (`tools/archtest`). Remaining:
 
 ### Native translation
 
-A Cranelift JIT (`T2`) with an epoch-quiescent two-half ping-pong W^X shared
-code cache (256 MiB, or 2 MiB under `ARMEMU_DEBUG=small-cache`), 64-shard
-physical-address cache, multi-block intra-page region lifting with `V0..V31`
-`I8X16` SSA promotion, hot integer AdvSIMD (NEON) and guarded bit-exact
-scalar/vector IEEE-754 FP lifting, deferred `NZCV` compare-branch lowering,
-`SP` alignment check deduplication, inline single-branch software TLB,
-64K-slot XOR-hashed tail-call `JitL1` block chaining, deferred-fault precise
-recovery, per-PFN `page_epochs` SMC/DMA coherence, direct x86-64 crypto asm +
-AES round fusion, opt-in `ARMEMU_DEBUG=perfmap` / `ARMEMU_STATS` `fb_top`
-fallback profiling, and an async background compiler pool is in place and
-beats QEMU 8.2.2 TCG/MTTCG across SMP 1/4/8 boot, NEON/FP compute, crypto,
-and server workloads. Remaining translation work:
+A two-tier JIT — single-pass baseline `T1` x86-64-v3 emitter with shared
+permanent trampolines and deterministic promotion feeding an async Cranelift
+`T2` backend — with an epoch-quiescent two-half ping-pong W^X shared code
+cache (256 MiB, or 2 MiB under `ARMEMU_DEBUG=small-cache`), 64-shard
+physical-address cache (24-byte compact entries), multi-block intra-page
+region lifting with `V0..V31` `I8X16` SSA promotion, hot integer AdvSIMD
+(NEON) and guarded bit-exact scalar/vector IEEE-754 FP lifting, deferred
+`NZCV` compare-branch lowering, `SP` alignment check deduplication, inline
+single-branch software TLB with same-base memory-run TLB fusion, inline
+`LDAR`/`STLR` and x86-64 TSO barrier specialization, direct patchable
+intra-page `JMP rel32` block linking, per-vCPU L1d-resident Software RSB,
+64K-slot XOR-hashed tail-call `JitL1` with exact page-scoped invalidation,
+deferred-fault precise recovery, per-PFN `page_epochs` SMC/DMA coherence,
+direct x86-64 crypto asm + AES round fusion, and opt-in `ARMEMU_DEBUG=perfmap`
+/ `ARMEMU_STATS` `fb_top` fallback profiling is in place and beats QEMU 8.2.2
+TCG/MTTCG across SMP 1/4/8 boot, NEON/FP compute, crypto, and PostgreSQL /
+server workloads. Remaining translation work:
 
 - Lift remaining AdvSIMD/FP edge-case forms only as `fb_top` profiling
   identifies hot workloads.
-- Evaluate whether cold-heavy workloads still benefit from a direct T1
-  emitter.
 
 ### SMP
 

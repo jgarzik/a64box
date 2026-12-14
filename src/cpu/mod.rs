@@ -353,9 +353,7 @@ impl Cpu {
         if (self.fetch_page.va & 0x00ff_ffff_ffff_f000) == masked {
             self.fetch_page.va = EMPTY_FETCH;
         }
-        if self.jit.l1.may_contain_page(va) {
-            self.jit.l1.invalidate();
-        }
+        self.jit.invalidate_page(va);
     }
 
     pub fn set_stats(&mut self, stats: Stats) {
@@ -563,8 +561,9 @@ impl Cpu {
                             flush_all = true;
                         }
                         TlbOp::Asid(asid) => {
-                            self.tlb.flush_asid(asid);
-                            flush_all = true;
+                            if self.tlb.flush_asid(asid) {
+                                flush_all = true;
+                            }
                         }
                         TlbOp::Page { va, asid } => {
                             let wide = self.tlb.flush_page(va, asid);
@@ -881,7 +880,7 @@ impl Cpu {
     ///
     /// # Safety
     /// `page` must point to a valid 4 KiB page inside `self.ram`.
-    unsafe fn decode_page_arc(
+    pub(super) unsafe fn decode_page_arc(
         &mut self,
         board: &Board,
         page: *mut u8,
@@ -927,7 +926,7 @@ impl Cpu {
         };
         let pfn = self.ram.pfn_of_host_ptr(page);
         let pa = self.ram.pa_of_host_ptr(page) + (pc & 4095);
-        if let Some((func, epoch)) = board.jit.lookup(&self.ram, pa, flags) {
+        if let Some((func, epoch, _tier)) = board.jit.lookup_tier(&self.ram, pa, flags) {
             self.tlb.evict_write_host_page(page, pfn);
             if self.jit.code_epoch != epoch {
                 self.invalidate_fetch();
@@ -936,8 +935,15 @@ impl Cpu {
             self.jit.l1.insert(pc, flags, board.jit.rx_base(), func);
             return JitLookup::Hit(func);
         }
-        if self.jit.mode == jit::JitMode::Async && !self.jit.bump_hot(pc) {
-            return JitLookup::Cold;
+        if self.jit.mode == jit::JitMode::Async {
+            let ready = if self.jit.no_t1 {
+                self.jit.bump_hot(pc)
+            } else {
+                self.jit.bump_t1_hot(pc)
+            };
+            if !ready {
+                return JitLookup::Cold;
+            }
         }
         // SAFETY: `page` is a valid 4 KiB page inside `self.ram`.
         let (insns_arc, code_epoch, page_epoch, ic_all) =
@@ -948,10 +954,24 @@ impl Cpu {
             code_epoch,
             insns: insns_arc.as_ptr(),
         };
+        if self.jit.mode == jit::JitMode::T1Sync {
+            if !jit::t1_is_lifted(insns_arc[start_idx], flags) {
+                return JitLookup::Unlifted;
+            }
+            return self.compile_t1_sync(
+                board, pc, pa, flags, pfn, code_epoch, page_epoch, ic_all, start_idx, &insns_arc,
+            );
+        }
         if !jit::is_lifted(insns_arc[start_idx], flags) {
             return JitLookup::Unlifted;
         }
         if self.jit.mode == jit::JitMode::Async {
+            if !self.jit.no_t1 && jit::t1_is_lifted(insns_arc[start_idx], flags) {
+                return self.compile_t1_sync(
+                    board, pc, pa, flags, pfn, code_epoch, page_epoch, ic_all, start_idx,
+                    &insns_arc,
+                );
+            }
             board.jit.enqueue(jit::CompileJob {
                 phys_addr: pa,
                 flags,
@@ -964,10 +984,11 @@ impl Cpu {
             return JitLookup::Cold;
         }
         let t0 = std::time::Instant::now();
+        let link_tramp = board.jit.t1_trampolines().link_direct;
         let Some(code) = self
             .jit
             .compiler()
-            .compile_region(&insns_arc, start_idx, flags)
+            .compile_region(&insns_arc, start_idx, flags, link_tramp)
         else {
             return JitLookup::Unlifted;
         };
@@ -979,6 +1000,53 @@ impl Cpu {
             return JitLookup::Cold;
         }
         let Some(func) = board.jit.publish(pa, flags, pfn, page_epoch, ic_all, code) else {
+            return JitLookup::Cold;
+        };
+        if self.jit.code_epoch != code_epoch {
+            self.invalidate_fetch();
+            self.jit.code_epoch = code_epoch;
+        }
+        self.jit.l1.insert(pc, flags, board.jit.rx_base(), func);
+        JitLookup::Hit(func)
+    }
+
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn compile_t1_sync(
+        &mut self,
+        board: &Board,
+        pc: u64,
+        pa: u64,
+        flags: u8,
+        pfn: usize,
+        code_epoch: u64,
+        page_epoch: u64,
+        ic_all: u64,
+        start_idx: usize,
+        insns: &[decode::Insn; 1024],
+    ) -> JitLookup {
+        let t0 = std::time::Instant::now();
+        let tramp = board.jit.t1_trampolines();
+        let promote_slot = (self.jit.mode == jit::JitMode::Async)
+            .then_some((((pa >> 2) ^ (pa >> 14)) as usize) & (jit::T1_HITS_SLOTS - 1));
+        let Some(code) =
+            self.jit
+                .t1_compiler()
+                .compile_block(insns, start_idx, flags, tramp, promote_slot)
+        else {
+            return JitLookup::Unlifted;
+        };
+        board.jit.record_compile_ns(t0.elapsed().as_nanos() as u64);
+        if !self.ram.is_code_page(pfn)
+            || self.ram.page_epoch(pfn) != page_epoch
+            || self.ram.ic_all_epoch() != ic_all
+        {
+            return JitLookup::Cold;
+        }
+        let Some(func) = board
+            .jit
+            .publish_tier(pa, flags, pfn, page_epoch, ic_all, code, 1)
+        else {
             return JitLookup::Cold;
         };
         if self.jit.code_epoch != code_epoch {
@@ -1078,7 +1146,7 @@ impl Cpu {
             | decode::Insn::StoreExclusive { .. }
             | decode::Insn::Clrex => 3,
             decode::Insn::Cas { .. } | decode::Insn::Atomic { .. } => 4,
-            decode::Insn::Barrier => 5,
+            decode::Insn::Barrier(_) => 5,
             decode::Insn::System { key, read, .. } => {
                 stats.record_fb_op(if read { "sys:mrs" } else { "sys:msr" }, key as u32);
                 6
@@ -1351,7 +1419,7 @@ pub mod tests {
         let mut insns = [decode::decode(0xd503_201f); 1024];
         insns[0] = decode::decode(0x9100_0400); // add x0, x0, #1
         insns[1] = decode::decode(0xd65f_03c0); // ret
-        let code = compiler.compile_region(&insns, 0, 0).unwrap();
+        let code = compiler.compile_region(&insns, 0, 0, 0).unwrap();
         let pfn = board.ram.pfn(pa).unwrap();
         let f = board
             .jit

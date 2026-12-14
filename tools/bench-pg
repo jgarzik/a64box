@@ -1,0 +1,1000 @@
+#!/usr/bin/env python3
+"""Host-to-guest PostgreSQL E2E A/B benchmark and durability test.
+
+Drives real host `psql` and `pgbench` over TCP (UserNet hostfwd -> guest :5432)
+against an unmodified Ubuntu aarch64 guest running PostgreSQL on a disposable
+QCOW2 CoW overlay. Exercises CPU/SMP, VirtIO-Blk (QCOW2 + WAL fsync), and
+VirtIO-Net (concurrent TCP + bulk COPY) simultaneously, comparing armemu vs
+QEMU TCG with exact data-integrity and post-reboot durability verification.
+"""
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import statistics
+import subprocess
+import sys
+import time
+
+REPO = Path(__file__).resolve().parent.parent
+DEFAULT_ARMEMU = REPO / "target" / "release" / "armemu"
+DEFAULT_QEMU = "qemu-system-aarch64"
+PG_USER = "bench"
+PG_PASS = "armemu-pg-bench"
+PG_DB = "bench"
+EXPECTED_FAILED_UNITS = {"pd-mapper.service"}
+
+
+def has_working_pgbench() -> bool:
+    """Return True when host `pgbench` actually executes (not a Debian stub)."""
+    if shutil.which("pgbench") is None:
+        return False
+    res = subprocess.run(
+        ["pgbench", "--version"], capture_output=True, text=True
+    )
+    return res.returncode == 0
+
+
+def require_host_tools(qemu_bin: str, need_qemu: bool) -> bool:
+    """Fail fast if required host binaries are absent; return pgbench flag."""
+    missing = [b for b in ("psql", "ssh", "qemu-img")
+               if shutil.which(b) is None]
+    if need_qemu and shutil.which(qemu_bin) is None:
+        missing.append(qemu_bin)
+    if missing:
+        names = ", ".join(missing)
+        raise SystemExit(
+            f"missing required host tools: {names}\n"
+            "hint: sudo apt install postgresql-client qemu-utils"
+        )
+    return has_working_pgbench()
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def pg_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["PGPASSWORD"] = PG_PASS
+    env["PGCONNECT_TIMEOUT"] = "5"
+    return env
+
+
+def ssh_run(
+    port: int, key: Path, script: str, timeout: int = 600
+) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [
+            "ssh", "-i", str(key), "-p", str(port),
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=5",
+            "-o", "ServerAliveInterval=15",
+            "ubuntu@127.0.0.1",
+            "bash", "-euo", "pipefail", "-s",
+        ],
+        input=script,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+    )
+
+
+def psql_query(port: int, sql: str, timeout: int = 300) -> str:
+    res = subprocess.run(
+        [
+            "psql", "-h", "127.0.0.1", "-p", str(port),
+            "-U", PG_USER, "-d", PG_DB,
+            "-v", "ON_ERROR_STOP=1", "-qAt", "-c", sql,
+        ],
+        env=pg_env(),
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"psql failed:\n{res.stderr}\nsql={sql[:200]}")
+    return res.stdout.strip()
+
+
+def wait_for_ssh(
+    vm: subprocess.Popen, port: int, key: Path, timeout: int = 300
+) -> float:
+    t0 = time.monotonic()
+    deadline = t0 + timeout
+    while time.monotonic() < deadline:
+        if vm.poll() is not None:
+            raise RuntimeError(f"VM exited early rc={vm.returncode} (SSH)")
+        try:
+            res = ssh_run(port, key, "echo SSH_OK", timeout=10)
+            if res.returncode == 0 and "SSH_OK" in res.stdout:
+                return time.monotonic() - t0
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(0.5)
+    raise TimeoutError(f"SSH not ready within {timeout}s")
+
+
+def wait_for_pg(
+    vm: subprocess.Popen, port: int, timeout: int = 300
+) -> float:
+    t0 = time.monotonic()
+    deadline = t0 + timeout
+    while time.monotonic() < deadline:
+        if vm.poll() is not None:
+            raise RuntimeError(f"VM exited early rc={vm.returncode} (PG)")
+        try:
+            out = psql_query(port, "SELECT 42;", timeout=8)
+            if out == "42":
+                return time.monotonic() - t0
+        except (RuntimeError, subprocess.TimeoutExpired):
+            pass
+        time.sleep(0.5)
+    raise TimeoutError(f"PostgreSQL not reachable on :{port} in {timeout}s")
+
+
+def vm_command(
+    engine: str,
+    args: argparse.Namespace,
+    guest_dir: Path,
+    overlay: Path,
+    root_uuid: str,
+    ssh_port: int,
+    pg_port: int,
+) -> list[str]:
+    cmdline = f"console=ttyAMA0 root=UUID={root_uuid} rw"
+    netdev = (
+        f"user,id=n0,"
+        f"hostfwd=tcp:127.0.0.1:{ssh_port}-:22,"
+        f"hostfwd=tcp:127.0.0.1:{pg_port}-:5432"
+    )
+    common = [
+        "-cpu", args.cpu,
+        "-smp", str(args.smp),
+        "-m", str(args.mem),
+        "-kernel", str(guest_dir / "Image"),
+        "-initrd", str(guest_dir / "initrd.img"),
+        "-append", cmdline,
+        "-drive", f"file={overlay},format=qcow2,if=none,id=d0",
+        "-device", "virtio-blk-device,drive=d0",
+        "-device", "virtio-rng-device",
+        "-netdev", netdev,
+        "-device", "virtio-net-device,netdev=n0",
+    ]
+    if engine == "armemu":
+        return [str(args.armemu), "-machine", "virt", "-nographic"] + common
+    return [
+        args.qemu,
+        "-accel", "tcg,thread=multi",
+        "-machine", "virt-8.2,gic-version=2",
+        "-nodefaults", "-display", "none", "-serial", "stdio",
+    ] + common
+
+
+def install_and_configure_pg(ssh_port: int, key: Path) -> float:
+    """Ensure PostgreSQL is installed and configured for remote host tests."""
+    t0 = time.monotonic()
+    script = f"""
+set -e
+if ! command -v psql >/dev/null || ! systemctl list-unit-files postgresql.service >/dev/null 2>&1; then
+  sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends postgresql
+fi
+PGVER=$(ls /etc/postgresql | sort -V | tail -n1)
+CONF="/etc/postgresql/${{PGVER}}/main/postgresql.conf"
+HBA="/etc/postgresql/${{PGVER}}/main/pg_hba.conf"
+sudo tee "/etc/postgresql/${{PGVER}}/main/conf.d/99-armemu-bench.conf" >/dev/null <<'CFG'
+listen_addresses = '*'
+max_connections = 64
+shared_buffers = '512MB'
+work_mem = '16MB'
+maintenance_work_mem = '128MB'
+max_wal_size = '2GB'
+checkpoint_timeout = '15min'
+synchronous_commit = on
+CFG
+if ! sudo grep -q 'armemu-bench' "$HBA"; then
+  echo "host all all 10.0.2.0/24 scram-sha-256 # armemu-bench" | sudo tee -a "$HBA" >/dev/null
+fi
+sudo systemctl enable postgresql >/dev/null 2>&1 || true
+sudo systemctl restart postgresql
+sudo -u postgres psql -v ON_ERROR_STOP=1 <<'SQL'
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{PG_USER}') THEN
+    CREATE ROLE {PG_USER} WITH LOGIN SUPERUSER PASSWORD '{PG_PASS}';
+  ELSE
+    ALTER ROLE {PG_USER} WITH LOGIN SUPERUSER PASSWORD '{PG_PASS}';
+  END IF;
+END $$;
+SQL
+if ! sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='{PG_DB}'" | grep -qx 1; then
+  sudo -u postgres createdb -O {PG_USER} {PG_DB}
+fi
+"""
+    res = ssh_run(ssh_port, key, script, timeout=900)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"PG setup failed:\n{res.stdout}\n{res.stderr}"
+        )
+    return time.monotonic() - t0
+
+
+def check_guest_health(ssh_port: int, key: Path, smp: int) -> None:
+    res = ssh_run(
+        ssh_port,
+        key,
+        """
+set -e
+systemctl is-system-running --wait || true
+sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service 2>/dev/null || true
+echo "NPROC=$(nproc)"
+echo "FAILED_BEGIN"
+systemctl --failed --no-legend --plain || true
+echo "FAILED_END"
+echo "DMESG_BEGIN"
+sudo dmesg | grep -iE 'kernel panic|BUG:|Oops:|Call Trace:|segfault|unhandled' || true
+echo "DMESG_END"
+""",
+        timeout=120,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"health check failed:\n{res.stderr}")
+    out = res.stdout
+    if f"NPROC={smp}" not in out:
+        raise RuntimeError(f"SMP count mismatch:\n{out}")
+    failed = out.split("FAILED_BEGIN\n", 1)[1].split("FAILED_END", 1)[0]
+    bad_units = [
+        ln.strip() for ln in failed.splitlines()
+        if ln.strip() and ln.strip().split()[0] not in EXPECTED_FAILED_UNITS
+    ]
+    if bad_units:
+        raise RuntimeError(f"unexpected failed systemd units: {bad_units}")
+    dmesg = out.split("DMESG_BEGIN\n", 1)[1].split("DMESG_END", 1)[0].strip()
+    if dmesg:
+        raise RuntimeError(f"suspicious kernel dmesg:\n{dmesg}")
+
+
+def stage_copy_io(pg_port: int, rows: int) -> tuple[float, str]:
+    """Stream deterministic CSV rows over TCP via COPY IN, index, COPY OUT."""
+    t0 = time.monotonic()
+    psql_query(
+        pg_port,
+        "DROP TABLE IF EXISTS bulk_data;"
+        "CREATE TABLE bulk_data("
+        "  id INT PRIMARY KEY,"
+        "  grp INT NOT NULL,"
+        "  val NUMERIC(10, 2) NOT NULL,"
+        "  payload TEXT NOT NULL"
+        ");",
+    )
+
+    # Stream CSV rows directly into psql stdin and hash simultaneously.
+    in_hasher = hashlib.sha256()
+    proc_in = subprocess.Popen(
+        [
+            "psql", "-h", "127.0.0.1", "-p", str(pg_port),
+            "-U", PG_USER, "-d", PG_DB,
+            "-v", "ON_ERROR_STOP=1",
+            "-c", "COPY bulk_data FROM STDIN WITH (FORMAT csv)",
+        ],
+        env=pg_env(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc_in.stdin is not None
+    chunk: list[str] = []
+    for i in range(rows):
+        grp = (i * 37) % 1000
+        val = f"{((i * 13) % 10000) / 100:.2f}"
+        tag = f"armemu-row-{i:07d}-{(i * 2654435761) & 0xffffffff:08x}"
+        line = f"{i},{grp},{val},{tag}\n"
+        chunk.append(line)
+        if len(chunk) >= 4096:
+            raw = "".join(chunk).encode()
+            in_hasher.update(raw)
+            proc_in.stdin.write(raw)
+            chunk.clear()
+    if chunk:
+        raw = "".join(chunk).encode()
+        in_hasher.update(raw)
+        proc_in.stdin.write(raw)
+    proc_in.stdin.close()
+    proc_in.stdin = None
+    _, err = proc_in.communicate(timeout=300)
+    if proc_in.returncode != 0:
+        raise RuntimeError(f"COPY IN failed:\n{err.decode(errors='replace')}")
+    want_sha = in_hasher.hexdigest()
+
+    psql_query(
+        pg_port,
+        "CREATE INDEX idx_bulk_grp ON bulk_data(grp);"
+        "ANALYZE bulk_data;",
+    )
+
+    # Stream ordered rows back over TCP and compare exact SHA-256 digest.
+    out_hasher = hashlib.sha256()
+    proc_out = subprocess.Popen(
+        [
+            "psql", "-h", "127.0.0.1", "-p", str(pg_port),
+            "-U", PG_USER, "-d", PG_DB,
+            "-v", "ON_ERROR_STOP=1",
+            "-c",
+            "COPY (SELECT id, grp, val, payload FROM bulk_data ORDER BY id) "
+            "TO STDOUT WITH (FORMAT csv)",
+        ],
+        env=pg_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc_out.stdout is not None
+    while True:
+        buf = proc_out.stdout.read(65536)
+        if not buf:
+            break
+        out_hasher.update(buf)
+    proc_out.stdout.close()
+    proc_out.stdout = None
+    _, err = proc_out.communicate(timeout=300)
+    if proc_out.returncode != 0:
+        raise RuntimeError(f"COPY OUT failed:\n{err.decode(errors='replace')}")
+    got_sha = out_hasher.hexdigest()
+    if got_sha != want_sha:
+        raise RuntimeError(
+            f"COPY round-trip SHA-256 mismatch: want {want_sha}, got {got_sha}"
+        )
+    return time.monotonic() - t0, want_sha
+
+
+def run_pgbench(
+    pg_port: int, extra_args: list[str], timeout: int = 600
+) -> tuple[float, float | None, str]:
+    t0 = time.monotonic()
+    res = subprocess.run(
+        [
+            "pgbench", "-h", "127.0.0.1", "-p", str(pg_port),
+            "-U", PG_USER, *extra_args, PG_DB,
+        ],
+        env=pg_env(),
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+    )
+    dt = time.monotonic() - t0
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"pgbench {extra_args} failed:\n{res.stdout}\n{res.stderr}"
+        )
+    m = re.search(r"tps\s*=\s*([0-9.]+)", res.stdout)
+    tps = float(m.group(1)) if m else None
+    return dt, tps, res.stdout
+
+
+def psql_tpcb_init(pg_port: int, scale: int) -> float:
+    """Initialize standard TPC-B tables via host psql when pgbench is absent."""
+    t0 = time.monotonic()
+    sql = f"""
+DROP TABLE IF EXISTS pgbench_history, pgbench_tellers,
+  pgbench_accounts, pgbench_branches;
+CREATE TABLE pgbench_branches(
+  bid INT PRIMARY KEY, bbalance INT NOT NULL, filler CHAR(88)
+);
+CREATE TABLE pgbench_tellers(
+  tid INT PRIMARY KEY, bid INT NOT NULL, tbalance INT NOT NULL, filler CHAR(84)
+);
+CREATE TABLE pgbench_accounts(
+  aid INT PRIMARY KEY, bid INT NOT NULL, abalance INT NOT NULL, filler CHAR(84)
+);
+CREATE TABLE pgbench_history(
+  tid INT, bid INT, aid INT, delta INT, mtime TIMESTAMP, filler CHAR(22)
+);
+INSERT INTO pgbench_branches(bid, bbalance)
+  SELECT g, 0 FROM generate_series(1, {scale}) g;
+INSERT INTO pgbench_tellers(tid, bid, tbalance)
+  SELECT g, ((g - 1) / 10) + 1, 0 FROM generate_series(1, {scale * 10}) g;
+INSERT INTO pgbench_accounts(aid, bid, abalance, filler)
+  SELECT g, ((g - 1) / 100000) + 1, 0, ''
+  FROM generate_series(1, {scale * 100000}) g;
+"""
+    psql_query(pg_port, sql, timeout=600)
+    psql_query(
+        pg_port,
+        "VACUUM ANALYZE pgbench_branches, pgbench_tellers, pgbench_accounts;",
+        timeout=300,
+    )
+    return time.monotonic() - t0
+
+
+def _psql_worker(pg_port: int, sql_script: str, timeout: int = 600) -> None:
+    res = subprocess.run(
+        [
+            "psql", "-h", "127.0.0.1", "-p", str(pg_port),
+            "-U", PG_USER, "-d", PG_DB,
+            "-v", "ON_ERROR_STOP=1", "-q",
+        ],
+        env=pg_env(),
+        input=sql_script,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"psql OLTP worker failed:\n{res.stderr}")
+
+
+def psql_tpcb_run(
+    pg_port: int,
+    scale: int,
+    clients: int,
+    txns_per_client: int,
+    read_only: bool,
+) -> tuple[float, float]:
+    """Run concurrent host-to-guest TPC-B workload over TCP via host psql."""
+    n_accts = scale * 100000
+    n_tellers = scale * 10
+    scripts: list[str] = []
+    for cid in range(clients):
+        lines: list[str] = []
+        if read_only:
+            lines.append(
+                "PREPARE ro(int) AS "
+                "SELECT abalance FROM pgbench_accounts WHERE aid = $1;"
+            )
+            state = (cid + 1) * 0x9e3779b9
+            for _ in range(txns_per_client):
+                state = (state * 1664525 + 1013904223) & 0xffffffff
+                aid = (state % n_accts) + 1
+                lines.append(f"EXECUTE ro({aid});")
+        else:
+            lines.append(
+                "PREPARE u_a(int, int) AS "
+                "UPDATE pgbench_accounts SET abalance = abalance + $1 "
+                "WHERE aid = $2;"
+            )
+            lines.append(
+                "PREPARE s_a(int) AS "
+                "SELECT abalance FROM pgbench_accounts WHERE aid = $1;"
+            )
+            lines.append(
+                "PREPARE u_t(int, int) AS "
+                "UPDATE pgbench_tellers SET tbalance = tbalance + $1 "
+                "WHERE tid = $2;"
+            )
+            lines.append(
+                "PREPARE u_b(int, int) AS "
+                "UPDATE pgbench_branches SET bbalance = bbalance + $1 "
+                "WHERE bid = $2;"
+            )
+            lines.append(
+                "PREPARE i_h(int, int, int, int) AS "
+                "INSERT INTO pgbench_history(tid, bid, aid, delta, mtime) "
+                "VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP);"
+            )
+            # Partition branches across clients to avoid deadlock retries on
+            # small scale while still exercising cross-client SMP/WAL locks.
+            state = (cid + 1) * 0x85ebca6b
+            for _ in range(txns_per_client):
+                state = (state * 1664525 + 1013904223) & 0xffffffff
+                bid = (cid % scale) + 1
+                tid = (bid - 1) * 10 + (state % 10) + 1
+                aid = (bid - 1) * 100000 + ((state >> 4) % 100000) + 1
+                delta = int((state % 10001) - 5000)
+                lines.append(
+                    f"BEGIN; EXECUTE u_a({delta}, {aid}); EXECUTE s_a({aid}); "
+                    f"EXECUTE u_t({delta}, {tid}); EXECUTE u_b({delta}, {bid}); "
+                    f"EXECUTE i_h({tid}, {bid}, {aid}, {delta}); COMMIT;"
+                )
+        scripts.append("\n".join(lines) + "\n")
+
+    t0 = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=clients) as ex:
+        futs = [ex.submit(_psql_worker, pg_port, sc) for sc in scripts]
+        for f in futs:
+            f.result()
+    dt = time.monotonic() - t0
+    tps = (clients * txns_per_client) / dt
+    return dt, tps
+
+
+def stage_analytical(pg_port: int) -> tuple[float, str]:
+    """Run CPU/memory/join/sort/JSONB/crypto queries and verify digest."""
+    t0 = time.monotonic()
+    sql = """
+WITH grp_stats AS (
+  SELECT
+    grp,
+    count(*) AS cnt,
+    round(sum(val)::numeric, 2) AS sum_val,
+    min(payload) AS min_p,
+    max(payload) AS max_p,
+    row_number() OVER (ORDER BY sum(val) DESC, grp ASC) AS rnk
+  FROM bulk_data
+  GROUP BY grp
+),
+acct_stats AS (
+  SELECT
+    b.bid,
+    count(a.aid) AS accts,
+    sum(a.abalance) AS sum_bal,
+    jsonb_build_object(
+      'bid', b.bid,
+      'accts', count(a.aid),
+      'min_aid', min(a.aid),
+      'max_aid', max(a.aid)
+    ) AS summary_json
+  FROM pgbench_branches b
+  JOIN pgbench_accounts a ON a.bid = b.bid
+  GROUP BY b.bid
+)
+SELECT md5(
+  (SELECT string_agg(
+     format('%s:%s:%s:%s:%s', grp, cnt, sum_val, min_p, rnk), '|' ORDER BY grp
+   ) FROM grp_stats WHERE rnk <= 250)
+  || '||' ||
+  (SELECT string_agg(
+     format('%s:%s:%s:%s', bid, accts, sum_bal, summary_json::text), '|' ORDER BY bid
+   ) FROM acct_stats)
+);
+"""
+    digest = psql_query(pg_port, sql, timeout=300)
+    if len(digest) != 32:
+        raise RuntimeError(f"unexpected analytical digest: {digest!r}")
+    return time.monotonic() - t0, digest
+
+
+def verify_pg_invariants(pg_port: int, copy_rows: int, scale: int) -> str:
+    """Verify TPC-B balance conservation and bulk_data integrity."""
+    out = psql_query(
+        pg_port,
+        "SELECT format('%s:%s:%s:%s:%s',"
+        "  (SELECT count(*) FROM bulk_data),"
+        "  (SELECT count(*) FROM pgbench_accounts),"
+        "  (SELECT coalesce(sum(abalance), 0) FROM pgbench_accounts),"
+        "  (SELECT coalesce(sum(bbalance), 0) FROM pgbench_branches),"
+        "  (SELECT coalesce(sum(tbalance), 0) FROM pgbench_tellers)"
+        ");",
+    )
+    parts = out.split(":")
+    if len(parts) != 5:
+        raise RuntimeError(f"unexpected invariant output: {out!r}")
+    b_cnt, a_cnt, a_sum, b_sum, t_sum = (int(x) for x in parts)
+    if b_cnt != copy_rows:
+        raise RuntimeError(f"bulk_data count mismatch: {b_cnt} != {copy_rows}")
+    if a_cnt != scale * 100000:
+        raise RuntimeError(f"accounts count mismatch: {a_cnt} != {scale * 100000}")
+    if not (a_sum == b_sum == t_sum):
+        raise RuntimeError(
+            f"TPC-B balance invariant broken: a={a_sum}, b={b_sum}, t={t_sum}"
+        )
+    return out
+
+
+def shutdown_and_check(
+    vm: subprocess.Popen, ssh_port: int, key: Path, overlay: Path
+) -> tuple[float, float]:
+    """Read VmHWM, cleanly power off guest via PSCI, and qemu-img check."""
+    status = Path(f"/proc/{vm.pid}/status").read_text()
+    m = re.search(r"VmHWM:\s+(\d+)", status)
+    peak_mib = int(m.group(1)) / 1024.0 if m else 0.0
+    t0 = time.monotonic()
+    try:
+        ssh_run(ssh_port, key, "sudo poweroff", timeout=15)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    rc = vm.wait(timeout=90)
+    dt = time.monotonic() - t0
+    if rc != 0:
+        raise RuntimeError(f"unclean guest poweroff rc={rc}")
+    chk = subprocess.run(
+        ["qemu-img", "check", str(overlay)],
+        text=True,
+        capture_output=True,
+    )
+    if chk.returncode != 0 or "No errors were found" not in chk.stdout:
+        raise RuntimeError(f"qemu-img check failed:\n{chk.stdout}\n{chk.stderr}")
+    return dt, peak_mib
+
+
+def launch_vm(
+    cmd: list[str], env: dict[str, str], log_path: Path
+) -> tuple[subprocess.Popen, object]:
+    log_f = log_path.open("wb")
+    vm = subprocess.Popen(
+        cmd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=log_f,
+        stderr=subprocess.STDOUT,
+    )
+    return vm, log_f
+
+
+def prepare_base_image(
+    args: argparse.Namespace, guest_dir: Path, base: Path, dest: Path
+) -> int:
+    """Create a pre-configured PostgreSQL QCOW2 overlay for fast A/B runs."""
+    if dest.parent.resolve() != base.parent.resolve():
+        raise SystemExit(
+            f"--prepare-base {dest} must reside in {base.parent} "
+            "(QCOW2 backing confinement)"
+        )
+    key = guest_dir / "id_ed25519"
+    root_uuid = (guest_dir / "root-uuid").read_text().strip()
+    tmp_overlay = base.parent / f".pg-prep-{os.getpid()}.qcow2"
+    log_path = base.parent / f".pg-prep-{os.getpid()}.log"
+    subprocess.run(
+        [
+            "qemu-img", "create", "-f", "qcow2",
+            "-b", base.name, "-F", "qcow2", str(tmp_overlay),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    ssh_port, pg_port = free_port(), free_port()
+    cmd = vm_command(
+        "armemu", args, guest_dir, tmp_overlay, root_uuid, ssh_port, pg_port
+    )
+    failed = False
+    try:
+        print(f"=== Preparing PostgreSQL base image -> {dest} ===", file=sys.stderr)
+        vm, log_f = launch_vm(cmd, os.environ.copy(), log_path)
+        try:
+            boot_s = wait_for_ssh(vm, ssh_port, key)
+            print(f"  boot_to_ssh         ok ({boot_s:.2f}s)", file=sys.stderr)
+            inst_s = install_and_configure_pg(ssh_port, key)
+            print(f"  install_config_pg   ok ({inst_s:.2f}s)", file=sys.stderr)
+            pg_s = wait_for_pg(vm, pg_port, timeout=60)
+            ver = psql_query(pg_port, "SELECT version();")
+            print(f"  pg_ready            ok ({pg_s:.2f}s) {ver.split(',')[0]}",
+                  file=sys.stderr)
+            ssh_run(
+                ssh_port,
+                key,
+                "sudo systemctl mask --now apt-daily.timer apt-daily-upgrade.timer "
+                "unattended-upgrades.service >/dev/null 2>&1 || true",
+                timeout=30,
+            )
+            psql_query(pg_port, "CHECKPOINT;")
+            off_s, _ = shutdown_and_check(vm, ssh_port, key, tmp_overlay)
+            print(f"  poweroff+check      ok ({off_s:.2f}s)", file=sys.stderr)
+        finally:
+            if vm.poll() is None:
+                vm.kill()
+                vm.wait()
+            log_f.close()
+        tmp_overlay.replace(dest)
+        print(f"  saved base image    {dest}", file=sys.stderr)
+        return 0
+    except Exception:
+        failed = True
+        raise
+    finally:
+        tmp_overlay.unlink(missing_ok=True)
+        if not failed and not args.keep_logs:
+            log_path.unlink(missing_ok=True)
+
+
+def run_one(
+    engine: str,
+    round_idx: int,
+    args: argparse.Namespace,
+    guest_dir: Path,
+    base: Path,
+    use_pgbench: bool,
+) -> dict:
+    key = guest_dir / "id_ed25519"
+    root_uuid = (guest_dir / "root-uuid").read_text().strip()
+    tag = f"pg-{engine}-r{round_idx}-{os.getpid()}"
+    overlay = base.parent / f".overlay-{tag}.qcow2"
+    log1 = base.parent / f".console-{tag}-1.log"
+    log2 = base.parent / f".console-{tag}-2.log"
+    subprocess.run(
+        [
+            "qemu-img", "create", "-f", "qcow2",
+            "-b", base.name, "-F", "qcow2", str(overlay),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    env = os.environ.copy()
+    if engine == "armemu" and args.stats_dir:
+        args.stats_dir.mkdir(parents=True, exist_ok=True)
+        env["ARMEMU_STATS"] = str(args.stats_dir / f"{tag}.stats")
+
+    timings: dict[str, float] = {}
+    metrics: dict[str, float | str] = {}
+    failed = False
+    print(
+        f"=== [{round_idx}] {engine} (cpu={args.cpu}, smp={args.smp}, "
+        f"scale={args.scale}, c={args.clients}) ===",
+        file=sys.stderr,
+    )
+    try:
+        # Boot 1: setup (if needed), COPY I/O, pgbench RW+RO, analytical, poweroff.
+        ssh_port, pg_port = free_port(), free_port()
+        cmd = vm_command(
+            engine, args, guest_dir, overlay, root_uuid, ssh_port, pg_port
+        )
+        vm, log_f = launch_vm(cmd, env, log1)
+        try:
+            boot_s = wait_for_pg(vm, pg_port, timeout=300)
+            timings["boot_to_pg"] = round(boot_s, 3)
+            print(f"  {'boot_to_pg':<22} ok ({boot_s:.2f}s)", file=sys.stderr)
+
+            check_guest_health(ssh_port, key, args.smp)
+
+            dt, copy_sha = stage_copy_io(pg_port, args.copy_rows)
+            timings["pg_copy_io"] = round(dt, 3)
+            metrics["copy_sha256"] = copy_sha[:16]
+            print(f"  {'pg_copy_io':<22} ok ({dt:.2f}s)", file=sys.stderr)
+
+            if use_pgbench:
+                dt, _, _ = run_pgbench(
+                    pg_port, ["-i", "-q", "-s", str(args.scale)]
+                )
+            else:
+                dt = psql_tpcb_init(pg_port, args.scale)
+            timings["pgbench_init"] = round(dt, 3)
+            print(f"  {'pgbench_init':<22} ok ({dt:.2f}s)", file=sys.stderr)
+
+            if use_pgbench:
+                dt, rw_tps, _ = run_pgbench(
+                    pg_port,
+                    [
+                        "-c", str(args.clients),
+                        "-j", str(args.jobs),
+                        "-t", str(args.rw_txns),
+                        "-M", "prepared",
+                    ],
+                )
+            else:
+                dt, rw_tps = psql_tpcb_run(
+                    pg_port, args.scale, args.clients, args.rw_txns, False
+                )
+            timings["pgbench_oltp_rw"] = round(dt, 3)
+            if rw_tps is not None:
+                metrics["oltp_rw_tps"] = round(rw_tps, 1)
+            print(
+                f"  {'pgbench_oltp_rw':<22} ok ({dt:.2f}s, {rw_tps:.1f} tps)",
+                file=sys.stderr,
+            )
+
+            if use_pgbench:
+                dt, ro_tps, _ = run_pgbench(
+                    pg_port,
+                    [
+                        "-S",
+                        "-c", str(args.clients),
+                        "-j", str(args.jobs),
+                        "-t", str(args.ro_txns),
+                        "-M", "prepared",
+                    ],
+                )
+            else:
+                dt, ro_tps = psql_tpcb_run(
+                    pg_port, args.scale, args.clients, args.ro_txns, True
+                )
+            timings["pgbench_oltp_ro"] = round(dt, 3)
+            if ro_tps is not None:
+                metrics["oltp_ro_tps"] = round(ro_tps, 1)
+            print(
+                f"  {'pgbench_oltp_ro':<22} ok ({dt:.2f}s, {ro_tps:.1f} tps)",
+                file=sys.stderr,
+            )
+
+            dt, ana_digest = stage_analytical(pg_port)
+            timings["pg_analytical"] = round(dt, 3)
+            metrics["analytical_md5"] = ana_digest
+            print(
+                f"  {'pg_analytical':<22} ok ({dt:.2f}s, md5={ana_digest[:12]})",
+                file=sys.stderr,
+            )
+
+            pre_inv = verify_pg_invariants(pg_port, args.copy_rows, args.scale)
+            psql_query(pg_port, "CHECKPOINT;")
+            off1_s, peak1 = shutdown_and_check(vm, ssh_port, key, overlay)
+            timings["poweroff_1"] = round(off1_s, 3)
+            print(
+                f"  {'poweroff_1+check':<22} ok ({off1_s:.2f}s, rss={peak1:.0f} MiB)",
+                file=sys.stderr,
+            )
+        finally:
+            if vm.poll() is None:
+                vm.kill()
+                vm.wait()
+            log_f.close()
+
+        # Boot 2: verify persisted data & invariants survive full OS reboot.
+        ssh_port2, pg_port2 = free_port(), free_port()
+        cmd2 = vm_command(
+            engine, args, guest_dir, overlay, root_uuid, ssh_port2, pg_port2
+        )
+        t_rb = time.monotonic()
+        vm2, log_f2 = launch_vm(cmd2, env, log2)
+        try:
+            wait_for_pg(vm2, pg_port2, timeout=300)
+            check_guest_health(ssh_port2, key, args.smp)
+            post_inv = verify_pg_invariants(pg_port2, args.copy_rows, args.scale)
+            if post_inv != pre_inv:
+                raise RuntimeError(
+                    f"post-reboot invariant drift: pre={pre_inv} post={post_inv}"
+                )
+            _, ana_post = stage_analytical(pg_port2)
+            if ana_post != ana_digest:
+                raise RuntimeError(
+                    f"post-reboot analytical drift: {ana_digest} != {ana_post}"
+                )
+            _, peak2 = shutdown_and_check(vm2, ssh_port2, key, overlay)
+            rb_s = time.monotonic() - t_rb
+            timings["reboot_durability"] = round(rb_s, 3)
+            print(f"  {'reboot_durability':<22} ok ({rb_s:.2f}s)", file=sys.stderr)
+        finally:
+            if vm2.poll() is None:
+                vm2.kill()
+                vm2.wait()
+            log_f2.close()
+
+        peak_mib = round(max(peak1, peak2), 1)
+        total_s = round(sum(timings.values()), 3)
+        sample = {
+            "engine": engine,
+            "round": round_idx,
+            "cpu": args.cpu,
+            "smp": args.smp,
+            "scale": args.scale,
+            "clients": args.clients,
+            "peak_rss_mib": peak_mib,
+            "timings": timings,
+            "metrics": metrics,
+            "total_s": total_s,
+        }
+        print(json.dumps(sample), flush=True)
+        return sample
+    except Exception:
+        failed = True
+        print(f"  [failure logs kept: {log1}, {log2}]", file=sys.stderr)
+        raise
+    finally:
+        overlay.unlink(missing_ok=True)
+        if not failed and not args.keep_logs:
+            log1.unlink(missing_ok=True)
+            log2.unlink(missing_ok=True)
+
+
+def summarize(samples: list[dict]) -> dict:
+    by_eng: dict[str, list[dict]] = {}
+    for s in samples:
+        by_eng.setdefault(s["engine"], []).append(s)
+
+    medians: dict[str, dict] = {}
+    for eng, rows in by_eng.items():
+        stage_meds = {
+            k: round(statistics.median(r["timings"][k] for r in rows), 3)
+            for k in rows[0]["timings"]
+        }
+        tps_meds = {}
+        for k in ("oltp_rw_tps", "oltp_ro_tps"):
+            vals = [r["metrics"][k] for r in rows if k in r["metrics"]]
+            if vals:
+                tps_meds[k] = round(statistics.median(vals), 1)
+        medians[eng] = {
+            "timings": stage_meds,
+            "tps": tps_meds,
+            "total_s": round(statistics.median(r["total_s"] for r in rows), 3),
+            "peak_rss_mib": round(
+                statistics.median(r["peak_rss_mib"] for r in rows), 1
+            ),
+        }
+
+    summary: dict = {"medians": medians}
+    if "armemu" in medians and "qemu" in medians:
+        a_dig = {r["metrics"]["copy_sha256"] for r in by_eng["armemu"]}
+        q_dig = {r["metrics"]["copy_sha256"] for r in by_eng["qemu"]}
+        if a_dig != q_dig:
+            raise RuntimeError(f"COPY digest mismatch armemu={a_dig} qemu={q_dig}")
+        a_ana = {r["metrics"]["analytical_md5"] for r in by_eng["armemu"]}
+        q_ana = {r["metrics"]["analytical_md5"] for r in by_eng["qemu"]}
+        if a_ana != q_ana:
+            raise RuntimeError(
+                f"analytical digest mismatch armemu={a_ana} qemu={q_ana}"
+            )
+        speedups = {
+            k: round(medians["qemu"]["timings"][k] / medians["armemu"]["timings"][k], 3)
+            for k in medians["armemu"]["timings"]
+            if medians["armemu"]["timings"][k] > 0
+        }
+        speedups["total"] = round(
+            medians["qemu"]["total_s"] / medians["armemu"]["total_s"], 3
+        )
+        summary["speedup_vs_qemu"] = speedups
+    return summary
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument(
+        "dir", nargs="?", type=Path, default=REPO / "target" / "ubuntu-installed",
+        help="Directory holding Image, initrd.img, id_ed25519, root-uuid",
+    )
+    p.add_argument("--base", type=Path, default=None,
+                   help="Base QCOW2 image (default: <dir>/ubuntu-26.04-pg.qcow2)")
+    p.add_argument("--prepare-base", type=Path, default=None,
+                   help="Install & configure PostgreSQL onto a new QCOW2 base")
+    p.add_argument("--only", choices=["armemu", "qemu"], default=None)
+    p.add_argument("--runs", type=int, default=1)
+    p.add_argument("--armemu", type=Path, default=DEFAULT_ARMEMU)
+    p.add_argument("--qemu", default=DEFAULT_QEMU)
+    p.add_argument("--cpu", choices=["cortex-a57", "neoverse-n1"],
+                   default="neoverse-n1")
+    p.add_argument("--smp", type=int, default=4)
+    p.add_argument("--mem", type=int, default=4096)
+    p.add_argument("--scale", type=int, default=10)
+    p.add_argument("--clients", type=int, default=8)
+    p.add_argument("--jobs", type=int, default=4)
+    p.add_argument("--rw-txns", type=int, default=250)
+    p.add_argument("--ro-txns", type=int, default=1500)
+    p.add_argument("--copy-rows", type=int, default=200000)
+    p.add_argument("--stats-dir", type=Path, default=None)
+    p.add_argument("--json-out", type=Path, default=None)
+    p.add_argument("--keep-logs", action="store_true")
+    return p.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    need_qemu = args.prepare_base is None and args.only != "armemu"
+    use_pgbench = require_host_tools(args.qemu, need_qemu)
+    if args.prepare_base is None:
+        driver = "pgbench" if use_pgbench else "concurrent-psql"
+        print(f"=== Host OLTP driver: {driver} ===", file=sys.stderr)
+
+    guest_dir = args.dir.resolve()
+    for name in ("Image", "initrd.img", "id_ed25519", "root-uuid"):
+        if not (guest_dir / name).exists():
+            raise SystemExit(f"missing guest artifact: {guest_dir / name}")
+
+    if args.prepare_base is not None:
+        src = (args.base or (guest_dir / "ubuntu-26.04.qcow2")).resolve()
+        if not src.exists():
+            raise SystemExit(f"missing source base image: {src}")
+        return prepare_base_image(args, guest_dir, src, args.prepare_base.resolve())
+
+    base = (args.base or (guest_dir / "ubuntu-26.04-pg.qcow2")).resolve()
+    if not base.exists():
+        raise SystemExit(
+            f"missing PostgreSQL base image: {base}\n"
+            f"create it once with: tools/bench-pg {args.dir} "
+            f"--prepare-base {base}"
+        )
+
+    samples: list[dict] = []
+    for r in range(args.runs):
+        if args.only:
+            order = [args.only]
+        else:
+            order = ["armemu", "qemu"] if r % 2 == 0 else ["qemu", "armemu"]
+        for eng in order:
+            samples.append(run_one(eng, r + 1, args, guest_dir, base, use_pgbench))
+
+    summary = summarize(samples)
+    print(json.dumps(summary, indent=2), flush=True)
+    if args.json_out:
+        args.json_out.write_text(
+            json.dumps({"samples": samples, **summary}, indent=2) + "\n"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -310,10 +310,15 @@ impl Tlb {
         self.counts.full_flushes += 1;
     }
 
-    pub fn flush_asid(&mut self, asid: u16) {
+    /// Flushes all entries belonging to `asid` and returns `true` if any TLB
+    /// set actually held `asid` (allowing callers to skip `JitL1` invalidation
+    /// on remote vCPUs that never cached that ASID).
+    pub fn flush_asid(&mut self, asid: u16) -> bool {
         self.counts.asid_flushes += 1;
+        let mut matched = false;
         for (idx, set) in self.sets.iter_mut().enumerate() {
             if set.asid == Some(asid) {
+                matched = true;
                 set.entries.fill(Entry {
                     tag: EMPTY,
                     addend: 0,
@@ -330,6 +335,7 @@ impl Tlb {
                 }
             }
         }
+        matched
     }
 
     /// Clears EL1 (`user=false`) Read and Write TLB slots when an EL0-accessible

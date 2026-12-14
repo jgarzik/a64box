@@ -622,8 +622,9 @@ impl Cpu {
             }
             (0, 8, 3 | 7, 2) => {
                 let asid = self.regime.mask_asid((value >> 48) as u16);
-                self.tlb.flush_asid(asid);
-                self.invalidate_fetch();
+                if self.tlb.flush_asid(asid) {
+                    self.invalidate_fetch();
+                }
                 if crm == 3 {
                     self.shootdown_tlb(board, TlbOp::Asid(asid));
                 }

@@ -14,8 +14,8 @@
 use super::super::TIMER_HZ;
 use super::super::crypto;
 use super::super::decode::{
-    Address, AtomicOp, Binary, Bitfield, CryptoOp, Data, FpBinary, FpUnary, Index, Insn, Logic,
-    MoveWide, Multiply, Round, Select, Shift, Unary,
+    Address, AtomicOp, BarrierKind, Binary, Bitfield, CryptoOp, Data, FpBinary, FpUnary, Index,
+    Insn, Logic, MoveWide, Multiply, Round, Select, Shift, Unary,
 };
 use super::super::mmu::Access;
 use super::super::sysreg::{
@@ -24,17 +24,22 @@ use super::super::sysreg::{
 };
 use super::simd_lift;
 use super::{
-    EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_SP_ALIGN, L1_SLOTS, STATUS_EXCL_FAIL,
-    STATUS_SMC, jit_atomic_rmw, jit_cas, jit_clock_now, jit_clrex, jit_crc, jit_dc_zva_slow,
-    jit_ldp_slow, jit_ldxr, jit_load_slow, jit_store_slow, jit_stp_slow, jit_stxr, jit_sync_tlb,
-    jit_vldp_slow, jit_vload_slow, jit_vstore_slow, jit_vstp_slow,
+    EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_SP_ALIGN, L1_SLOTS, PATCH_NOP8, RSB_SLOTS,
+    STATUS_EXCL_FAIL, STATUS_SMC, jit_atomic_rmw, jit_cas, jit_clock_now, jit_clrex, jit_crc,
+    jit_dc_zva_slow, jit_ldp_slow, jit_ldxr, jit_load_slow, jit_patch_rsb_slot, jit_store_slow,
+    jit_stp_slow, jit_stxr, jit_sync_tlb, jit_vldp_slow, jit_vload_slow, jit_vstore_slow,
+    jit_vstp_slow,
 };
 use crate::board::Board;
 use crate::cpu::Cpu;
+use cranelift_codegen::FinalizedRelocTarget;
+use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::immediates::Imm64;
 use cranelift_codegen::ir::{
-    AbiParam, Block, InstBuilder, MemFlagsData, SigRef, Signature, StackSlot, StackSlotData,
-    StackSlotKind, Value,
+    AbiParam, Block, ExtFuncData, ExternalName, FuncRef, GlobalValueData, InstBuilder,
+    MemFlagsData, SigRef, Signature, StackSlot, StackSlotData, StackSlotKind, UserExternalName,
+    Value,
     types::{I8, I8X16, I16, I32, I64, I64X2},
 };
 use cranelift_codegen::isa::{CallConv, TargetIsa};
@@ -56,37 +61,57 @@ pub const FLAG_EL0_VCT: u8 = 1 << 7;
 
 const MAX_BLOCKS: usize = 4;
 const MAX_INSNS: usize = 64;
+const MAX_DIRECT_EXITS: usize = 4;
+const MAX_RSB_SLOTS: usize = 8;
+
+// Internal exit-hint codes passed to `exit_blk` in the `ret_code` parameter.
+// All continue/hint codes satisfy `(code & 3) == 0` so `ret_blk` masks with
+// `& 3` to return exact `EXIT_CONTINUE` (0) while preserving 1/2/3 statuses.
+const EXIT_HINT_RET: u64 = 0x10;
+const EXIT_HINT_DIRECT_BASE: u64 = 0x20;
+const NS_DIRECT_EXIT: u32 = 1;
+const NS_RSB_SLOT: u32 = 2;
 
 // Exact compile-time offsets into `#[repr(C)] Cpu` (with `ArchState` at offset 0).
-const OFF_X0: i32 = offset_of!(Cpu, arch) as i32;
-const OFF_SP: i32 = (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, sp)) as i32;
-const OFF_PC: i32 = (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, pc)) as i32;
-const OFF_NZCV: i32 = (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, nzcv)) as i32;
+pub(super) const OFF_X0: i32 = offset_of!(Cpu, arch) as i32;
+pub(super) const OFF_SP: i32 =
+    (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, sp)) as i32;
+pub(super) const OFF_PC: i32 =
+    (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, pc)) as i32;
+pub(super) const OFF_NZCV: i32 =
+    (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, nzcv)) as i32;
 const OFF_DAIF: i32 = (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, daif)) as i32;
 pub(super) const OFF_FPCR: i32 =
     (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, fpcr)) as i32;
 pub(super) const OFF_FPSR: i32 =
     (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, fpsr)) as i32;
-const OFF_V0: i32 = (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, v)) as i32;
-const OFF_TLB_TABLES: i32 = offset_of!(Cpu, tlb) as i32;
-const OFF_COUNTDOWN: i32 = offset_of!(Cpu, countdown) as i32;
-const OFF_INSTRUCTIONS: i32 = offset_of!(Cpu, instructions) as i32;
+pub(super) const OFF_V0: i32 =
+    (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, v)) as i32;
+pub(super) const OFF_TLB_TABLES: i32 = offset_of!(Cpu, tlb) as i32;
+pub(super) const OFF_COUNTDOWN: i32 = offset_of!(Cpu, countdown) as i32;
+pub(super) const OFF_INSTRUCTIONS: i32 = offset_of!(Cpu, instructions) as i32;
 const OFF_BANKED_SP0: i32 = offset_of!(Cpu, banked_sp) as i32;
 const OFF_CPU_TLB_EPOCH: i32 = offset_of!(Cpu, tlb_epoch) as i32;
 const OFF_CPU_CODE_EPOCH: i32 =
     (offset_of!(Cpu, jit) + offset_of!(super::JitState, code_epoch)) as i32;
 const OFF_RAM_CODE_EPOCH_PTR: i32 = offset_of!(Cpu, ram_code_epoch) as i32;
 const OFF_CPU_IRQ: i32 = offset_of!(Cpu, irq) as i32;
-const OFF_TPIDR_EL0: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, tpidr_el0)) as i32;
-const OFF_TPIDRRO_EL0: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, tpidrro_el0)) as i32;
-const OFF_TPIDR_EL1: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, tpidr_el1)) as i32;
-const OFF_L1_PTR: i32 = (offset_of!(Cpu, jit) + offset_of!(super::JitState, l1)) as i32;
-const OFF_L1_RX_BASE: i32 = OFF_L1_PTR + 8;
-const OFF_L1_EPOCH: i32 = OFF_L1_PTR + 16;
+pub(super) const OFF_TPIDR_EL0: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, tpidr_el0)) as i32;
+pub(super) const OFF_TPIDRRO_EL0: i32 =
+    (offset_of!(Cpu, sys) + offset_of!(Sys, tpidrro_el0)) as i32;
+pub(super) const OFF_TPIDR_EL1: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, tpidr_el1)) as i32;
+pub(super) const OFF_L1_PTR: i32 = (offset_of!(Cpu, jit) + offset_of!(super::JitState, l1)) as i32;
+pub(super) const OFF_L1_RX_BASE: i32 = OFF_L1_PTR + 8;
+pub(super) const OFF_L1_EPOCH: i32 = OFF_L1_PTR + 16;
+pub(super) const OFF_RSB_TOP: i32 =
+    (offset_of!(Cpu, jit) + offset_of!(super::JitState, rsb_top)) as i32;
+pub(super) const OFF_RSB: i32 = (offset_of!(Cpu, jit) + offset_of!(super::JitState, rsb)) as i32;
+pub(super) const OFF_T1_HITS: i32 =
+    (offset_of!(Cpu, jit) + offset_of!(super::JitState, t1_hits)) as i32;
 const OFF_BOARD_TLB_EPOCH: i32 = offset_of!(Board, tlb_epoch) as i32;
 
-const TLB_SLOTS: i64 = 1024;
-const TLB_ENTRY_BYTES: i64 = 16;
+pub(super) const TLB_SLOTS: i64 = 1024;
+pub(super) const TLB_ENTRY_BYTES: i64 = 16;
 
 /// Shared immutable host TargetIsa (built once per process).
 static HOST_ISA: OnceLock<Arc<dyn TargetIsa>> = OnceLock::new();
@@ -113,6 +138,9 @@ pub fn host_isa() -> &'static Arc<dyn TargetIsa> {
 pub struct Compiler {
     ctx: Context,
     fbc: FunctionBuilderContext,
+    /// Reused buffer for appending trailing direct-link stubs and RSB slots
+    /// with zero per-compile heap allocations.
+    final_buf: Vec<u8>,
 }
 
 impl Default for Compiler {
@@ -120,6 +148,7 @@ impl Default for Compiler {
         Self {
             ctx: Context::new(),
             fbc: FunctionBuilderContext::new(),
+            final_buf: Vec::with_capacity(2048),
         }
     }
 }
@@ -155,7 +184,7 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
         | Insn::CompareBranch { .. }
         | Insn::TestBranch { .. }
         | Insn::BranchReg { .. }
-        | Insn::Barrier
+        | Insn::Barrier(_)
         | Insn::Clrex
         | Insn::LoadExclusive { .. }
         | Insn::StoreExclusive { .. }
@@ -898,8 +927,18 @@ pub(super) struct LiftEnv<'a, 'b> {
     /// changes inside a JIT block and cannot match high-half (`bit 55 == 1`) VAs.
     user_tlb0: Option<Value>,
     exit_blk: Block,
+    sig_tail: SigRef,
     helper_cc: CallConv,
     sigs: [Option<SigRef>; 9],
+    /// Direct intra-page exit targets (`(target_idx, FuncRef)`), capped at `MAX_DIRECT_EXITS`.
+    direct_exits: [(usize, Option<FuncRef>); MAX_DIRECT_EXITS],
+    n_direct_exits: usize,
+    /// Number of trailing 4-byte RSB return-offset slots emitted for `BL`/`BLR`.
+    n_rsb_slots: usize,
+    /// Whether this region contains a `RET` (`BranchReg { link: false, rn: 30 }`).
+    has_ret: bool,
+    /// Non-zero when direct linking and RSB slot patching are enabled.
+    enable_linking: bool,
     _marker: std::marker::PhantomData<&'b ()>,
 }
 
@@ -1233,6 +1272,109 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             .ins()
             .store(mem, updated, self.cpu_ptr, OFF_INSTRUCTIONS);
         cd_clamped
+    }
+
+    /// Allocates or reuses a direct intra-page exit slot for `target_idx`,
+    /// returning its `EXIT_HINT_DIRECT_*` code, or `EXIT_CONTINUE` if the cap
+    /// is reached or linking is disabled.
+    fn alloc_direct_exit(&mut self, target_idx: usize) -> u64 {
+        if !self.enable_linking {
+            return EXIT_CONTINUE;
+        }
+        for (i, &(t, _)) in self
+            .direct_exits
+            .iter()
+            .enumerate()
+            .take(self.n_direct_exits)
+        {
+            if t == target_idx {
+                return EXIT_HINT_DIRECT_BASE + ((i as u64) << 2);
+            }
+        }
+        if self.n_direct_exits >= MAX_DIRECT_EXITS {
+            return EXIT_CONTINUE;
+        }
+        let id = self.n_direct_exits;
+        let uref = self
+            .b
+            .func
+            .declare_imported_user_function(UserExternalName::new(NS_DIRECT_EXIT, id as u32));
+        let fref = self.b.func.import_function(ExtFuncData {
+            name: ExternalName::user(uref),
+            signature: self.sig_tail,
+            colocated: true,
+            patchable: false,
+        });
+        self.direct_exits[id] = (target_idx, Some(fref));
+        self.n_direct_exits += 1;
+        EXIT_HINT_DIRECT_BASE + ((id as u64) << 2)
+    }
+
+    /// Emits an inline Software RSB push for `BL`/`BLR` whose same-page return
+    /// continuation is `ret_va` (`idx + 1 < 1024`). Reads a 4-byte trailing
+    /// `ret_rx_off` slot via RIP-relative `lea`, calling `jit_patch_rsb_slot`
+    /// only on the cold unpatched path (`u32::MAX`).
+    fn emit_rsb_push(&mut self, ret_va: Value) {
+        if !self.enable_linking || self.n_rsb_slots >= MAX_RSB_SLOTS {
+            return;
+        }
+        let id = self.n_rsb_slots;
+        self.n_rsb_slots += 1;
+        let uref = self
+            .b
+            .func
+            .declare_imported_user_function(UserExternalName::new(NS_RSB_SLOT, id as u32));
+        let gv = self.b.func.create_global_value(GlobalValueData::Symbol {
+            name: ExternalName::user(uref),
+            offset: Imm64::new(0),
+            colocated: true,
+            tls: false,
+        });
+        let slot_addr = self.b.ins().symbol_value(I64, gv);
+        let mem = MemFlagsData::trusted();
+        let cached = self.b.ins().load(I32, mem, slot_addr, 0);
+        let is_empty = self.b.ins().icmp_imm_s(IntCC::Equal, cached, -1);
+
+        let patch_blk = self.b.create_block();
+        self.b.set_cold_block(patch_blk);
+        let push_blk = self.b.create_block();
+        self.b.append_block_param(push_blk, I32);
+        self.b
+            .ins()
+            .brif(is_empty, patch_blk, &[], push_blk, &[cached.into()]);
+
+        self.b.switch_to_block(patch_blk);
+        let meta = self
+            .b
+            .ins()
+            .iconst(I64, ((2u64 << 8) | (self.flags as u64)) as i64);
+        let res64 = self.emit_helper_call(
+            HelperSig::R5,
+            jit_patch_rsb_slot as *const () as usize,
+            &[self.cpu_ptr, self.board_ptr, ret_va, slot_addr, meta],
+        );
+        let res32 = self.b.ins().ireduce(I32, res64);
+        self.b.ins().jump(push_blk, &[res32.into()]);
+
+        self.b.switch_to_block(push_blk);
+        let rx_off = self.b.block_params(push_blk)[0];
+        let top = self.b.ins().load(I32, mem, self.cpu_ptr, OFF_RSB_TOP);
+        let next_raw = self.b.ins().iadd_imm_s(top, 1);
+        let next_top = self.b.ins().band_imm_u(next_raw, (RSB_SLOTS - 1) as i64);
+        self.b.ins().store(mem, next_top, self.cpu_ptr, OFF_RSB_TOP);
+
+        let idx64 = self.b.ins().uextend(I64, top);
+        let byte_off = self.b.ins().ishl_imm_u(idx64, 4);
+        let entry_ptr = self.b.ins().iadd(self.cpu_ptr, byte_off);
+        self.b.ins().store(mem, ret_va, entry_ptr, OFF_RSB);
+        self.b.ins().store(mem, rx_off, entry_ptr, OFF_RSB + 12);
+
+        let epoch_sh = self.b.ins().load(I32, mem, self.cpu_ptr, OFF_L1_EPOCH);
+        let want_meta = self.b.ins().bor_imm_u(epoch_sh, self.flags as i64);
+        let valid = self.b.ins().icmp_imm_s(IntCC::NotEqual, rx_off, -1);
+        let zero32 = self.b.ins().iconst(I32, 0);
+        let store_meta = self.b.ins().select(valid, want_meta, zero32);
+        self.b.ins().store(mem, store_meta, entry_ptr, OFF_RSB + 8);
     }
 
     pub(super) fn emit_exit(&mut self, next_pc: Value, extra_retired: i64, code: u64) {
@@ -1747,6 +1889,495 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.b
             .ins()
             .brif(hit, hit_blk, &[host.into()], miss_blk, &[]);
+    }
+
+    /// Extends a zero-extended raw loaded `I64` according to `size` and `data`.
+    fn emit_extend_loaded(&mut self, loaded: Value, size: u8, data: Data) -> Value {
+        match data {
+            Data::Zero => loaded,
+            Data::Sign64 => match size {
+                0 => {
+                    let v = self.b.ins().ireduce(I8, loaded);
+                    self.b.ins().sextend(I64, v)
+                }
+                1 => {
+                    let v = self.b.ins().ireduce(I16, loaded);
+                    self.b.ins().sextend(I64, v)
+                }
+                2 => {
+                    let v = self.b.ins().ireduce(I32, loaded);
+                    self.b.ins().sextend(I64, v)
+                }
+                _ => loaded,
+            },
+            Data::Sign32 => {
+                let s32 = match size {
+                    0 => {
+                        let v = self.b.ins().ireduce(I8, loaded);
+                        self.b.ins().sextend(I32, v)
+                    }
+                    1 => {
+                        let v = self.b.ins().ireduce(I16, loaded);
+                        self.b.ins().sextend(I32, v)
+                    }
+                    _ => self.b.ins().ireduce(I32, loaded),
+                };
+                self.b.ins().uextend(I64, s32)
+            }
+            Data::Vector => unreachable!(),
+        }
+    }
+
+    /// Emits a single-TLB-probe fast path for a fused same-base memory run,
+    /// falling back to per-instruction slow helpers on TLB miss, page crossing,
+    /// MMIO, or code-page writes so faults and writebacks remain 100% exact.
+    fn emit_mem_run(&mut self, run: &MemRun, first_pos: InsnPos) {
+        let base = self.emit_base(run.rn, first_pos);
+        let eff_base = if let Some(po) = run.pre_off {
+            self.b.ins().iadd_imm_s(base, po)
+        } else {
+            base
+        };
+        let va_min = if run.min_off == 0 {
+            eff_base
+        } else {
+            self.b.ins().iadd_imm_s(eff_base, run.min_off)
+        };
+        let final_wb = match (run.pre_off, run.post_off) {
+            (_, Some(po)) => Some(self.b.ins().iadd_imm_s(eff_base, po)),
+            (Some(_), None) => Some(eff_base),
+            (None, None) => None,
+        };
+        let user = self.user();
+        let access = if run.is_write {
+            Access::Write
+        } else {
+            Access::Read
+        };
+
+        let saved_pf = self.pending_flags;
+        let hit_blk = self.b.create_block();
+        self.b.append_block_param(hit_blk, I64);
+        let miss_blk = self.b.create_block();
+        let merge_blk = self.b.create_block();
+        self.b.set_cold_block(miss_blk);
+
+        self.emit_tlb_probe(va_min, run.span, access, user, hit_blk, miss_blk);
+
+        // Fast path: all `run.len` accesses lie on one verified host RAM page.
+        self.b.switch_to_block(hit_blk);
+        let host = self.b.block_params(hit_blk)[0];
+        let mem = MemFlagsData::trusted();
+        for (k, item) in run.items[..run.len].iter().enumerate() {
+            let delta = (item.off - run.min_off) as i32;
+            match item.op {
+                MemRunOp::Load { size, data, rt } => {
+                    if data == Data::Vector {
+                        let v = match size {
+                            0 => {
+                                let x = self.b.ins().load(I8, mem, host, delta);
+                                let lo = self.b.ins().uextend(I64, x);
+                                let v64 = self.b.ins().scalar_to_vector(I64X2, lo);
+                                self.vcast(v64, I8X16)
+                            }
+                            1 => {
+                                let x = self.b.ins().load(I16, mem, host, delta);
+                                let lo = self.b.ins().uextend(I64, x);
+                                let v64 = self.b.ins().scalar_to_vector(I64X2, lo);
+                                self.vcast(v64, I8X16)
+                            }
+                            2 => {
+                                let x = self.b.ins().load(I32, mem, host, delta);
+                                let lo = self.b.ins().uextend(I64, x);
+                                let v64 = self.b.ins().scalar_to_vector(I64X2, lo);
+                                self.vcast(v64, I8X16)
+                            }
+                            3 => {
+                                let lo = self.b.ins().load(I64, mem, host, delta);
+                                let v64 = self.b.ins().scalar_to_vector(I64X2, lo);
+                                self.vcast(v64, I8X16)
+                            }
+                            _ => self.b.ins().load(I8X16, mem, host, delta),
+                        };
+                        self.set_vec(rt, v);
+                    } else {
+                        let raw = match size {
+                            0 => {
+                                let x = self.b.ins().load(I8, mem, host, delta);
+                                self.b.ins().uextend(I64, x)
+                            }
+                            1 => {
+                                let x = self.b.ins().load(I16, mem, host, delta);
+                                self.b.ins().uextend(I64, x)
+                            }
+                            2 => {
+                                let x = self.b.ins().load(I32, mem, host, delta);
+                                self.b.ins().uextend(I64, x)
+                            }
+                            _ => self.b.ins().load(I64, mem, host, delta),
+                        };
+                        let val = self.emit_extend_loaded(raw, size, data);
+                        self.set_reg(rt, val);
+                    }
+                }
+                MemRunOp::LoadPair {
+                    size,
+                    data,
+                    rt,
+                    rt2,
+                } => {
+                    if data == Data::Vector {
+                        let (v1, v2) = match size {
+                            2 => {
+                                let a = self.b.ins().load(I32, mem, host, delta);
+                                let b = self.b.ins().load(I32, mem, host, delta + 4);
+                                let a64 = self.b.ins().uextend(I64, a);
+                                let b64 = self.b.ins().uextend(I64, b);
+                                let av = self.b.ins().scalar_to_vector(I64X2, a64);
+                                let bv = self.b.ins().scalar_to_vector(I64X2, b64);
+                                (self.vcast(av, I8X16), self.vcast(bv, I8X16))
+                            }
+                            3 => {
+                                let a = self.b.ins().load(I64, mem, host, delta);
+                                let b = self.b.ins().load(I64, mem, host, delta + 8);
+                                let av = self.b.ins().scalar_to_vector(I64X2, a);
+                                let bv = self.b.ins().scalar_to_vector(I64X2, b);
+                                (self.vcast(av, I8X16), self.vcast(bv, I8X16))
+                            }
+                            _ => {
+                                let a = self.b.ins().load(I8X16, mem, host, delta);
+                                let b = self.b.ins().load(I8X16, mem, host, delta + 16);
+                                (a, b)
+                            }
+                        };
+                        self.set_vec(rt, v1);
+                        self.set_vec(rt2, v2);
+                    } else {
+                        let (v1, v2) = if size == 2 {
+                            let a = self.b.ins().load(I32, mem, host, delta);
+                            let b = self.b.ins().load(I32, mem, host, delta + 4);
+                            if data == Data::Sign64 {
+                                (self.b.ins().sextend(I64, a), self.b.ins().sextend(I64, b))
+                            } else {
+                                (self.b.ins().uextend(I64, a), self.b.ins().uextend(I64, b))
+                            }
+                        } else {
+                            let a = self.b.ins().load(I64, mem, host, delta);
+                            let b = self.b.ins().load(I64, mem, host, delta + 8);
+                            (a, b)
+                        };
+                        self.set_reg(rt, v1);
+                        self.set_reg(rt2, v2);
+                    }
+                }
+                MemRunOp::Store { size, vector, rt } => {
+                    if vector {
+                        let vval = self.get_vec(rt);
+                        match size {
+                            0 => {
+                                let lo = self.b.ins().extractlane(vval, 0);
+                                self.b.ins().store(mem, lo, host, delta);
+                            }
+                            1 => {
+                                let v64 = self.vcast(vval, I64X2);
+                                let lo = self.b.ins().extractlane(v64, 0);
+                                let v16 = self.b.ins().ireduce(I16, lo);
+                                self.b.ins().store(mem, v16, host, delta);
+                            }
+                            2 => {
+                                let v64 = self.vcast(vval, I64X2);
+                                let lo = self.b.ins().extractlane(v64, 0);
+                                let v32 = self.b.ins().ireduce(I32, lo);
+                                self.b.ins().store(mem, v32, host, delta);
+                            }
+                            3 => {
+                                let v64 = self.vcast(vval, I64X2);
+                                let lo = self.b.ins().extractlane(v64, 0);
+                                self.b.ins().store(mem, lo, host, delta);
+                            }
+                            _ => {
+                                self.b.ins().store(mem, vval, host, delta);
+                            }
+                        }
+                    } else {
+                        let value = self.get_reg(rt);
+                        match size {
+                            0 => {
+                                let v = self.b.ins().ireduce(I8, value);
+                                self.b.ins().store(mem, v, host, delta);
+                            }
+                            1 => {
+                                let v = self.b.ins().ireduce(I16, value);
+                                self.b.ins().store(mem, v, host, delta);
+                            }
+                            2 => {
+                                let v = self.b.ins().ireduce(I32, value);
+                                self.b.ins().store(mem, v, host, delta);
+                            }
+                            _ => {
+                                self.b.ins().store(mem, value, host, delta);
+                            }
+                        }
+                    }
+                }
+                MemRunOp::StorePair {
+                    size,
+                    vector,
+                    rt,
+                    rt2,
+                } => {
+                    if vector {
+                        let v1 = self.get_vec(rt);
+                        let v2 = self.get_vec(rt2);
+                        match size {
+                            2 => {
+                                let a64 = self.vcast(v1, I64X2);
+                                let b64 = self.vcast(v2, I64X2);
+                                let a = self.b.ins().extractlane(a64, 0);
+                                let b = self.b.ins().extractlane(b64, 0);
+                                let a32 = self.b.ins().ireduce(I32, a);
+                                let b32 = self.b.ins().ireduce(I32, b);
+                                self.b.ins().store(mem, a32, host, delta);
+                                self.b.ins().store(mem, b32, host, delta + 4);
+                            }
+                            3 => {
+                                let a64 = self.vcast(v1, I64X2);
+                                let b64 = self.vcast(v2, I64X2);
+                                let a = self.b.ins().extractlane(a64, 0);
+                                let b = self.b.ins().extractlane(b64, 0);
+                                self.b.ins().store(mem, a, host, delta);
+                                self.b.ins().store(mem, b, host, delta + 8);
+                            }
+                            _ => {
+                                self.b.ins().store(mem, v1, host, delta);
+                                self.b.ins().store(mem, v2, host, delta + 16);
+                            }
+                        }
+                    } else {
+                        let v1 = self.get_reg(rt);
+                        let v2 = self.get_reg(rt2);
+                        if size == 2 {
+                            let a = self.b.ins().ireduce(I32, v1);
+                            let b = self.b.ins().ireduce(I32, v2);
+                            self.b.ins().store(mem, a, host, delta);
+                            self.b.ins().store(mem, b, host, delta + 4);
+                        } else {
+                            self.b.ins().store(mem, v1, host, delta);
+                            self.b.ins().store(mem, v2, host, delta + 8);
+                        }
+                    }
+                }
+            }
+            // Commit item-0 Pre-index writeback immediately after item 0 so a
+            // subsequent load into `rn` (e.g. `ldr x0, [x1, #8]!; ldr x1, [x1, #16]`)
+            // is never clobbered by the earlier Pre-index update.
+            if k == 0 && run.pre_off.is_some() {
+                self.set_reg_sp(run.rn, eff_base);
+            }
+        }
+        if run.post_off.is_some()
+            && let Some(wb) = final_wb
+        {
+            self.set_reg_sp(run.rn, wb);
+        }
+        self.b.ins().jump(merge_blk, &[]);
+
+        // Cold path: execute each instruction in exact order via slow helpers
+        // without extra TLB probes so faults, SMC, MMIO, and writebacks are exact.
+        self.b.switch_to_block(miss_blk);
+        self.pending_flags = saved_pf;
+        for (k, item) in run.items[..run.len].iter().enumerate() {
+            let pos_k = InsnPos {
+                idx: first_pos.idx + k,
+                retired_before: first_pos.retired_before + (k as i64),
+            };
+            let va_k = if item.off == 0 {
+                eff_base
+            } else {
+                self.b.ins().iadd_imm_s(eff_base, item.off)
+            };
+            let wb_k = if k == 0 && run.pre_off.is_some() {
+                Some((run.rn, eff_base))
+            } else if k + 1 == run.len && run.post_off.is_some() {
+                final_wb.map(|wb| (run.rn, wb))
+            } else {
+                None
+            };
+            let user_v = self.b.ins().iconst(I64, user as i64);
+
+            match item.op {
+                MemRunOp::Load { size, data, rt } => {
+                    let bytes = 1i64 << size;
+                    let size_v = self.b.ins().iconst(I64, bytes);
+                    let ok_blk = self.b.create_block();
+                    self.b.set_cold_block(ok_blk);
+                    if data == Data::Vector {
+                        let rt_v = self.b.ins().iconst(I64, rt as i64);
+                        let status = self.emit_helper_call(
+                            HelperSig::R6,
+                            jit_vload_slow as *const () as usize,
+                            &[self.cpu_ptr, self.board_ptr, va_k, size_v, rt_v, user_v],
+                        );
+                        self.emit_fault_check(status, pos_k, ok_blk);
+                        self.b.switch_to_block(ok_blk);
+                        self.reload_vec(rt);
+                    } else {
+                        let slot = self.out_slot();
+                        let out_ptr = self.b.ins().stack_addr(I64, slot, 0);
+                        let status = self.emit_helper_call(
+                            HelperSig::R6,
+                            jit_load_slow as *const () as usize,
+                            &[self.cpu_ptr, self.board_ptr, va_k, size_v, user_v, out_ptr],
+                        );
+                        self.emit_fault_check(status, pos_k, ok_blk);
+                        self.b.switch_to_block(ok_blk);
+                        let raw = self.b.ins().stack_load(I64, I64, slot, 0);
+                        let val = self.emit_extend_loaded(raw, size, data);
+                        self.set_reg(rt, val);
+                    }
+                    if let Some((rn, wb)) = wb_k {
+                        self.set_reg_sp(rn, wb);
+                    }
+                }
+                MemRunOp::LoadPair {
+                    size,
+                    data,
+                    rt,
+                    rt2,
+                } => {
+                    let size_v = self.b.ins().iconst(I64, size as i64);
+                    let ok_blk = self.b.create_block();
+                    self.b.set_cold_block(ok_blk);
+                    if data == Data::Vector {
+                        let rt_v = self.b.ins().iconst(I64, rt as i64);
+                        let rt2_v = self.b.ins().iconst(I64, rt2 as i64);
+                        let status = self.emit_helper_call(
+                            HelperSig::R7,
+                            jit_vldp_slow as *const () as usize,
+                            &[
+                                self.cpu_ptr,
+                                self.board_ptr,
+                                va_k,
+                                size_v,
+                                rt_v,
+                                rt2_v,
+                                user_v,
+                            ],
+                        );
+                        self.emit_fault_check(status, pos_k, ok_blk);
+                        self.b.switch_to_block(ok_blk);
+                        self.reload_vec(rt);
+                        self.reload_vec(rt2);
+                    } else {
+                        let slot = self.out_slot();
+                        let out_ptr = self.b.ins().stack_addr(I64, slot, 0);
+                        let sign_v = self.b.ins().iconst(I64, (data == Data::Sign64) as i64);
+                        let status = self.emit_helper_call(
+                            HelperSig::R7,
+                            jit_ldp_slow as *const () as usize,
+                            &[
+                                self.cpu_ptr,
+                                self.board_ptr,
+                                va_k,
+                                size_v,
+                                sign_v,
+                                user_v,
+                                out_ptr,
+                            ],
+                        );
+                        self.emit_fault_check(status, pos_k, ok_blk);
+                        self.b.switch_to_block(ok_blk);
+                        let r1 = self.b.ins().stack_load(I64, I64, slot, 0);
+                        let r2 = self.b.ins().stack_load(I64, I64, slot, 8);
+                        self.set_reg(rt, r1);
+                        self.set_reg(rt2, r2);
+                    }
+                    if let Some((rn, wb)) = wb_k {
+                        self.set_reg_sp(rn, wb);
+                    }
+                }
+                MemRunOp::Store { size, vector, rt } => {
+                    let bytes = 1i64 << size;
+                    let size_v = self.b.ins().iconst(I64, bytes);
+                    let ok_blk = self.b.create_block();
+                    self.b.set_cold_block(ok_blk);
+                    let status = if vector {
+                        self.flush_vec(rt);
+                        let rt_v = self.b.ins().iconst(I64, rt as i64);
+                        self.emit_helper_call(
+                            HelperSig::R6,
+                            jit_vstore_slow as *const () as usize,
+                            &[self.cpu_ptr, self.board_ptr, va_k, size_v, rt_v, user_v],
+                        )
+                    } else {
+                        let val = self.get_reg(rt);
+                        self.emit_helper_call(
+                            HelperSig::R6,
+                            jit_store_slow as *const () as usize,
+                            &[self.cpu_ptr, self.board_ptr, va_k, size_v, val, user_v],
+                        )
+                    };
+                    self.emit_store_slow_epilogue(status, wb_k, pos_k, ok_blk);
+                    self.b.switch_to_block(ok_blk);
+                    if let Some((rn, wb)) = wb_k {
+                        self.set_reg_sp(rn, wb);
+                    }
+                }
+                MemRunOp::StorePair {
+                    size,
+                    vector,
+                    rt,
+                    rt2,
+                } => {
+                    let size_v = self.b.ins().iconst(I64, size as i64);
+                    let ok_blk = self.b.create_block();
+                    self.b.set_cold_block(ok_blk);
+                    let status = if vector {
+                        self.flush_vec(rt);
+                        if rt2 != rt {
+                            self.flush_vec(rt2);
+                        }
+                        let rt_v = self.b.ins().iconst(I64, rt as i64);
+                        let rt2_v = self.b.ins().iconst(I64, rt2 as i64);
+                        self.emit_helper_call(
+                            HelperSig::R7,
+                            jit_vstp_slow as *const () as usize,
+                            &[
+                                self.cpu_ptr,
+                                self.board_ptr,
+                                va_k,
+                                size_v,
+                                rt_v,
+                                rt2_v,
+                                user_v,
+                            ],
+                        )
+                    } else {
+                        let v1 = self.get_reg(rt);
+                        let v2 = self.get_reg(rt2);
+                        self.emit_helper_call(
+                            HelperSig::R7,
+                            jit_stp_slow as *const () as usize,
+                            &[self.cpu_ptr, self.board_ptr, va_k, size_v, v1, v2, user_v],
+                        )
+                    };
+                    self.emit_store_slow_epilogue(status, wb_k, pos_k, ok_blk);
+                    self.b.switch_to_block(ok_blk);
+                    if let Some((rn, wb)) = wb_k {
+                        self.set_reg_sp(rn, wb);
+                    }
+                }
+            }
+        }
+        self.b.ins().jump(merge_blk, &[]);
+
+        self.b.switch_to_block(merge_blk);
+        self.pending_flags = saved_pf;
+        if run.rn == 31 && final_wb.is_some() {
+            let aligned_wb =
+                (run.pre_off.unwrap_or(0) & 15 == 0) && (run.post_off.unwrap_or(0) & 15 == 0);
+            self.sp_aligned_known = self.sp_aligned_known && aligned_wb;
+        }
     }
 
     pub(super) fn emit_load_value(
@@ -2502,10 +3133,12 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             }
             return;
         }
-        let code = if let Some(t_idx) = target_idx
-            && !is_lifted(insns[t_idx], self.flags)
-        {
-            EXIT_FALLBACK
+        let code = if let Some(t_idx) = target_idx {
+            if !is_lifted(insns[t_idx], self.flags) {
+                EXIT_FALLBACK
+            } else {
+                self.alloc_direct_exit(t_idx)
+            }
         } else {
             EXIT_CONTINUE
         };
@@ -3254,6 +3887,10 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 if link {
                     let lr = self.insn_pc(idx + 1);
                     self.set_reg(30, lr);
+                    if idx + 1 < 1024 && is_lifted(insns[idx + 1], self.flags) {
+                        self.emit_rsb_push(lr);
+                    }
+                    let target_idx = intra_page_target(idx, offset);
                     let delta = ((idx as i64) - (self.start_idx as i64)) * 4 + (offset as i64);
                     let target_pc = if delta == 0 {
                         self.entry_pc
@@ -3261,7 +3898,14 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         let d = self.b.ins().iconst(I64, delta);
                         self.b.ins().iadd(self.entry_pc, d)
                     };
-                    self.emit_exit(target_pc, block_insns, EXIT_CONTINUE);
+                    let code = if let Some(t_idx) = target_idx
+                        && is_lifted(insns[t_idx], self.flags)
+                    {
+                        self.alloc_direct_exit(t_idx)
+                    } else {
+                        EXIT_CONTINUE
+                    };
+                    self.emit_exit(target_pc, block_insns, code);
                     return true;
                 }
                 self.advance_counters(block_insns);
@@ -3320,11 +3964,20 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             }
             Insn::BranchReg { link, rn } => {
                 let dest = self.get_reg(rn);
-                if link {
+                let code = if link {
                     let lr = self.insn_pc(idx + 1);
                     self.set_reg(30, lr);
-                }
-                self.emit_exit(dest, block_insns, EXIT_CONTINUE);
+                    if idx + 1 < 1024 && is_lifted(insns[idx + 1], self.flags) {
+                        self.emit_rsb_push(lr);
+                    }
+                    EXIT_CONTINUE
+                } else if rn == 30 && self.enable_linking {
+                    self.has_ret = true;
+                    EXIT_HINT_RET
+                } else {
+                    EXIT_CONTINUE
+                };
+                self.emit_exit(dest, block_insns, code);
                 return true;
             }
             Insn::Load {
@@ -3531,15 +4184,95 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     self.emit_irq_unmask_exit(next, pos);
                 }
             }
-            Insn::Barrier => {
-                self.emit_sync_epochs(idx, pos, true);
-            }
+            Insn::Barrier(kind) => match kind {
+                // On x86-64 TSO, Load-Load, Load-Store, and Store-Store ordering
+                // are already enforced in hardware; every surrounding guest
+                // load/store has an opaque slow-path helper call preventing IR
+                // reordering.
+                BarrierKind::DmbLd | BarrierKind::DmbSt => {}
+                BarrierKind::DmbFull => {
+                    self.b.ins().fence();
+                }
+                BarrierKind::Dsb => {
+                    self.emit_sync_epochs(idx, pos, true);
+                }
+                BarrierKind::Isb => {
+                    self.emit_sync_epochs(idx, pos, false);
+                }
+            },
             Insn::Clrex => {
                 self.emit_helper_void(
                     HelperSig::V1,
                     jit_clrex as *const () as usize,
                     &[self.cpu_ptr],
                 );
+            }
+            Insn::LoadExclusive {
+                size,
+                pair: false,
+                exclusive: false,
+                rt,
+                rn,
+                ..
+            } => {
+                let va = self.emit_base(rn, pos);
+                let bytes = 1i64 << size;
+                let user = self.user();
+                let hit_blk = self.b.create_block();
+                self.b.append_block_param(hit_blk, I64);
+                let miss_blk = self.b.create_block();
+                self.b.set_cold_block(miss_blk);
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, I64);
+
+                if size >= 1 {
+                    let probe_blk = self.b.create_block();
+                    let low = self.b.ins().band_imm_u(va, bytes - 1);
+                    let aligned = self.b.ins().icmp_imm_s(IntCC::Equal, low, 0);
+                    self.b.ins().brif(aligned, probe_blk, &[], miss_blk, &[]);
+                    self.b.switch_to_block(probe_blk);
+                }
+                // Naturally aligned 1/2/4/8-byte accesses never cross a page boundary.
+                self.emit_tlb_probe(va, 1, Access::Read, user, hit_blk, miss_blk);
+
+                self.b.switch_to_block(hit_blk);
+                let host = self.b.block_params(hit_blk)[0];
+                let mem = MemFlagsData::trusted();
+                let raw = match size {
+                    0 => {
+                        let v = self.b.ins().load(I8, mem, host, 0);
+                        self.b.ins().uextend(I64, v)
+                    }
+                    1 => {
+                        let v = self.b.ins().load(I16, mem, host, 0);
+                        self.b.ins().uextend(I64, v)
+                    }
+                    2 => {
+                        let v = self.b.ins().load(I32, mem, host, 0);
+                        self.b.ins().uextend(I64, v)
+                    }
+                    _ => self.b.ins().load(I64, mem, host, 0),
+                };
+                self.b.ins().jump(merge_blk, &[raw.into()]);
+
+                self.b.switch_to_block(miss_blk);
+                let slot = self.out_slot();
+                let out_ptr = self.b.ins().stack_addr(I64, slot, 0);
+                let packed_v = self.b.ins().iconst(I64, size as i64);
+                let status = self.emit_helper_call(
+                    HelperSig::R5,
+                    jit_ldxr as *const () as usize,
+                    &[self.cpu_ptr, self.board_ptr, va, packed_v, out_ptr],
+                );
+                let ok_slow = self.b.create_block();
+                self.emit_fault_check(status, pos, ok_slow);
+                self.b.switch_to_block(ok_slow);
+                let slow_val = self.b.ins().stack_load(I64, I64, slot, 0);
+                self.b.ins().jump(merge_blk, &[slow_val.into()]);
+
+                self.b.switch_to_block(merge_blk);
+                let val = self.b.block_params(merge_blk)[0];
+                self.set_reg(rt, val);
             }
             Insn::LoadExclusive {
                 size,
@@ -3568,6 +4301,69 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     let v2 = self.b.ins().stack_load(I64, I64, slot, 8);
                     self.set_reg(rt2, v2);
                 }
+            }
+            Insn::StoreExclusive {
+                size,
+                pair: false,
+                exclusive: false,
+                rt,
+                rn,
+                ..
+            } => {
+                let va = self.emit_base(rn, pos);
+                let v1 = self.get_reg(rt);
+                let bytes = 1i64 << size;
+                let user = self.user();
+                let hit_blk = self.b.create_block();
+                self.b.append_block_param(hit_blk, I64);
+                let miss_blk = self.b.create_block();
+                self.b.set_cold_block(miss_blk);
+                let merge_blk = self.b.create_block();
+
+                if size >= 1 {
+                    let probe_blk = self.b.create_block();
+                    let low = self.b.ins().band_imm_u(va, bytes - 1);
+                    let aligned = self.b.ins().icmp_imm_s(IntCC::Equal, low, 0);
+                    self.b.ins().brif(aligned, probe_blk, &[], miss_blk, &[]);
+                    self.b.switch_to_block(probe_blk);
+                }
+                self.emit_tlb_probe(va, 1, Access::Write, user, hit_blk, miss_blk);
+
+                self.b.switch_to_block(hit_blk);
+                let host = self.b.block_params(hit_blk)[0];
+                let mem = MemFlagsData::trusted();
+                match size {
+                    0 => {
+                        let v = self.b.ins().ireduce(I8, v1);
+                        self.b.ins().store(mem, v, host, 0);
+                    }
+                    1 => {
+                        let v = self.b.ins().ireduce(I16, v1);
+                        self.b.ins().store(mem, v, host, 0);
+                    }
+                    2 => {
+                        let v = self.b.ins().ireduce(I32, v1);
+                        self.b.ins().store(mem, v, host, 0);
+                    }
+                    _ => {
+                        self.b.ins().store(mem, v1, host, 0);
+                    }
+                }
+                // Preserve ARMv8 RCsc ordering between STLR and subsequent LDAR.
+                self.b.ins().fence();
+                self.b.ins().jump(merge_blk, &[]);
+
+                self.b.switch_to_block(miss_blk);
+                let packed_v = self.b.ins().iconst(I64, size as i64);
+                let zero = self.b.ins().iconst(I64, 0);
+                let status = self.emit_helper_call(
+                    HelperSig::R6,
+                    jit_stxr as *const () as usize,
+                    &[self.cpu_ptr, self.board_ptr, va, packed_v, v1, zero],
+                );
+                self.emit_store_slow_epilogue(status, None, pos, merge_blk);
+
+                self.b.switch_to_block(merge_blk);
             }
             Insn::StoreExclusive {
                 size,
@@ -3863,6 +4659,242 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     }
 }
 
+/// Maximum consecutive same-base memory instructions fused under one TLB probe.
+const MAX_MEM_RUN: usize = 8;
+
+#[derive(Clone, Copy)]
+enum MemRunOp {
+    Load {
+        size: u8,
+        data: Data,
+        rt: u8,
+    },
+    LoadPair {
+        size: u8,
+        data: Data,
+        rt: u8,
+        rt2: u8,
+    },
+    Store {
+        size: u8,
+        vector: bool,
+        rt: u8,
+    },
+    StorePair {
+        size: u8,
+        vector: bool,
+        rt: u8,
+        rt2: u8,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct MemRunItem {
+    op: MemRunOp,
+    /// Byte offset relative to `eff_base` (post-`Pre` base if `pre_off.is_some()`).
+    off: i64,
+}
+
+struct MemRun {
+    is_write: bool,
+    rn: u8,
+    pre_off: Option<i64>,
+    post_off: Option<i64>,
+    min_off: i64,
+    span: i64,
+    items: [MemRunItem; MAX_MEM_RUN],
+    len: usize,
+}
+
+/// Decodes an immediate-offset `Load`/`LoadPair`/`Store`/`StorePair` eligible
+/// for memory-run TLB fusion into `(is_write, rn, index, offset, width, op)`.
+#[inline]
+fn decode_mem_run_insn(insn: Insn) -> Option<(bool, u8, Index, i64, i64, MemRunOp)> {
+    match insn {
+        Insn::Load {
+            size,
+            data,
+            rt,
+            rn,
+            address: Address::Immediate { offset, index },
+            unprivileged: false,
+        } => Some((
+            false,
+            rn,
+            index,
+            offset as i64,
+            1i64 << size,
+            MemRunOp::Load { size, data, rt },
+        )),
+        Insn::LoadPair {
+            size,
+            data,
+            rt,
+            rt2,
+            rn,
+            offset,
+            index,
+        } => Some((
+            false,
+            rn,
+            index,
+            offset as i64,
+            2i64 << size,
+            MemRunOp::LoadPair {
+                size,
+                data,
+                rt,
+                rt2,
+            },
+        )),
+        Insn::Store {
+            size,
+            vector,
+            rt,
+            rn,
+            address: Address::Immediate { offset, index },
+            unprivileged: false,
+        } => Some((
+            true,
+            rn,
+            index,
+            offset as i64,
+            1i64 << size,
+            MemRunOp::Store { size, vector, rt },
+        )),
+        Insn::StorePair {
+            size,
+            vector,
+            rt,
+            rt2,
+            rn,
+            offset,
+            index,
+        } => Some((
+            true,
+            rn,
+            index,
+            offset as i64,
+            2i64 << size,
+            MemRunOp::StorePair {
+                size,
+                vector,
+                rt,
+                rt2,
+            },
+        )),
+        _ => None,
+    }
+}
+
+#[inline]
+fn mem_op_touches_scalar_reg(op: MemRunOp, reg: u8) -> bool {
+    if reg >= 31 {
+        return false;
+    }
+    match op {
+        MemRunOp::Load { data, rt, .. } => data != Data::Vector && rt == reg,
+        MemRunOp::LoadPair { data, rt, rt2, .. } => {
+            data != Data::Vector && (rt == reg || rt2 == reg)
+        }
+        MemRunOp::Store { vector, rt, .. } => !vector && rt == reg,
+        MemRunOp::StorePair {
+            vector, rt, rt2, ..
+        } => !vector && (rt == reg || rt2 == reg),
+    }
+}
+
+/// Detects a run of 2..=`MAX_MEM_RUN` consecutive same-base, same-direction
+/// memory accesses within `[idx .. blk_end)` whose combined byte span fits on
+/// a single 4 KiB page (`span <= 4096`), amortizing software TLB probes across
+/// stack prologues/epilogues and struct copies while preserving exact fault,
+/// writeback, SP-alignment, and MMIO semantics on the cold miss path.
+fn detect_mem_run(insns: &[Insn; 1024], idx: usize, blk_end: usize, flags: u8) -> Option<MemRun> {
+    if idx + 1 >= blk_end {
+        return None;
+    }
+    let (is_write, rn, idx0, off0, w0, op0) = decode_mem_run_insn(insns[idx])?;
+    let (pre_off, item0_off) = match idx0 {
+        Index::Offset => (None, off0),
+        Index::Pre => {
+            // Preserve SP 16-byte alignment across subsequent accesses when SP alignment is active.
+            if rn == 31 && (flags & FLAG_SP_ALIGN) != 0 && (off0 & 15) != 0 {
+                return None;
+            }
+            // Avoid aliasing a pre-indexed non-SP base register with the stored value itself.
+            if is_write && mem_op_touches_scalar_reg(op0, rn) {
+                return None;
+            }
+            (Some(off0), 0)
+        }
+        Index::Post => return None,
+    };
+    // A load overwriting the base register terminates the run immediately (len == 1).
+    if !is_write && mem_op_touches_scalar_reg(op0, rn) {
+        return None;
+    }
+
+    let mut items = [MemRunItem {
+        op: op0,
+        off: item0_off,
+    }; MAX_MEM_RUN];
+    let mut len = 1usize;
+    let mut min_off = item0_off;
+    let mut max_end = item0_off + w0 - 1;
+    let mut post_off = None;
+
+    let max_k = (blk_end - idx).min(MAX_MEM_RUN);
+    for k in 1..max_k {
+        let Some((wk, rnk, idxk, offk, widthk, opk)) = decode_mem_run_insn(insns[idx + k]) else {
+            break;
+        };
+        if wk != is_write || rnk != rn {
+            break;
+        }
+        let (item_off, is_post) = match idxk {
+            Index::Offset => (offk, false),
+            Index::Post => (0, true),
+            Index::Pre => break,
+        };
+        if is_write && pre_off.is_some() && mem_op_touches_scalar_reg(opk, rn) {
+            break;
+        }
+        let new_min = min_off.min(item_off);
+        let new_max_end = max_end.max(item_off + widthk - 1);
+        if new_max_end - new_min + 1 > 4096 {
+            break;
+        }
+        items[len] = MemRunItem {
+            op: opk,
+            off: item_off,
+        };
+        len += 1;
+        min_off = new_min;
+        max_end = new_max_end;
+        if is_post {
+            post_off = Some(offk);
+            break;
+        }
+        if !is_write && mem_op_touches_scalar_reg(opk, rn) {
+            break;
+        }
+    }
+
+    if len < 2 {
+        return None;
+    }
+    Some(MemRun {
+        is_write,
+        rn,
+        pre_off,
+        post_off,
+        min_off,
+        span: max_end - min_off + 1,
+        items,
+        len,
+    })
+}
+
 /// Recognizes adjacent canonical ARMv8 AES round pairs inside the same basic
 /// block: `AESE Vd, Vn; AESMC Vd, Vd` (`Some((true, rd, rn))`) and
 /// `AESD Vd, Vn; AESIMC Vd, Vd` (`Some((false, rd, rn))`).
@@ -3911,6 +4943,7 @@ impl Compiler {
         insns: &[Insn; 1024],
         start_idx: usize,
         flags: u8,
+        link_tramp: usize,
     ) -> Option<&[u8]> {
         let region = discover_region(insns, start_idx, flags)?;
 
@@ -3944,6 +4977,8 @@ impl Compiler {
         tail_sig.returns.push(AbiParam::new(I64));
         let sig_tail = self.ctx.func.import_signature(tail_sig);
 
+        let n_direct_exits: usize;
+        let n_rsb_slots: usize;
         {
             let mut b = FunctionBuilder::new(&mut self.ctx.func, &mut self.fbc);
             let prologue = b.create_block();
@@ -4041,8 +5076,14 @@ impl Compiler {
                 out_slot: None,
                 user_tlb0,
                 exit_blk,
+                sig_tail,
                 helper_cc,
                 sigs: [None; 9],
+                direct_exits: [(0, None); MAX_DIRECT_EXITS],
+                n_direct_exits: 0,
+                n_rsb_slots: 0,
+                has_ret: false,
+                enable_linking: link_tramp != 0,
                 _marker: std::marker::PhantomData,
             };
 
@@ -4081,6 +5122,11 @@ impl Compiler {
                         idx,
                         retired_before: (idx - blk.start) as i64,
                     };
+                    if let Some(run) = detect_mem_run(insns, idx, blk.end, flags) {
+                        env.emit_mem_run(&run, pos);
+                        idx += run.len;
+                        continue;
+                    }
                     if env.lift_insn(insns[idx], pos, block_insns, &clif_blocks, insns) {
                         terminated = true;
                         break;
@@ -4095,7 +5141,8 @@ impl Compiler {
                 }
             }
 
-            // Emit the single shared epilogue block with inline `JitL1` tail-call chaining.
+            // Emit the single shared epilogue block with direct intra-page links,
+            // Software RSB lookup (for `RET`), and `JitL1` tail-call chaining.
             env.b.switch_to_block(exit_blk);
             let exit_params = env.b.block_params(exit_blk);
             let next_pc = exit_params[0];
@@ -4104,19 +5151,78 @@ impl Compiler {
             env.flush_arch_regs(next_pc);
             let cd_clamped = env.flush_counters_val(extra_retired);
 
+            let has_hints = env.n_direct_exits > 0 || env.has_ret;
+            let raw_status = if has_hints {
+                env.b.ins().band_imm_u(ret_code, 3)
+            } else {
+                ret_code
+            };
+
             let ret_blk = env.b.create_block();
+            let dispatch_blk = env.b.create_block();
             let probe_blk = env.b.create_block();
             let chain_blk = env.b.create_block();
-            let is_cont = env.b.ins().icmp_imm_s(IntCC::Equal, ret_code, 0);
+            let is_cont = env.b.ins().icmp_imm_s(IntCC::Equal, raw_status, 0);
             let has_budget = env
                 .b
                 .ins()
                 .icmp_imm_s(IntCC::SignedGreaterThan, cd_clamped, 0);
             let try_chain = env.b.ins().band(is_cont, has_budget);
-            env.b.ins().brif(try_chain, probe_blk, &[], ret_blk, &[]);
+            env.b.ins().brif(try_chain, dispatch_blk, &[], ret_blk, &[]);
+
+            env.b.switch_to_block(dispatch_blk);
+            let mem = MemFlagsData::trusted();
+            for i in 0..env.n_direct_exits {
+                let fref = env.direct_exits[i].1.unwrap();
+                let hint = (EXIT_HINT_DIRECT_BASE + ((i as u64) << 2)) as i64;
+                let is_this = env.b.ins().icmp_imm_s(IntCC::Equal, ret_code, hint);
+                let direct_blk = env.b.create_block();
+                let next_check = env.b.create_block();
+                env.b.ins().brif(is_this, direct_blk, &[], next_check, &[]);
+                env.b.switch_to_block(direct_blk);
+                env.b.ins().return_call(fref, &[env.cpu_ptr, env.board_ptr]);
+                env.b.switch_to_block(next_check);
+            }
+
+            if env.has_ret {
+                let is_ret = env
+                    .b
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, ret_code, EXIT_HINT_RET as i64);
+                let rsb_blk = env.b.create_block();
+                env.b.ins().brif(is_ret, rsb_blk, &[], probe_blk, &[]);
+
+                env.b.switch_to_block(rsb_blk);
+                let cur_top = env.b.ins().load(I32, mem, env.cpu_ptr, OFF_RSB_TOP);
+                let dec = env.b.ins().iadd_imm_s(cur_top, -1);
+                let pop_idx = env.b.ins().band_imm_u(dec, (RSB_SLOTS - 1) as i64);
+                env.b.ins().store(mem, pop_idx, env.cpu_ptr, OFF_RSB_TOP);
+                let idx64 = env.b.ins().uextend(I64, pop_idx);
+                let off = env.b.ins().ishl_imm_u(idx64, 4);
+                let eptr = env.b.ins().iadd(env.cpu_ptr, off);
+                let e_va = env.b.ins().load(I64, mem, eptr, OFF_RSB);
+                let e_meta = env.b.ins().load(I32, mem, eptr, OFF_RSB + 8);
+                let epoch_sh = env.b.ins().load(I32, mem, env.cpu_ptr, OFF_L1_EPOCH);
+                let want_meta = env.b.ins().bor_imm_u(epoch_sh, flags as i64);
+                let va_ok = env.b.ins().icmp(IntCC::Equal, e_va, next_pc);
+                let meta_ok = env.b.ins().icmp(IntCC::Equal, e_meta, want_meta);
+                let rsb_hit = env.b.ins().band(va_ok, meta_ok);
+                let rsb_jump_blk = env.b.create_block();
+                env.b.ins().brif(rsb_hit, rsb_jump_blk, &[], probe_blk, &[]);
+
+                env.b.switch_to_block(rsb_jump_blk);
+                let rx_base = env.b.ins().load(I64, mem, env.cpu_ptr, OFF_L1_RX_BASE);
+                let rx_off32 = env.b.ins().load(I32, mem, eptr, OFF_RSB + 12);
+                let rx_off = env.b.ins().uextend(I64, rx_off32);
+                let next_fn = env.b.ins().iadd(rx_base, rx_off);
+                env.b
+                    .ins()
+                    .return_call_indirect(sig_tail, next_fn, &[env.cpu_ptr, env.board_ptr]);
+            } else {
+                env.b.ins().jump(probe_blk, &[]);
+            }
 
             env.b.switch_to_block(probe_blk);
-            let mem = MemFlagsData::trusted();
             let l1_ptr = env.b.ins().load(I64, mem, env.cpu_ptr, OFF_L1_PTR);
             let hi = env.b.ins().ushr_imm_u(next_pc, 16);
             let mixed = env.b.ins().bxor(next_pc, hi);
@@ -4145,16 +5251,86 @@ impl Compiler {
                 .return_call_indirect(sig_tail, next_fn, &[env.cpu_ptr, env.board_ptr]);
 
             env.b.switch_to_block(ret_blk);
-            env.b.ins().return_(&[ret_code]);
+            env.b.ins().return_(&[raw_status]);
 
+            n_direct_exits = env.n_direct_exits;
+            n_rsb_slots = env.n_rsb_slots;
             env.b.seal_all_blocks();
             env.b.finalize(isa.frontend_config());
         }
 
-        let compiled = self
-            .ctx
+        self.ctx
             .compile(&**isa, &mut ControlPlane::default())
             .ok()?;
-        Some(compiled.code_buffer())
+        let compiled = self.ctx.compiled_code()?;
+        if n_direct_exits == 0 && n_rsb_slots == 0 {
+            return Some(compiled.code_buffer());
+        }
+
+        // Assemble final code with trailing 4B RSB slots and 8B-aligned 32B
+        // direct patch stubs, then resolve Cranelift's PC-relative relocs.
+        self.final_buf.clear();
+        self.final_buf.extend_from_slice(compiled.code_buffer());
+
+        let mut rsb_offs = [0usize; MAX_RSB_SLOTS];
+        if n_rsb_slots > 0 {
+            debug_assert!(n_rsb_slots <= rsb_offs.len());
+            while (self.final_buf.len() & 3) != 0 {
+                self.final_buf.push(0x90);
+            }
+            for slot_off in rsb_offs.iter_mut().take(n_rsb_slots) {
+                *slot_off = self.final_buf.len();
+                self.final_buf.extend_from_slice(&u32::MAX.to_le_bytes());
+            }
+        }
+
+        let mut direct_offs = [0usize; MAX_DIRECT_EXITS];
+        if n_direct_exits > 0 {
+            while (self.final_buf.len() & 7) != 0 {
+                self.final_buf.push(0x90);
+            }
+            let meta = ((2u32 << 8) | (flags as u32)).to_le_bytes();
+            let tramp = (link_tramp as u64).to_le_bytes();
+            for stub_off in direct_offs.iter_mut().take(n_direct_exits) {
+                *stub_off = self.final_buf.len();
+                // +0..+8: 8-byte NOP (atomically patched to `jmp rel32 target_fn`).
+                self.final_buf.extend_from_slice(&PATCH_NOP8);
+                // +8..+15: `lea rdx, [rip - 15]` (computes exact `patch_rx_addr`).
+                self.final_buf
+                    .extend_from_slice(&[0x48, 0x8d, 0x15, 0xf1, 0xff, 0xff, 0xff]);
+                // +15..+20: `mov ecx, (2 << 8) | flags`.
+                self.final_buf.push(0xb9);
+                self.final_buf.extend_from_slice(&meta);
+                // +20..+30: `mov rax, link_tramp`.
+                self.final_buf.extend_from_slice(&[0x48, 0xb8]);
+                self.final_buf.extend_from_slice(&tramp);
+                // +30..+32: `jmp rax`.
+                self.final_buf.extend_from_slice(&[0xff, 0xe0]);
+            }
+        }
+
+        let user_funcs = &self.ctx.func.params.user_named_funcs();
+        for reloc in compiled.buffer.relocs() {
+            let FinalizedRelocTarget::ExternalName(ExternalName::User(uref)) = &reloc.target else {
+                return None;
+            };
+            let uname = &user_funcs[*uref];
+            let target_off = match uname.namespace {
+                NS_DIRECT_EXIT => direct_offs[uname.index as usize],
+                NS_RSB_SLOT => rsb_offs[uname.index as usize],
+                _ => return None,
+            };
+            match reloc.kind {
+                Reloc::X86CallPCRel4 | Reloc::X86PCRel4 => {
+                    let off = reloc.offset as usize;
+                    let disp = (target_off as i64) - (off as i64) + reloc.addend;
+                    let disp32 = i32::try_from(disp).ok()?;
+                    self.final_buf[off..off + 4].copy_from_slice(&disp32.to_le_bytes());
+                }
+                _ => return None,
+            }
+        }
+
+        Some(&self.final_buf)
     }
 }

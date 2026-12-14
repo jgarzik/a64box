@@ -183,6 +183,21 @@ pub enum CryptoOp {
     Sha256su1 = 15,
 }
 
+/// Barrier flavor decoded from `DSB`/`DMB`/`ISB` (`CRn=3, op1=3, op2=4..=6`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarrierKind {
+    /// `DMB *LD` (Load-Load / Load-Store): free on x86-64 TSO.
+    DmbLd,
+    /// `DMB *ST` (Store-Store): free on x86-64 TSO.
+    DmbSt,
+    /// Full `DMB` (`SY`/`ISH`/`OSH`/`NSH`): requires Store-Load fence only.
+    DmbFull,
+    /// `DSB`: full fence plus TLB/code-epoch synchronization.
+    Dsb,
+    /// `ISB`: context/code-epoch synchronization without data store-load fence.
+    Isb,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Insn {
     AddSubImm {
@@ -343,8 +358,8 @@ pub enum Insn {
     Hint(u8),
     Wfi,
     Clrex,
-    /// DSB, DMB and ISB.
-    Barrier,
+    /// `DSB`, `DMB` (`LD`/`ST`/full), and `ISB`.
+    Barrier(BarrierKind),
     MsrImm {
         op1: u8,
         crm: u8,
@@ -755,7 +770,13 @@ fn system(word: u32) -> Insn {
         },
         (3, 3) => match op2 {
             2 => Insn::Clrex,
-            4..=6 => Insn::Barrier,
+            4 => Insn::Barrier(BarrierKind::Dsb),
+            5 => Insn::Barrier(match crm & 3 {
+                1 => BarrierKind::DmbLd,
+                2 => BarrierKind::DmbSt,
+                _ => BarrierKind::DmbFull,
+            }),
+            6 => Insn::Barrier(BarrierKind::Isb),
             _ => Insn::Undefined,
         },
         _ => Insn::Undefined,
@@ -1617,5 +1638,15 @@ mod tests {
             }
         );
         assert!(matches!(decode(0x4e208420), Insn::Simd(_)));
+    }
+
+    #[test]
+    fn barrier_kinds() {
+        assert_eq!(decode(0xd503_39bf), Insn::Barrier(BarrierKind::DmbLd));
+        assert_eq!(decode(0xd503_3abf), Insn::Barrier(BarrierKind::DmbSt));
+        assert_eq!(decode(0xd503_3bbf), Insn::Barrier(BarrierKind::DmbFull));
+        assert_eq!(decode(0xd503_3fbf), Insn::Barrier(BarrierKind::DmbFull));
+        assert_eq!(decode(0xd503_3f9f), Insn::Barrier(BarrierKind::Dsb));
+        assert_eq!(decode(0xd503_3fdf), Insn::Barrier(BarrierKind::Isb));
     }
 }

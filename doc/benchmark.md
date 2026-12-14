@@ -72,6 +72,26 @@ more than 10%.
   overlapping gains; apply Amdahl's law to measured cost fractions.
 - Compare physical ARM hardware for context, not as the baseline.
 
+## Host-to-guest PostgreSQL E2E benchmark
+
+`tools/bench-pg` drives real host `psql` and `pgbench` (from
+`postgresql-client`) over rootless UserNet `hostfwd` (`:5432`) into an
+unmodified Ubuntu 26.04 aarch64 guest running PostgreSQL on a disposable QCOW2
+CoW overlay, alternating armemu and QEMU TCG. It exercises SMP CPU, VirtIO-Blk
+(QCOW2 + WAL `fsync`), and VirtIO-Net simultaneously across bulk `COPY`
+round-trip SHA-256 verification, concurrent OLTP read-write and read-only
+transactions, analytical joins/sorts/JSONB queries with cross-engine digest
+checks, and a full reboot durability check followed by `qemu-img check`.
+
+```bash
+# Prepare a reusable PostgreSQL QCOW2 base overlay once:
+tools/bench-pg target/ubuntu-installed \
+    --prepare-base target/ubuntu-installed/ubuntu-26.04-pg.qcow2
+
+# Run matched alternating armemu vs QEMU A/B rounds:
+tools/bench-pg target/ubuntu-installed --runs 2 --json-out pg-results.json
+```
+
 ## Planned workloads
 
 | Workload | Measures |

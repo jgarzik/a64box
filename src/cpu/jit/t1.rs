@@ -1,0 +1,3125 @@
+//! Single-pass multi-block baseline A64 → x86-64-v3 JIT emitter (T1).
+//!
+//! Bridges the T0 interpreter and T2 Cranelift optimizer: compiles warm
+//! intra-page regions (up to 4 basic blocks / 64 instructions) synchronously
+//! in ~1–3 µs using the exact same [`super::JitFn`] / `WxArena` / `JitL1`
+//! tail-call ABI as T2. All T1 blocks share one permanent 4 KiB trampoline
+//! page (epilogues, slow-memory helpers, direct-link patching, and T2
+//! promotion) so T1 code stays tiny (~150–250 B/region) and never thrashes
+//! the W^X code cache.
+
+use super::super::decode::{
+    Address, BarrierKind, Binary, Bitfield, Data, Index, Insn, Logic, MoveWide, Multiply, Select,
+    Shift, Unary,
+};
+use super::super::mmu::Access;
+use super::super::sysreg::{DCZID, DCZID_EL0, NZCV, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0};
+use super::lift::{
+    FLAG_FP_ENABLED, FLAG_SP_ALIGN, FLAG_USER, OFF_COUNTDOWN, OFF_INSTRUCTIONS, OFF_L1_EPOCH,
+    OFF_L1_PTR, OFF_L1_RX_BASE, OFF_NZCV, OFF_PC, OFF_RSB, OFF_RSB_TOP, OFF_SP, OFF_T1_HITS,
+    OFF_TLB_TABLES, OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0, OFF_V0, OFF_X0, TLB_ENTRY_BYTES,
+    TLB_SLOTS,
+};
+use super::x64_asm::{Asm, Cc, Label, Reg};
+use super::{
+    EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_SP_ALIGN, L1_SLOTS, RSB_SLOTS, STATUS_SMC,
+    jit_crc, jit_ldp_slow, jit_link_direct, jit_load_slow, jit_patch_rsb_slot, jit_promote_t1,
+    jit_store_slow, jit_stp_slow,
+};
+
+const T1_MAX_BLOCKS: usize = 4;
+const T1_MAX_INSNS: usize = 64;
+const T1_MAX_DIRECT_EXITS: usize = 2;
+
+// Stack frame layout (`sub rsp, 24` after 6 callee-saved pushes -> 16B aligned).
+const FRAME_BYTES: i32 = 24;
+const STACK_RETIRED: i32 = 0; // accumulated retired insns across multi-block/loop regions
+const STACK_SCRATCH: i32 = 8; // temporary spill across cold `rsb_patch` calls on `BLR`
+
+// Fixed pinned callee-saved host registers across the entire T1 function.
+const CPU_REG: Reg = Reg::R12;
+const BOARD_REG: Reg = Reg::R13;
+const ENTRY_PC_REG: Reg = Reg::R14;
+const USER_TLB_REG: Reg = Reg::R15;
+const COUNTDOWN_REG: Reg = Reg::Rbx;
+
+// Four-slot 1-pass dirty guest GPR cache (`X0..X30` and `SP = 31`).
+const CACHE_REGS: [Reg; 4] = [Reg::R8, Reg::R9, Reg::R10, Reg::R11];
+
+/// Shared permanent T1 trampoline entry addresses (allocated once per `JitCache`).
+#[derive(Clone, Copy)]
+pub struct T1Trampolines {
+    pub epilogue_plain: usize,
+    pub epilogue_loop: usize,
+    pub epilogue_ret_plain: usize,
+    pub epilogue_ret_loop: usize,
+    pub promote: usize,
+    pub link_direct: usize,
+    pub rsb_patch: usize,
+    pub load_miss: usize,
+    pub store_miss: usize,
+    pub ldp_miss: usize,
+    pub stp_miss: usize,
+}
+
+/// Offsets inside the permanent 4 KiB T1 trampoline buffer.
+pub struct T1TrampOffsets {
+    pub loop_off: usize,
+    pub ret_plain_off: usize,
+    pub ret_loop_off: usize,
+    pub promote_off: usize,
+    pub link_direct_off: usize,
+    pub rsb_patch_off: usize,
+    pub load_miss_off: usize,
+    pub store_miss_off: usize,
+    pub ldp_miss_off: usize,
+    pub stp_miss_off: usize,
+}
+
+/// Generates all shared permanent T1/T2 trampolines into one compact buffer (<1.5 KiB).
+pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
+    let mut a = Asm::with_capacity(1024);
+    let body_lbl = a.label();
+    let ret_body_lbl = a.label();
+    let l1_probe_lbl = a.label();
+    let ret_lbl = a.label();
+    let tail_chain_lbl = a.label();
+
+    // 1. `epilogue_plain` (offset 0) & `epilogue_loop`:
+    //    rax = next_pc, rcx = extra_retired, rdx = exit_code, rsi = flags.
+    a.sub_rr(false, COUNTDOWN_REG, Reg::Rcx);
+    a.jmp(body_lbl);
+
+    let loop_off = a.pos();
+    a.sub_rr(false, COUNTDOWN_REG, Reg::Rcx);
+    a.add_rm(true, Reg::Rcx, Reg::Rsp, STACK_RETIRED);
+
+    a.bind(body_lbl);
+    a.mov_mr(true, CPU_REG, OFF_PC, Reg::Rax);
+
+    a.xor_rr(false, Reg::Rdi, Reg::Rdi);
+    a.test_rr(false, COUNTDOWN_REG, COUNTDOWN_REG);
+    a.cmov(false, Cc::S, COUNTDOWN_REG, Reg::Rdi);
+    a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
+
+    a.mov_rm(true, Reg::Rdi, CPU_REG, OFF_INSTRUCTIONS);
+    a.add_rr(true, Reg::Rdi, Reg::Rcx);
+    a.mov_mr(true, CPU_REG, OFF_INSTRUCTIONS, Reg::Rdi);
+
+    a.test_rr(true, Reg::Rdx, Reg::Rdx);
+    a.jcc(Cc::Ne, ret_lbl);
+    a.test_rr(false, COUNTDOWN_REG, COUNTDOWN_REG);
+    a.jcc(Cc::Le, ret_lbl);
+
+    a.bind(l1_probe_lbl);
+    a.mov_rr(true, Reg::Rcx, Reg::Rax);
+    a.shr_ri(true, Reg::Rcx, 16);
+    a.xor_rr(true, Reg::Rcx, Reg::Rax);
+    a.shl_ri(true, Reg::Rcx, 2);
+    a.and_ri(false, Reg::Rcx, ((L1_SLOTS - 1) << 4) as i32);
+    a.add_rm(true, Reg::Rcx, CPU_REG, OFF_L1_PTR);
+    a.cmp_rm(true, Reg::Rax, Reg::Rcx, 0);
+    a.jcc(Cc::Ne, ret_lbl);
+    a.mov_rm(false, Reg::Rdi, CPU_REG, OFF_L1_EPOCH);
+    a.or_rr(false, Reg::Rdi, Reg::Rsi);
+    a.cmp_rm(false, Reg::Rdi, Reg::Rcx, 8);
+    a.jcc(Cc::Ne, ret_lbl);
+
+    a.mov_rm(false, Reg::Rax, Reg::Rcx, 12);
+    a.bind(tail_chain_lbl);
+    a.add_rm(true, Reg::Rax, CPU_REG, OFF_L1_RX_BASE);
+    a.mov_rr(true, Reg::Rdi, CPU_REG);
+    a.mov_rr(true, Reg::Rsi, BOARD_REG);
+    emit_teardown(&mut a);
+    a.jmp_reg(Reg::Rax);
+
+    a.bind(ret_lbl);
+    a.mov_rr(true, Reg::Rax, Reg::Rdx);
+    emit_teardown(&mut a);
+    a.ret();
+
+    // 1b. `epilogue_ret_plain` & `epilogue_ret_loop`: Software RSB pop for `RET`,
+    //     falling straight into `l1_probe_lbl` on miss.
+    //     In: rax = next_pc, rcx = extra_retired, rdx = 0 (EXIT_CONTINUE), rsi = flags.
+    let ret_plain_off = a.pos();
+    a.sub_rr(false, COUNTDOWN_REG, Reg::Rcx);
+    a.jmp(ret_body_lbl);
+
+    let ret_loop_off = a.pos();
+    a.sub_rr(false, COUNTDOWN_REG, Reg::Rcx);
+    a.add_rm(true, Reg::Rcx, Reg::Rsp, STACK_RETIRED);
+
+    a.bind(ret_body_lbl);
+    a.mov_mr(true, CPU_REG, OFF_PC, Reg::Rax);
+    a.xor_rr(false, Reg::Rdi, Reg::Rdi);
+    a.test_rr(false, COUNTDOWN_REG, COUNTDOWN_REG);
+    a.cmov(false, Cc::S, COUNTDOWN_REG, Reg::Rdi);
+    a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
+    a.mov_rm(true, Reg::Rdi, CPU_REG, OFF_INSTRUCTIONS);
+    a.add_rr(true, Reg::Rdi, Reg::Rcx);
+    a.mov_mr(true, CPU_REG, OFF_INSTRUCTIONS, Reg::Rdi);
+    a.test_rr(false, COUNTDOWN_REG, COUNTDOWN_REG);
+    a.jcc(Cc::Le, ret_lbl);
+
+    // Pop `cpu.jit.rsb[(rsb_top - 1) & (RSB_SLOTS - 1)]`.
+    a.mov_rm(false, Reg::Rdi, CPU_REG, OFF_RSB_TOP);
+    a.sub_ri(false, Reg::Rdi, 1);
+    a.and_ri(false, Reg::Rdi, (RSB_SLOTS - 1) as i32);
+    a.mov_mr(false, CPU_REG, OFF_RSB_TOP, Reg::Rdi);
+    a.shl_ri(false, Reg::Rdi, 4);
+    a.lea_sib(Reg::Rcx, CPU_REG, Reg::Rdi, 1, OFF_RSB);
+    a.cmp_rm(true, Reg::Rax, Reg::Rcx, 0);
+    a.jcc(Cc::Ne, l1_probe_lbl);
+    a.mov_rm(false, Reg::Rdi, CPU_REG, OFF_L1_EPOCH);
+    a.or_rr(false, Reg::Rdi, Reg::Rsi);
+    a.cmp_rm(false, Reg::Rdi, Reg::Rcx, 8);
+    a.jcc(Cc::Ne, l1_probe_lbl);
+    a.mov_rm(false, Reg::Rax, Reg::Rcx, 12);
+    a.jmp(tail_chain_lbl);
+
+    // 2. `promote`: called at T1 prologue (`r8..r11` empty), `rcx = flags`.
+    //    Stack entry rsp % 16 == 8 -> `sub rsp, 8` aligns to 16 for C call.
+    let promote_off = a.pos();
+    a.sub_ri(true, Reg::Rsp, 8);
+    a.mov_rr(true, Reg::Rdi, CPU_REG);
+    a.mov_rr(true, Reg::Rsi, BOARD_REG);
+    a.mov_rr(true, Reg::Rdx, ENTRY_PC_REG);
+    // rcx already holds flags
+    a.mov_ri64(Reg::Rax, jit_promote_t1 as *const () as usize as u64);
+    a.call_reg(Reg::Rax);
+    a.add_ri(true, Reg::Rsp, 8);
+    a.ret();
+
+    // 2b. `link_direct`: shared by both T1 and T2 unpatched intra-page exit stubs.
+    //     In: rdi = cpu, rsi = board, rdx = patch_rx_addr, rcx = meta, rsp % 16 == 8.
+    let link_direct_off = a.pos();
+    let link_ret_lbl = a.label();
+    a.sub_ri(true, Reg::Rsp, 24);
+    a.mov_mr(true, Reg::Rsp, 0, Reg::Rdi);
+    a.mov_mr(true, Reg::Rsp, 8, Reg::Rsi);
+    a.mov_ri64(Reg::Rax, jit_link_direct as *const () as usize as u64);
+    a.call_reg(Reg::Rax);
+    a.mov_rm(true, Reg::Rdi, Reg::Rsp, 0);
+    a.mov_rm(true, Reg::Rsi, Reg::Rsp, 8);
+    a.add_ri(true, Reg::Rsp, 24);
+    a.test_rr(true, Reg::Rax, Reg::Rax);
+    a.jcc(Cc::E, link_ret_lbl);
+    a.jmp_reg(Reg::Rax);
+    a.bind(link_ret_lbl);
+    a.ret();
+
+    // 2c. `rsb_patch`: called from T1 `BL`/`BLR` cold path (cache already flushed).
+    //     In: rdx = ret_va, rcx = slot_rx_addr, r8 = meta, rsp % 16 == 8.
+    //     Out: rax = rx_off (or u32::MAX), preserves rdx (ret_va).
+    let rsb_patch_off = a.pos();
+    a.sub_ri(true, Reg::Rsp, 24);
+    a.mov_mr(true, Reg::Rsp, 0, Reg::Rdx);
+    a.mov_rr(true, Reg::Rdi, CPU_REG);
+    a.mov_rr(true, Reg::Rsi, BOARD_REG);
+    a.mov_ri64(Reg::Rax, jit_patch_rsb_slot as *const () as usize as u64);
+    a.call_reg(Reg::Rax);
+    a.mov_rm(true, Reg::Rdx, Reg::Rsp, 0);
+    a.add_ri(true, Reg::Rsp, 24);
+    a.ret();
+
+    // Shared stack frame inside slow-memory trampolines (entry rsp % 16 == 8):
+    // push r8..r11 (32B) + sub rsp, 40 -> 8 + 32 + 40 = 80 (0 mod 16).
+    // [rsp+0]=arg7, [rsp+8..24]=out_slot, [rsp+24]=saved_va.
+    const TRAMP_FRAME: i32 = 40;
+    const T_ARG7: i32 = 0;
+    const T_OUT: i32 = 8;
+    const T_VA: i32 = 24;
+
+    // 3. `load_miss`: in `rdx=va, rcx=bytes, rsi=user` -> out `rax=status, rcx=val, rdx=va`.
+    let load_miss_off = a.pos();
+    emit_save_cache_regs(&mut a, TRAMP_FRAME);
+    a.mov_mr(true, Reg::Rsp, T_VA, Reg::Rdx);
+    a.mov_rr(true, Reg::R8, Reg::Rsi);
+    a.mov_rr(true, Reg::Rdi, CPU_REG);
+    a.mov_rr(true, Reg::Rsi, BOARD_REG);
+    a.lea(Reg::R9, Reg::Rsp, T_OUT);
+    a.mov_ri64(Reg::Rax, jit_load_slow as *const () as usize as u64);
+    a.call_reg(Reg::Rax);
+    a.mov_rm(true, Reg::Rcx, Reg::Rsp, T_OUT);
+    a.mov_rm(true, Reg::Rdx, Reg::Rsp, T_VA);
+    emit_restore_cache_regs(&mut a, TRAMP_FRAME);
+    a.ret();
+
+    // 4. `store_miss`: in `rdx=va, rax=val, rcx=bytes, rsi=user` -> out `rax=status, rdx=va`.
+    let store_miss_off = a.pos();
+    emit_save_cache_regs(&mut a, TRAMP_FRAME);
+    a.mov_mr(true, Reg::Rsp, T_VA, Reg::Rdx);
+    a.mov_rr(true, Reg::R8, Reg::Rax);
+    a.mov_rr(true, Reg::R9, Reg::Rsi);
+    a.mov_rr(true, Reg::Rdi, CPU_REG);
+    a.mov_rr(true, Reg::Rsi, BOARD_REG);
+    a.mov_ri64(Reg::Rax, jit_store_slow as *const () as usize as u64);
+    a.call_reg(Reg::Rax);
+    a.mov_rm(true, Reg::Rdx, Reg::Rsp, T_VA);
+    emit_restore_cache_regs(&mut a, TRAMP_FRAME);
+    a.ret();
+
+    // 5. `ldp_miss`: in `rdx=va, rcx=size, rax=signed, rsi=user` -> out `rax=status, rcx=v1, rsi=v2, rdx=va`.
+    let ldp_miss_off = a.pos();
+    emit_save_cache_regs(&mut a, TRAMP_FRAME);
+    a.mov_mr(true, Reg::Rsp, T_VA, Reg::Rdx);
+    a.mov_rr(true, Reg::R8, Reg::Rax);
+    a.mov_rr(true, Reg::R9, Reg::Rsi);
+    a.lea(Reg::Rax, Reg::Rsp, T_OUT);
+    a.mov_mr(true, Reg::Rsp, T_ARG7, Reg::Rax);
+    a.mov_rr(true, Reg::Rdi, CPU_REG);
+    a.mov_rr(true, Reg::Rsi, BOARD_REG);
+    a.mov_ri64(Reg::Rax, jit_ldp_slow as *const () as usize as u64);
+    a.call_reg(Reg::Rax);
+    a.mov_rm(true, Reg::Rcx, Reg::Rsp, T_OUT);
+    a.mov_rm(true, Reg::Rsi, Reg::Rsp, T_OUT + 8);
+    a.mov_rm(true, Reg::Rdx, Reg::Rsp, T_VA);
+    emit_restore_cache_regs(&mut a, TRAMP_FRAME);
+    a.ret();
+
+    // 6. `stp_miss`: in `rdx=va, rax=v1, rsi=v2, rcx=size|(user<<8)` -> out `rax=status, rdx=va`.
+    let stp_miss_off = a.pos();
+    emit_save_cache_regs(&mut a, TRAMP_FRAME);
+    a.mov_mr(true, Reg::Rsp, T_VA, Reg::Rdx);
+    a.mov_rr(false, Reg::Rdi, Reg::Rcx);
+    a.shr_ri(false, Reg::Rdi, 8);
+    a.and_ri(false, Reg::Rcx, 0xff);
+    a.mov_mr(true, Reg::Rsp, T_ARG7, Reg::Rdi);
+    a.mov_rr(true, Reg::R8, Reg::Rax);
+    a.mov_rr(true, Reg::R9, Reg::Rsi);
+    a.mov_rr(true, Reg::Rdi, CPU_REG);
+    a.mov_rr(true, Reg::Rsi, BOARD_REG);
+    a.mov_ri64(Reg::Rax, jit_stp_slow as *const () as usize as u64);
+    a.call_reg(Reg::Rax);
+    a.mov_rm(true, Reg::Rdx, Reg::Rsp, T_VA);
+    emit_restore_cache_regs(&mut a, TRAMP_FRAME);
+    a.ret();
+
+    let offsets = T1TrampOffsets {
+        loop_off,
+        ret_plain_off,
+        ret_loop_off,
+        promote_off,
+        link_direct_off,
+        rsb_patch_off,
+        load_miss_off,
+        store_miss_off,
+        ldp_miss_off,
+        stp_miss_off,
+    };
+    (a.finish().to_vec(), offsets)
+}
+
+fn emit_save_cache_regs(a: &mut Asm, frame: i32) {
+    a.push(Reg::R8);
+    a.push(Reg::R9);
+    a.push(Reg::R10);
+    a.push(Reg::R11);
+    a.sub_ri(true, Reg::Rsp, frame);
+}
+
+fn emit_restore_cache_regs(a: &mut Asm, frame: i32) {
+    a.add_ri(true, Reg::Rsp, frame);
+    a.pop(Reg::R11);
+    a.pop(Reg::R10);
+    a.pop(Reg::R9);
+    a.pop(Reg::R8);
+}
+
+fn emit_teardown(a: &mut Asm) {
+    a.add_ri(true, Reg::Rsp, FRAME_BYTES);
+    a.pop(Reg::R15);
+    a.pop(Reg::R14);
+    a.pop(Reg::R13);
+    a.pop(Reg::R12);
+    a.pop(Reg::Rbx);
+    a.pop(Reg::Rbp);
+}
+
+/// Returns `true` when T1 can natively emit `insn` under `flags`.
+pub fn is_lifted(insn: Insn, flags: u8) -> bool {
+    let user = flags & FLAG_USER != 0;
+    let fp = flags & FLAG_FP_ENABLED != 0;
+    match insn {
+        Insn::AddSubImm { .. }
+        | Insn::AddSubShift { .. }
+        | Insn::AddSubExtend { .. }
+        | Insn::AddSubCarry { .. }
+        | Insn::LogicImm { .. }
+        | Insn::LogicReg { .. }
+        | Insn::MoveWide { .. }
+        | Insn::Bitfield { .. }
+        | Insn::Extract { .. }
+        | Insn::Adr { .. }
+        | Insn::CondSelect { .. }
+        | Insn::CondCompare { .. }
+        | Insn::Multiply { .. }
+        | Insn::Unary { .. }
+        | Insn::Binary { .. }
+        | Insn::Branch { .. }
+        | Insn::BranchReg { .. }
+        | Insn::BranchCond { .. }
+        | Insn::CompareBranch { .. }
+        | Insn::TestBranch { .. }
+        | Insn::Prefetch => true,
+        Insn::Load { data, .. } => data != Data::Vector || fp,
+        Insn::Store { vector, .. } => !vector || fp,
+        Insn::LoadPair { data, .. } => data != Data::Vector || fp,
+        Insn::StorePair { vector, size, .. } => (!vector && size < 4) || (vector && fp),
+        Insn::LoadExclusive {
+            pair: false,
+            exclusive: false,
+            ..
+        }
+        | Insn::StoreExclusive {
+            pair: false,
+            exclusive: false,
+            ..
+        }
+        | Insn::Barrier(BarrierKind::DmbLd | BarrierKind::DmbSt | BarrierKind::DmbFull) => true,
+        Insn::Hint(h) => h != 1 && h != 2,
+        Insn::System { read, key, .. } => match key {
+            TPIDR_EL0 | NZCV => true,
+            TPIDRRO_EL0 | DCZID_EL0 => read,
+            TPIDR_EL1 => !user,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_terminator(insn: Insn) -> bool {
+    matches!(
+        insn,
+        Insn::Branch { .. }
+            | Insn::BranchReg { .. }
+            | Insn::BranchCond { .. }
+            | Insn::CompareBranch { .. }
+            | Insn::TestBranch { .. }
+    )
+}
+
+#[inline]
+fn gpr_off(guest: u8) -> i32 {
+    if guest == 31 {
+        OFF_SP
+    } else {
+        OFF_X0 + (guest as i32) * 8
+    }
+}
+
+#[inline]
+fn page_target_idx(idx: usize, offset: i32) -> Option<usize> {
+    let target = (idx as isize) + ((offset as isize) >> 2);
+    if (0..1024).contains(&target) {
+        Some(target as usize)
+    } else {
+        None
+    }
+}
+
+/// Checks if a straight-line sequence starting at `start` overwrites all
+/// 4 `NZCV` flags before any read, fault, or branch.
+fn target_kills_nzcv(insns: &[Insn; 1024], start: usize) -> bool {
+    let end = (start + 4).min(1024);
+    for &insn in &insns[start..end] {
+        match insn {
+            Insn::AddSubImm { flags: true, .. }
+            | Insn::AddSubShift { flags: true, .. }
+            | Insn::AddSubExtend { flags: true, .. }
+            | Insn::LogicImm { flags: true, .. }
+            | Insn::LogicReg { flags: true, .. } => return true,
+            Insn::AddSubImm { flags: false, .. }
+            | Insn::AddSubShift { flags: false, .. }
+            | Insn::AddSubExtend { flags: false, .. }
+            | Insn::LogicImm { flags: false, .. }
+            | Insn::LogicReg { flags: false, .. }
+            | Insn::MoveWide { .. }
+            | Insn::Bitfield { .. }
+            | Insn::Extract { .. }
+            | Insn::Adr { .. }
+            | Insn::Multiply { .. }
+            | Insn::Unary { .. }
+            | Insn::Binary { .. }
+            | Insn::Prefetch => continue,
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Default)]
+struct T1Block {
+    start: usize,
+    end: usize,
+}
+
+struct T1Region {
+    blocks: [T1Block; T1_MAX_BLOCKS],
+    len: usize,
+}
+
+/// Discovers up to `T1_MAX_BLOCKS` reachable intra-page basic blocks without
+/// heap allocation (matching T2's multi-block region coverage).
+fn discover_t1_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Option<T1Region> {
+    if !is_lifted(insns[start_idx], flags) {
+        return None;
+    }
+    let mut leaders = [0usize; T1_MAX_BLOCKS];
+    leaders[0] = start_idx;
+    let mut n_leaders = 1usize;
+    let mut head = 0usize;
+    let mut visited = 0usize;
+
+    let push = |leaders: &mut [usize; T1_MAX_BLOCKS], n: &mut usize, t: usize| {
+        if *n < T1_MAX_BLOCKS && is_lifted(insns[t], flags) && !leaders[..*n].contains(&t) {
+            leaders[*n] = t;
+            *n += 1;
+        }
+    };
+
+    while head < n_leaders {
+        let mut idx = leaders[head];
+        head += 1;
+        while idx < 1024 && visited < T1_MAX_INSNS {
+            let insn = insns[idx];
+            if !is_lifted(insn, flags) {
+                break;
+            }
+            visited += 1;
+            match insn {
+                Insn::Branch {
+                    link: false,
+                    offset,
+                } => {
+                    if let Some(t) = page_target_idx(idx, offset) {
+                        push(&mut leaders, &mut n_leaders, t);
+                    }
+                    break;
+                }
+                Insn::Branch { link: true, .. } | Insn::BranchReg { .. } => break,
+                Insn::BranchCond { offset, .. }
+                | Insn::CompareBranch { offset, .. }
+                | Insn::TestBranch { offset, .. } => {
+                    if let Some(t) = page_target_idx(idx, offset) {
+                        push(&mut leaders, &mut n_leaders, t);
+                    }
+                    if idx + 1 < 1024 {
+                        push(&mut leaders, &mut n_leaders, idx + 1);
+                    }
+                    break;
+                }
+                _ => {
+                    idx += 1;
+                    if idx < 1024 && leaders[..n_leaders].contains(&idx) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    leaders[..n_leaders].sort_unstable();
+    let mut blocks = [T1Block::default(); T1_MAX_BLOCKS];
+    let mut n_blocks = 0usize;
+    let mut has_entry = false;
+    for &start in &leaders[..n_leaders] {
+        let mut idx = start;
+        let mut count = 0usize;
+        while idx < 1024 && count < T1_MAX_INSNS {
+            let insn = insns[idx];
+            if !is_lifted(insn, flags) {
+                break;
+            }
+            idx += 1;
+            count += 1;
+            if is_terminator(insn) || (idx < 1024 && leaders[..n_leaders].contains(&idx)) {
+                break;
+            }
+        }
+        if idx > start {
+            if start == start_idx {
+                has_entry = true;
+            }
+            blocks[n_blocks] = T1Block { start, end: idx };
+            n_blocks += 1;
+        }
+    }
+    if !has_entry || n_blocks == 0 {
+        return None;
+    }
+    Some(T1Region {
+        blocks,
+        len: n_blocks,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct CacheSlot {
+    guest: u8,
+    dirty: bool,
+    age: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct RegCache {
+    slots: [Option<CacheSlot>; 4],
+    tick: u32,
+}
+
+impl RegCache {
+    fn clear(&mut self) {
+        self.slots = [None; 4];
+        self.tick = 0;
+    }
+
+    fn find(&self, guest: u8) -> Option<usize> {
+        self.slots
+            .iter()
+            .position(|s| matches!(s, Some(c) if c.guest == guest))
+    }
+
+    fn alloc_slot(&mut self, a: &mut Asm, guest: u8, avoid: Option<usize>) -> usize {
+        if let Some(i) = self.find(guest) {
+            self.tick += 1;
+            self.slots[i].as_mut().unwrap().age = self.tick;
+            return i;
+        }
+        let empty = self
+            .slots
+            .iter()
+            .enumerate()
+            .find(|&(i, s)| s.is_none() && Some(i) != avoid)
+            .map(|(i, _)| i);
+        let idx = match empty {
+            Some(i) => i,
+            None => self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| Some(i) != avoid)
+                .min_by_key(|&(_, s)| s.unwrap().age)
+                .map(|(i, _)| i)
+                .unwrap(),
+        };
+        if let Some(old) = self.slots[idx]
+            && old.dirty
+        {
+            a.mov_mr(true, CPU_REG, gpr_off(old.guest), CACHE_REGS[idx]);
+        }
+        self.tick += 1;
+        self.slots[idx] = Some(CacheSlot {
+            guest,
+            dirty: false,
+            age: self.tick,
+        });
+        idx
+    }
+
+    fn get(&mut self, a: &mut Asm, guest: u8, avoid: Option<usize>) -> (usize, Reg) {
+        if let Some(i) = self.find(guest) {
+            self.tick += 1;
+            self.slots[i].as_mut().unwrap().age = self.tick;
+            return (i, CACHE_REGS[i]);
+        }
+        let i = self.alloc_slot(a, guest, avoid);
+        a.mov_rm(true, CACHE_REGS[i], CPU_REG, gpr_off(guest));
+        (i, CACHE_REGS[i])
+    }
+
+    fn set(&mut self, a: &mut Asm, guest: u8, src: Reg) {
+        let i = self.alloc_slot(a, guest, None);
+        a.mov_rr(true, CACHE_REGS[i], src);
+        self.slots[i].as_mut().unwrap().dirty = true;
+    }
+
+    fn flush_dirty(&mut self, a: &mut Asm) {
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(c) = slot
+                && c.dirty
+            {
+                a.mov_mr(true, CPU_REG, gpr_off(c.guest), CACHE_REGS[i]);
+                c.dirty = false;
+            }
+        }
+    }
+
+    fn emit_flush_snapshot(&self, a: &mut Asm) {
+        for (i, slot) in self.slots.iter().enumerate() {
+            if let Some(c) = slot
+                && c.dirty
+            {
+                a.mov_mr(true, CPU_REG, gpr_off(c.guest), CACHE_REGS[i]);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FlagsKind {
+    Sub,
+    Add,
+    Logic,
+}
+
+#[derive(Clone, Copy)]
+enum WritebackKind {
+    None,
+    Pre(u8),
+    Post(u8, i32),
+}
+
+enum ColdStub {
+    Exit {
+        lbl: Label,
+        idx: usize,
+        extra_retired: i64,
+        code: u64,
+        cache: RegCache,
+    },
+    Promote {
+        lbl: Label,
+        ret_lbl: Label,
+    },
+    LoadMiss {
+        lbl: Label,
+        merge: Label,
+        idx: usize,
+        retired_before: i64,
+        bytes: u32,
+        user: bool,
+        cache: RegCache,
+    },
+    StoreMiss {
+        lbl: Label,
+        merge: Label,
+        idx: usize,
+        retired_before: i64,
+        bytes: u32,
+        user: bool,
+        wb: WritebackKind,
+        cache: RegCache,
+    },
+    LoadPairMiss {
+        lbl: Label,
+        merge: Label,
+        idx: usize,
+        retired_before: i64,
+        size: u8,
+        signed: bool,
+        user: bool,
+        cache: RegCache,
+    },
+    StorePairMiss {
+        lbl: Label,
+        merge: Label,
+        idx: usize,
+        retired_before: i64,
+        size: u8,
+        user: bool,
+        wb: WritebackKind,
+        cache: RegCache,
+    },
+    DirectExit {
+        lbl: Label,
+        target_idx: usize,
+        block_insns: i64,
+    },
+    RsbPatch {
+        lbl: Label,
+        merge: Label,
+        slot_lbl: Label,
+    },
+}
+
+/// Reusable single-pass T1 x86-64-v3 compiler state (one per vCPU).
+pub struct T1Compiler {
+    asm: Asm,
+    stubs: Vec<ColdStub>,
+}
+
+impl Default for T1Compiler {
+    fn default() -> Self {
+        Self {
+            asm: Asm::with_capacity(2048),
+            stubs: Vec::with_capacity(16),
+        }
+    }
+}
+
+impl T1Compiler {
+    /// Compiles an intra-page multi-block region (up to 4 blocks / 64 insns)
+    /// starting at `start_idx` into x86-64-v3 code matching [`super::JitFn`].
+    /// When `promote_slot` is `Some(s)`, emits a deterministic 64-hit T1 → T2
+    /// tier-up counter on `cpu.jit.t1_hits[s]`.
+    pub fn compile_block(
+        &mut self,
+        insns: &[Insn; 1024],
+        start_idx: usize,
+        flags: u8,
+        tramp: T1Trampolines,
+        promote_slot: Option<usize>,
+    ) -> Option<&[u8]> {
+        let region = discover_t1_region(insns, start_idx, flags)?;
+
+        self.asm.clear();
+        self.stubs.clear();
+
+        let exit_lbl = self.asm.label();
+        let mut blk_labels = [(0usize, exit_lbl); T1_MAX_BLOCKS];
+        for (i, b) in region.blocks[..region.len].iter().enumerate() {
+            blk_labels[i] = (b.start, self.asm.label());
+        }
+
+        // Check whether any intra-region edge exists (multi-block or self-loop).
+        let mut uses_loop_acc = region.len > 1;
+        if !uses_loop_acc {
+            let b = region.blocks[0];
+            uses_loop_acc = match insns[b.end - 1] {
+                Insn::Branch {
+                    link: false,
+                    offset,
+                }
+                | Insn::BranchCond { offset, .. }
+                | Insn::CompareBranch { offset, .. }
+                | Insn::TestBranch { offset, .. } => {
+                    page_target_idx(b.end - 1, offset) == Some(start_idx)
+                }
+                _ => false,
+            };
+        }
+
+        let ret_exit_lbl = self.asm.label();
+        let mut env = T1Env {
+            a: &mut self.asm,
+            stubs: &mut self.stubs,
+            insns,
+            cache: RegCache::default(),
+            start_idx,
+            flags,
+            uses_loop_acc,
+            sp_aligned_known: false,
+            exit_lbl,
+            ret_exit_lbl,
+            has_ret: false,
+            direct_exits: 0,
+            rsb_slots: [exit_lbl; T1_MAX_BLOCKS],
+            n_rsb_slots: 0,
+            blk_labels,
+            n_blks: region.len,
+            tramp,
+        };
+
+        env.emit_prologue(promote_slot);
+        // Jump straight to entry block if `start_idx` is not the lowest-address block.
+        if region.blocks[0].start != start_idx {
+            let entry_lbl = env.find_block_label(start_idx).unwrap();
+            env.a.jmp(entry_lbl);
+        }
+
+        for i in 0..region.len {
+            let blk = region.blocks[i];
+            let lbl = env.blk_labels[i].1;
+            env.a.bind(lbl);
+            env.cache.clear();
+            env.sp_aligned_known = false;
+
+            let block_insns = (blk.end - blk.start) as i64;
+            let mut idx = blk.start;
+            let mut terminated = false;
+            while idx < blk.end {
+                let next = (idx + 1 < blk.end).then(|| insns[idx + 1]);
+                let retired_before = (idx - blk.start) as i64;
+                if let Some(consumed) =
+                    env.try_emit_fused_flag_pair(insns, idx, blk.end, block_insns, next)
+                {
+                    if consumed == 2 && idx + 2 == blk.end && is_terminator(insns[idx + 1]) {
+                        terminated = true;
+                        break;
+                    }
+                    idx += consumed;
+                    continue;
+                }
+                if env.emit_insn(insns[idx], idx, retired_before, block_insns) {
+                    terminated = true;
+                    break;
+                }
+                idx += 1;
+            }
+            if !terminated {
+                env.cache.flush_dirty(env.a);
+                let fall_idx = (blk.end < 1024).then_some(blk.end);
+                env.emit_edge_to(blk.end - 1, fall_idx, blk.end, block_insns);
+            }
+        }
+
+        env.emit_cold_stubs();
+        env.emit_epilogue_jump();
+        env.emit_rsb_data_slots();
+
+        Some(self.asm.finish())
+    }
+}
+
+struct T1Env<'a> {
+    a: &'a mut Asm,
+    stubs: &'a mut Vec<ColdStub>,
+    insns: &'a [Insn; 1024],
+    cache: RegCache,
+    start_idx: usize,
+    flags: u8,
+    uses_loop_acc: bool,
+    sp_aligned_known: bool,
+    exit_lbl: Label,
+    ret_exit_lbl: Label,
+    has_ret: bool,
+    direct_exits: usize,
+    rsb_slots: [Label; T1_MAX_BLOCKS],
+    n_rsb_slots: usize,
+    blk_labels: [(usize, Label); T1_MAX_BLOCKS],
+    n_blks: usize,
+    tramp: T1Trampolines,
+}
+
+impl T1Env<'_> {
+    #[inline]
+    fn user(&self) -> bool {
+        self.flags & FLAG_USER != 0
+    }
+
+    #[inline]
+    fn sp_align(&self) -> bool {
+        self.flags & FLAG_SP_ALIGN != 0
+    }
+
+    #[inline]
+    fn find_block_label(&self, target_idx: usize) -> Option<Label> {
+        for &(start, lbl) in &self.blk_labels[..self.n_blks] {
+            if start == target_idx {
+                return Some(lbl);
+            }
+        }
+        None
+    }
+
+    fn emit_prologue(&mut self, promote_slot: Option<usize>) {
+        self.a.push(Reg::Rbp);
+        self.a.mov_rr(true, Reg::Rbp, Reg::Rsp);
+        self.a.push(Reg::Rbx);
+        self.a.push(Reg::R12);
+        self.a.push(Reg::R13);
+        self.a.push(Reg::R14);
+        self.a.push(Reg::R15);
+        self.a.sub_ri(true, Reg::Rsp, FRAME_BYTES);
+
+        self.a.mov_rr(true, CPU_REG, Reg::Rdi);
+        self.a.mov_rr(true, BOARD_REG, Reg::Rsi);
+        self.a.mov_rm(true, ENTRY_PC_REG, CPU_REG, OFF_PC);
+        self.a.mov_rm(false, COUNTDOWN_REG, CPU_REG, OFF_COUNTDOWN);
+        if self.user() {
+            self.a.mov_rm(true, USER_TLB_REG, CPU_REG, OFF_TLB_TABLES);
+        }
+        if self.uses_loop_acc {
+            self.a.xor_rr(false, Reg::Rax, Reg::Rax);
+            self.a.mov_mr(true, Reg::Rsp, STACK_RETIRED, Reg::Rax);
+        }
+        if let Some(slot) = promote_slot {
+            let stub_lbl = self.a.label();
+            let ret_lbl = self.a.label();
+            // Wraps mod 256 every 16 hits (16 * 16 == 256); `jit_promote_t1`
+            // confirms 16 wraps (256 exact hits) via the exact-tagged hot table.
+            self.a.add_mi8(CPU_REG, OFF_T1_HITS + (slot as i32), 16);
+            self.a.jcc(Cc::E, stub_lbl);
+            self.a.bind(ret_lbl);
+            self.stubs.push(ColdStub::Promote {
+                lbl: stub_lbl,
+                ret_lbl,
+            });
+        }
+    }
+
+    /// Tiny jump into the permanent shared epilogue trampoline.
+    fn emit_epilogue_jump(&mut self) {
+        self.a.bind(self.exit_lbl);
+        self.a.mov_ri32(Reg::Rsi, self.flags as u32);
+        let addr = if self.uses_loop_acc {
+            self.tramp.epilogue_loop
+        } else {
+            self.tramp.epilogue_plain
+        };
+        self.a.mov_ri64(Reg::Rdi, addr as u64);
+        self.a.jmp_reg(Reg::Rdi);
+
+        if self.has_ret {
+            self.a.bind(self.ret_exit_lbl);
+            self.a.mov_ri32(Reg::Rsi, self.flags as u32);
+            let addr = if self.uses_loop_acc {
+                self.tramp.epilogue_ret_loop
+            } else {
+                self.tramp.epilogue_ret_plain
+            };
+            self.a.mov_ri64(Reg::Rdi, addr as u64);
+            self.a.jmp_reg(Reg::Rdi);
+        }
+    }
+
+    /// Emits trailing 4-byte-aligned `u32::MAX` slots for `BL`/`BLR` RSB pushes.
+    fn emit_rsb_data_slots(&mut self) {
+        if self.n_rsb_slots == 0 {
+            return;
+        }
+        self.a.align(4);
+        for i in 0..self.n_rsb_slots {
+            self.a.bind(self.rsb_slots[i]);
+            self.a.emit_u32(u32::MAX);
+        }
+    }
+
+    /// Pushes `(ret_va, want_meta, ret_rx_off)` onto the per-vCPU Software RSB.
+    /// Expects `rdx = ret_va` and register cache already flushed. Preserves `rdx`.
+    fn emit_rsb_push(&mut self) {
+        if self.tramp.rsb_patch == 0 || self.n_rsb_slots >= T1_MAX_BLOCKS {
+            return;
+        }
+        let slot_lbl = self.a.label();
+        self.rsb_slots[self.n_rsb_slots] = slot_lbl;
+        self.n_rsb_slots += 1;
+
+        let patch_lbl = self.a.label();
+        let merge_lbl = self.a.label();
+        self.a.mov_rm_rip32(Reg::Rcx, slot_lbl);
+        self.a.cmp_ri(false, Reg::Rcx, -1);
+        self.a.jcc(Cc::E, patch_lbl);
+        self.a.bind(merge_lbl);
+        self.stubs.push(ColdStub::RsbPatch {
+            lbl: patch_lbl,
+            merge: merge_lbl,
+            slot_lbl,
+        });
+
+        // Advance `rsb_top = (top + 1) & (RSB_SLOTS - 1)` and store entry at `top`.
+        self.a.mov_rm(false, Reg::Rdi, CPU_REG, OFF_RSB_TOP);
+        self.a.lea(Reg::Rsi, Reg::Rdi, 1);
+        self.a.and_ri(false, Reg::Rsi, (RSB_SLOTS - 1) as i32);
+        self.a.mov_mr(false, CPU_REG, OFF_RSB_TOP, Reg::Rsi);
+
+        self.a.shl_ri(false, Reg::Rdi, 4);
+        self.a.lea_sib(Reg::Rsi, CPU_REG, Reg::Rdi, 1, OFF_RSB);
+        self.a.mov_mr(true, Reg::Rsi, 0, Reg::Rdx);
+        self.a.mov_mr(false, Reg::Rsi, 12, Reg::Rcx);
+
+        self.a.mov_rm(false, Reg::Rdi, CPU_REG, OFF_L1_EPOCH);
+        self.a.or_ri(false, Reg::Rdi, self.flags as i32);
+        self.a.xor_rr(false, Reg::Rax, Reg::Rax);
+        self.a.cmp_ri(false, Reg::Rcx, -1);
+        self.a.cmov(false, Cc::E, Reg::Rdi, Reg::Rax);
+        self.a.mov_mr(false, Reg::Rsi, 8, Reg::Rdi);
+    }
+
+    #[inline]
+    fn emit_insn_pc(&mut self, dst: Reg, idx: usize) {
+        let delta = ((idx as i64) - (self.start_idx as i64)) * 4;
+        if delta == 0 {
+            self.a.mov_rr(true, dst, ENTRY_PC_REG);
+        } else {
+            self.a.lea(dst, ENTRY_PC_REG, delta as i32);
+        }
+    }
+
+    #[inline]
+    fn emit_pc_offset(&mut self, dst: Reg, idx: usize, offset: i32) {
+        let delta = ((idx as i64) - (self.start_idx as i64)) * 4 + (offset as i64);
+        if delta == 0 {
+            self.a.mov_rr(true, dst, ENTRY_PC_REG);
+        } else if delta >= i32::MIN as i64 && delta <= i32::MAX as i64 {
+            self.a.lea(dst, ENTRY_PC_REG, delta as i32);
+        } else {
+            self.a.mov_ri64(dst, delta as u64);
+            self.a.add_rr(true, dst, ENTRY_PC_REG);
+        }
+    }
+
+    fn read_zr_into(&mut self, r: u8, dst: Reg, avoid: Option<usize>) {
+        if r == 31 {
+            self.a.mov_ri64(dst, 0);
+        } else {
+            let (_, h) = self.cache.get(self.a, r, avoid);
+            self.a.mov_rr(true, dst, h);
+        }
+    }
+
+    fn read_sp_into(&mut self, r: u8, dst: Reg, avoid: Option<usize>) {
+        let (_, h) = self.cache.get(self.a, r, avoid);
+        self.a.mov_rr(true, dst, h);
+    }
+
+    #[inline]
+    fn write_zr(&mut self, rd: u8, src: Reg) {
+        if rd < 31 {
+            self.cache.set(self.a, rd, src);
+        }
+    }
+
+    #[inline]
+    fn write_sp(&mut self, rd: u8, src: Reg) {
+        if rd == 31 {
+            self.sp_aligned_known = false;
+        }
+        self.cache.set(self.a, rd, src);
+    }
+
+    fn push_cold_exit(&mut self, idx: usize, extra_retired: i64, code: u64) -> Label {
+        let lbl = self.a.label();
+        self.stubs.push(ColdStub::Exit {
+            lbl,
+            idx,
+            extra_retired,
+            code,
+            cache: self.cache,
+        });
+        lbl
+    }
+
+    fn emit_base(&mut self, rn: u8, dst: Reg, idx: usize, retired_before: i64) {
+        self.read_sp_into(rn, dst, None);
+        if rn == 31 && self.sp_align() && !self.sp_aligned_known {
+            let stub_lbl = self.push_cold_exit(idx, retired_before + 1, EXIT_SP_ALIGN);
+            self.a.test_ri(false, dst, 15);
+            self.a.jcc(Cc::Ne, stub_lbl);
+            self.sp_aligned_known = true;
+        }
+    }
+
+    fn emit_pack_eflags(&mut self, kind: FlagsKind) {
+        match kind {
+            FlagsKind::Logic => {
+                self.a.setcc(Cc::S, Reg::Rax);
+                self.a.setcc(Cc::E, Reg::Rcx);
+                self.a.movzx_rr8(Reg::Rax, Reg::Rax);
+                self.a.movzx_rr8(Reg::Rcx, Reg::Rcx);
+                self.a.shl_ri(false, Reg::Rax, 3);
+                self.a.lea_sib(Reg::Rax, Reg::Rax, Reg::Rcx, 4, 0);
+                self.a.mov_mr8(CPU_REG, OFF_NZCV, Reg::Rax);
+            }
+            FlagsKind::Sub | FlagsKind::Add => {
+                self.a.setcc(Cc::S, Reg::Rax);
+                self.a.setcc(Cc::E, Reg::Rcx);
+                let carry_cc = if matches!(kind, FlagsKind::Sub) {
+                    Cc::Ae
+                } else {
+                    Cc::B
+                };
+                self.a.setcc(carry_cc, Reg::Rdx);
+                self.a.setcc(Cc::O, Reg::Rsi);
+                self.a.movzx_rr8(Reg::Rax, Reg::Rax);
+                self.a.movzx_rr8(Reg::Rcx, Reg::Rcx);
+                self.a.movzx_rr8(Reg::Rdx, Reg::Rdx);
+                self.a.movzx_rr8(Reg::Rsi, Reg::Rsi);
+                self.a.shl_ri(false, Reg::Rax, 3);
+                self.a.lea_sib(Reg::Rcx, Reg::Rsi, Reg::Rcx, 4, 0);
+                self.a.lea_sib(Reg::Rax, Reg::Rax, Reg::Rdx, 2, 0);
+                self.a.or_rr(false, Reg::Rax, Reg::Rcx);
+                self.a.mov_mr8(CPU_REG, OFF_NZCV, Reg::Rax);
+            }
+        }
+    }
+
+    fn direct_cc(kind: FlagsKind, cond: u8) -> Option<Cc> {
+        match kind {
+            FlagsKind::Sub => Some(match cond & 15 {
+                0 => Cc::E,
+                1 => Cc::Ne,
+                2 => Cc::Ae,
+                3 => Cc::B,
+                4 => Cc::S,
+                5 => Cc::Ns,
+                6 => Cc::O,
+                7 => Cc::No,
+                8 => Cc::A,
+                9 => Cc::Be,
+                10 => Cc::Ge,
+                11 => Cc::L,
+                12 => Cc::G,
+                13 => Cc::Le,
+                _ => return None,
+            }),
+            FlagsKind::Logic => match cond & 15 {
+                0 => Some(Cc::E),
+                1 => Some(Cc::Ne),
+                4 | 11 => Some(Cc::S),
+                5 | 10 => Some(Cc::Ns),
+                12 => Some(Cc::G),
+                13 => Some(Cc::Le),
+                _ => None,
+            },
+            FlagsKind::Add => match cond & 15 {
+                0 => Some(Cc::E),
+                1 => Some(Cc::Ne),
+                2 => Some(Cc::B),
+                3 => Some(Cc::Ae),
+                4 => Some(Cc::S),
+                5 => Some(Cc::Ns),
+                6 => Some(Cc::O),
+                7 => Some(Cc::No),
+                10 => Some(Cc::Ge),
+                11 => Some(Cc::L),
+                12 => Some(Cc::G),
+                13 => Some(Cc::Le),
+                _ => None,
+            },
+        }
+    }
+
+    fn try_emit_fused_flag_pair(
+        &mut self,
+        insns: &[Insn; 1024],
+        idx: usize,
+        blk_end: usize,
+        block_insns: i64,
+        next: Option<Insn>,
+    ) -> Option<usize> {
+        let Insn::BranchCond { offset, cond } = next? else {
+            return None;
+        };
+        if (cond & 15) >= 14 {
+            return None;
+        }
+        let kind = match insns[idx] {
+            Insn::AddSubImm {
+                flags: true, sub, ..
+            }
+            | Insn::AddSubShift {
+                flags: true, sub, ..
+            }
+            | Insn::AddSubExtend {
+                flags: true, sub, ..
+            } => {
+                if sub {
+                    FlagsKind::Sub
+                } else {
+                    FlagsKind::Add
+                }
+            }
+            Insn::LogicImm { flags: true, .. } | Insn::LogicReg { flags: true, .. } => {
+                FlagsKind::Logic
+            }
+            _ => return None,
+        };
+        let cc = Self::direct_cc(kind, cond)?;
+
+        self.emit_flag_producer_raw(insns[idx]);
+
+        let br_idx = idx + 1;
+        let taken_idx = page_target_idx(br_idx, offset);
+        let fall_idx = (blk_end < 1024).then_some(blk_end);
+        let taken_kills = taken_idx.is_some_and(|t| target_kills_nzcv(insns, t));
+        let fall_kills = fall_idx.is_some_and(|f| target_kills_nzcv(insns, f));
+
+        let taken_lbl = self.a.label();
+        self.a.jcc(cc, taken_lbl);
+
+        // Not-taken (fallthrough) edge.
+        let saved_cache = self.cache;
+        if !fall_kills {
+            self.emit_pack_eflags(kind);
+        }
+        self.cache.flush_dirty(self.a);
+        self.emit_edge_to(br_idx, fall_idx, blk_end, block_insns);
+
+        // Taken edge.
+        self.a.bind(taken_lbl);
+        self.cache = saved_cache;
+        if !taken_kills {
+            self.emit_pack_eflags(kind);
+        }
+        self.cache.flush_dirty(self.a);
+        self.emit_branch_edge(br_idx, offset, block_insns);
+
+        Some(2)
+    }
+
+    fn emit_flag_producer_raw(&mut self, insn: Insn) {
+        match insn {
+            Insn::AddSubImm {
+                wide,
+                sub,
+                rd,
+                rn,
+                imm,
+                ..
+            } => {
+                self.read_sp_into(rn, Reg::Rax, None);
+                if rd == 31 && sub {
+                    self.a.cmp_ri(wide, Reg::Rax, imm as i32);
+                } else {
+                    if sub {
+                        self.a.sub_ri(wide, Reg::Rax, imm as i32);
+                    } else {
+                        self.a.add_ri(wide, Reg::Rax, imm as i32);
+                    }
+                    if rd < 31 {
+                        self.write_zr(rd, Reg::Rax);
+                    }
+                }
+            }
+            Insn::AddSubShift {
+                wide,
+                sub,
+                rd,
+                rn,
+                rm,
+                shift,
+                amount,
+                ..
+            } => {
+                self.read_zr_into(rn, Reg::Rax, None);
+                self.read_zr_into(rm, Reg::Rcx, None);
+                self.emit_shift_imm(Reg::Rcx, shift, amount, wide);
+                if rd == 31 && sub {
+                    self.a.cmp_rr(wide, Reg::Rax, Reg::Rcx);
+                } else {
+                    if sub {
+                        self.a.sub_rr(wide, Reg::Rax, Reg::Rcx);
+                    } else {
+                        self.a.add_rr(wide, Reg::Rax, Reg::Rcx);
+                    }
+                    if rd < 31 {
+                        self.write_zr(rd, Reg::Rax);
+                    }
+                }
+            }
+            Insn::AddSubExtend {
+                wide,
+                sub,
+                rd,
+                rn,
+                rm,
+                option,
+                amount,
+                ..
+            } => {
+                self.read_sp_into(rn, Reg::Rax, None);
+                self.read_zr_into(rm, Reg::Rcx, None);
+                self.emit_extend_reg(Reg::Rcx, option, amount);
+                if rd == 31 && sub {
+                    self.a.cmp_rr(wide, Reg::Rax, Reg::Rcx);
+                } else {
+                    if sub {
+                        self.a.sub_rr(wide, Reg::Rax, Reg::Rcx);
+                    } else {
+                        self.a.add_rr(wide, Reg::Rax, Reg::Rcx);
+                    }
+                    if rd < 31 {
+                        self.write_zr(rd, Reg::Rax);
+                    }
+                }
+            }
+            Insn::LogicImm {
+                wide,
+                op,
+                rd,
+                rn,
+                imm,
+                ..
+            } => {
+                self.read_zr_into(rn, Reg::Rax, None);
+                self.emit_logic_imm_op(wide, op, Reg::Rax, imm, rd == 31);
+                if rd < 31 {
+                    self.write_zr(rd, Reg::Rax);
+                }
+            }
+            Insn::LogicReg {
+                wide,
+                op,
+                invert,
+                rd,
+                rn,
+                rm,
+                shift,
+                amount,
+                ..
+            } => {
+                self.read_zr_into(rn, Reg::Rax, None);
+                self.read_zr_into(rm, Reg::Rcx, None);
+                self.emit_shift_imm(Reg::Rcx, shift, amount, wide);
+                if invert {
+                    self.a.not(wide, Reg::Rcx);
+                }
+                if rd == 31 && op == Logic::And {
+                    self.a.test_rr(wide, Reg::Rax, Reg::Rcx);
+                } else {
+                    match op {
+                        Logic::And => self.a.and_rr(wide, Reg::Rax, Reg::Rcx),
+                        Logic::Orr => self.a.or_rr(wide, Reg::Rax, Reg::Rcx),
+                        Logic::Eor => self.a.xor_rr(wide, Reg::Rax, Reg::Rcx),
+                    }
+                    if rd < 31 {
+                        self.write_zr(rd, Reg::Rax);
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn emit_logic_imm_op(&mut self, wide: bool, op: Logic, dst: Reg, imm: u64, test_only: bool) {
+        let fits_i32 = if wide {
+            (imm as i64) >= i32::MIN as i64 && (imm as i64) <= i32::MAX as i64
+        } else {
+            true
+        };
+        if fits_i32 {
+            let imm32 = imm as i32;
+            if test_only && op == Logic::And {
+                self.a.test_ri(wide, dst, imm32);
+            } else {
+                match op {
+                    Logic::And => self.a.and_ri(wide, dst, imm32),
+                    Logic::Orr => self.a.or_ri(wide, dst, imm32),
+                    Logic::Eor => self.a.xor_ri(wide, dst, imm32),
+                }
+            }
+        } else {
+            self.a.mov_ri64(Reg::Rcx, imm);
+            if test_only && op == Logic::And {
+                self.a.test_rr(wide, dst, Reg::Rcx);
+            } else {
+                match op {
+                    Logic::And => self.a.and_rr(wide, dst, Reg::Rcx),
+                    Logic::Orr => self.a.or_rr(wide, dst, Reg::Rcx),
+                    Logic::Eor => self.a.xor_rr(wide, dst, Reg::Rcx),
+                }
+            }
+        }
+    }
+
+    fn emit_shift_imm(&mut self, reg: Reg, shift: Shift, amount: u8, wide: bool) {
+        if amount == 0 {
+            if !wide {
+                self.a.mov_rr(false, reg, reg);
+            }
+            return;
+        }
+        match shift {
+            Shift::Lsl => self.a.shl_ri(wide, reg, amount),
+            Shift::Lsr => self.a.shr_ri(wide, reg, amount),
+            Shift::Asr => self.a.sar_ri(wide, reg, amount),
+            Shift::Ror => self.a.ror_ri(wide, reg, amount),
+        }
+    }
+
+    fn emit_extend_reg(&mut self, reg: Reg, option: u8, amount: u8) {
+        let signed = option & 4 != 0;
+        match (signed, option & 3) {
+            (false, 0) => self.a.movzx_rr8(reg, reg),
+            (false, 1) => self.a.movzx_rr16(reg, reg),
+            (false, 2) => self.a.mov_rr(false, reg, reg),
+            (true, 0) => self.a.movsx_rr8(true, reg, reg),
+            (true, 1) => self.a.movsx_rr16(true, reg, reg),
+            (true, 2) => self.a.movsxd_rr32(reg, reg),
+            _ => {}
+        }
+        if amount > 0 {
+            self.a.shl_ri(true, reg, amount);
+        }
+    }
+
+    fn emit_nzcv_jcc(&mut self, cond: u8, invert: bool, target: Label) {
+        let c = cond & 15;
+        if c >= 14 {
+            if !invert {
+                self.a.jmp(target);
+            }
+            return;
+        }
+        self.a.movzx_rm8(Reg::Rax, CPU_REG, OFF_NZCV);
+        let cc = match c {
+            0..=7 => {
+                let mask = [4i32, 2, 8, 1][(c >> 1) as usize];
+                self.a.test_ri(false, Reg::Rax, mask);
+                if c & 1 == 0 { Cc::Ne } else { Cc::E }
+            }
+            8 | 9 => {
+                self.a.and_ri(false, Reg::Rax, 6);
+                self.a.cmp_ri(false, Reg::Rax, 2);
+                if c == 8 { Cc::E } else { Cc::Ne }
+            }
+            10..=13 => {
+                self.a.mov_rr(false, Reg::Rcx, Reg::Rax);
+                self.a.shr_ri(false, Reg::Rcx, 3);
+                self.a.xor_rr(false, Reg::Rcx, Reg::Rax);
+                self.a.and_ri(false, Reg::Rcx, 1);
+                if c >= 12 {
+                    self.a.and_ri(false, Reg::Rax, 4);
+                    self.a.or_rr(false, Reg::Rcx, Reg::Rax);
+                }
+                self.a.test_rr(false, Reg::Rcx, Reg::Rcx);
+                if c & 1 == 0 { Cc::E } else { Cc::Ne }
+            }
+            _ => unreachable!(),
+        };
+        let cc = if invert { cc.invert() } else { cc };
+        self.a.jcc(cc, target);
+    }
+
+    fn emit_nzcv_test(&mut self, cond: u8) -> Cc {
+        let c = cond & 15;
+        self.a.movzx_rm8(Reg::Rsi, CPU_REG, OFF_NZCV);
+        match c {
+            0..=7 => {
+                let mask = [4i32, 2, 8, 1][(c >> 1) as usize];
+                self.a.test_ri(false, Reg::Rsi, mask);
+                if c & 1 == 0 { Cc::Ne } else { Cc::E }
+            }
+            8 | 9 => {
+                self.a.and_ri(false, Reg::Rsi, 6);
+                self.a.cmp_ri(false, Reg::Rsi, 2);
+                if c == 8 { Cc::E } else { Cc::Ne }
+            }
+            10..=13 => {
+                self.a.mov_rr(false, Reg::Rdi, Reg::Rsi);
+                self.a.shr_ri(false, Reg::Rdi, 3);
+                self.a.xor_rr(false, Reg::Rdi, Reg::Rsi);
+                self.a.and_ri(false, Reg::Rdi, 1);
+                if c >= 12 {
+                    self.a.and_ri(false, Reg::Rsi, 4);
+                    self.a.or_rr(false, Reg::Rdi, Reg::Rsi);
+                }
+                self.a.test_rr(false, Reg::Rdi, Reg::Rdi);
+                if c & 1 == 0 { Cc::E } else { Cc::Ne }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Emits an edge from `src_idx` to an intra-page target `target_idx` (or
+    /// region exit to `next_pc_idx` if `target_idx` is outside the region).
+    fn try_emit_direct_exit(&mut self, target_idx: usize, block_insns: i64) -> bool {
+        if self.tramp.link_direct == 0
+            || self.direct_exits >= T1_MAX_DIRECT_EXITS
+            || !super::is_lifted(self.insns[target_idx], self.flags)
+        {
+            return false;
+        }
+        self.direct_exits += 1;
+        let lbl = self.a.label();
+        self.a.jmp(lbl);
+        self.stubs.push(ColdStub::DirectExit {
+            lbl,
+            target_idx,
+            block_insns,
+        });
+        true
+    }
+
+    fn emit_edge_to(
+        &mut self,
+        src_idx: usize,
+        target_idx: Option<usize>,
+        next_pc_idx: usize,
+        block_insns: i64,
+    ) {
+        if let Some(t) = target_idx {
+            if let Some(lbl) = self.find_block_label(t) {
+                self.emit_intra_region_jump(src_idx, t, lbl, block_insns);
+                return;
+            }
+            if self.try_emit_direct_exit(t, block_insns) {
+                return;
+            }
+        }
+        self.emit_insn_pc(Reg::Rax, next_pc_idx);
+        self.a.mov_ri64(Reg::Rcx, block_insns as u64);
+        self.a.mov_ri64(Reg::Rdx, EXIT_CONTINUE);
+        self.a.jmp(self.exit_lbl);
+    }
+
+    /// Emits an edge for a relative branch at `src_idx` with byte `offset`.
+    fn emit_branch_edge(&mut self, src_idx: usize, offset: i32, block_insns: i64) {
+        if let Some(t) = page_target_idx(src_idx, offset) {
+            if let Some(lbl) = self.find_block_label(t) {
+                self.emit_intra_region_jump(src_idx, t, lbl, block_insns);
+                return;
+            }
+            if self.try_emit_direct_exit(t, block_insns) {
+                return;
+            }
+        }
+        self.emit_pc_offset(Reg::Rax, src_idx, offset);
+        self.a.mov_ri64(Reg::Rcx, block_insns as u64);
+        self.a.mov_ri64(Reg::Rdx, EXIT_CONTINUE);
+        self.a.jmp(self.exit_lbl);
+    }
+
+    /// Advances `countdown` & `STACK_RETIRED` and jumps to intra-region `lbl`,
+    /// yielding to the epilogue when `countdown <= 0` on any backward edge.
+    fn emit_intra_region_jump(
+        &mut self,
+        src_idx: usize,
+        target_idx: usize,
+        lbl: Label,
+        block_insns: i64,
+    ) {
+        debug_assert!(self.uses_loop_acc);
+        self.a.sub_ri(false, COUNTDOWN_REG, block_insns as i32);
+        self.a.mov_rm(true, Reg::Rax, Reg::Rsp, STACK_RETIRED);
+        self.a.add_ri(true, Reg::Rax, block_insns as i32);
+        self.a.mov_mr(true, Reg::Rsp, STACK_RETIRED, Reg::Rax);
+        if target_idx <= src_idx {
+            self.a.test_rr(false, COUNTDOWN_REG, COUNTDOWN_REG);
+            self.a.jcc(Cc::G, lbl);
+            self.emit_insn_pc(Reg::Rax, target_idx);
+            self.a.mov_ri64(Reg::Rcx, 0);
+            self.a.mov_ri64(Reg::Rdx, EXIT_CONTINUE);
+            self.a.jmp(self.exit_lbl);
+        } else {
+            self.a.jmp(lbl);
+        }
+    }
+
+    /// Inline single-branch software TLB probe. Clobbers `rcx`, `rdi`.
+    fn emit_tlb_probe(
+        &mut self,
+        va_reg: Reg,
+        host_dst: Reg,
+        bytes: i64,
+        access: Access,
+        user: bool,
+        miss_lbl: Label,
+    ) {
+        if user && self.user() {
+            self.a.mov_rr(true, Reg::Rdi, USER_TLB_REG);
+        } else if user {
+            self.a.mov_rm(true, Reg::Rdi, CPU_REG, OFF_TLB_TABLES);
+        } else {
+            self.a.mov_rr(true, Reg::Rdi, va_reg);
+            self.a.shr_ri(true, Reg::Rdi, 55);
+            self.a.and_ri(false, Reg::Rdi, 1);
+            self.a
+                .mov_rm_sib(true, Reg::Rdi, CPU_REG, Reg::Rdi, 8, OFF_TLB_TABLES);
+        }
+
+        self.a.mov_rr(true, Reg::Rcx, va_reg);
+        self.a.shr_ri(true, Reg::Rcx, 12);
+        self.a.and_ri(false, Reg::Rcx, (TLB_SLOTS - 1) as i32);
+        self.a.shl_ri(false, Reg::Rcx, 4);
+        self.a.add_rr(true, Reg::Rdi, Reg::Rcx);
+
+        let kind_off = (((access as i64) + 3 * (user as i64)) * TLB_SLOTS * TLB_ENTRY_BYTES) as i32;
+
+        if bytes > 1 {
+            self.a.lea(Reg::Rcx, va_reg, (bytes - 1) as i32);
+        } else {
+            self.a.mov_rr(true, Reg::Rcx, va_reg);
+        }
+        self.a.and_ri(true, Reg::Rcx, !4095);
+        self.a.cmp_rm(true, Reg::Rcx, Reg::Rdi, kind_off);
+        self.a.jcc(Cc::Ne, miss_lbl);
+
+        self.a.mov_rm(true, host_dst, Reg::Rdi, kind_off + 8);
+        self.a.add_rr(true, host_dst, va_reg);
+    }
+
+    fn emit_address(
+        &mut self,
+        rn: u8,
+        address: Address,
+        idx: usize,
+        retired_before: i64,
+    ) -> WritebackKind {
+        match address {
+            Address::Immediate { offset, index } => {
+                self.emit_base(rn, Reg::Rdx, idx, retired_before);
+                match index {
+                    Index::Offset => {
+                        if offset != 0 {
+                            self.a.add_ri(true, Reg::Rdx, offset);
+                        }
+                        WritebackKind::None
+                    }
+                    Index::Pre => {
+                        if offset != 0 {
+                            self.a.add_ri(true, Reg::Rdx, offset);
+                        }
+                        WritebackKind::Pre(rn)
+                    }
+                    Index::Post => WritebackKind::Post(rn, offset),
+                }
+            }
+            Address::Register { rm, option, shift } => {
+                self.emit_base(rn, Reg::Rdx, idx, retired_before);
+                self.read_zr_into(rm, Reg::Rcx, None);
+                self.emit_extend_reg(Reg::Rcx, option, shift);
+                self.a.add_rr(true, Reg::Rdx, Reg::Rcx);
+                WritebackKind::None
+            }
+            Address::Literal { offset } => {
+                self.emit_pc_offset(Reg::Rdx, idx, offset);
+                WritebackKind::None
+            }
+        }
+    }
+
+    fn apply_writeback(&mut self, wb: WritebackKind, va_reg: Reg) {
+        match wb {
+            WritebackKind::None => {}
+            WritebackKind::Pre(rn) => self.write_sp(rn, va_reg),
+            WritebackKind::Post(rn, offset) => {
+                if offset != 0 {
+                    self.a.lea(Reg::Rsi, va_reg, offset);
+                    self.write_sp(rn, Reg::Rsi);
+                } else {
+                    self.write_sp(rn, va_reg);
+                }
+            }
+        }
+    }
+
+    fn emit_insn(&mut self, insn: Insn, idx: usize, retired_before: i64, block_insns: i64) -> bool {
+        match insn {
+            Insn::AddSubImm {
+                wide,
+                sub,
+                flags,
+                rd,
+                rn,
+                imm,
+            } => {
+                self.read_sp_into(rn, Reg::Rax, None);
+                if sub {
+                    self.a.sub_ri(wide, Reg::Rax, imm as i32);
+                } else {
+                    self.a.add_ri(wide, Reg::Rax, imm as i32);
+                }
+                if flags {
+                    if rd < 31 {
+                        self.write_zr(rd, Reg::Rax);
+                    }
+                    self.emit_pack_eflags(if sub { FlagsKind::Sub } else { FlagsKind::Add });
+                } else {
+                    let keep_sp =
+                        self.sp_aligned_known && rn == 31 && rd == 31 && wide && (imm & 15 == 0);
+                    self.write_sp(rd, Reg::Rax);
+                    if keep_sp {
+                        self.sp_aligned_known = true;
+                    }
+                }
+            }
+            Insn::AddSubShift {
+                wide,
+                sub,
+                flags,
+                rd,
+                rn,
+                rm,
+                shift,
+                amount,
+            } => {
+                self.read_zr_into(rn, Reg::Rax, None);
+                self.read_zr_into(rm, Reg::Rcx, None);
+                self.emit_shift_imm(Reg::Rcx, shift, amount, wide);
+                if sub {
+                    self.a.sub_rr(wide, Reg::Rax, Reg::Rcx);
+                } else {
+                    self.a.add_rr(wide, Reg::Rax, Reg::Rcx);
+                }
+                self.write_zr(rd, Reg::Rax);
+                if flags {
+                    self.emit_pack_eflags(if sub { FlagsKind::Sub } else { FlagsKind::Add });
+                }
+            }
+            Insn::AddSubExtend {
+                wide,
+                sub,
+                flags,
+                rd,
+                rn,
+                rm,
+                option,
+                amount,
+            } => {
+                self.read_sp_into(rn, Reg::Rax, None);
+                self.read_zr_into(rm, Reg::Rcx, None);
+                self.emit_extend_reg(Reg::Rcx, option, amount);
+                if sub {
+                    self.a.sub_rr(wide, Reg::Rax, Reg::Rcx);
+                } else {
+                    self.a.add_rr(wide, Reg::Rax, Reg::Rcx);
+                }
+                if flags {
+                    self.write_zr(rd, Reg::Rax);
+                    self.emit_pack_eflags(if sub { FlagsKind::Sub } else { FlagsKind::Add });
+                } else {
+                    self.write_sp(rd, Reg::Rax);
+                }
+            }
+            Insn::AddSubCarry {
+                wide,
+                sub,
+                flags,
+                rd,
+                rn,
+                rm,
+            } => {
+                self.read_zr_into(rn, Reg::Rax, None);
+                self.read_zr_into(rm, Reg::Rcx, None);
+                self.a.movzx_rm8(Reg::Rdx, CPU_REG, OFF_NZCV);
+                if sub {
+                    self.a.xor_ri(false, Reg::Rdx, 2);
+                    self.a.bt_ri(false, Reg::Rdx, 1);
+                    self.a.sbb_rr(wide, Reg::Rax, Reg::Rcx);
+                } else {
+                    self.a.bt_ri(false, Reg::Rdx, 1);
+                    self.a.adc_rr(wide, Reg::Rax, Reg::Rcx);
+                }
+                self.write_zr(rd, Reg::Rax);
+                if flags {
+                    self.emit_pack_eflags(if sub { FlagsKind::Sub } else { FlagsKind::Add });
+                }
+            }
+            Insn::LogicImm {
+                wide,
+                op,
+                flags,
+                rd,
+                rn,
+                imm,
+            } => {
+                self.read_zr_into(rn, Reg::Rax, None);
+                self.emit_logic_imm_op(wide, op, Reg::Rax, imm, flags && rd == 31);
+                if flags {
+                    if rd < 31 {
+                        self.write_zr(rd, Reg::Rax);
+                    }
+                    self.emit_pack_eflags(FlagsKind::Logic);
+                } else {
+                    self.write_sp(rd, Reg::Rax);
+                }
+            }
+            Insn::LogicReg {
+                wide,
+                op,
+                invert,
+                flags,
+                rd,
+                rn,
+                rm,
+                shift,
+                amount,
+            } => {
+                self.read_zr_into(rn, Reg::Rax, None);
+                self.read_zr_into(rm, Reg::Rcx, None);
+                self.emit_shift_imm(Reg::Rcx, shift, amount, wide);
+                if invert {
+                    self.a.not(wide, Reg::Rcx);
+                }
+                match op {
+                    Logic::And => self.a.and_rr(wide, Reg::Rax, Reg::Rcx),
+                    Logic::Orr => self.a.or_rr(wide, Reg::Rax, Reg::Rcx),
+                    Logic::Eor => self.a.xor_rr(wide, Reg::Rax, Reg::Rcx),
+                }
+                self.write_zr(rd, Reg::Rax);
+                if flags {
+                    self.emit_pack_eflags(FlagsKind::Logic);
+                }
+            }
+            Insn::MoveWide {
+                wide,
+                op,
+                rd,
+                imm,
+                shift,
+            } => {
+                let shifted = (imm as u64) << shift;
+                match op {
+                    MoveWide::Zero => self.a.mov_ri64(Reg::Rax, shifted),
+                    MoveWide::Inverted => {
+                        let val = if wide {
+                            !shifted
+                        } else {
+                            (!shifted) & 0xffff_ffff
+                        };
+                        self.a.mov_ri64(Reg::Rax, val);
+                    }
+                    MoveWide::Keep => {
+                        self.read_zr_into(rd, Reg::Rax, None);
+                        let clear = !(0xffffu64 << shift);
+                        let mask = if wide { clear } else { clear & 0xffff_ffff };
+                        self.a.mov_ri64(Reg::Rcx, mask);
+                        self.a.and_rr(true, Reg::Rax, Reg::Rcx);
+                        if shifted != 0 {
+                            self.a.mov_ri64(Reg::Rcx, shifted);
+                            self.a.or_rr(true, Reg::Rax, Reg::Rcx);
+                        }
+                    }
+                }
+                self.write_zr(rd, Reg::Rax);
+            }
+            Insn::Adr { rd, page, offset } => {
+                self.emit_insn_pc(Reg::Rax, idx);
+                let add = if page {
+                    self.a.and_ri(true, Reg::Rax, !4095);
+                    (offset as i64) << 12
+                } else {
+                    offset as i64
+                };
+                if add != 0 {
+                    if add >= i32::MIN as i64 && add <= i32::MAX as i64 {
+                        self.a.add_ri(true, Reg::Rax, add as i32);
+                    } else {
+                        self.a.mov_ri64(Reg::Rcx, add as u64);
+                        self.a.add_rr(true, Reg::Rax, Reg::Rcx);
+                    }
+                }
+                self.write_zr(rd, Reg::Rax);
+            }
+            Insn::Bitfield {
+                wide,
+                op,
+                rd,
+                rn,
+                immr,
+                imms,
+            } => self.emit_bitfield(wide, op, rd, rn, immr as u32, imms as u32),
+            Insn::Extract {
+                wide,
+                rd,
+                rn,
+                rm,
+                lsb,
+            } => {
+                if lsb == 0 {
+                    self.read_zr_into(rm, Reg::Rax, None);
+                    if !wide {
+                        self.a.mov_rr(false, Reg::Rax, Reg::Rax);
+                    }
+                } else if rn == rm {
+                    self.read_zr_into(rm, Reg::Rax, None);
+                    self.a.ror_ri(wide, Reg::Rax, lsb);
+                } else {
+                    self.read_zr_into(rm, Reg::Rax, None);
+                    self.read_zr_into(rn, Reg::Rcx, None);
+                    self.a.shrd_ri(wide, Reg::Rax, Reg::Rcx, lsb);
+                }
+                self.write_zr(rd, Reg::Rax);
+            }
+            Insn::CondSelect {
+                wide,
+                op,
+                rd,
+                rn,
+                rm,
+                cond,
+            } => {
+                self.read_zr_into(rn, Reg::Rax, None);
+                self.read_zr_into(rm, Reg::Rcx, None);
+                match op {
+                    Select::Plain => {
+                        if !wide {
+                            self.a.mov_rr(false, Reg::Rcx, Reg::Rcx);
+                        }
+                    }
+                    Select::Increment => self.a.add_ri(wide, Reg::Rcx, 1),
+                    Select::Invert => self.a.not(wide, Reg::Rcx),
+                    Select::Negate => self.a.neg(wide, Reg::Rcx),
+                }
+                if (cond & 15) >= 14 {
+                    if !wide {
+                        self.a.mov_rr(false, Reg::Rax, Reg::Rax);
+                    }
+                    self.write_zr(rd, Reg::Rax);
+                } else {
+                    let cc = self.emit_nzcv_test(cond);
+                    self.a.cmov(wide, cc, Reg::Rcx, Reg::Rax);
+                    self.write_zr(rd, Reg::Rcx);
+                }
+            }
+            Insn::CondCompare {
+                wide,
+                sub,
+                imm,
+                rn,
+                operand,
+                nzcv,
+                cond,
+            } => {
+                self.read_zr_into(rn, Reg::Rdx, None);
+                if !imm {
+                    self.read_zr_into(operand, Reg::Rsi, None);
+                }
+                let false_lbl = self.a.label();
+                let done_lbl = self.a.label();
+                self.emit_nzcv_jcc(cond, true, false_lbl);
+
+                if !imm {
+                    if sub {
+                        self.a.cmp_rr(wide, Reg::Rdx, Reg::Rsi);
+                    } else {
+                        self.a.add_rr(wide, Reg::Rdx, Reg::Rsi);
+                    }
+                } else if sub {
+                    self.a.cmp_ri(wide, Reg::Rdx, operand as i32);
+                } else {
+                    self.a.add_ri(wide, Reg::Rdx, operand as i32);
+                }
+                self.emit_pack_eflags(if sub { FlagsKind::Sub } else { FlagsKind::Add });
+                self.a.jmp(done_lbl);
+
+                self.a.bind(false_lbl);
+                self.a.mov_ri32(Reg::Rax, nzcv as u32);
+                self.a.mov_mr8(CPU_REG, OFF_NZCV, Reg::Rax);
+                self.a.bind(done_lbl);
+            }
+            Insn::Multiply {
+                wide,
+                op,
+                sub,
+                rd,
+                rn,
+                rm,
+                ra,
+            } => self.emit_multiply(wide, op, sub, rd, rn, rm, ra),
+            Insn::Unary { wide, op, rd, rn } => self.emit_unary(wide, op, rd, rn),
+            Insn::Binary {
+                wide,
+                op,
+                rd,
+                rn,
+                rm,
+            } => self.emit_binary(wide, op, rd, rn, rm),
+            Insn::Load {
+                size,
+                data,
+                rt,
+                rn,
+                address,
+                unprivileged,
+            } => {
+                let wb = self.emit_address(rn, address, idx, retired_before);
+                let user = self.user() || unprivileged;
+                if data == Data::Vector {
+                    self.emit_vec_load(size, rt, wb, user, idx, retired_before);
+                } else {
+                    self.emit_scalar_load(size, data, rt, wb, user, idx, retired_before);
+                }
+            }
+            Insn::Store {
+                size,
+                vector,
+                rt,
+                rn,
+                address,
+                unprivileged,
+            } => {
+                let wb = self.emit_address(rn, address, idx, retired_before);
+                let user = self.user() || unprivileged;
+                if vector {
+                    self.emit_vec_store(size, rt, wb, user, idx, retired_before);
+                } else {
+                    self.read_zr_into(rt, Reg::Rax, None);
+                    self.emit_scalar_store(size, wb, user, idx, retired_before);
+                }
+            }
+            Insn::LoadPair {
+                size,
+                data,
+                rt,
+                rt2,
+                rn,
+                offset,
+                index,
+            } => {
+                let keep_sp = self.sp_aligned_known
+                    && rn == 31
+                    && index != Index::Offset
+                    && (offset & 15 == 0);
+                let wb = self.emit_address(
+                    rn,
+                    Address::Immediate { offset, index },
+                    idx,
+                    retired_before,
+                );
+                if data == Data::Vector {
+                    self.emit_vec_load_pair(size, rt, rt2, wb, idx, retired_before);
+                } else {
+                    self.emit_scalar_load_pair(
+                        size,
+                        data == Data::Sign64,
+                        rt,
+                        rt2,
+                        wb,
+                        idx,
+                        retired_before,
+                    );
+                }
+                if keep_sp {
+                    self.sp_aligned_known = true;
+                }
+            }
+            Insn::StorePair {
+                size,
+                vector,
+                rt,
+                rt2,
+                rn,
+                offset,
+                index,
+            } => {
+                let keep_sp = self.sp_aligned_known
+                    && rn == 31
+                    && index != Index::Offset
+                    && (offset & 15 == 0);
+                let wb = self.emit_address(
+                    rn,
+                    Address::Immediate { offset, index },
+                    idx,
+                    retired_before,
+                );
+                if vector {
+                    self.emit_vec_store_pair(size, rt, rt2, wb, idx, retired_before);
+                } else {
+                    self.read_zr_into(rt, Reg::Rax, None);
+                    self.read_zr_into(rt2, Reg::Rsi, None);
+                    self.emit_scalar_store_pair(size, wb, idx, retired_before);
+                }
+                if keep_sp {
+                    self.sp_aligned_known = true;
+                }
+            }
+            Insn::Branch { link, offset } => {
+                if link {
+                    self.emit_insn_pc(Reg::Rdx, idx + 1);
+                    self.write_zr(30, Reg::Rdx);
+                    self.cache.flush_dirty(self.a);
+                    if idx + 1 < 1024 && super::is_lifted(self.insns[idx + 1], self.flags) {
+                        self.emit_rsb_push();
+                    }
+                    if let Some(t) = page_target_idx(idx, offset)
+                        && self.try_emit_direct_exit(t, block_insns)
+                    {
+                        return true;
+                    }
+                    self.emit_pc_offset(Reg::Rax, idx, offset);
+                    self.a.mov_ri64(Reg::Rcx, block_insns as u64);
+                    self.a.mov_ri64(Reg::Rdx, EXIT_CONTINUE);
+                    self.a.jmp(self.exit_lbl);
+                } else {
+                    self.cache.flush_dirty(self.a);
+                    self.emit_branch_edge(idx, offset, block_insns);
+                }
+                return true;
+            }
+            Insn::BranchReg { rn, link } => {
+                self.read_zr_into(rn, Reg::Rax, None);
+                if link {
+                    self.a.mov_mr(true, Reg::Rsp, STACK_SCRATCH, Reg::Rax);
+                    self.emit_insn_pc(Reg::Rdx, idx + 1);
+                    self.write_zr(30, Reg::Rdx);
+                    self.cache.flush_dirty(self.a);
+                    if idx + 1 < 1024 && super::is_lifted(self.insns[idx + 1], self.flags) {
+                        self.emit_rsb_push();
+                    }
+                    self.a.mov_rm(true, Reg::Rax, Reg::Rsp, STACK_SCRATCH);
+                    self.a.mov_ri64(Reg::Rcx, block_insns as u64);
+                    self.a.mov_ri64(Reg::Rdx, EXIT_CONTINUE);
+                    self.a.jmp(self.exit_lbl);
+                } else {
+                    self.cache.flush_dirty(self.a);
+                    self.a.mov_ri64(Reg::Rcx, block_insns as u64);
+                    self.a.mov_ri64(Reg::Rdx, EXIT_CONTINUE);
+                    if rn == 30 && self.tramp.epilogue_ret_plain != 0 {
+                        self.has_ret = true;
+                        self.a.jmp(self.ret_exit_lbl);
+                    } else {
+                        self.a.jmp(self.exit_lbl);
+                    }
+                }
+                return true;
+            }
+            Insn::BranchCond { offset, cond } => {
+                self.cache.flush_dirty(self.a);
+                if (cond & 15) >= 14 {
+                    self.emit_branch_edge(idx, offset, block_insns);
+                } else {
+                    let taken_lbl = self.a.label();
+                    self.emit_nzcv_jcc(cond, false, taken_lbl);
+                    let fall = (idx + 1 < 1024).then_some(idx + 1);
+                    self.emit_edge_to(idx, fall, idx + 1, block_insns);
+                    self.a.bind(taken_lbl);
+                    self.emit_branch_edge(idx, offset, block_insns);
+                }
+                return true;
+            }
+            Insn::CompareBranch {
+                wide,
+                nonzero,
+                rt,
+                offset,
+            } => {
+                self.read_zr_into(rt, Reg::Rax, None);
+                self.cache.flush_dirty(self.a);
+                let taken_lbl = self.a.label();
+                self.a.test_rr(wide, Reg::Rax, Reg::Rax);
+                self.a.jcc(if nonzero { Cc::Ne } else { Cc::E }, taken_lbl);
+                let fall = (idx + 1 < 1024).then_some(idx + 1);
+                self.emit_edge_to(idx, fall, idx + 1, block_insns);
+                self.a.bind(taken_lbl);
+                self.emit_branch_edge(idx, offset, block_insns);
+                return true;
+            }
+            Insn::TestBranch {
+                bit,
+                nonzero,
+                rt,
+                offset,
+            } => {
+                self.read_zr_into(rt, Reg::Rax, None);
+                self.cache.flush_dirty(self.a);
+                let taken_lbl = self.a.label();
+                self.a.bt_ri(bit >= 32, Reg::Rax, bit);
+                self.a.jcc(if nonzero { Cc::B } else { Cc::Ae }, taken_lbl);
+                let fall = (idx + 1 < 1024).then_some(idx + 1);
+                self.emit_edge_to(idx, fall, idx + 1, block_insns);
+                self.a.bind(taken_lbl);
+                self.emit_branch_edge(idx, offset, block_insns);
+                return true;
+            }
+            Insn::Barrier(kind) => match kind {
+                BarrierKind::DmbLd | BarrierKind::DmbSt => {}
+                BarrierKind::DmbFull => self.a.mfence(),
+                BarrierKind::Dsb | BarrierKind::Isb => unreachable!(),
+            },
+            Insn::LoadExclusive {
+                size,
+                pair: false,
+                exclusive: false,
+                rt,
+                rn,
+                ..
+            } => {
+                self.emit_base(rn, Reg::Rdx, idx, retired_before);
+                let bytes = 1i64 << size;
+                let miss_lbl = self.push_cold_exit(idx, retired_before, EXIT_FALLBACK);
+                if size >= 1 {
+                    self.a.test_ri(false, Reg::Rdx, (bytes - 1) as i32);
+                    self.a.jcc(Cc::Ne, miss_lbl);
+                }
+                self.emit_tlb_probe(Reg::Rdx, Reg::Rax, 1, Access::Read, self.user(), miss_lbl);
+                match size {
+                    0 => self.a.movzx_rm8(Reg::Rax, Reg::Rax, 0),
+                    1 => self.a.movzx_rm16(Reg::Rax, Reg::Rax, 0),
+                    2 => self.a.mov_rm(false, Reg::Rax, Reg::Rax, 0),
+                    _ => self.a.mov_rm(true, Reg::Rax, Reg::Rax, 0),
+                }
+                self.write_zr(rt, Reg::Rax);
+            }
+            Insn::StoreExclusive {
+                size,
+                pair: false,
+                exclusive: false,
+                rt,
+                rn,
+                ..
+            } => {
+                self.emit_base(rn, Reg::Rdx, idx, retired_before);
+                self.read_zr_into(rt, Reg::Rax, None);
+                let bytes = 1i64 << size;
+                let miss_lbl = self.push_cold_exit(idx, retired_before, EXIT_FALLBACK);
+                if size >= 1 {
+                    self.a.test_ri(false, Reg::Rdx, (bytes - 1) as i32);
+                    self.a.jcc(Cc::Ne, miss_lbl);
+                }
+                self.emit_tlb_probe(Reg::Rdx, Reg::Rsi, 1, Access::Write, self.user(), miss_lbl);
+                match size {
+                    0 => self.a.mov_mr8(Reg::Rsi, 0, Reg::Rax),
+                    1 => self.a.mov_mr16(Reg::Rsi, 0, Reg::Rax),
+                    2 => self.a.mov_mr(false, Reg::Rsi, 0, Reg::Rax),
+                    _ => self.a.mov_mr(true, Reg::Rsi, 0, Reg::Rax),
+                }
+                self.a.mfence();
+            }
+            Insn::System { read, key, rt } => self.emit_move_sys(key, rt, !read),
+            Insn::Hint(_) | Insn::Prefetch => {}
+            _ => unreachable!("non-T1-lifted instruction reached T1 emitter"),
+        }
+        false
+    }
+
+    fn emit_bitfield(&mut self, wide: bool, op: Bitfield, rd: u8, rn: u8, immr: u32, imms: u32) {
+        let size = if wide { 64u32 } else { 32u32 };
+        let ones = |count: u32| -> u64 {
+            if count >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << count) - 1
+            }
+        };
+        let rot_const = |v: u64| -> u64 {
+            if wide {
+                v.rotate_right(immr)
+            } else {
+                (v as u32).rotate_right(immr) as u64
+            }
+        };
+        let size_mask = ones(size);
+        let wmask = rot_const(ones(imms + 1)) & size_mask;
+        let tmask = ones((imms.wrapping_sub(immr) & (size - 1)) + 1) & size_mask;
+
+        self.read_zr_into(rn, Reg::Rax, None);
+        if op == Bitfield::Unsigned {
+            let combined = wmask & tmask;
+            if immr == 0 {
+                self.emit_and_u64(wide, Reg::Rax, combined);
+            } else if imms == size - 1 {
+                self.a.shr_ri(wide, Reg::Rax, immr as u8);
+            } else if imms + 1 == immr {
+                self.a.shl_ri(wide, Reg::Rax, (size - immr) as u8);
+            } else {
+                self.a.ror_ri(wide, Reg::Rax, immr as u8);
+                self.emit_and_u64(wide, Reg::Rax, combined);
+            }
+            self.write_zr(rd, Reg::Rax);
+            return;
+        }
+        if op == Bitfield::Signed && imms == size - 1 {
+            self.a.sar_ri(wide, Reg::Rax, immr as u8);
+            if !wide {
+                self.a.mov_rr(false, Reg::Rax, Reg::Rax);
+            }
+            self.write_zr(rd, Reg::Rax);
+            return;
+        }
+
+        self.a.mov_rr(true, Reg::Rdx, Reg::Rax);
+        if immr != 0 {
+            self.a.ror_ri(wide, Reg::Rax, immr as u8);
+        } else if !wide {
+            self.a.mov_rr(false, Reg::Rax, Reg::Rax);
+        }
+        match op {
+            Bitfield::Signed => {
+                self.emit_and_u64(true, Reg::Rax, wmask & tmask);
+                let shl = 63 - imms;
+                if shl > 0 {
+                    self.a.shl_ri(true, Reg::Rdx, shl as u8);
+                }
+                self.a.sar_ri(true, Reg::Rdx, 63);
+                self.emit_and_u64(true, Reg::Rdx, (!tmask) & size_mask);
+                self.a.or_rr(true, Reg::Rax, Reg::Rdx);
+                if !wide {
+                    self.a.mov_rr(false, Reg::Rax, Reg::Rax);
+                }
+            }
+            Bitfield::Insert => {
+                let mask = wmask & tmask;
+                self.emit_and_u64(true, Reg::Rax, mask);
+                self.read_zr_into(rd, Reg::Rdx, None);
+                self.emit_and_u64(true, Reg::Rdx, (!mask) & size_mask);
+                self.a.or_rr(true, Reg::Rax, Reg::Rdx);
+                if !wide {
+                    self.a.mov_rr(false, Reg::Rax, Reg::Rax);
+                }
+            }
+            Bitfield::Unsigned => unreachable!(),
+        }
+        self.write_zr(rd, Reg::Rax);
+    }
+
+    fn emit_and_u64(&mut self, wide: bool, dst: Reg, mask: u64) {
+        if (!wide && mask == 0xffff_ffff) || (wide && mask == u64::MAX) {
+            if !wide {
+                self.a.mov_rr(false, dst, dst);
+            }
+            return;
+        }
+        if !wide {
+            self.a.and_ri(false, dst, mask as i32);
+        } else if (mask as i64) >= i32::MIN as i64 && (mask as i64) <= i32::MAX as i64 {
+            self.a.and_ri(true, dst, mask as i32);
+        } else {
+            self.a.mov_ri64(Reg::Rcx, mask);
+            self.a.and_rr(true, dst, Reg::Rcx);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_multiply(
+        &mut self,
+        wide: bool,
+        op: Multiply,
+        sub: bool,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        ra: u8,
+    ) {
+        self.read_zr_into(rn, Reg::Rax, None);
+        self.read_zr_into(rm, Reg::Rcx, None);
+        match op {
+            Multiply::Low => {
+                self.a.imul_rr(wide, Reg::Rax, Reg::Rcx);
+                if ra == 31 {
+                    if sub {
+                        self.a.neg(wide, Reg::Rax);
+                    }
+                    self.write_zr(rd, Reg::Rax);
+                } else {
+                    self.read_zr_into(ra, Reg::Rdx, None);
+                    if sub {
+                        self.a.sub_rr(wide, Reg::Rdx, Reg::Rax);
+                    } else {
+                        self.a.add_rr(wide, Reg::Rdx, Reg::Rax);
+                    }
+                    self.write_zr(rd, Reg::Rdx);
+                }
+            }
+            Multiply::SignedLong | Multiply::UnsignedLong => {
+                if op == Multiply::SignedLong {
+                    self.a.movsxd_rr32(Reg::Rax, Reg::Rax);
+                    self.a.movsxd_rr32(Reg::Rcx, Reg::Rcx);
+                } else {
+                    self.a.mov_rr(false, Reg::Rax, Reg::Rax);
+                    self.a.mov_rr(false, Reg::Rcx, Reg::Rcx);
+                }
+                self.a.imul_rr(true, Reg::Rax, Reg::Rcx);
+                if ra == 31 {
+                    if sub {
+                        self.a.neg(true, Reg::Rax);
+                    }
+                    self.write_zr(rd, Reg::Rax);
+                } else {
+                    self.read_zr_into(ra, Reg::Rdx, None);
+                    if sub {
+                        self.a.sub_rr(true, Reg::Rdx, Reg::Rax);
+                    } else {
+                        self.a.add_rr(true, Reg::Rdx, Reg::Rax);
+                    }
+                    self.write_zr(rd, Reg::Rdx);
+                }
+            }
+            Multiply::SignedHigh => {
+                self.a.imul_r(true, Reg::Rcx);
+                self.write_zr(rd, Reg::Rdx);
+            }
+            Multiply::UnsignedHigh => {
+                self.a.mul_r(true, Reg::Rcx);
+                self.write_zr(rd, Reg::Rdx);
+            }
+        }
+    }
+
+    fn emit_unary(&mut self, wide: bool, op: Unary, rd: u8, rn: u8) {
+        self.read_zr_into(rn, Reg::Rax, None);
+        match op {
+            Unary::Clz => self.a.lzcnt(wide, Reg::Rax, Reg::Rax),
+            Unary::Cls => {
+                self.a.mov_rr(true, Reg::Rcx, Reg::Rax);
+                self.a.sar_ri(wide, Reg::Rcx, if wide { 63 } else { 31 });
+                self.a.xor_rr(wide, Reg::Rax, Reg::Rcx);
+                self.a.lzcnt(wide, Reg::Rax, Reg::Rax);
+                self.a.sub_ri(false, Reg::Rax, 1);
+            }
+            Unary::Rev => self.a.bswap(wide, Reg::Rax),
+            Unary::Rev32 => {
+                self.a.bswap(true, Reg::Rax);
+                self.a.ror_ri(true, Reg::Rax, 32);
+            }
+            Unary::Rev16 => {
+                let mask = if wide {
+                    0x00ff_00ff_00ff_00ffu64
+                } else {
+                    0x00ff_00ffu64
+                };
+                self.a.mov_rr(true, Reg::Rcx, Reg::Rax);
+                self.a.shr_ri(wide, Reg::Rcx, 8);
+                self.a.mov_ri64(Reg::Rdx, mask);
+                self.a.and_rr(wide, Reg::Rcx, Reg::Rdx);
+                self.a.and_rr(wide, Reg::Rax, Reg::Rdx);
+                self.a.shl_ri(wide, Reg::Rax, 8);
+                self.a.or_rr(wide, Reg::Rax, Reg::Rcx);
+            }
+            Unary::Rbit => {
+                self.a.bswap(wide, Reg::Rax);
+                let steps: [(u64, u8); 3] = [
+                    (0x0f0f_0f0f_0f0f_0f0f, 4),
+                    (0x3333_3333_3333_3333, 2),
+                    (0x5555_5555_5555_5555, 1),
+                ];
+                for (m, s) in steps {
+                    let mask = if wide { m } else { m & 0xffff_ffff };
+                    self.a.mov_rr(true, Reg::Rcx, Reg::Rax);
+                    self.a.shr_ri(wide, Reg::Rcx, s);
+                    self.a.mov_ri64(Reg::Rdx, mask);
+                    self.a.and_rr(wide, Reg::Rcx, Reg::Rdx);
+                    self.a.and_rr(wide, Reg::Rax, Reg::Rdx);
+                    self.a.shl_ri(wide, Reg::Rax, s);
+                    self.a.or_rr(wide, Reg::Rax, Reg::Rcx);
+                }
+            }
+        }
+        self.write_zr(rd, Reg::Rax);
+    }
+
+    fn emit_binary(&mut self, wide: bool, op: Binary, rd: u8, rn: u8, rm: u8) {
+        match op {
+            Binary::Shift(s) => {
+                self.read_zr_into(rn, Reg::Rax, None);
+                self.read_zr_into(rm, Reg::Rcx, None);
+                match s {
+                    Shift::Lsl => self.a.shl_cl(wide, Reg::Rax),
+                    Shift::Lsr => self.a.shr_cl(wide, Reg::Rax),
+                    Shift::Asr => self.a.sar_cl(wide, Reg::Rax),
+                    Shift::Ror => self.a.ror_cl(wide, Reg::Rax),
+                }
+                self.write_zr(rd, Reg::Rax);
+            }
+            Binary::Udiv => {
+                self.read_zr_into(rn, Reg::Rax, None);
+                self.read_zr_into(rm, Reg::Rcx, None);
+                let div_ok = self.a.label();
+                let done = self.a.label();
+                self.a.test_rr(wide, Reg::Rcx, Reg::Rcx);
+                self.a.jcc(Cc::Ne, div_ok);
+                self.a.xor_rr(false, Reg::Rax, Reg::Rax);
+                self.a.jmp(done);
+                self.a.bind(div_ok);
+                self.a.xor_rr(false, Reg::Rdx, Reg::Rdx);
+                self.a.div_r(wide, Reg::Rcx);
+                self.a.bind(done);
+                self.write_zr(rd, Reg::Rax);
+            }
+            Binary::Sdiv => {
+                self.read_zr_into(rn, Reg::Rax, None);
+                self.read_zr_into(rm, Reg::Rcx, None);
+                let check_ov = self.a.label();
+                let do_div = self.a.label();
+                let done = self.a.label();
+                self.a.test_rr(wide, Reg::Rcx, Reg::Rcx);
+                self.a.jcc(Cc::Ne, check_ov);
+                self.a.xor_rr(false, Reg::Rax, Reg::Rax);
+                self.a.jmp(done);
+                self.a.bind(check_ov);
+                self.a.cmp_ri(wide, Reg::Rcx, -1);
+                self.a.jcc(Cc::Ne, do_div);
+                let min_val = if wide {
+                    i64::MIN as u64
+                } else {
+                    i32::MIN as u32 as u64
+                };
+                self.a.mov_ri64(Reg::Rdx, min_val);
+                self.a.cmp_rr(wide, Reg::Rax, Reg::Rdx);
+                self.a.jcc(Cc::Ne, do_div);
+                if !wide {
+                    self.a.mov_rr(false, Reg::Rax, Reg::Rax);
+                }
+                self.a.jmp(done);
+                self.a.bind(do_div);
+                if wide {
+                    self.a.cqo();
+                } else {
+                    self.a.cdq();
+                }
+                self.a.idiv_r(wide, Reg::Rcx);
+                self.a.bind(done);
+                self.write_zr(rd, Reg::Rax);
+            }
+            Binary::Crc { size, castagnoli } => {
+                self.read_zr_into(rn, Reg::Rdi, None);
+                self.read_zr_into(rm, Reg::Rsi, None);
+                self.cache.flush_dirty(self.a);
+                self.cache.clear();
+                self.a.mov_ri32(Reg::Rdx, 1u32 << size);
+                self.a.mov_ri32(Reg::Rcx, castagnoli as u32);
+                self.a
+                    .mov_ri64(Reg::Rax, jit_crc as *const () as usize as u64);
+                self.a.call_reg(Reg::Rax);
+                self.write_zr(rd, Reg::Rax);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_scalar_load(
+        &mut self,
+        size: u8,
+        data: Data,
+        rt: u8,
+        wb: WritebackKind,
+        user: bool,
+        idx: usize,
+        retired_before: i64,
+    ) {
+        let bytes = 1i64 << size;
+        let miss_lbl = self.a.label();
+        let slow_merge = self.a.label();
+        let merge_lbl = self.a.label();
+        self.emit_tlb_probe(Reg::Rdx, Reg::Rax, bytes, Access::Read, user, miss_lbl);
+        match (data, size) {
+            (Data::Zero, 0) => self.a.movzx_rm8(Reg::Rax, Reg::Rax, 0),
+            (Data::Zero, 1) => self.a.movzx_rm16(Reg::Rax, Reg::Rax, 0),
+            (Data::Zero, 2) => self.a.mov_rm(false, Reg::Rax, Reg::Rax, 0),
+            (Data::Zero, _) => self.a.mov_rm(true, Reg::Rax, Reg::Rax, 0),
+            (Data::Sign64, 0) => self.a.movsx_rm8(true, Reg::Rax, Reg::Rax, 0),
+            (Data::Sign64, 1) => self.a.movsx_rm16(true, Reg::Rax, Reg::Rax, 0),
+            (Data::Sign64, 2) => self.a.movsxd_rm32(Reg::Rax, Reg::Rax, 0),
+            (Data::Sign64, _) => self.a.mov_rm(true, Reg::Rax, Reg::Rax, 0),
+            (Data::Sign32, 0) => self.a.movsx_rm8(false, Reg::Rax, Reg::Rax, 0),
+            (Data::Sign32, 1) => self.a.movsx_rm16(false, Reg::Rax, Reg::Rax, 0),
+            (Data::Sign32, _) => self.a.mov_rm(false, Reg::Rax, Reg::Rax, 0),
+            (Data::Vector, _) => unreachable!(),
+        }
+        self.stubs.push(ColdStub::LoadMiss {
+            lbl: miss_lbl,
+            merge: if data == Data::Zero {
+                merge_lbl
+            } else {
+                slow_merge
+            },
+            idx,
+            retired_before,
+            bytes: bytes as u32,
+            user,
+            cache: self.cache,
+        });
+        if data != Data::Zero {
+            self.a.jmp(merge_lbl);
+            self.a.bind(slow_merge);
+            match (data, size) {
+                (Data::Sign64, 0) => self.a.movsx_rr8(true, Reg::Rax, Reg::Rax),
+                (Data::Sign64, 1) => self.a.movsx_rr16(true, Reg::Rax, Reg::Rax),
+                (Data::Sign64, 2) => self.a.movsxd_rr32(Reg::Rax, Reg::Rax),
+                (Data::Sign32, 0) => self.a.movsx_rr8(false, Reg::Rax, Reg::Rax),
+                (Data::Sign32, 1) => self.a.movsx_rr16(false, Reg::Rax, Reg::Rax),
+                (Data::Sign32, _) => self.a.mov_rr(false, Reg::Rax, Reg::Rax),
+                _ => {}
+            }
+        }
+        self.a.bind(merge_lbl);
+        self.write_zr(rt, Reg::Rax);
+        self.apply_writeback(wb, Reg::Rdx);
+    }
+
+    fn emit_scalar_store(
+        &mut self,
+        size: u8,
+        wb: WritebackKind,
+        user: bool,
+        idx: usize,
+        retired_before: i64,
+    ) {
+        let bytes = 1i64 << size;
+        let miss_lbl = self.a.label();
+        let merge_lbl = self.a.label();
+        self.emit_tlb_probe(Reg::Rdx, Reg::Rsi, bytes, Access::Write, user, miss_lbl);
+        match size {
+            0 => self.a.mov_mr8(Reg::Rsi, 0, Reg::Rax),
+            1 => self.a.mov_mr16(Reg::Rsi, 0, Reg::Rax),
+            2 => self.a.mov_mr(false, Reg::Rsi, 0, Reg::Rax),
+            _ => self.a.mov_mr(true, Reg::Rsi, 0, Reg::Rax),
+        }
+        self.stubs.push(ColdStub::StoreMiss {
+            lbl: miss_lbl,
+            merge: merge_lbl,
+            idx,
+            retired_before,
+            bytes: bytes as u32,
+            user,
+            wb,
+            cache: self.cache,
+        });
+        self.a.bind(merge_lbl);
+        self.apply_writeback(wb, Reg::Rdx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_scalar_load_pair(
+        &mut self,
+        size: u8,
+        signed: bool,
+        rt: u8,
+        rt2: u8,
+        wb: WritebackKind,
+        idx: usize,
+        retired_before: i64,
+    ) {
+        let elem = 1i64 << size;
+        let miss_lbl = self.a.label();
+        let merge_lbl = self.a.label();
+        self.emit_tlb_probe(
+            Reg::Rdx,
+            Reg::Rsi,
+            2 * elem,
+            Access::Read,
+            self.user(),
+            miss_lbl,
+        );
+        if size == 3 {
+            self.a.mov_rm(true, Reg::Rax, Reg::Rsi, 0);
+            self.a.mov_rm(true, Reg::Rcx, Reg::Rsi, 8);
+        } else if signed {
+            self.a.movsxd_rm32(Reg::Rax, Reg::Rsi, 0);
+            self.a.movsxd_rm32(Reg::Rcx, Reg::Rsi, 4);
+        } else {
+            self.a.mov_rm(false, Reg::Rax, Reg::Rsi, 0);
+            self.a.mov_rm(false, Reg::Rcx, Reg::Rsi, 4);
+        }
+        self.stubs.push(ColdStub::LoadPairMiss {
+            lbl: miss_lbl,
+            merge: merge_lbl,
+            idx,
+            retired_before,
+            size,
+            signed,
+            user: self.user(),
+            cache: self.cache,
+        });
+        self.a.bind(merge_lbl);
+        self.write_zr(rt, Reg::Rax);
+        self.write_zr(rt2, Reg::Rcx);
+        self.apply_writeback(wb, Reg::Rdx);
+    }
+
+    fn emit_scalar_store_pair(
+        &mut self,
+        size: u8,
+        wb: WritebackKind,
+        idx: usize,
+        retired_before: i64,
+    ) {
+        let elem = 1i64 << size;
+        let miss_lbl = self.a.label();
+        let merge_lbl = self.a.label();
+        self.emit_tlb_probe(
+            Reg::Rdx,
+            Reg::Rdi,
+            2 * elem,
+            Access::Write,
+            self.user(),
+            miss_lbl,
+        );
+        if size == 3 {
+            self.a.mov_mr(true, Reg::Rdi, 0, Reg::Rax);
+            self.a.mov_mr(true, Reg::Rdi, 8, Reg::Rsi);
+        } else {
+            self.a.mov_mr(false, Reg::Rdi, 0, Reg::Rax);
+            self.a.mov_mr(false, Reg::Rdi, 4, Reg::Rsi);
+        }
+        self.stubs.push(ColdStub::StorePairMiss {
+            lbl: miss_lbl,
+            merge: merge_lbl,
+            idx,
+            retired_before,
+            size,
+            user: self.user(),
+            wb,
+            cache: self.cache,
+        });
+        self.a.bind(merge_lbl);
+        self.apply_writeback(wb, Reg::Rdx);
+    }
+
+    fn emit_vec_load(
+        &mut self,
+        size: u8,
+        rt: u8,
+        wb: WritebackKind,
+        user: bool,
+        idx: usize,
+        retired_before: i64,
+    ) {
+        let bytes = 1i64 << size;
+        let miss_lbl = self.push_cold_exit(idx, retired_before, EXIT_FALLBACK);
+        self.emit_tlb_probe(Reg::Rdx, Reg::Rsi, bytes, Access::Read, user, miss_lbl);
+        let voff = OFF_V0 + ((rt & 31) as i32) * 16;
+        if size == 4 {
+            self.a.mov_rm(true, Reg::Rax, Reg::Rsi, 0);
+            self.a.mov_rm(true, Reg::Rcx, Reg::Rsi, 8);
+            self.a.mov_mr(true, CPU_REG, voff, Reg::Rax);
+            self.a.mov_mr(true, CPU_REG, voff + 8, Reg::Rcx);
+        } else {
+            match size {
+                0 => self.a.movzx_rm8(Reg::Rax, Reg::Rsi, 0),
+                1 => self.a.movzx_rm16(Reg::Rax, Reg::Rsi, 0),
+                2 => self.a.mov_rm(false, Reg::Rax, Reg::Rsi, 0),
+                _ => self.a.mov_rm(true, Reg::Rax, Reg::Rsi, 0),
+            }
+            self.a.xor_rr(false, Reg::Rcx, Reg::Rcx);
+            self.a.mov_mr(true, CPU_REG, voff, Reg::Rax);
+            self.a.mov_mr(true, CPU_REG, voff + 8, Reg::Rcx);
+        }
+        self.apply_writeback(wb, Reg::Rdx);
+    }
+
+    fn emit_vec_store(
+        &mut self,
+        size: u8,
+        rt: u8,
+        wb: WritebackKind,
+        user: bool,
+        idx: usize,
+        retired_before: i64,
+    ) {
+        let bytes = 1i64 << size;
+        let miss_lbl = self.push_cold_exit(idx, retired_before, EXIT_FALLBACK);
+        self.emit_tlb_probe(Reg::Rdx, Reg::Rsi, bytes, Access::Write, user, miss_lbl);
+        let voff = OFF_V0 + ((rt & 31) as i32) * 16;
+        if size == 4 {
+            self.a.mov_rm(true, Reg::Rax, CPU_REG, voff);
+            self.a.mov_rm(true, Reg::Rcx, CPU_REG, voff + 8);
+            self.a.mov_mr(true, Reg::Rsi, 0, Reg::Rax);
+            self.a.mov_mr(true, Reg::Rsi, 8, Reg::Rcx);
+        } else {
+            self.a.mov_rm(true, Reg::Rax, CPU_REG, voff);
+            match size {
+                0 => self.a.mov_mr8(Reg::Rsi, 0, Reg::Rax),
+                1 => self.a.mov_mr16(Reg::Rsi, 0, Reg::Rax),
+                2 => self.a.mov_mr(false, Reg::Rsi, 0, Reg::Rax),
+                _ => self.a.mov_mr(true, Reg::Rsi, 0, Reg::Rax),
+            }
+        }
+        self.apply_writeback(wb, Reg::Rdx);
+    }
+
+    fn emit_vec_load_pair(
+        &mut self,
+        size: u8,
+        rt: u8,
+        rt2: u8,
+        wb: WritebackKind,
+        idx: usize,
+        retired_before: i64,
+    ) {
+        let elem = 1i64 << size;
+        let miss_lbl = self.push_cold_exit(idx, retired_before, EXIT_FALLBACK);
+        self.emit_tlb_probe(
+            Reg::Rdx,
+            Reg::Rsi,
+            2 * elem,
+            Access::Read,
+            self.user(),
+            miss_lbl,
+        );
+        let v1 = OFF_V0 + ((rt & 31) as i32) * 16;
+        let v2 = OFF_V0 + ((rt2 & 31) as i32) * 16;
+        if size == 4 {
+            self.a.mov_rm(true, Reg::Rax, Reg::Rsi, 0);
+            self.a.mov_rm(true, Reg::Rcx, Reg::Rsi, 8);
+            self.a.mov_mr(true, CPU_REG, v1, Reg::Rax);
+            self.a.mov_mr(true, CPU_REG, v1 + 8, Reg::Rcx);
+            self.a.mov_rm(true, Reg::Rax, Reg::Rsi, 16);
+            self.a.mov_rm(true, Reg::Rcx, Reg::Rsi, 24);
+            self.a.mov_mr(true, CPU_REG, v2, Reg::Rax);
+            self.a.mov_mr(true, CPU_REG, v2 + 8, Reg::Rcx);
+        } else {
+            let wide = size == 3;
+            let step = elem as i32;
+            self.a.mov_rm(wide, Reg::Rax, Reg::Rsi, 0);
+            self.a.mov_rm(wide, Reg::Rcx, Reg::Rsi, step);
+            self.a.xor_rr(false, Reg::Rdi, Reg::Rdi);
+            self.a.mov_mr(true, CPU_REG, v1, Reg::Rax);
+            self.a.mov_mr(true, CPU_REG, v1 + 8, Reg::Rdi);
+            self.a.mov_mr(true, CPU_REG, v2, Reg::Rcx);
+            self.a.mov_mr(true, CPU_REG, v2 + 8, Reg::Rdi);
+        }
+        self.apply_writeback(wb, Reg::Rdx);
+    }
+
+    fn emit_vec_store_pair(
+        &mut self,
+        size: u8,
+        rt: u8,
+        rt2: u8,
+        wb: WritebackKind,
+        idx: usize,
+        retired_before: i64,
+    ) {
+        let elem = 1i64 << size;
+        let miss_lbl = self.push_cold_exit(idx, retired_before, EXIT_FALLBACK);
+        self.emit_tlb_probe(
+            Reg::Rdx,
+            Reg::Rsi,
+            2 * elem,
+            Access::Write,
+            self.user(),
+            miss_lbl,
+        );
+        let v1 = OFF_V0 + ((rt & 31) as i32) * 16;
+        let v2 = OFF_V0 + ((rt2 & 31) as i32) * 16;
+        if size == 4 {
+            self.a.mov_rm(true, Reg::Rax, CPU_REG, v1);
+            self.a.mov_rm(true, Reg::Rcx, CPU_REG, v1 + 8);
+            self.a.mov_mr(true, Reg::Rsi, 0, Reg::Rax);
+            self.a.mov_mr(true, Reg::Rsi, 8, Reg::Rcx);
+            self.a.mov_rm(true, Reg::Rax, CPU_REG, v2);
+            self.a.mov_rm(true, Reg::Rcx, CPU_REG, v2 + 8);
+            self.a.mov_mr(true, Reg::Rsi, 16, Reg::Rax);
+            self.a.mov_mr(true, Reg::Rsi, 24, Reg::Rcx);
+        } else {
+            let wide = size == 3;
+            let step = elem as i32;
+            self.a.mov_rm(wide, Reg::Rax, CPU_REG, v1);
+            self.a.mov_rm(wide, Reg::Rcx, CPU_REG, v2);
+            self.a.mov_mr(wide, Reg::Rsi, 0, Reg::Rax);
+            self.a.mov_mr(wide, Reg::Rsi, step, Reg::Rcx);
+        }
+        self.apply_writeback(wb, Reg::Rdx);
+    }
+
+    fn emit_move_sys(&mut self, reg: u16, rt: u8, write: bool) {
+        match reg {
+            TPIDR_EL0 => {
+                if write {
+                    self.read_zr_into(rt, Reg::Rax, None);
+                    self.a.mov_mr(true, CPU_REG, OFF_TPIDR_EL0, Reg::Rax);
+                } else {
+                    self.a.mov_rm(true, Reg::Rax, CPU_REG, OFF_TPIDR_EL0);
+                    self.write_zr(rt, Reg::Rax);
+                }
+            }
+            TPIDRRO_EL0 => {
+                self.a.mov_rm(true, Reg::Rax, CPU_REG, OFF_TPIDRRO_EL0);
+                self.write_zr(rt, Reg::Rax);
+            }
+            TPIDR_EL1 => {
+                if write {
+                    self.read_zr_into(rt, Reg::Rax, None);
+                    self.a.mov_mr(true, CPU_REG, OFF_TPIDR_EL1, Reg::Rax);
+                } else {
+                    self.a.mov_rm(true, Reg::Rax, CPU_REG, OFF_TPIDR_EL1);
+                    self.write_zr(rt, Reg::Rax);
+                }
+            }
+            DCZID_EL0 => {
+                self.a.mov_ri64(Reg::Rax, DCZID);
+                self.write_zr(rt, Reg::Rax);
+            }
+            NZCV => {
+                if write {
+                    self.read_zr_into(rt, Reg::Rax, None);
+                    self.a.shr_ri(true, Reg::Rax, 28);
+                    self.a.and_ri(false, Reg::Rax, 15);
+                    self.a.mov_mr8(CPU_REG, OFF_NZCV, Reg::Rax);
+                } else {
+                    self.a.movzx_rm8(Reg::Rax, CPU_REG, OFF_NZCV);
+                    self.a.shl_ri(true, Reg::Rax, 28);
+                    self.write_zr(rt, Reg::Rax);
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn emit_cold_stubs(&mut self) {
+        let stubs = std::mem::take(self.stubs);
+        for stub in stubs {
+            match stub {
+                ColdStub::Exit {
+                    lbl,
+                    idx,
+                    extra_retired,
+                    code,
+                    cache,
+                } => {
+                    self.a.bind(lbl);
+                    cache.emit_flush_snapshot(self.a);
+                    self.emit_insn_pc(Reg::Rax, idx);
+                    self.a.mov_ri32(Reg::Rcx, extra_retired as u32);
+                    self.a.mov_ri32(Reg::Rdx, code as u32);
+                    self.a.jmp(self.exit_lbl);
+                }
+                ColdStub::Promote { lbl, ret_lbl } => {
+                    self.a.bind(lbl);
+                    self.a.mov_ri32(Reg::Rcx, self.flags as u32);
+                    self.a.mov_ri64(Reg::Rax, self.tramp.promote as u64);
+                    self.a.call_reg(Reg::Rax);
+                    self.a.jmp(ret_lbl);
+                }
+                ColdStub::LoadMiss {
+                    lbl,
+                    merge,
+                    idx,
+                    retired_before,
+                    bytes,
+                    user,
+                    cache,
+                } => {
+                    self.a.bind(lbl);
+                    cache.emit_flush_snapshot(self.a);
+                    self.a.mov_ri32(Reg::Rcx, bytes);
+                    self.a.mov_ri32(Reg::Rsi, user as u32);
+                    self.a.mov_ri64(Reg::Rax, self.tramp.load_miss as u64);
+                    self.a.call_reg(Reg::Rax);
+                    let fault_lbl = self.a.label();
+                    self.a.test_rr(true, Reg::Rax, Reg::Rax);
+                    self.a.jcc(Cc::Ne, fault_lbl);
+                    self.a.mov_rr(true, Reg::Rax, Reg::Rcx);
+                    self.a.jmp(merge);
+                    self.a.bind(fault_lbl);
+                    self.emit_insn_pc(Reg::Rax, idx);
+                    self.a.mov_ri32(Reg::Rcx, (retired_before + 1) as u32);
+                    self.a.mov_ri32(Reg::Rdx, EXIT_FAULT as u32);
+                    self.a.jmp(self.exit_lbl);
+                }
+                ColdStub::StoreMiss {
+                    lbl,
+                    merge,
+                    idx,
+                    retired_before,
+                    bytes,
+                    user,
+                    wb,
+                    cache,
+                } => {
+                    self.a.bind(lbl);
+                    cache.emit_flush_snapshot(self.a);
+                    self.a.mov_ri32(Reg::Rcx, bytes);
+                    self.a.mov_ri32(Reg::Rsi, user as u32);
+                    self.a.mov_ri64(Reg::Rdi, self.tramp.store_miss as u64);
+                    self.a.call_reg(Reg::Rdi);
+                    self.emit_store_tramp_epilogue(merge, idx, retired_before, wb);
+                }
+                ColdStub::LoadPairMiss {
+                    lbl,
+                    merge,
+                    idx,
+                    retired_before,
+                    size,
+                    signed,
+                    user,
+                    cache,
+                } => {
+                    self.a.bind(lbl);
+                    cache.emit_flush_snapshot(self.a);
+                    self.a.mov_ri32(Reg::Rcx, size as u32);
+                    self.a.mov_ri32(Reg::Rax, signed as u32);
+                    self.a.mov_ri32(Reg::Rsi, user as u32);
+                    self.a.mov_ri64(Reg::Rdi, self.tramp.ldp_miss as u64);
+                    self.a.call_reg(Reg::Rdi);
+                    let fault_lbl = self.a.label();
+                    self.a.test_rr(true, Reg::Rax, Reg::Rax);
+                    self.a.jcc(Cc::Ne, fault_lbl);
+                    self.a.mov_rr(true, Reg::Rax, Reg::Rcx);
+                    self.a.mov_rr(true, Reg::Rcx, Reg::Rsi);
+                    self.a.jmp(merge);
+                    self.a.bind(fault_lbl);
+                    self.emit_insn_pc(Reg::Rax, idx);
+                    self.a.mov_ri32(Reg::Rcx, (retired_before + 1) as u32);
+                    self.a.mov_ri32(Reg::Rdx, EXIT_FAULT as u32);
+                    self.a.jmp(self.exit_lbl);
+                }
+                ColdStub::StorePairMiss {
+                    lbl,
+                    merge,
+                    idx,
+                    retired_before,
+                    size,
+                    user,
+                    wb,
+                    cache,
+                } => {
+                    self.a.bind(lbl);
+                    cache.emit_flush_snapshot(self.a);
+                    self.a
+                        .mov_ri32(Reg::Rcx, (size as u32) | ((user as u32) << 8));
+                    self.a.mov_ri64(Reg::Rdi, self.tramp.stp_miss as u64);
+                    self.a.call_reg(Reg::Rdi);
+                    self.emit_store_tramp_epilogue(merge, idx, retired_before, wb);
+                }
+                ColdStub::DirectExit {
+                    lbl,
+                    target_idx,
+                    block_insns,
+                } => {
+                    self.a.bind(lbl);
+                    let cd_zero_lbl = self.a.label();
+                    let patch_lbl = self.a.label();
+                    self.emit_insn_pc(Reg::Rax, target_idx);
+                    self.a.mov_ri32(Reg::Rcx, block_insns as u32);
+                    self.a.sub_rr(false, COUNTDOWN_REG, Reg::Rcx);
+                    self.a.jcc(Cc::Le, cd_zero_lbl);
+
+                    // Fast path (`countdown > 0`): commit pc/countdown/instructions,
+                    // tear down frame, and execute the 8B-aligned patchable `JMP rel32`.
+                    self.a.mov_mr(true, CPU_REG, OFF_PC, Reg::Rax);
+                    self.a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
+                    if self.uses_loop_acc {
+                        self.a.add_rm(true, Reg::Rcx, Reg::Rsp, STACK_RETIRED);
+                    }
+                    self.a.mov_rm(true, Reg::Rdi, CPU_REG, OFF_INSTRUCTIONS);
+                    self.a.add_rr(true, Reg::Rdi, Reg::Rcx);
+                    self.a.mov_mr(true, CPU_REG, OFF_INSTRUCTIONS, Reg::Rdi);
+                    self.a.mov_rr(true, Reg::Rdi, CPU_REG);
+                    self.a.mov_rr(true, Reg::Rsi, BOARD_REG);
+                    emit_teardown(self.a);
+
+                    self.a.align(8);
+                    self.a.bind(patch_lbl);
+                    self.a.nop8();
+                    self.a.lea_rip(Reg::Rdx, patch_lbl);
+                    self.a.mov_ri32(Reg::Rcx, (1u32 << 8) | (self.flags as u32));
+                    self.a.mov_ri64(Reg::Rax, self.tramp.link_direct as u64);
+                    self.a.jmp_reg(Reg::Rax);
+
+                    self.a.bind(cd_zero_lbl);
+                    self.a.add_rr(false, COUNTDOWN_REG, Reg::Rcx);
+                    self.a.xor_rr(false, Reg::Rdx, Reg::Rdx);
+                    self.a.jmp(self.exit_lbl);
+                }
+                ColdStub::RsbPatch {
+                    lbl,
+                    merge,
+                    slot_lbl,
+                } => {
+                    self.a.bind(lbl);
+                    // `rdx` already holds `ret_va`; `rsb_patch` preserves `rdx` and returns `rax`.
+                    self.a.lea_rip(Reg::Rcx, slot_lbl);
+                    self.a.mov_ri32(Reg::R8, (1u32 << 8) | (self.flags as u32));
+                    self.a.mov_ri64(Reg::Rdi, self.tramp.rsb_patch as u64);
+                    self.a.call_reg(Reg::Rdi);
+                    self.a.mov_rr(false, Reg::Rcx, Reg::Rax);
+                    self.a.jmp(merge);
+                }
+            }
+        }
+    }
+
+    fn emit_store_tramp_epilogue(
+        &mut self,
+        merge: Label,
+        idx: usize,
+        retired_before: i64,
+        wb: WritebackKind,
+    ) {
+        let smc_lbl = self.a.label();
+        let fault_lbl = self.a.label();
+        self.a.test_rr(true, Reg::Rax, Reg::Rax);
+        self.a.jcc(Cc::E, merge);
+        self.a.cmp_ri(false, Reg::Rax, STATUS_SMC as i32);
+        self.a.jcc(Cc::E, smc_lbl);
+
+        self.a.bind(fault_lbl);
+        self.emit_insn_pc(Reg::Rax, idx);
+        self.a.mov_ri32(Reg::Rcx, (retired_before + 1) as u32);
+        self.a.mov_ri32(Reg::Rdx, EXIT_FAULT as u32);
+        self.a.jmp(self.exit_lbl);
+
+        self.a.bind(smc_lbl);
+        match wb {
+            WritebackKind::None => {}
+            WritebackKind::Pre(rn) => {
+                self.a.mov_mr(true, CPU_REG, gpr_off(rn), Reg::Rdx);
+            }
+            WritebackKind::Post(rn, offset) => {
+                if offset != 0 {
+                    self.a.add_ri(true, Reg::Rdx, offset);
+                }
+                self.a.mov_mr(true, CPU_REG, gpr_off(rn), Reg::Rdx);
+            }
+        }
+        self.emit_insn_pc(Reg::Rax, idx + 1);
+        self.a.mov_ri32(Reg::Rcx, (retired_before + 1) as u32);
+        self.a.mov_ri32(Reg::Rdx, EXIT_CONTINUE as u32);
+        self.a.jmp(self.exit_lbl);
+    }
+}

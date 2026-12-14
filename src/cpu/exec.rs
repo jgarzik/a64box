@@ -694,11 +694,23 @@ impl Cpu {
                 self.sync_tlb(board);
             }
             Insn::Hint(_) | Insn::Prefetch => (),
-            Insn::Barrier => {
-                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-                self.sync_tlb(board);
-                self.sync_code_epoch();
-            }
+            Insn::Barrier(kind) => match kind {
+                super::decode::BarrierKind::DmbLd | super::decode::BarrierKind::DmbSt => {
+                    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::AcqRel);
+                }
+                super::decode::BarrierKind::DmbFull => {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                }
+                super::decode::BarrierKind::Dsb => {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    self.sync_tlb(board);
+                    self.sync_code_epoch();
+                }
+                super::decode::BarrierKind::Isb => {
+                    self.sync_tlb(board);
+                    self.sync_code_epoch();
+                }
+            },
             Insn::Wfi => {
                 // SCTLR_EL1.nTWI (bit 16) == 0 traps EL0 WFI to EL1.
                 if self.el == 0 && self.regime.sctlr & (1 << 16) == 0 {

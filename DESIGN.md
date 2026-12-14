@@ -224,7 +224,7 @@ not yet lifted (rare AdvSIMD/FP forms, rare system registers and exceptions).
 | Tier | Implementation |
 |---|---|
 | T0 | Interpreter: cold blocks, unlifted instructions, fallback, diagnostics. Exists. |
-| T1 | Direct x86-64 emission for cold blocks if cold-start latency requires it. Optional. |
+| T1 | Single-pass multi-block x86-64-v3 emitter for warm blocks with shared trampolines and deterministic T2 promotion. Exists. |
 | T2 | Cranelift multi-block hot regions on async background workers. Exists. |
 
 Cranelift (`cranelift-codegen` / `cranelift-frontend` / `cranelift-native`,
@@ -267,16 +267,21 @@ Current T2 architecture:
   `SUBS`/`ADDS`/`TST`/`ANDS` + `B.cond`/`CSEL`/`FCSEL` directly to native
   compares and skips flag packing on edges whose target overwrites `NZCV`
   before any read or fault, while `sp_aligned_known` deduplicates repeated
-  `SP` alignment checks within a block. Each vCPU keeps a 1 MiB `JitL1`
-  (65,536 × 16-byte slots, 4 per cache line, XOR-hashed by
-  `(va >> 2) ^ (va >> 18)` and keyed by VA, 16-bit invalidation epoch,
-  8-bit TLB ASID set index and 8-bit context flags) so the single shared
-  epilogue per region probes `JitL1` inline and chains directly via
-  `return_call_indirect` without returning to the Rust dispatch loop.
-  `JitL1` survives EL0/EL1 and KPTI/context switches because both the
-  active TLB ASID slot and context flags are part of the slot tag, and a
-  2-hash 4096-bit TBI-aware page Bloom filter skips `TLBI VAE1` wipes when
-  an address has no cached blocks.
+  `SP` alignment check deduplication within a block. For intra-page direct
+  exits beyond a region's 4-block boundary, T1 and T2 emit 8-byte-aligned
+  patchable exit slots (`PATCH_NOP8` atomically CAS-patched via `WxArena::rw`
+  into `JMP rel32`, enforcing the same-half invariant `src_half == dst_half`
+  so ping-pong reclamation never leaves dangling cross-half links). Each vCPU
+  also keeps an inline 256-byte (16 × 16 B) L1d-resident Software Return Stack
+  Buffer (`RsbEntry`, sharing `JitL1`'s `(epoch << 16) | (asid_slot << 8) |
+  flags` tag) pushed on `BL`/`BLR` via a 4-byte patched return-offset slot and
+  popped on `RET`, plus a 1 MiB `JitL1` (65,536 × 16-byte slots, 4 per cache
+  line, XOR-hashed by `(va >> 2) ^ (va >> 18)`) for cross-page and indirect
+  tail-call chaining. `JitL1` survives EL0/EL1 and KPTI/context switches via
+  its ASID-slot and context-flag tag; single-page `TLBI VAE1` scans only the
+  affected 1,024-slot window (plus the 16 RSB entries) guarded by a 2-hash
+  4096-bit TBI-aware page Bloom filter, and `TLBI ASIDE1` skips wiping `JitL1`
+  on vCPUs whose TLB sets do not hold that ASID.
 - **Native AdvSIMD (NEON) & guarded IEEE-754 FP lifting (`simd_lift.rs`).**
   Hot integer AdvSIMD operations (bitwise/ternary select, arithmetic,
   min/max, pairwise/across reductions, widening 3-diff, shifts, permutes,
@@ -290,30 +295,35 @@ Current T2 architecture:
   `min_normal < |res| < Inf` output bounds (catching before-rounding
   underflow), delegating any edge case to cold C-ABI `fp::*`/`simd::execute`
   helpers without exiting the JIT block.
-- **Inline software TLB & precise fault recovery.** Scalar and vector
-  loads/stores probe `Cpu.tlb` inline with a single branch checking page
-  match and end-of-access page-boundary containment, falling back to C-ABI
+- **Inline software TLB, memory-run fusion & precise fault recovery.** Scalar
+  and vector loads/stores probe `Cpu.tlb` inline with a single branch checking
+  page match and end-of-access page-boundary containment, falling back to C-ABI
   helpers on TLB misses, cross-page accesses, MMIO, code-page writes and
-  atomics. Faulting helpers record `Cpu::pending_fault` and return a fault
-  status to the shared epilogue, which materializes any deferred `NZCV`
+  atomics. Consecutive same-base, same-direction `LDR`/`STR`/`LDP`/`STP` runs
+  (up to 8 instructions, including pre-index prologues and post-index
+  epilogues) are fused in T2 under a single combined-span TLB probe, issuing
+  direct host RAM accesses on hit and delegating sequentially to per-instruction
+  slow helpers on miss so mid-run page-boundary faults, writebacks, MMIO, and
+  SMC remain exact. Faulting helpers record `Cpu::pending_fault` and return a
+  fault status to the shared epilogue, which materializes any deferred `NZCV`
   flags and commits exact pre-instruction architectural state before
-  `handle_fault` delivers the exception — never replaying completed
-  stores, MMIO or atomics.
+  `handle_fault` delivers the exception — never replaying completed stores,
+  MMIO or atomics.
 - **Runtime diagnostics & debug flags.** Only two runtime environment
   variables exist: `ARMEMU_STATS=FILE` writes per-second counters,
   30-second host-time profiles, and bounded top-N fallback opcode
   histograms (`fb_top`); `ARMEMU_DEBUG` accepts a comma-separated list of
-  debug/test-harness flags (`nojit`, `jit-sync`, `small-cache`, `perfmap`)
-  and fails fast on unknown or conflicting flags.
+  debug/test-harness flags (`nojit`, `jit-sync`, `t1-sync`, `not1`,
+  `small-cache`, `perfmap`) and fails fast on unknown or conflicting flags.
 
 Remaining translation work:
 
 - **Remaining AdvSIMD / FP tail.** Lift rarer AdvSIMD/FP forms (e.g.
   multi-register `TBL`, saturating shifts, `FMIN`/`FMAX`) only if `fb_top`
   profiling shows material guest time spent in them.
-- **Optional direct T1 emitter / persistent cache.** Only if profiling on
-  cold-heavy workloads warrants them; `experiments/` compares direct
-  x86-64 emission against Cranelift on register-only blocks.
+- **Optional persistent cache.** Only if profiling on cold-heavy workloads
+  warrants it; `experiments/` compares direct x86-64 emission against Cranelift
+  on register-only blocks.
 
 Host features change performance, never guest-visible behaviour. Detect
 them at run time and test each fallback on Intel and AMD. BMI2, LZCNT,
@@ -337,11 +347,17 @@ flags so steady-state polling and RAM execution take no locks. Device registers 
 acyclic lock order (`device -> gic -> wake.thread`) so device state and
 GIC SPI updates stay atomic.
 
-x86 TSO is stronger than the ARM memory model, and `DMB`/`DSB`/`ISB` emit
-host `SeqCst` fences while draining pending shootdowns. LSE atomics map
-onto locked x86 instructions (`LOCK CMPXCHG`, `LOCK CMPXCHG16B`,
-`LOCK XADD`, `XCHG`), and LL/SC exclusives validate their captured
-`(pa, value)` with `LOCK CMPXCHG`/`LOCK CMPXCHG16B` (matching QEMU MTTCG).
+x86-64 TSO is stronger than the ARM memory model: `DMB *LD` and `DMB *ST`
+require only compiler ordering (zero emitted instructions in T1/T2), full
+`DMB` (`SY`/`ISH`/`OSH`/`NSH`) emits a store-load fence without an epoch
+exit, `ISB` drains pending TLB/code epochs without a redundant store-load
+fence, and `DSB` emits both. Non-exclusive `LDAR*`/`STLR*` take inline
+alignment-checked software-TLB fast paths in T1 and T2 (with a store-load
+fence on `STLR*` to preserve ARMv8 RCsc ordering against subsequent `LDAR*`).
+LSE atomics map onto locked x86 instructions (`LOCK CMPXCHG`,
+`LOCK CMPXCHG16B`, `LOCK XADD`, `XCHG`), and LL/SC exclusives validate their
+captured `(pa, value)` with `LOCK CMPXCHG`/`LOCK CMPXCHG16B` (matching QEMU
+MTTCG).
 
 Inner-shareable `TLBI *IS` and `IC IALLUIS`/`IC IVAU` broadcasts push into
 a bounded 64-entry shootdown ring with a monotonic `tlb_epoch`; running
