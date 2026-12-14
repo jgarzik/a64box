@@ -279,7 +279,7 @@ Current T2 architecture:
   an address has no cached blocks.
 - **Native AdvSIMD (NEON) & guarded IEEE-754 FP lifting (`simd_lift.rs`).**
   Hot integer AdvSIMD operations (bitwise/ternary select, arithmetic,
-  saturating/pairwise/across reductions, widening 3-diff, shifts, permutes,
+  min/max, pairwise/across reductions, widening 3-diff, shifts, permutes,
   extracts, 1-register `TBL`/`TBX`, indexed multiply/MLA/MLS, and
   contiguous 1–4 register `LD1`/`ST1`/`LD1R` with single-TLB-probe fast
   paths) and bit-exact scalar FP ops (`FMOV`, `FABS`, `FNEG`, `FCSEL`)

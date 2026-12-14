@@ -2435,4 +2435,129 @@ mod tests {
             Some(rx_base + 0x200)
         );
     }
+
+    #[test]
+    fn jit_i8_vec_mul_sp_align_invalidation_and_ld1_cross_page_fault() {
+        // Part 1: MUL/MLA/MLS across 8B/16B/4H/8H/2S/4S + Int3Diff + IndexedInt +
+        // ShiftImm + Permute + Across + TBX must match interpreter bit-for-bit
+        // (and never panic in Cranelift on byte-lane MUL/MLA/MLS).
+        fn run_neon_mix(jit: bool) -> [u128; 14] {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.enabled = jit;
+            cpu.jit.threshold = 1;
+            cpu.jit.sync = true;
+            cpu.sys.cpacr = 3 << 20;
+            cpu.arch.pc = 0x4000_0000;
+            cpu.v[0] =
+                u128::from_le_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 250]);
+            cpu.v[1] =
+                u128::from_le_bytes([3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 200]);
+            cpu.v[2] = u128::from_le_bytes([
+                10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160,
+            ]);
+            cpu.v[3] = cpu.v[2];
+            cpu.v[4] = cpu.v[2];
+            let prog = [
+                0x4e21_9c05u32, // mul v5.16b, v0.16b, v1.16b
+                0x0e21_9c06,    // mul v6.8b, v0.8b, v1.8b
+                0x4e21_9402,    // mla v2.16b, v0.16b, v1.16b
+                0x6e21_9403,    // mls v3.16b, v0.16b, v1.16b
+                0x4e61_9c07,    // mul v7.8h, v0.8h, v1.8h
+                0x4ea1_9c08,    // mul v8.4s, v0.4s, v1.4s
+                0x2e21_c009,    // umull v9.8h, v0.8b, v1.8b
+                0x6f41_0004,    // mla v4.8h, v0.8h, v1.h[0]
+                0x6f0b_440a,    // sri v10.16b, v0.16b, #5
+                0x4e01_380b,    // zip1 v11.16b, v0.16b, v1.16b
+                0x4e31_b80c,    // addv b12, v0.16b
+                0x4e00_102d,    // tbx v13.16b, {v1.16b}, v0.16b
+                0xd2b0_8000,    // movz x0, #0x8400, lsl #16
+                0xf280_0100,    // movk x0, #0x0008
+                0xd400_0002,    // hvc #0
+            ];
+            write_words(&board, 0x4000_0000, &prog);
+            cpu.run(&board);
+            if jit {
+                assert!(board.jit.compiled_count() >= 1);
+            }
+            let mut out = [0u128; 14];
+            out.copy_from_slice(&cpu.v[0..14]);
+            out
+        }
+        assert_eq!(
+            run_neon_mix(true),
+            run_neon_mix(false),
+            "byte-lane MUL/MLA/MLS and extended NEON JIT mismatch"
+        );
+
+        // Part 2: `sp_aligned_known` stays true across `ADD SP, SP, #16`, resets on
+        // `ADD SP, SP, #8`, and triggers `EXIT_SP_ALIGN` with live deferred CMP flags.
+        {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.enabled = true;
+            cpu.jit.threshold = 1;
+            cpu.jit.sync = true;
+            cpu.sys.vbar = 0x4000_8000;
+            cpu.regime.sctlr |= 1 << 3; // SA
+            cpu.sp = 0x4001_0000; // aligned
+            cpu.x[1] = i64::MIN as u64;
+            cpu.x[2] = 1;
+            let prog = [
+                0xf940_03e3u32, // ldr x3, [sp] (sets sp_aligned_known = true)
+                0x9100_43ff,    // add sp, sp, #16 (still aligned)
+                0xf940_03e4,    // ldr x4, [sp] (deduplicated check, succeeds)
+                0x9100_23ff,    // add sp, sp, #8 (misaligns SP -> MUST clear sp_aligned_known!)
+                0xeb02_003f,    // cmp x1, x2 (deferred Sub flags: N=0,Z=0,C=1,V=1 => 0x3)
+                0xf940_03e5,    // ldr x5, [sp] (MUST trap with EC=0x26 & SPSR.NZCV=0x3!)
+            ];
+            let vector = [0xd2b0_8000u32, 0xf280_0100, 0xd400_0002];
+            write_words(&board, 0x4000_0000, &prog);
+            write_words(&board, 0x4000_8200, &vector);
+            cpu.run(&board);
+            assert_eq!(cpu.sys.esr >> 26, 0x26);
+            assert_eq!(cpu.sys.elr, 0x4000_0014);
+            assert_eq!(
+                (cpu.sys.spsr >> 28) & 0xf,
+                0x3,
+                "SP alignment fault must preserve deferred CMP NZCV"
+            );
+        }
+
+        // Part 3: 4-register post-index LD1 crossing from valid RAM onto an unmapped
+        // next page must fault via EXIT_FALLBACK without mutating Rn or V0..V3.
+        {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.enabled = true;
+            cpu.jit.threshold = 1;
+            cpu.jit.sync = true;
+            cpu.sys.cpacr = 3 << 20;
+            cpu.sys.vbar = 0x4000_8000;
+            // Machine RAM is 1 MiB (`0x4000_0000..0x4010_0000`); place X1 16 bytes
+            // before the end of RAM so reg 0 is in valid RAM while regs 1..3 cross
+            // into unmapped space.
+            let boundary_va = 0x400f_fff0u64;
+            cpu.x[1] = boundary_va;
+            cpu.v[0] = 0xdead_beef;
+            cpu.v[1] = 0xcafe_babe;
+            let prog = [
+                0x4cdf_2020u32, // ld1 {v0.16b-v3.16b}, [x1], #64 (crosses end of RAM -> fault)
+            ];
+            let vector = [0xd2b0_8000u32, 0xf280_0100, 0xd400_0002];
+            write_words(&board, 0x4000_0000, &prog);
+            write_words(&board, 0x4000_8200, &vector);
+            cpu.run(&board);
+            assert_eq!(cpu.sys.esr >> 26, 0x25);
+            assert_eq!(
+                cpu.x[1], boundary_va,
+                "post-index Rn must not mutate on fault"
+            );
+            assert_eq!(
+                cpu.v[0], 0xdead_beef,
+                "v0 must not partially mutate on fault"
+            );
+            assert_eq!(
+                cpu.v[1], 0xcafe_babe,
+                "v1 must not partially mutate on fault"
+            );
+        }
+    }
 }

@@ -163,6 +163,7 @@ pub(super) enum SimdOp {
     LdSt1 {
         load: bool,
         q: bool,
+        size: u8,
         repeats: u8,
         post_index: bool,
         rt: u8,
@@ -275,10 +276,10 @@ pub(super) fn decode_lifted(word: u32) -> Option<SimdOp> {
             0b0010 => 4u8,
             _ => return None,
         };
-        let _ = size;
         return Some(SimdOp::LdSt1 {
             load,
             q,
+            size,
             repeats,
             post_index,
             rt,
@@ -1109,6 +1110,30 @@ impl LiftEnv<'_, '_> {
     }
 
     /// Lifts any `SimdOp` decoded by [`decode_lifted`].
+    /// Lane-wise integer vector multiply across `I8X16`/`I16X8`/`I32X4`.
+    /// Cranelift's x86-64 ISLE backend implements `imul` for `I16X8`/`I32X4`/
+    /// `I64X2` only, so `size == 0` (`I8X16`) widens low/high halves to `I16X8`,
+    /// multiplies via `pmullw`, and repacks the low bytes with one shuffle.
+    fn emit_imul_vec(&mut self, av: Value, bv: Value, size: u8) -> Value {
+        if size == 0 {
+            let a_lo = self.b.ins().uwiden_low(av);
+            let b_lo = self.b.ins().uwiden_low(bv);
+            let p_lo = self.b.ins().imul(a_lo, b_lo);
+            let a_hi = self.b.ins().uwiden_high(av);
+            let b_hi = self.b.ins().uwiden_high(bv);
+            let p_hi = self.b.ins().imul(a_hi, b_hi);
+            let p_lo_b = self.vcast(p_lo, I8X16);
+            let p_hi_b = self.vcast(p_hi, I8X16);
+            self.vshuffle(
+                p_lo_b,
+                p_hi_b,
+                [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30],
+            )
+        } else {
+            self.b.ins().imul(av, bv)
+        }
+    }
+
     pub(super) fn lift_simd(&mut self, op: SimdOp, pos: InsnPos) {
         match op {
             SimdOp::Bitwise {
@@ -1221,7 +1246,7 @@ impl LiftEnv<'_, '_> {
                     0b10010 => {
                         let d = self.get_vec(rd);
                         let dv = self.vcast(d, ty);
-                        let prod = self.b.ins().imul(av, bv);
+                        let prod = self.emit_imul_vec(av, bv, size);
                         if u {
                             self.b.ins().isub(dv, prod)
                         } else {
@@ -1229,7 +1254,7 @@ impl LiftEnv<'_, '_> {
                         }
                     }
                     // MUL
-                    0b10011 => self.b.ins().imul(av, bv),
+                    0b10011 => self.emit_imul_vec(av, bv, size),
                     // SMAXP/UMAXP (10100), SMINP/UMINP (10101), ADDP (10111)
                     0b10100 | 0b10101 | 0b10111 => {
                         let (even_mask, odd_mask) = pairwise_masks(size, q);
@@ -1780,6 +1805,7 @@ impl LiftEnv<'_, '_> {
             SimdOp::LdSt1 {
                 load,
                 q,
+                size,
                 repeats,
                 post_index,
                 rt,
@@ -1802,7 +1828,7 @@ impl LiftEnv<'_, '_> {
                     None
                 };
                 let user = self.user();
-                if repeats <= 2 {
+                if repeats <= 2 && size >= 2 {
                     if load {
                         match repeats {
                             1 => self.emit_vload(va, elem_size, rt, user, pos),
@@ -1817,9 +1843,10 @@ impl LiftEnv<'_, '_> {
                         self.emit_vstore_pair(va, elem_size, rt, (rt + 1) & 31, writeback, pos);
                     }
                 } else {
-                    // 3- or 4-register contiguous LD1/ST1: single inline TLB probe for the
-                    // full 24..=64 byte span; on miss/cross-page/MMIO exit with EXIT_FALLBACK
-                    // so T0 runs `simd::structure` with zero partial register or memory mutation.
+                    // 3- or 4-register LD1/ST1, or sub-word (size < 2) LD1/ST1:
+                    // single inline TLB probe for the full contiguous span; on miss/
+                    // cross-page/MMIO exit with EXIT_FALLBACK so T0 runs `simd::structure`
+                    // with exact element-width MMIO accesses and zero partial mutation.
                     let hit_blk = self.b.create_block();
                     self.b.append_block_param(hit_blk, I64);
                     let miss_blk = self.b.create_block();
