@@ -1,6 +1,6 @@
 //! Shared dual-mapped W^X JIT code cache and Cranelift execution backend.
 //!
-//! Native x86-64 code is allocated inside a bounded 128 MiB `memfd_create`
+//! Native x86-64 code is allocated inside a bounded 256 MiB `memfd_create`
 //! arena mapped twice: once `PROT_READ | PROT_WRITE` for emission and once
 //! `PROT_READ | PROT_EXEC` for execution across all vCPU threads. This
 //! maintains strict W^X without `mprotect` syscalls or host TLB shootdowns.
