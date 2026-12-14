@@ -141,6 +141,10 @@ impl Ram {
         let Some(word) = self.code_pages.get(pfn >> 6) else {
             return false;
         };
+        // Enforce StoreLoad ordering between preceding plain guest RAM writes
+        // and this fast-path bitmap check so concurrent `mark_code_page` cannot
+        // read stale instruction bytes while we skip invalidation.
+        std::sync::atomic::fence(Ordering::SeqCst);
         let mask = 1u64 << (pfn & 63);
         if word.load(Ordering::Acquire) & mask == 0 {
             return false;
@@ -165,6 +169,7 @@ impl Ram {
         };
         let first = start >> 12;
         let last = (start + len - 1) >> 12;
+        std::sync::atomic::fence(Ordering::SeqCst);
         let mut invalidated = false;
         for pfn in first..=last {
             let word = &self.code_pages[pfn >> 6];

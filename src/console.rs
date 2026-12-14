@@ -8,7 +8,7 @@
 use crate::io_uring::IoRing;
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::mpsc::{Receiver, TrySendError, sync_channel};
 use std::sync::{Arc, OnceLock};
 
 const ESCAPE: u8 = 1;
@@ -111,10 +111,18 @@ pub fn start(wake: impl Fn() + Send + 'static) -> Console {
                 Err(_) => break,
             };
             for &byte in &buf[..n] {
+                let interactive = escape.is_some();
                 let key = escape
                     .as_mut()
                     .map_or(Key::Send(byte), |escape| escape.feed(byte));
                 match key {
+                    Key::Send(byte) if interactive => match tx.try_send(byte) {
+                        Ok(()) => wake(),
+                        // Drop overrun bytes in interactive TTY mode (matching UART RX FIFO
+                        // overrun) so a stalled guest can never lock out `Ctrl-A x`.
+                        Err(TrySendError::Full(_)) => (),
+                        Err(TrySendError::Disconnected(_)) => return,
+                    },
                     Key::Send(byte) if tx.send(byte).is_err() => return,
                     Key::Send(_) => wake(),
                     Key::Nothing => (),

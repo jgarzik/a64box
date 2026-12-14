@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Error, ErrorKind};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 const QCOW_MAGIC: u32 = 0x5146_49fb;
@@ -97,18 +98,48 @@ impl Drop for Qcow2Disk {
 
 impl Qcow2Disk {
     pub fn open(path: &Path, read_only: bool) -> io::Result<Self> {
-        Self::open_depth(path, read_only, 0)
+        let mut visited = HashSet::new();
+        Self::open_depth(path, read_only, 0, &mut visited)
     }
 
-    fn open_depth(path: &Path, read_only: bool, depth: usize) -> io::Result<Self> {
+    fn open_depth(
+        path: &Path,
+        read_only: bool,
+        depth: usize,
+        visited: &mut HashSet<(u64, u64)>,
+    ) -> io::Result<Self> {
         if depth > MAX_BACKING_DEPTH {
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 "qcow2 backing file chain exceeds maximum depth",
             ));
         }
-        let file = File::options().read(true).write(!read_only).open(path)?;
-        let file_len = file.metadata()?.len();
+        // Open non-blocking so a FIFO/special file cannot hang open(), and use
+        // O_NOFOLLOW for untrusted backing paths.
+        let flags = if depth > 0 {
+            libc::O_NONBLOCK | libc::O_NOFOLLOW
+        } else {
+            libc::O_NONBLOCK
+        };
+        let file = File::options()
+            .read(true)
+            .write(!read_only)
+            .custom_flags(flags)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "qcow2 image must be a regular file",
+            ));
+        }
+        if !visited.insert((meta.dev(), meta.ino())) {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "cyclic qcow2 backing file chain",
+            ));
+        }
+        let file_len = meta.len();
         if file_len < 72 {
             return Err(Error::new(ErrorKind::InvalidData, "qcow2 image too short"));
         }
@@ -235,6 +266,7 @@ impl Qcow2Disk {
             .iter()
             .map(|c| u64::from_be_bytes(*c))
             .collect();
+        drop(l1_raw);
 
         // Read refcount table.
         let rt_bytes = refcount_table_clusters
@@ -266,6 +298,7 @@ impl Qcow2Disk {
             .iter()
             .map(|c| u64::from_be_bytes(*c))
             .collect();
+        drop(rt_raw);
 
         // Parse optional header extensions (for backing_file format).
         let backing_fmt =
@@ -288,11 +321,12 @@ impl Qcow2Disk {
             let name = String::from_utf8(name_bytes).map_err(|_| {
                 Error::new(ErrorKind::InvalidData, "non-UTF8 qcow2 backing file path")
             })?;
-            let backing_path = resolve_backing_path(path, &name);
+            let backing_path = resolve_backing_path(path, &name)?;
             Some(open_backing(
                 &backing_path,
                 backing_fmt.as_deref(),
                 depth + 1,
+                visited,
             )?)
         } else {
             None
@@ -331,7 +365,14 @@ impl Qcow2Disk {
 
     fn validate_cluster_offset(&self, offset: u64) -> io::Result<()> {
         let mask = (self.cluster_size as u64) - 1;
-        if offset < (self.cluster_size as u64) || (offset & mask) != 0 || offset > L2_OFFSET_MASK {
+        let max_end = self.next_cluster.saturating_mul(self.cluster_size as u64);
+        if offset < (self.cluster_size as u64)
+            || (offset & mask) != 0
+            || offset > L2_OFFSET_MASK
+            || offset
+                .checked_add(self.cluster_size as u64)
+                .is_none_or(|end| end > max_end)
+        {
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 "invalid qcow2 cluster offset",
@@ -526,6 +567,7 @@ impl Qcow2Disk {
         }
         let host_offset = entry & L2_OFFSET_MASK;
         if host_offset != 0 {
+            self.validate_cluster_offset(host_offset)?;
             let pos = host_offset
                 .checked_add(in_cluster as u64)
                 .ok_or_else(|| Error::new(ErrorKind::InvalidData, "qcow2 host offset overflow"))?;
@@ -827,6 +869,9 @@ impl Qcow2Disk {
                 } else {
                     let host_offset = entry & L2_OFFSET_MASK;
                     if host_offset != 0 {
+                        if self.validate_cluster_offset(host_offset).is_err() {
+                            return Some(false);
+                        }
                         let Some(pos) = host_offset.checked_add(in_cluster as u64) else {
                             return Some(false);
                         };
@@ -880,7 +925,7 @@ impl Qcow2Disk {
 
         // Detect which guest clusters are completely overwritten sequentially `[0..cluster_size)`
         // by this request so newly allocated clusters skip zero-fill and copy-on-write reads.
-        let mut full_clusters: Vec<(u64, usize)> = Vec::new();
+        let mut full_clusters: HashMap<u64, usize> = HashMap::new();
         for &(_, len, file_offset) in segs {
             let mut done = 0usize;
             while done < len {
@@ -888,28 +933,26 @@ impl Qcow2Disk {
                 let gc = off >> self.cluster_bits;
                 let in_c = (off as usize) & (self.cluster_size - 1);
                 let take = (len - done).min(self.cluster_size - in_c);
-                if let Some(entry) = full_clusters.iter_mut().find(|(c, _)| *c == gc) {
-                    if entry.1 == in_c {
-                        entry.1 += take;
-                    } else {
-                        entry.1 = usize::MAX;
-                    }
-                } else if in_c == 0 {
-                    full_clusters.push((gc, take));
-                } else {
-                    full_clusters.push((gc, usize::MAX));
-                }
+                full_clusters
+                    .entry(gc)
+                    .and_modify(|cov| {
+                        if *cov == in_c {
+                            *cov += take;
+                        } else {
+                            *cov = usize::MAX;
+                        }
+                    })
+                    .or_insert_with(|| if in_c == 0 { take } else { usize::MAX });
                 done += take;
             }
         }
         let is_full_overwrite = |gc: u64, cluster_size: usize| -> bool {
-            full_clusters
-                .iter()
-                .any(|&(c, cov)| c == gc && cov == cluster_size)
+            full_clusters.get(&gc).copied() == Some(cluster_size)
         };
 
         let mut data_segs: Vec<IoSegment> = Vec::with_capacity(segs.len());
         let mut pending_allocs: Vec<(u64, u64, u64, usize, u64, u64)> = Vec::new();
+        let mut pending_offsets: HashMap<u64, u64> = HashMap::new();
         // (guest_cluster, new_host_offset, l2_offset, l2_idx, cur_l2, new_cluster_idx)
         let mut cow_scratch: Vec<u8> = Vec::new();
 
@@ -923,7 +966,7 @@ impl Qcow2Disk {
                 let take = (len - done).min(self.cluster_size - in_c);
 
                 // Reuse cluster already allocated earlier in this same scatter-gather request.
-                if let Some(&(_, new_off, _, _, _, _)) = pending_allocs.iter().find(|p| p.0 == gc) {
+                if let Some(&new_off) = pending_offsets.get(&gc) {
                     data_segs.push(IoSegment {
                         // SAFETY: `done + take <= len` and `base_ptr` lies in `ram`.
                         ptr: unsafe { base_ptr.add(done) },
@@ -963,6 +1006,7 @@ impl Qcow2Disk {
                         return Some(false);
                     };
                     pending_allocs.push((gc, new_offset, l2_offset, l2_idx, cur_l2, cluster_idx));
+                    pending_offsets.insert(gc, new_offset);
                     data_segs.push(IoSegment {
                         // SAFETY: `done + take <= len` and `base_ptr` lies in `ram`.
                         ptr: unsafe { base_ptr.add(done) },
@@ -1104,42 +1148,72 @@ fn parse_backing_format(
     Ok(None)
 }
 
-fn resolve_backing_path(image: &Path, backing: &str) -> PathBuf {
+fn resolve_backing_path(image: &Path, backing: &str) -> io::Result<PathBuf> {
+    if backing.is_empty() || backing.contains('\0') {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "invalid qcow2 backing file path",
+        ));
+    }
+    let image_dir = image
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .canonicalize()?;
     let bp = Path::new(backing);
-    if bp.is_absolute() {
+    let candidate = if bp.is_absolute() {
         bp.to_path_buf()
     } else {
-        image.parent().unwrap_or_else(|| Path::new(".")).join(bp)
+        image_dir.join(bp)
+    };
+    let canon = candidate.canonicalize()?;
+    if !canon.starts_with(&image_dir) {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "qcow2 backing file escapes image directory",
+        ));
     }
+    Ok(canon)
 }
 
-fn open_backing(path: &Path, format: Option<&str>, depth: usize) -> io::Result<BackingDisk> {
-    let is_qcow2 = match format {
-        Some("qcow2") => true,
-        Some("raw") => false,
-        Some(other) => {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                format!("unsupported qcow2 backing format {other:?}"),
-            ));
+fn open_backing(
+    path: &Path,
+    format: Option<&str>,
+    depth: usize,
+    visited: &mut HashSet<(u64, u64)>,
+) -> io::Result<BackingDisk> {
+    match format {
+        Some("qcow2") => Ok(BackingDisk::Qcow2(Box::new(Qcow2Disk::open_depth(
+            path, true, depth, visited,
+        )?))),
+        Some("raw") => {
+            let file = File::options()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                .open(path)?;
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "qcow2 raw backing file must be a regular file",
+                ));
+            }
+            if !visited.insert((meta.dev(), meta.ino())) {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "cyclic qcow2 backing file chain",
+                ));
+            }
+            Ok(BackingDisk::Raw(RawDisk::new(file)?))
         }
-        None => {
-            // Auto-detect magic when backing format extension is absent.
-            let file = File::open(path)?;
-            let mut ring = IoRing::new(8);
-            let mut magic = [0u8; 4];
-            file.metadata()?.len() >= 4
-                && ring.read_exact_at(file.as_raw_fd(), 0, &mut magic).is_ok()
-                && u32::from_be_bytes(magic) == QCOW_MAGIC
-        }
-    };
-    if is_qcow2 {
-        Ok(BackingDisk::Qcow2(Box::new(Qcow2Disk::open_depth(
-            path, true, depth,
-        )?)))
-    } else {
-        let file = File::open(path)?;
-        Ok(BackingDisk::Raw(RawDisk::new(file)?))
+        Some(other) => Err(Error::new(
+            ErrorKind::Unsupported,
+            format!("unsupported qcow2 backing format {other:?}"),
+        )),
+        None => Err(Error::new(
+            ErrorKind::InvalidData,
+            "qcow2 backing file requires an explicit backing format header extension",
+        )),
     }
 }
 
@@ -1309,6 +1383,98 @@ mod tests {
         hdr[100..104].copy_from_slice(&104u32.to_be_bytes());
         std::fs::write(&p, &hdr).unwrap();
         assert!(Qcow2Disk::open(&p, true).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_backing_escape_cycle_missing_format_and_oob_l2_offset() {
+        let dir = temp_dir("security");
+        let sub = dir.join("images");
+        std::fs::create_dir_all(&sub).unwrap();
+        let outside = dir.join("secret.raw");
+        std::fs::write(&outside, b"TOP_SECRET_HOST_DATA").unwrap();
+
+        let build_v3 =
+            |backing: &str, backing_fmt: Option<&str>, l2_entry: Option<u64>| -> Vec<u8> {
+                // cluster_bits = 12 (4096 bytes): cluster 0 = header, cluster 1 = L1, cluster 2 = refcount table, cluster 3 = L2
+                let mut img = vec![0u8; 4 * 4096];
+                img[0..4].copy_from_slice(&QCOW_MAGIC.to_be_bytes());
+                img[4..8].copy_from_slice(&3u32.to_be_bytes());
+                img[20..24].copy_from_slice(&12u32.to_be_bytes()); // cluster_bits = 12
+                img[24..32].copy_from_slice(&(65536u64).to_be_bytes()); // virtual_size
+                img[36..40].copy_from_slice(&1u32.to_be_bytes()); // l1_size
+                img[40..48].copy_from_slice(&4096u64.to_be_bytes()); // l1_table_offset
+                img[48..56].copy_from_slice(&8192u64.to_be_bytes()); // refcount_table_offset
+                img[56..60].copy_from_slice(&1u32.to_be_bytes()); // refcount_table_clusters
+                img[96..100].copy_from_slice(&4u32.to_be_bytes()); // refcount_order = 4
+                img[100..104].copy_from_slice(&104u32.to_be_bytes()); // header_length
+                let mut pos = 104usize;
+                if let Some(fmt) = backing_fmt {
+                    img[pos..pos + 4].copy_from_slice(&EXT_BACKING_FORMAT.to_be_bytes());
+                    img[pos + 4..pos + 8].copy_from_slice(&(fmt.len() as u32).to_be_bytes());
+                    pos += 8;
+                    img[pos..pos + fmt.len()].copy_from_slice(fmt.as_bytes());
+                    pos += fmt.len().next_multiple_of(8);
+                    // End-of-extensions marker.
+                    pos += 8;
+                }
+                if !backing.is_empty() {
+                    img[8..16].copy_from_slice(&(pos as u64).to_be_bytes());
+                    img[16..20].copy_from_slice(&(backing.len() as u32).to_be_bytes());
+                    img[pos..pos + backing.len()].copy_from_slice(backing.as_bytes());
+                }
+                if let Some(l2_val) = l2_entry {
+                    // L1[0] -> cluster 3 (offset 12288)
+                    img[4096..4104].copy_from_slice(&(12288u64 | QCOW_OFLAG_COPIED).to_be_bytes());
+                    img[12288..12296].copy_from_slice(&l2_val.to_be_bytes());
+                }
+                img
+            };
+
+        // 1. Backing file escaping image directory via `..` must be rejected.
+        let esc = sub.join("escape.qcow2");
+        std::fs::write(&esc, build_v3("../secret.raw", Some("raw"), None)).unwrap();
+        assert_eq!(
+            Qcow2Disk::open(&esc, true).err().unwrap().kind(),
+            ErrorKind::PermissionDenied
+        );
+
+        // 2. Backing file missing explicit format extension must be rejected (no auto-probing).
+        let local_raw = sub.join("local.raw");
+        std::fs::write(&local_raw, vec![0u8; 4096]).unwrap();
+        let nofmt = sub.join("nofmt.qcow2");
+        std::fs::write(&nofmt, build_v3("local.raw", None, None)).unwrap();
+        assert_eq!(
+            Qcow2Disk::open(&nofmt, true).err().unwrap().kind(),
+            ErrorKind::InvalidData
+        );
+
+        // 3. Self-referential backing cycle must fail immediately via inode cycle check.
+        let cyc = sub.join("self.qcow2");
+        std::fs::write(&cyc, build_v3("self.qcow2", Some("qcow2"), None)).unwrap();
+        assert_eq!(
+            Qcow2Disk::open(&cyc, true).err().unwrap().kind(),
+            ErrorKind::InvalidData
+        );
+
+        // 4. Out-of-bounds L2 host_offset (1 TiB on a 16 KiB image) must fail on read and write
+        //    without inflating the host file.
+        let oob = sub.join("oob.qcow2");
+        let huge_off = (1u64 << 40) | QCOW_OFLAG_COPIED;
+        std::fs::write(&oob, build_v3("", None, Some(huge_off))).unwrap();
+        let mut disk = Qcow2Disk::open(&oob, false).unwrap();
+        let ram = Ram::new(0x4000_0000, 65536).unwrap();
+        assert_eq!(
+            disk.read_segments(&ram, &[(0x4000_0000, 512, 0)]),
+            Some(false)
+        );
+        assert_eq!(
+            disk.write_segments(&ram, &[(0x4000_0000, 512, 0)]),
+            Some(false)
+        );
+        drop(disk);
+        assert_eq!(std::fs::metadata(&oob).unwrap().len(), 4 * 4096);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
