@@ -9,11 +9,10 @@ the performance and reliability milestones as well.
 
 ### Interpreter speed
 
-The live ISO reaches its installer in 43 minutes, against 7 on QEMU. The
-per-page decode cache and global/32-set LRU KPTI-aware TLB are in place.
-Remaining work in this milestone:
-
-- Run an install to completion and boot the installed system.
+The per-page decode cache, global/32-set LRU KPTI-aware TLB, and T2 JIT are
+in place, and a full Ubuntu 26.04 LTS arm64 install-to-QCOW2 and post-install
+OS boot over SSH complete cleanly (beating QEMU TCG across boot and server
+workloads). Milestone complete.
 
 ### Architecture core
 
@@ -61,7 +60,9 @@ Linux `-netdev tap`), `virtio-rng`, and `io_uring` boot/console I/O are in
 place. Remaining:
 
 - Add UEFI firmware boot and VirtIO-PCI transport if cloud images require it.
-- Boot a full Ubuntu cloud image over SSH and soak under sustained load.
+- Extend the verified Ubuntu 26.04 LTS SSH testbed (`systemd`, `apt`/`dpkg`,
+  `gcc`/`g++`, `python3`, `openssl`, `sqlite3`, `zstd`/`gzip`, HTTP/SSH) to
+  multi-day sustained soak runs.
 
 ### Hardware-assisted memory
 
