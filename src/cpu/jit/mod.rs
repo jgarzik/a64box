@@ -3971,4 +3971,109 @@ mod tests {
         assert_eq!(t2.3, 0b0011, "must capture iter 1 C=1,V=1 (not entry Z=1)");
         assert_eq!(t2.4, 42);
     }
+
+    #[test]
+    fn t1_mem_run_fusion_matches_t0_including_cross_page_and_faults() {
+        // 1. Prologue `stp !` + offset `stp`s + epilogue `ldp` + post-index `ldp` across
+        //    both aligned RAM (fast path) and a 4 KiB page boundary (MemRunMiss slow path).
+        for sp_init in [0x4002_0200u64, 0x4002_1020u64] {
+            let run = |mode: JitMode| {
+                let (mut cpu, board) = crate::cpu::tests::machine();
+                cpu.jit.mode = mode;
+                cpu.sp = sp_init;
+                for i in 0..8usize {
+                    cpu.x[19 + i] = 0x1000_0000_0000_0000u64 + (i as u64) * 0x1111_2222;
+                }
+                cpu.x[29] = 0xdead_beef_cafe_babe;
+                cpu.x[30] = 0x4000_0100;
+                let prog = [
+                    0xa9bc_7bfd_u32, // stp x29, x30, [sp, #-64]!
+                    0xa901_53f3,     // stp x19, x20, [sp, #16]
+                    0xa902_5bf5,     // stp x21, x22, [sp, #32]
+                    0xa903_63f7,     // stp x23, x24, [sp, #48]
+                    // Clobber regs to prove reload comes from memory.
+                    0xd280_0013, // mov x19, #0
+                    0xd280_0014, // mov x20, #0
+                    0xd280_0015, // mov x21, #0
+                    0xd280_0016, // mov x22, #0
+                    0xd280_001d, // mov x29, #0
+                    0xd280_001e, // mov x30, #0
+                    // Epilogue load run with post-index writeback.
+                    0xa941_53f3, // ldp x19, x20, [sp, #16]
+                    0xa942_5bf5, // ldp x21, x22, [sp, #32]
+                    0xa943_63f7, // ldp x23, x24, [sp, #48]
+                    0xa8c4_7bfd, // ldp x29, x30, [sp], #64
+                    0xd2b0_8000,
+                    0xf280_0100,
+                    0xd400_0002,
+                ];
+                write_words(&board, 0x4000_0000, &prog);
+                cpu.run(&board);
+                (cpu.sp, cpu.x)
+            };
+            let t0 = run(JitMode::Off);
+            let t1 = run(JitMode::T1Sync);
+            assert_eq!(t1, t0, "T1 MemRun mismatch for sp_init={sp_init:#x}");
+        }
+
+        // 2. Item-1 fault after item-0 pre-index store must preserve item-0's SP writeback
+        //    and report ELR at item 1 (matching T0 bit-for-bit).
+        let run_fault = |mode: JitMode| {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.sys.vbar = 0x4000_8000;
+            cpu.sp = 0x4010_0000; // [sp - 16] = 0x400f_fff0 (valid RAM), [sp + 16] = 0x4010_0000 (unmapped!)
+            cpu.x[29] = 0xaaaa_bbbb;
+            cpu.x[30] = 0xcccc_dddd;
+            cpu.x[19] = 0x1111_2222;
+            cpu.x[20] = 0x3333_4444;
+            let prog = [
+                0xa9bf_7bfd_u32, // 0x00: stp x29, x30, [sp, #-16]! -> succeeds, sp=0x400f_fff0
+                0xa901_53f3,     // 0x04: stp x19, x20, [sp, #16]   -> faults at 0x4010_0000
+                0xd2b0_8000,
+                0xf280_0100,
+                0xd400_0002,
+            ];
+            let vector = [0xd2b0_8000u32, 0xf280_0100, 0xd400_0002];
+            write_words(&board, 0x4000_0000, &prog);
+            write_words(&board, 0x4000_8200, &vector);
+            cpu.run(&board);
+            (cpu.sp, cpu.sys.elr, cpu.sys.far, cpu.sys.esr >> 26)
+        };
+        let t0 = run_fault(JitMode::Off);
+        let t1 = run_fault(JitMode::T1Sync);
+        assert_eq!(t1, t0, "T1 MemRun item-1 fault must match T0 bit-for-bit");
+        assert_eq!(t1.0, 0x400f_fff0);
+        assert_eq!(t1.1, 0x4000_0004);
+        assert_eq!(t1.2, 0x4010_0000);
+
+        // 3. Full dirty RegCache (4 slots: x1..x4) evicted by `emit_base(x0)` before a
+        //    cross-page MemRunMiss must NOT corrupt the evicted guest register!
+        let run_evict = |mode: JitMode| {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.x[0] = 0x4002_0ff8; // straddles 0x4002_1000 -> triggers MemRunMiss!
+            let prog = [
+                0xd280_0221_u32, // mov x1, #0x11
+                0xd280_0442,     // mov x2, #0x22
+                0xd280_0663,     // mov x3, #0x33
+                0xd280_0884,     // mov x4, #0x44 (all 4 RegCache slots now dirty!)
+                0xf900_0001,     // str x1, [x0, #0]  (emit_base(x0) evicts x1!)
+                0xf900_0402,     // str x2, [x0, #8]  (cross-page -> MemRunMiss!)
+                0xd2b0_8000,
+                0xf280_0100,
+                0xd400_0002,
+            ];
+            write_words(&board, 0x4000_0000, &prog);
+            cpu.run(&board);
+            let mut buf = [0u8; 16];
+            board.ram.read_bytes(0x4002_0ff8, &mut buf).unwrap();
+            (cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[4], buf)
+        };
+        assert_eq!(
+            run_evict(JitMode::T1Sync),
+            run_evict(JitMode::Off),
+            "MemRunMiss after emit_base eviction must preserve all dirty registers"
+        );
+    }
 }
