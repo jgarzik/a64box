@@ -2141,6 +2141,53 @@ pub(super) unsafe extern "C" fn jit_simd_fp_slow(cpu: *mut Cpu, board: *const Bo
     }
 }
 
+/// Cold helper: materializes deferred cross-block lazy `NZCV` flags into
+/// `cpu.arch.nzcv` when a fault/yield/SMC exits a loop header before its
+/// flag-setting instruction executes.
+pub(super) unsafe extern "C" fn jit_lazy_nzcv(cpu: *mut Cpu, tag: u64, a: u64, b: u64) {
+    let nzcv = match tag {
+        1 => {
+            let r = a as u32;
+            (((r >> 31) as u8) << 3) | (u8::from(r == 0) << 2)
+        }
+        2 => (((a >> 63) as u8) << 3) | (u8::from(a == 0) << 2),
+        3 => {
+            let (x, y) = (a as u32, b as u32);
+            let r = x.wrapping_sub(y);
+            (((r >> 31) as u8) << 3)
+                | (u8::from(r == 0) << 2)
+                | (u8::from(x >= y) << 1)
+                | ((((x ^ y) & (x ^ r)) >> 31) as u8)
+        }
+        4 => {
+            let r = a.wrapping_sub(b);
+            (((r >> 63) as u8) << 3)
+                | (u8::from(r == 0) << 2)
+                | (u8::from(a >= b) << 1)
+                | ((((a ^ b) & (a ^ r)) >> 63) as u8)
+        }
+        5 => {
+            let (x, y) = (a as u32, b as u32);
+            let r = x.wrapping_add(y);
+            (((r >> 31) as u8) << 3)
+                | (u8::from(r == 0) << 2)
+                | (u8::from(r < x) << 1)
+                | ((((x ^ r) & (y ^ r)) >> 31) as u8)
+        }
+        _ => {
+            let r = a.wrapping_add(b);
+            (((r >> 63) as u8) << 3)
+                | (u8::from(r == 0) << 2)
+                | (u8::from(r < a) << 1)
+                | ((((a ^ r) & (b ^ r)) >> 63) as u8)
+        }
+    };
+    // SAFETY: `cpu` is a valid pointer passed from JIT code.
+    unsafe {
+        (*cpu).arch.nzcv = nzcv;
+    }
+}
+
 /// Process-wide `CallConv::PreserveAll` cold-helper trampoline table.
 ///
 /// Each cold Rust helper (all taking `cpu: *mut Cpu` in `rdi` and `<= 6` args)
@@ -2151,7 +2198,7 @@ pub(super) unsafe extern "C" fn jit_simd_fp_slow(cpu: *mut Cpu, board: *const Bo
 /// Cranelift keep all 14 GPRs and 16 XMMs live across cold TLB/FP miss paths.
 struct PreserveAllTable {
     _arena: WxArena,
-    entries: [(usize, usize); 22],
+    entries: [(usize, usize); 23],
 }
 
 static PRESERVE_ALL_TRAMPS: OnceLock<PreserveAllTable> = OnceLock::new();
@@ -2159,7 +2206,7 @@ static PRESERVE_ALL_TRAMPS: OnceLock<PreserveAllTable> = OnceLock::new();
 fn preserve_all_table() -> &'static PreserveAllTable {
     PRESERVE_ALL_TRAMPS.get_or_init(|| {
         use x64_asm::{Asm, Reg};
-        let helpers: [(usize, bool); 22] = [
+        let helpers: [(usize, bool); 23] = [
             (jit_load_slow as *const () as usize, true),
             (jit_store_slow as *const () as usize, true),
             (jit_ldp_slow as *const () as usize, true),
@@ -2182,6 +2229,7 @@ fn preserve_all_table() -> &'static PreserveAllTable {
             (jit_sync_tlb as *const () as usize, false),
             (jit_clrex as *const () as usize, false),
             (jit_simd_fp_slow as *const () as usize, false),
+            (jit_lazy_nzcv as *const () as usize, false),
         ];
 
         let mut a = Asm::with_capacity(1024);
@@ -2236,7 +2284,7 @@ fn preserve_all_table() -> &'static PreserveAllTable {
         a.call_reg(Reg::R11);
         a.jmp(restore_tail);
 
-        let mut stub_offs = [0usize; 22];
+        let mut stub_offs = [0usize; 23];
         for (i, &(helper_ptr, has_ret)) in helpers.iter().enumerate() {
             stub_offs[i] = a.pos();
             a.push(Reg::R11);
@@ -2253,7 +2301,7 @@ fn preserve_all_table() -> &'static PreserveAllTable {
         }
         std::sync::atomic::fence(Ordering::Release);
         let rx_base = arena.rx.as_ptr() as usize;
-        let mut entries = [(0usize, 0usize); 22];
+        let mut entries = [(0usize, 0usize); 23];
         for (i, &(helper_ptr, _)) in helpers.iter().enumerate() {
             entries[i] = (helper_ptr, rx_base + stub_offs[i]);
         }
@@ -3786,5 +3834,62 @@ mod tests {
                 "unallocated LD2 must be Undefined before FpDisabled"
             );
         }
+    }
+
+    #[test]
+    fn t2_cross_block_lazy_nzcv_preserves_exact_fault_flags_on_loop_iteration_2() {
+        // Loop header loads before `cmp w3, w5; b.ne loop` (classified `NzcvKill::ExceptFault`).
+        // Iteration 1 loads from valid RAM (0x400f_ffe0), sets NZCV from `cmp`, and takes the
+        // back-edge with lazy flags; iteration 2 loads from unmapped 0x4010_0000 and aborts.
+        // SPSR_EL1[31:28] must match T0 bit-for-bit (iteration 1's `cmp` flags, NOT entry NZCV).
+        let run = |mode: JitMode| {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.sys.vbar = 0x4000_8000;
+            cpu.arch.nzcv = 0b0100; // Z=1 sentinel at entry
+            cpu.x[0] = 0x400f_ffe0; // valid on iter 1, +32 -> 0x4010_0000 (unmapped) on iter 2
+            cpu.x[4] = 0;
+            cpu.x[5] = 0x7fff_ffff; // cmp (0x8000_0000 - 0x7fff_ffff): N=0, Z=0, C=1, V=1!
+            board
+                .ram
+                .write_bytes(0x400f_ffe8, &42u64.to_le_bytes())
+                .unwrap();
+            board
+                .ram
+                .write_bytes(0x400f_fff0, &0x8000_0000u32.to_le_bytes())
+                .unwrap();
+            let prog = [
+                0xf940_0402u32, // 0x00: ldr x2, [x0, #8]
+                0xb940_1003,    // 0x04: ldr w3, [x0, #16]
+                0x8b02_0084,    // 0x08: add x4, x4, x2
+                0x9100_8000,    // 0x0c: add x0, x0, #32
+                0x6b05_007f,    // 0x10: cmp w3, w5
+                0x54ff_ff61,    // 0x14: b.ne -20 (0x00)
+                0xd2b0_8000,
+                0xf280_0100,
+                0xd400_0002,
+            ];
+            let vector = [0xd2b0_8000u32, 0xf280_0100, 0xd400_0002];
+            write_words(&board, 0x4000_0000, &prog);
+            write_words(&board, 0x4000_8200, &vector);
+            cpu.run(&board);
+            (
+                cpu.sys.esr >> 26,
+                cpu.sys.elr,
+                cpu.sys.far,
+                cpu.sys.spsr >> 28,
+                cpu.x[4],
+            )
+        };
+        let t0 = run(JitMode::Off);
+        let t2 = run(JitMode::Sync);
+        assert_eq!(
+            t2, t0,
+            "lazy loop NZCV fault state must match T0 bit-for-bit"
+        );
+        assert_eq!(t2.0, 0x25);
+        assert_eq!(t2.1, 0x4000_0000);
+        assert_eq!(t2.3, 0b0011, "must capture iter 1 C=1,V=1 (not entry Z=1)");
+        assert_eq!(t2.4, 42);
     }
 }

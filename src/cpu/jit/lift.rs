@@ -26,9 +26,9 @@ use super::simd_lift;
 use super::{
     EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_IRQ_YIELD, EXIT_SP_ALIGN, L1_SLOTS, PATCH_NOP8,
     RSB_SLOTS, STATUS_EXCL_FAIL, STATUS_SMC, jit_atomic_rmw, jit_cas, jit_clock_now, jit_clrex,
-    jit_crc, jit_dc_zva_slow, jit_ldp_slow, jit_ldxr, jit_load_slow, jit_patch_rsb_slot,
-    jit_store_slow, jit_stp_slow, jit_stxr, jit_sync_tlb, jit_vldp_slow, jit_vload_slow,
-    jit_vstore_slow, jit_vstp_slow,
+    jit_crc, jit_dc_zva_slow, jit_lazy_nzcv, jit_ldp_slow, jit_ldxr, jit_load_slow,
+    jit_patch_rsb_slot, jit_store_slow, jit_stp_slow, jit_stxr, jit_sync_tlb, jit_vldp_slow,
+    jit_vload_slow, jit_vstore_slow, jit_vstp_slow,
 };
 use crate::board::Board;
 use crate::cpu::Cpu;
@@ -675,23 +675,38 @@ impl DiscoveredRegion {
 }
 
 /// Stack-allocated map from guest block start index to Cranelift [`Block`].
+/// How a basic block treats incoming `NZCV` before its first flag-setter.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NzcvKill {
+    /// May read `NZCV` or exit without unconditionally killing it.
+    Live,
+    /// Only pure ALU and faultable scalar/pair loads/stores precede an
+    /// unconditional flag-setter: incoming `NZCV` is observable ONLY on a
+    /// cold fault/SMC/SP-align exit (resolved lazily in `exit_blk`).
+    ExceptFault,
+    /// Only pure non-faulting ALU precedes an unconditional flag-setter.
+    Always,
+}
+
 struct RegionBlocks {
-    entries: [(usize, Block, bool); MAX_BLOCKS],
+    entries: [(usize, Block, NzcvKill); MAX_BLOCKS],
     len: usize,
 }
 
 impl RegionBlocks {
     #[inline]
-    fn get(&self, start: usize) -> Option<(Block, bool)> {
+    fn get(&self, start: usize) -> Option<(Block, NzcvKill)> {
         self.entries[..self.len]
             .iter()
             .find_map(|&(s, blk, kills)| (s == start).then_some((blk, kills)))
     }
 }
 
-/// Returns `true` if `blk` unconditionally overwrites all 4 bits of `NZCV`
-/// before any instruction that can read `NZCV`, fault, exit, or call a helper.
-fn block_kills_nzcv_before_obs(insns: &[Insn; 1024], blk: DiscoveredBlock) -> bool {
+/// Classifies whether `blk` unconditionally overwrites all 4 bits of `NZCV`
+/// before any instruction that can read `NZCV` (either always, or except on a
+/// cold memory fault/SMC/SP-align exit).
+fn classify_nzcv_kill(insns: &[Insn; 1024], blk: DiscoveredBlock) -> NzcvKill {
+    let mut saw_faultable = false;
     for &insn in &insns[blk.start..blk.end] {
         match insn {
             Insn::AddSubImm { flags: true, .. }
@@ -703,7 +718,13 @@ fn block_kills_nzcv_before_obs(insns: &[Insn; 1024], blk: DiscoveredBlock) -> bo
                 read: false,
                 key: NZCV,
                 ..
-            } => return true,
+            } => {
+                return if saw_faultable {
+                    NzcvKill::ExceptFault
+                } else {
+                    NzcvKill::Always
+                };
+            }
             Insn::AddSubImm { flags: false, .. }
             | Insn::AddSubShift { flags: false, .. }
             | Insn::AddSubExtend { flags: false, .. }
@@ -724,10 +745,16 @@ fn block_kills_nzcv_before_obs(insns: &[Insn; 1024], blk: DiscoveredBlock) -> bo
             }
             | Insn::Hint(0)
             | Insn::Prefetch => continue,
-            _ => return false,
+            Insn::Load { .. }
+            | Insn::Store { .. }
+            | Insn::LoadPair { .. }
+            | Insn::StorePair { .. } => {
+                saw_faultable = true;
+            }
+            _ => return NzcvKill::Live,
         }
     }
-    false
+    NzcvKill::Live
 }
 
 /// Discovers a bounded intra-page multi-block region starting at `start_idx`
@@ -915,14 +942,20 @@ pub(super) struct LiftEnv<'a, 'b> {
     sp_var: Option<Variable>,
     sp_aligned_known: bool,
     nzcv_var: Option<Variable>,
+    /// Cross-block lazy NZCV state `(tag: I8, a: I64, b: I64)` allocated only in
+    /// regions with an `NzcvKill::ExceptFault` block (typically loop headers with
+    /// loads/stores before `CMP`), avoiding 21-insn NZCV bit-packing per iteration.
+    lazy_nzcv: Option<(Variable, Variable, Variable)>,
     pending_flags: PendingFlags,
     countdown_var: Variable,
     written: RegMask,
     out_slot: Option<StackSlot>,
-    /// Hoisted low-half TLB `(mask, rd_table, wr_table)` for EL0 (`user == true`)
-    /// regions; never changes inside a JIT block (`Tlb::service_pending_grow` only
-    /// runs between JIT calls in `Cpu::run`) and cannot match high-half (`bit 55 == 1`) VAs.
-    user_tlb: Option<(Value, Value, Value)>,
+    /// Selectively hoisted low-half TLB `(mask, rd_table, wr_table)` for EL0
+    /// regions; only loads `rd_table`/`wr_table` when the region actually emits
+    /// a read/write so read-only loops never waste a register on `wr_table`.
+    user_tlb_mask: Option<Value>,
+    user_tlb_rd: Option<Value>,
+    user_tlb_wr: Option<Value>,
     exit_blk: Block,
     sig_tail: SigRef,
     helper_cc: CallConv,
@@ -1144,8 +1177,70 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     }
 
     #[inline]
+    fn clear_lazy_nzcv(&mut self) {
+        if let Some((tag_var, _, _)) = self.lazy_nzcv {
+            let z = self.b.ins().iconst(I8, 0);
+            self.b.def_var(tag_var, z);
+        }
+    }
+
+    #[inline]
+    fn set_pending_flags(&mut self, pf: PendingFlags) {
+        self.pending_flags = pf;
+        self.clear_lazy_nzcv();
+    }
+
+    /// Defers `self.pending_flags` into `(lazy_tag, lazy_a, lazy_b)` for an edge
+    /// targeting an `NzcvKill::ExceptFault` block (resolved only if a cold exit
+    /// occurs in `exit_blk`). Falls back to eager flush if `lazy_nzcv` is absent.
+    fn defer_pending_to_lazy(&mut self) {
+        let pf = std::mem::replace(&mut self.pending_flags, PendingFlags::None);
+        if matches!(pf, PendingFlags::None) {
+            return;
+        }
+        if let Some((tag_var, a_var, b_var)) = self.lazy_nzcv {
+            let (tag, a, b) = match pf {
+                PendingFlags::None => unreachable!(),
+                PendingFlags::Logic { wide, res } => {
+                    let a64 = if wide {
+                        res
+                    } else {
+                        self.b.ins().uextend(I64, res)
+                    };
+                    let z = self.b.ins().iconst(I64, 0);
+                    (if wide { 2i64 } else { 1i64 }, a64, z)
+                }
+                PendingFlags::Sub { wide, a, b, .. } => {
+                    let (a64, b64) = if wide {
+                        (a, b)
+                    } else {
+                        (self.b.ins().uextend(I64, a), self.b.ins().uextend(I64, b))
+                    };
+                    (if wide { 4i64 } else { 3i64 }, a64, b64)
+                }
+                PendingFlags::Add { wide, a, b, .. } => {
+                    let (a64, b64) = if wide {
+                        (a, b)
+                    } else {
+                        (self.b.ins().uextend(I64, a), self.b.ins().uextend(I64, b))
+                    };
+                    (if wide { 6i64 } else { 5i64 }, a64, b64)
+                }
+            };
+            let tv = self.b.ins().iconst(I8, tag);
+            self.b.def_var(tag_var, tv);
+            self.b.def_var(a_var, a);
+            self.b.def_var(b_var, b);
+        } else {
+            let val = self.emit_pending_nzcv(pf);
+            self.b.def_var(self.nzcv_var.unwrap(), val);
+        }
+    }
+
+    #[inline]
     pub(super) fn set_nzcv(&mut self, val: Value) {
         self.pending_flags = PendingFlags::None;
+        self.clear_lazy_nzcv();
         self.b.def_var(self.nzcv_var.unwrap(), val);
     }
 
@@ -1201,6 +1296,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         if !matches!(self.pending_flags, PendingFlags::None) {
             let val = self.emit_pending_nzcv(self.pending_flags);
             self.b.def_var(self.nzcv_var.unwrap(), val);
+            self.clear_lazy_nzcv();
         }
     }
 
@@ -1211,6 +1307,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         if !matches!(pf, PendingFlags::None) {
             let val = self.emit_pending_nzcv(pf);
             self.b.def_var(self.nzcv_var.unwrap(), val);
+            self.clear_lazy_nzcv();
         }
     }
 
@@ -1862,27 +1959,29 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     ) {
         let mem = MemFlagsData::trusted();
 
-        // Select `(mask, table)`: for EL0 (`user == true`) use hoisted low-half
-        // `masks[0]` and per-kind `tables[3|4]` (tags in low-half tables always have
-        // bit 55 == 0, so high-half VAs always miss cleanly to the slow helper);
+        // Select `(mask, table)`: for EL0 (`user == true`) reuse selectively
+        // hoisted `masks[0]` and `tables[3|4]` (never reallocated mid-block);
         // for EL1 select `masks[high]` and `tables[high * 8 + kind]`.
-        let (mask, table) = if user && let Some((m, rd, wr)) = self.user_tlb {
+        let (mask, table) = if user {
+            let m = self
+                .user_tlb_mask
+                .unwrap_or_else(|| self.b.ins().load(I64, mem, self.cpu_ptr, OFF_TLB_MASKS));
             let tbl = match access {
-                Access::Read => rd,
-                Access::Write => wr,
+                Access::Read => self.user_tlb_rd.unwrap_or_else(|| {
+                    self.b
+                        .ins()
+                        .load(I64, mem, self.cpu_ptr, OFF_TLB_TABLES + 3 * 8)
+                }),
+                Access::Write => self.user_tlb_wr.unwrap_or_else(|| {
+                    self.b
+                        .ins()
+                        .load(I64, mem, self.cpu_ptr, OFF_TLB_TABLES + 4 * 8)
+                }),
                 Access::Fetch => self
                     .b
                     .ins()
                     .load(I64, mem, self.cpu_ptr, OFF_TLB_TABLES + 5 * 8),
             };
-            (m, tbl)
-        } else if user {
-            let m = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_TLB_MASKS);
-            let kind = (access as i32) + 3;
-            let tbl = self
-                .b
-                .ins()
-                .load(I64, mem, self.cpu_ptr, OFF_TLB_TABLES + kind * 8);
             (m, tbl)
         } else {
             let high_raw = self.b.ins().ushr_imm_u(va, 55);
@@ -3105,14 +3204,16 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         insns: &[Insn; 1024],
     ) {
         if let Some(t_idx) = target_idx
-            && let Some((dest_blk, dest_kills)) = clif_blocks.get(t_idx)
+            && let Some((dest_blk, dest_kill)) = clif_blocks.get(t_idx)
         {
+            match dest_kill {
+                NzcvKill::Live => self.flush_pending_flags(),
+                NzcvKill::ExceptFault => self.defer_pending_to_lazy(),
+                NzcvKill::Always => {}
+            }
             if t_idx <= from_idx {
                 // Backward edge (loop): yield to the vCPU loop when countdown expires
                 // so timers, IRQs and cross-vCPU TLBI shootdowns stay responsive.
-                if !dest_kills {
-                    self.flush_pending_flags();
-                }
                 let cd = self.b.use_var(self.countdown_var);
                 let zero = self.b.ins().iconst(I32, 0);
                 let expired = self.b.ins().icmp(IntCC::SignedLessThanOrEqual, cd, zero);
@@ -3134,9 +3235,6 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     self.emit_exit(target_pc, 0, EXIT_CONTINUE);
                 }
             } else {
-                if !dest_kills {
-                    self.flush_pending_flags();
-                }
                 self.b.ins().jump(dest_blk, &[]);
             }
             return;
@@ -3171,13 +3269,13 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         // deferred flags ONCE before the branch instead of duplicating the
         // computation in both `taken_blk` and `fall_blk` (and extending `a`/`b`
         // live ranges across the split).
-        let taken_kills = target_idx
+        let taken_defers = target_idx
             .and_then(|t| clif_blocks.get(t))
-            .is_some_and(|(_, k)| k);
-        let fall_kills = fall_idx
+            .is_some_and(|(_, k)| k != NzcvKill::Live);
+        let fall_defers = fall_idx
             .and_then(|t| clif_blocks.get(t))
-            .is_some_and(|(_, k)| k);
-        if !taken_kills && !fall_kills {
+            .is_some_and(|(_, k)| k != NzcvKill::Live);
+        if !taken_defers && !fall_defers {
             self.flush_pending_flags();
         }
         let saved_pf = self.pending_flags;
@@ -3267,7 +3365,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     } else {
                         None
                     };
-                    self.pending_flags = if sub {
+                    let pf = if sub {
                         PendingFlags::Sub {
                             wide,
                             a: a_op,
@@ -3282,6 +3380,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                             res: res_op,
                         }
                     };
+                    self.set_pending_flags(pf);
                 }
             }
             Insn::LogicImm {
@@ -3313,7 +3412,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         };
                         self.set_reg(rd, res64);
                     }
-                    self.pending_flags = PendingFlags::Logic { wide, res: res_op };
+                    self.set_pending_flags(PendingFlags::Logic { wide, res: res_op });
                 } else {
                     let res = self.trim(raw, wide);
                     self.set_reg_sp(rd, res);
@@ -3449,7 +3548,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         };
                         self.set_reg(rd, res64);
                     }
-                    self.pending_flags = PendingFlags::Logic { wide, res: res_op };
+                    self.set_pending_flags(PendingFlags::Logic { wide, res: res_op });
                 } else {
                     let res = self.trim(raw, wide);
                     self.set_reg(rd, res);
@@ -3505,7 +3604,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     } else {
                         None
                     };
-                    self.pending_flags = if sub {
+                    let pf = if sub {
                         PendingFlags::Sub {
                             wide,
                             a: a_op,
@@ -3520,6 +3619,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                             res: res_op,
                         }
                     };
+                    self.set_pending_flags(pf);
                 }
             }
             Insn::AddSubExtend {
@@ -3572,7 +3672,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     } else {
                         None
                     };
-                    self.pending_flags = if sub {
+                    let pf = if sub {
                         PendingFlags::Sub {
                             wide,
                             a: a_op,
@@ -3587,6 +3687,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                             res: res_op,
                         }
                     };
+                    self.set_pending_flags(pf);
                 }
             }
             Insn::AddSubCarry {
@@ -5036,12 +5137,31 @@ impl Compiler {
             let cd_init = b.ins().load(I32, mem, cpu_ptr, OFF_COUNTDOWN);
             b.def_var(countdown_var, cd_init);
 
-            let user_tlb = (flags & FLAG_USER != 0).then(|| {
-                let m = b.ins().load(I64, mem, cpu_ptr, OFF_TLB_MASKS);
-                let rd = b.ins().load(I64, mem, cpu_ptr, OFF_TLB_TABLES + 3 * 8);
-                let wr = b.ins().load(I64, mem, cpu_ptr, OFF_TLB_TABLES + 4 * 8);
-                (m, rd, wr)
-            });
+            let (mut has_rd, mut has_wr) = (false, false);
+            if flags & FLAG_USER != 0 {
+                for blk in region.as_slice() {
+                    for &insn in &insns[blk.start..blk.end] {
+                        match insn {
+                            Insn::Load { .. } | Insn::LoadPair { .. } => has_rd = true,
+                            Insn::Store { .. } | Insn::StorePair { .. } => has_wr = true,
+                            Insn::Simd(w) if w & 0xbe00_0000 == 0x0c00_0000 => {
+                                if (w >> 22) & 1 != 0 {
+                                    has_rd = true;
+                                } else {
+                                    has_wr = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let user_tlb_mask =
+                (has_rd || has_wr).then(|| b.ins().load(I64, mem, cpu_ptr, OFF_TLB_MASKS));
+            let user_tlb_rd =
+                has_rd.then(|| b.ins().load(I64, mem, cpu_ptr, OFF_TLB_TABLES + 3 * 8));
+            let user_tlb_wr =
+                has_wr.then(|| b.ins().load(I64, mem, cpu_ptr, OFF_TLB_TABLES + 4 * 8));
 
             // Create a single shared exit epilogue block `(next_pc, extra_retired, code)`
             // so register and counter flushes are emitted once per region.
@@ -5051,14 +5171,26 @@ impl Compiler {
             b.append_block_param(exit_blk, I64);
 
             // Create a Cranelift block for each discovered guest basic block.
-            let mut entries = [(0usize, exit_blk, false); MAX_BLOCKS];
+            let mut entries = [(0usize, exit_blk, NzcvKill::Live); MAX_BLOCKS];
+            let mut has_except_fault = false;
             for (i, blk) in region.as_slice().iter().enumerate() {
-                entries[i] = (
-                    blk.start,
-                    b.create_block(),
-                    block_kills_nzcv_before_obs(insns, *blk),
-                );
+                let kill = classify_nzcv_kill(insns, *blk);
+                if kill == NzcvKill::ExceptFault {
+                    has_except_fault = true;
+                }
+                entries[i] = (blk.start, b.create_block(), kill);
             }
+            let lazy_nzcv = (has_except_fault && written.nzcv).then(|| {
+                let tv = b.declare_var(I8);
+                let av = b.declare_var(I64);
+                let bv = b.declare_var(I64);
+                let z8 = b.ins().iconst(I8, 0);
+                let z64 = b.ins().iconst(I64, 0);
+                b.def_var(tv, z8);
+                b.def_var(av, z64);
+                b.def_var(bv, z64);
+                (tv, av, bv)
+            });
             let clif_blocks = RegionBlocks {
                 entries,
                 len: region.len,
@@ -5077,11 +5209,14 @@ impl Compiler {
                 sp_var,
                 sp_aligned_known: false,
                 nzcv_var,
+                lazy_nzcv,
                 pending_flags: PendingFlags::None,
                 countdown_var,
                 written,
                 out_slot: None,
-                user_tlb,
+                user_tlb_mask,
+                user_tlb_rd,
+                user_tlb_wr,
                 exit_blk,
                 sig_tail,
                 helper_cc,
@@ -5157,6 +5292,25 @@ impl Compiler {
             let extra_retired = exit_params[1];
             let ret_code = exit_params[2];
             env.flush_arch_regs(next_pc);
+            if let Some((tag_var, a_var, b_var)) = env.lazy_nzcv {
+                let tag = env.b.use_var(tag_var);
+                let is_lazy = env.b.ins().icmp_imm_s(IntCC::NotEqual, tag, 0);
+                let lazy_blk = env.b.create_block();
+                let after_lazy = env.b.create_block();
+                env.b.set_cold_block(lazy_blk);
+                env.b.ins().brif(is_lazy, lazy_blk, &[], after_lazy, &[]);
+                env.b.switch_to_block(lazy_blk);
+                let tag64 = env.b.ins().uextend(I64, tag);
+                let a = env.b.use_var(a_var);
+                let b = env.b.use_var(b_var);
+                env.emit_helper_void(
+                    HelperSig::V3,
+                    jit_lazy_nzcv as *const () as usize,
+                    &[env.cpu_ptr, tag64, a, b],
+                );
+                env.b.ins().jump(after_lazy, &[]);
+                env.b.switch_to_block(after_lazy);
+            }
             let cd_clamped = env.flush_counters_val(extra_retired);
 
             let has_hints = env.n_direct_exits > 0 || env.has_ret;
@@ -5180,6 +5334,12 @@ impl Compiler {
 
             env.b.switch_to_block(dispatch_blk);
             let mem = MemFlagsData::trusted();
+            if env.n_direct_exits > 0 || env.has_ret {
+                let is_plain = env.b.ins().icmp_imm_s(IntCC::Equal, ret_code, 0);
+                let hint_blk = env.b.create_block();
+                env.b.ins().brif(is_plain, probe_blk, &[], hint_blk, &[]);
+                env.b.switch_to_block(hint_blk);
+            }
             for i in 0..env.n_direct_exits {
                 let fref = env.direct_exits[i].1.unwrap();
                 let hint = (EXIT_HINT_DIRECT_BASE + ((i as u64) << 3)) as i64;
