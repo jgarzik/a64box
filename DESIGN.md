@@ -155,11 +155,16 @@ code that re-marks a page still invalidates earlier cached decodes and JIT
 blocks.
 
 Stage-one translation walks the guest's tables on a miss and fills a
-direct-mapped software TLB (`#[repr(C)]`, 1024 entries per table) with an
-exact 1-bit-per-PFN `write_pfns` bitmap so code-page Write-TLB evictions
-suffer zero hash-collision false positives. Separate tables per access kind
-and exception level make a hit a single direct-pointer tag compare with no
-permission check or double indirection.
+dynamically sized direct-mapped software TLB (`#[repr(C)]`, lazily allocated
+per ASID at 256 entries / 24 KiB and doubling up to 8192 entries on conflict
+evictions, re-hashing live entries between JIT calls so hoisted table/mask
+pointers stay valid, and shrinking oversized inactive sets back to 256 on
+eviction or flush) with dirty-table flush skipping and an exact
+1-bit-per-PFN `write_pfns` bitmap so code-page Write-TLB evictions suffer
+zero hash-collision false positives. Separate per-kind table pointers and
+pre-shifted byte masks (`(slots - 1) << 4`, packed into a single 64-byte
+cache line for EL0) make a hit a single `(va >> 8) & mask` index and tag
+compare with no shift, permission check, or double indirection.
 
 Only RAM pages enter the TLB. Device addresses always miss, which routes
 every MMIO access through the board.
@@ -236,7 +241,7 @@ as a compiler library, not as a JIT runtime.
 Current T2 architecture:
 
 - **Epoch-quiescent ping-pong W^X code cache (`WxArena`).** A bounded
-  256 MiB anonymous `memfd_create` arena (or 2 MiB under
+  384 MiB anonymous `memfd_create` arena (or 2 MiB under
   `ARMEMU_DEBUG=small-cache`) is split into two equal halves, each
   mapped twice (`PROT_READ|PROT_WRITE` for publication and
   `PROT_READ|PROT_EXEC` for execution, strictly enforcing W^X with no
@@ -257,8 +262,8 @@ Current T2 architecture:
   lazily-spawned background worker pool (1–8 threads, bounded 512-job queue)
   without stalling the vCPU.
 - **Multi-block intra-page regions, SSA promotion & tail-call chaining (`lift.rs`, `simd_lift.rs`).**
-  Regions lift up to 4 basic blocks / 64 instructions within one 4 KiB
-  page using Cranelift `opt_level = "none"` (measured faster end-to-end
+  T2 regions lift up to 24 basic blocks / 384 instructions within one 4 KiB
+  page (while T1 stays compact at 4 blocks / 64 instructions) using Cranelift `opt_level = "none"` (measured faster end-to-end
   than `"speed"` due to ~2× lower compile cost and less host spilling) and
   `CallConv::Tail` (with frame pointers enabled). Used GPRs (`X0..X30`),
   `SP`, `NZCV`, and vector registers (`V0..V31` as `I8X16` in host XMM
@@ -286,20 +291,26 @@ Current T2 architecture:
   Hot integer AdvSIMD operations (bitwise/ternary select, arithmetic,
   min/max, pairwise/across reductions, widening 3-diff, shifts, permutes,
   extracts, 1-register `TBL`/`TBX`, indexed multiply/MLA/MLS, and
-  contiguous 1–4 register `LD1`/`ST1`/`LD1R` with single-TLB-probe fast
+  contiguous 1–4 register `LD1`/`ST1`/`LD1R`, 2-register interleaved
+  `LD2`/`ST2`, and single-lane `LD1`/`ST1` with inline TLB-probe fast
   paths) and bit-exact scalar FP ops (`FMOV`, `FABS`, `FNEG`, `FCSEL`)
   lift unconditionally into native x86-64-v3 SSE/AVX2 Cranelift IR. Scalar
   and vector FP arithmetic, FMA, sqrt, compares, and conversions lift via
   guarded native SSE/FMA fast paths that verify `FPCR == 0`, finite
   operands, `FPSR.IXC == 1` (where inexactness is possible), and strict
   `min_normal < |res| < Inf` output bounds (catching before-rounding
-  underflow), delegating any edge case to cold C-ABI `fp::*`/`simd::execute`
+  underflow), delegating any edge case to cold `fp::*`/`simd::execute`
   helpers without exiting the JIT block.
-- **Inline software TLB, memory-run fusion & precise fault recovery.** Scalar
-  and vector loads/stores probe `Cpu.tlb` inline with a single branch checking
-  page match and end-of-access page-boundary containment, falling back to C-ABI
-  helpers on TLB misses, cross-page accesses, MMIO, code-page writes and
-  atomics. Consecutive same-base, same-direction `LDR`/`STR`/`LDP`/`STP` runs
+- **Inline software TLB, `PreserveAll` cold helpers, memory-run fusion & precise fault recovery.**
+  Scalar and vector loads/stores probe `Cpu.tlb` inline with a single branch checking
+  page match and end-of-access page-boundary containment, falling back to cold
+  helpers on TLB misses, cross-page accesses, MMIO, code-page writes, and
+  atomics. All 23 cold memory, atomic, RSB, barrier, lazy-`NZCV`, and FP helpers route through
+  one process-wide 4 KiB W^X `CallConv::PreserveAll` trampoline page that saves
+  and restores volatile GPRs and `xmm0..xmm15` only on the cold path (returning
+  status via `Cpu.jit.helper_ret`), eliminating caller-saved register spills and
+  reducing callee-saved prologue/epilogue pushes across hot T2 loops. Consecutive
+  same-base, same-direction `LDR`/`STR`/`LDP`/`STP` runs
   (up to 8 instructions, including pre-index prologues and post-index
   epilogues) are fused in T2 under a single combined-span TLB probe, issuing
   direct host RAM accesses on hit and delegating sequentially to per-instruction

@@ -108,7 +108,7 @@ pub enum Stop {
 /// Counter frequency reported in CNTFRQ_EL0.
 pub const TIMER_HZ: u64 = 62_500_000;
 /// Instructions between interrupt and timer polls.
-const POLL_INTERVAL: u32 = 4096;
+const POLL_INTERVAL: i32 = 16384;
 
 /// Hot architectural core state, laid out for a pinned JIT state pointer
 /// and tight L1 cache residency.
@@ -219,7 +219,7 @@ enum JitLookup {
 pub struct Cpu {
     pub arch: ArchState,
     pub tlb: Tlb,
-    pub(super) countdown: u32,
+    pub(super) countdown: i32,
     pub instructions: u64,
     /// Current decoded fetch page for the hot run loop.
     pub(super) fetch_page: FetchPage,
@@ -1245,17 +1245,27 @@ impl Cpu {
                         };
                         match lookup {
                             JitLookup::Hit(f) => {
+                                self.tlb.service_pending_grow();
                                 if let Some(diag) = self.diag.as_deref_mut() {
                                     diag.jit_execs += 1;
                                 }
+                                let cd_before = self.countdown;
                                 // SAFETY: `f` lives in `board.jit`'s RX arena and obeys `JitFn`.
                                 let status = unsafe { f(self as *mut Cpu, board as *const Board) };
+                                self.instructions += (cd_before - self.countdown) as u64;
                                 match status {
                                     jit::EXIT_CONTINUE => {
                                         if board.is_stopped() {
                                             return Stop::PowerOff;
                                         }
                                         continue;
+                                    }
+                                    jit::EXIT_IRQ_YIELD => {
+                                        self.countdown = 0;
+                                        if board.is_stopped() {
+                                            return Stop::PowerOff;
+                                        }
+                                        break;
                                     }
                                     jit::EXIT_FAULT | jit::EXIT_SP_ALIGN => {
                                         let fault = if status == jit::EXIT_SP_ALIGN {
@@ -1278,7 +1288,7 @@ impl Cpu {
                                         if let Some(diag) = self.diag.as_deref_mut() {
                                             diag.jit_fallbacks += 1;
                                         }
-                                        if self.countdown == 0 {
+                                        if self.countdown <= 0 {
                                             break;
                                         }
                                     }
@@ -1295,7 +1305,7 @@ impl Cpu {
                                         return Self::finish_stop(board, stop);
                                     }
                                     let next_pc = self.arch.pc;
-                                    if self.countdown == 0
+                                    if self.countdown <= 0
                                         || next_pc != prev_pc.wrapping_add(4)
                                         || (next_pc & !4095) != page
                                     {

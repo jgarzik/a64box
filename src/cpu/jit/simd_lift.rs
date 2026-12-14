@@ -170,6 +170,26 @@ pub(super) enum SimdOp {
         rn: u8,
         rm: u8,
     },
+    /// Interleaved 2-register `LD2`/`ST2` (`registers == 2`, `repeats == 1`).
+    LdSt2 {
+        load: bool,
+        q: bool,
+        size: u8,
+        post_index: bool,
+        rt: u8,
+        rn: u8,
+        rm: u8,
+    },
+    /// Single-structure single-lane `LD1`/`ST1 {Vt.<T>}[lane]` (`registers == 1`).
+    LdSt1Lane {
+        load: bool,
+        size: u8,
+        lane: u8,
+        post_index: bool,
+        rt: u8,
+        rn: u8,
+        rm: u8,
+    },
     /// Replicating `LD1R {Vt.<T>}, [Xn]` (optional post-index).
     Ld1r {
         q: bool,
@@ -238,7 +258,8 @@ pub(super) enum ImmKind {
 /// Decodes `word` if it is a valid AdvSIMD instruction supported by this lifter.
 /// Any unallocated or unsupported encoding returns `None` so T0 handles it.
 pub(super) fn decode_lifted(word: u32) -> Option<SimdOp> {
-    // Structure load/store (`LD1` / `ST1` contiguous 1..=4 registers, and `LD1R`).
+    // Structure load/store (`LD1`/`ST1` contiguous 1..=4 registers, `LD2`/`ST2`
+    // 2-register interleaved, single-lane `LD1`/`ST1`, and `LD1R`).
     if word & 0xbe00_0000 == 0x0c00_0000 {
         let post_index = bit(word, 23);
         let rm = bits(word, 16, 5) as u8;
@@ -251,11 +272,56 @@ pub(super) fn decode_lifted(word: u32) -> Option<SimdOp> {
         let rt = bits(word, 0, 5) as u8;
         let rn = bits(word, 5, 5) as u8;
         if bit(word, 24) {
-            // Single-structure replicating load `LD1R` (1 register only: R=0, opcode=0b11, S=0).
+            // Single-structure 1-register forms (`registers == 1`: R=0, S_reg=0):
+            // replicating `LD1R` or single-lane `LD1`/`ST1`.
             let s = bits(word, 12, 1);
             let registers = (bits(word, 13, 1) << 1) | bits(word, 21, 1);
-            if load && registers == 0 && bits(word, 14, 2) == 3 && s == 0 {
-                return Some(SimdOp::Ld1r {
+            if registers != 0 {
+                return None;
+            }
+            let op = bits(word, 14, 2);
+            if op == 3 {
+                if load && s == 0 {
+                    return Some(SimdOp::Ld1r {
+                        q,
+                        size,
+                        post_index,
+                        rt,
+                        rn,
+                        rm,
+                    });
+                }
+                return None;
+            }
+            let position = ((q as u32) << 3) | (s << 2) | (size as u32);
+            let (elem_size, lane) = match op {
+                0 => (0u8, position as u8),
+                1 if size & 1 == 0 => (1u8, (position >> 1) as u8),
+                2 if size == 0 => (2u8, (position >> 2) as u8),
+                2 if size == 1 && s == 0 => (3u8, (position >> 3) as u8),
+                _ => return None,
+            };
+            return Some(SimdOp::LdSt1Lane {
+                load,
+                size: elem_size,
+                lane,
+                post_index,
+                rt,
+                rn,
+                rm,
+            });
+        }
+        if bit(word, 21) {
+            return None;
+        }
+        match bits(word, 12, 4) {
+            0b1000 => {
+                // `LD2`/`ST2` (`size == 3 && !q` is UNDEFINED per ARMv8).
+                if size == 3 && !q {
+                    return None;
+                }
+                return Some(SimdOp::LdSt2 {
+                    load,
                     q,
                     size,
                     post_index,
@@ -264,28 +330,26 @@ pub(super) fn decode_lifted(word: u32) -> Option<SimdOp> {
                     rm,
                 });
             }
-            return None;
+            opcode => {
+                let repeats = match opcode {
+                    0b0111 => 1u8,
+                    0b1010 => 2u8,
+                    0b0110 => 3u8,
+                    0b0010 => 4u8,
+                    _ => return None,
+                };
+                return Some(SimdOp::LdSt1 {
+                    load,
+                    q,
+                    size,
+                    repeats,
+                    post_index,
+                    rt,
+                    rn,
+                    rm,
+                });
+            }
         }
-        if bit(word, 21) {
-            return None;
-        }
-        let repeats = match bits(word, 12, 4) {
-            0b0111 => 1u8,
-            0b1010 => 2u8,
-            0b0110 => 3u8,
-            0b0010 => 4u8,
-            _ => return None,
-        };
-        return Some(SimdOp::LdSt1 {
-            load,
-            q,
-            size,
-            repeats,
-            post_index,
-            rt,
-            rn,
-            rm,
-        });
     }
 
     let scalar = bit(word, 28);
@@ -884,6 +948,51 @@ pub(super) fn scan_simd_regs(op: SimdOp, read: &mut RegMask, write: &mut RegMask
                 } else {
                     read.add_vec(r);
                 }
+            }
+        }
+        SimdOp::LdSt2 {
+            load,
+            post_index,
+            rt,
+            rn,
+            rm,
+            ..
+        } => {
+            read.add_gpr_sp(rn);
+            if post_index {
+                write.add_gpr_sp(rn);
+                if rm < 31 {
+                    read.add_gpr(rm);
+                }
+            }
+            for i in 0..2u8 {
+                let r = (rt + i) & 31;
+                if load {
+                    write.add_vec(r);
+                } else {
+                    read.add_vec(r);
+                }
+            }
+        }
+        SimdOp::LdSt1Lane {
+            load,
+            post_index,
+            rt,
+            rn,
+            rm,
+            ..
+        } => {
+            read.add_gpr_sp(rn);
+            if post_index {
+                write.add_gpr_sp(rn);
+                if rm < 31 {
+                    read.add_gpr(rm);
+                }
+            }
+            // Single-lane LD1 preserves all other lanes of `rt`, so both load and store read it.
+            read.add_vec(rt);
+            if load {
+                write.add_vec(rt);
             }
         }
         SimdOp::Ld1r {
@@ -1892,6 +2001,131 @@ impl LiftEnv<'_, '_> {
                     if let Some((reg, wb)) = writeback {
                         self.set_reg_sp(reg, wb);
                     }
+                }
+            }
+            SimdOp::LdSt2 {
+                load,
+                q,
+                size,
+                post_index,
+                rt,
+                rn,
+                rm,
+            } => {
+                let va = self.emit_base(rn, pos);
+                let total = if q { 32i64 } else { 16i64 };
+                let writeback = if post_index {
+                    let wb = if rm == 31 {
+                        self.b.ins().iadd_imm_s(va, total)
+                    } else {
+                        let step = self.get_reg(rm);
+                        self.b.ins().iadd(va, step)
+                    };
+                    Some((rn, wb))
+                } else {
+                    None
+                };
+                let user = self.user();
+                // Single inline TLB probe for the full 16B or 32B span; on miss,
+                // cross-page, or MMIO, exit cleanly via EXIT_FALLBACK to T0.
+                let hit_blk = self.b.create_block();
+                self.b.append_block_param(hit_blk, I64);
+                let miss_blk = self.b.create_block();
+                self.b.set_cold_block(miss_blk);
+                let access = if load { Access::Read } else { Access::Write };
+                self.emit_tlb_probe(va, total, access, user, hit_blk, miss_blk);
+
+                self.b.switch_to_block(miss_blk);
+                let cur_pc = self.insn_pc(pos.idx);
+                self.emit_exit(cur_pc, pos.retired_before, EXIT_FALLBACK);
+
+                self.b.switch_to_block(hit_blk);
+                let host = self.b.block_params(hit_blk)[0];
+                let mem = MemFlagsData::trusted();
+                let rt1 = (rt + 1) & 31;
+                if load {
+                    let lo_mask = permute_mask(size, true, 0b001); // UZP1
+                    let hi_mask = permute_mask(size, true, 0b101); // UZP2
+                    let (out0, out1) = if q {
+                        let v0 = self.b.ins().load(I8X16, mem, host, 0);
+                        let v1 = self.b.ins().load(I8X16, mem, host, 16);
+                        (
+                            self.vshuffle(v0, v1, lo_mask),
+                            self.vshuffle(v0, v1, hi_mask),
+                        )
+                    } else {
+                        let v = self.b.ins().load(I8X16, mem, host, 0);
+                        let r0 = self.vshuffle(v, v, lo_mask);
+                        let r1 = self.vshuffle(v, v, hi_mask);
+                        (self.vzero_high64(r0), self.vzero_high64(r1))
+                    };
+                    self.set_vec(rt, out0);
+                    self.set_vec(rt1, out1);
+                } else {
+                    let v0 = self.get_vec(rt);
+                    let v1 = self.get_vec(rt1);
+                    let lo_out = self.vshuffle(v0, v1, permute_mask(size, true, 0b011)); // ZIP1
+                    self.b.ins().store(mem, lo_out, host, 0);
+                    if q {
+                        let hi_out = self.vshuffle(v0, v1, permute_mask(size, true, 0b111)); // ZIP2
+                        self.b.ins().store(mem, hi_out, host, 16);
+                    }
+                }
+                if let Some((reg, wb)) = writeback {
+                    self.set_reg_sp(reg, wb);
+                }
+            }
+            SimdOp::LdSt1Lane {
+                load,
+                size,
+                lane,
+                post_index,
+                rt,
+                rn,
+                rm,
+            } => {
+                let va = self.emit_base(rn, pos);
+                let elem_bytes = 1i64 << size;
+                let writeback = if post_index {
+                    let wb = if rm == 31 {
+                        self.b.ins().iadd_imm_s(va, elem_bytes)
+                    } else {
+                        let step = self.get_reg(rm);
+                        self.b.ins().iadd(va, step)
+                    };
+                    Some((rn, wb))
+                } else {
+                    None
+                };
+                let user = self.user();
+                let ty = vec_type(size);
+                if load {
+                    let raw =
+                        self.emit_load_value(va, size, crate::cpu::decode::Data::Zero, user, pos);
+                    let lane_val = match size {
+                        0 => self.b.ins().ireduce(I8, raw),
+                        1 => self.b.ins().ireduce(I16, raw),
+                        2 => self.b.ins().ireduce(I32, raw),
+                        _ => raw,
+                    };
+                    let cur = self.get_vec(rt);
+                    let cur_ty = self.vcast(cur, ty);
+                    let updated = self.b.ins().insertlane(cur_ty, lane_val, lane);
+                    let out = self.vcast(updated, I8X16);
+                    self.set_vec(rt, out);
+                    if let Some((reg, wb)) = writeback {
+                        self.set_reg_sp(reg, wb);
+                    }
+                } else {
+                    let cur = self.get_vec(rt);
+                    let cur_ty = self.vcast(cur, ty);
+                    let lane_val = self.b.ins().extractlane(cur_ty, lane);
+                    let val64 = if size < 3 {
+                        self.b.ins().uextend(I64, lane_val)
+                    } else {
+                        lane_val
+                    };
+                    self.emit_store_value(va, size, val64, user, writeback, pos);
                 }
             }
             SimdOp::Ld1r {

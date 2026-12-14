@@ -15,10 +15,9 @@ use super::super::decode::{
 use super::super::mmu::Access;
 use super::super::sysreg::{DCZID, DCZID_EL0, NZCV, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0};
 use super::lift::{
-    FLAG_FP_ENABLED, FLAG_SP_ALIGN, FLAG_USER, OFF_COUNTDOWN, OFF_INSTRUCTIONS, OFF_L1_EPOCH,
-    OFF_L1_PTR, OFF_L1_RX_BASE, OFF_NZCV, OFF_PC, OFF_RSB, OFF_RSB_TOP, OFF_SP, OFF_T1_HITS,
-    OFF_TLB_TABLES, OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0, OFF_V0, OFF_X0, TLB_ENTRY_BYTES,
-    TLB_SLOTS,
+    FLAG_FP_ENABLED, FLAG_SP_ALIGN, FLAG_USER, OFF_COUNTDOWN, OFF_L1_EPOCH, OFF_L1_PTR,
+    OFF_L1_RX_BASE, OFF_NZCV, OFF_PC, OFF_RSB, OFF_RSB_TOP, OFF_SP, OFF_T1_HITS, OFF_TLB_MASKS,
+    OFF_TLB_TABLES, OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0, OFF_V0, OFF_X0,
 };
 use super::x64_asm::{Asm, Cc, Label, Reg};
 use super::{
@@ -33,7 +32,6 @@ const T1_MAX_DIRECT_EXITS: usize = 2;
 
 // Stack frame layout (`sub rsp, 24` after 6 callee-saved pushes -> 16B aligned).
 const FRAME_BYTES: i32 = 24;
-const STACK_RETIRED: i32 = 0; // accumulated retired insns across multi-block/loop regions
 const STACK_SCRATCH: i32 = 8; // temporary spill across cold `rsb_patch` calls on `BLR`
 
 // Fixed pinned callee-saved host registers across the entire T1 function.
@@ -49,10 +47,8 @@ const CACHE_REGS: [Reg; 4] = [Reg::R8, Reg::R9, Reg::R10, Reg::R11];
 /// Shared permanent T1 trampoline entry addresses (allocated once per `JitCache`).
 #[derive(Clone, Copy)]
 pub struct T1Trampolines {
-    pub epilogue_plain: usize,
-    pub epilogue_loop: usize,
-    pub epilogue_ret_plain: usize,
-    pub epilogue_ret_loop: usize,
+    pub epilogue: usize,
+    pub epilogue_ret: usize,
     pub promote: usize,
     pub link_direct: usize,
     pub rsb_patch: usize,
@@ -64,9 +60,7 @@ pub struct T1Trampolines {
 
 /// Offsets inside the permanent 4 KiB T1 trampoline buffer.
 pub struct T1TrampOffsets {
-    pub loop_off: usize,
-    pub ret_plain_off: usize,
-    pub ret_loop_off: usize,
+    pub ret_off: usize,
     pub promote_off: usize,
     pub link_direct_off: usize,
     pub rsb_patch_off: usize,
@@ -79,32 +73,15 @@ pub struct T1TrampOffsets {
 /// Generates all shared permanent T1/T2 trampolines into one compact buffer (<1.5 KiB).
 pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     let mut a = Asm::with_capacity(1024);
-    let body_lbl = a.label();
-    let ret_body_lbl = a.label();
     let l1_probe_lbl = a.label();
     let ret_lbl = a.label();
     let tail_chain_lbl = a.label();
 
-    // 1. `epilogue_plain` (offset 0) & `epilogue_loop`:
+    // 1. `epilogue` (offset 0):
     //    rax = next_pc, rcx = extra_retired, rdx = exit_code, rsi = flags.
     a.sub_rr(false, COUNTDOWN_REG, Reg::Rcx);
-    a.jmp(body_lbl);
-
-    let loop_off = a.pos();
-    a.sub_rr(false, COUNTDOWN_REG, Reg::Rcx);
-    a.add_rm(true, Reg::Rcx, Reg::Rsp, STACK_RETIRED);
-
-    a.bind(body_lbl);
     a.mov_mr(true, CPU_REG, OFF_PC, Reg::Rax);
-
-    a.xor_rr(false, Reg::Rdi, Reg::Rdi);
-    a.test_rr(false, COUNTDOWN_REG, COUNTDOWN_REG);
-    a.cmov(false, Cc::S, COUNTDOWN_REG, Reg::Rdi);
     a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
-
-    a.mov_rm(true, Reg::Rdi, CPU_REG, OFF_INSTRUCTIONS);
-    a.add_rr(true, Reg::Rdi, Reg::Rcx);
-    a.mov_mr(true, CPU_REG, OFF_INSTRUCTIONS, Reg::Rdi);
 
     a.test_rr(true, Reg::Rdx, Reg::Rdx);
     a.jcc(Cc::Ne, ret_lbl);
@@ -138,26 +115,12 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     emit_teardown(&mut a);
     a.ret();
 
-    // 1b. `epilogue_ret_plain` & `epilogue_ret_loop`: Software RSB pop for `RET`,
-    //     falling straight into `l1_probe_lbl` on miss.
+    // 1b. `epilogue_ret`: Software RSB pop for `RET`, falling straight into `l1_probe_lbl` on miss.
     //     In: rax = next_pc, rcx = extra_retired, rdx = 0 (EXIT_CONTINUE), rsi = flags.
-    let ret_plain_off = a.pos();
+    let ret_off = a.pos();
     a.sub_rr(false, COUNTDOWN_REG, Reg::Rcx);
-    a.jmp(ret_body_lbl);
-
-    let ret_loop_off = a.pos();
-    a.sub_rr(false, COUNTDOWN_REG, Reg::Rcx);
-    a.add_rm(true, Reg::Rcx, Reg::Rsp, STACK_RETIRED);
-
-    a.bind(ret_body_lbl);
     a.mov_mr(true, CPU_REG, OFF_PC, Reg::Rax);
-    a.xor_rr(false, Reg::Rdi, Reg::Rdi);
-    a.test_rr(false, COUNTDOWN_REG, COUNTDOWN_REG);
-    a.cmov(false, Cc::S, COUNTDOWN_REG, Reg::Rdi);
     a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
-    a.mov_rm(true, Reg::Rdi, CPU_REG, OFF_INSTRUCTIONS);
-    a.add_rr(true, Reg::Rdi, Reg::Rcx);
-    a.mov_mr(true, CPU_REG, OFF_INSTRUCTIONS, Reg::Rdi);
     a.test_rr(false, COUNTDOWN_REG, COUNTDOWN_REG);
     a.jcc(Cc::Le, ret_lbl);
 
@@ -226,7 +189,6 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     // push r8..r11 (32B) + sub rsp, 40 -> 8 + 32 + 40 = 80 (0 mod 16).
     // [rsp+0]=arg7, [rsp+8..24]=out_slot, [rsp+24]=saved_va.
     const TRAMP_FRAME: i32 = 40;
-    const T_ARG7: i32 = 0;
     const T_OUT: i32 = 8;
     const T_VA: i32 = 24;
 
@@ -263,10 +225,10 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     let ldp_miss_off = a.pos();
     emit_save_cache_regs(&mut a, TRAMP_FRAME);
     a.mov_mr(true, Reg::Rsp, T_VA, Reg::Rdx);
+    a.shl_ri(false, Reg::Rsi, 8);
+    a.or_rr(false, Reg::Rcx, Reg::Rsi);
     a.mov_rr(true, Reg::R8, Reg::Rax);
-    a.mov_rr(true, Reg::R9, Reg::Rsi);
-    a.lea(Reg::Rax, Reg::Rsp, T_OUT);
-    a.mov_mr(true, Reg::Rsp, T_ARG7, Reg::Rax);
+    a.lea(Reg::R9, Reg::Rsp, T_OUT);
     a.mov_rr(true, Reg::Rdi, CPU_REG);
     a.mov_rr(true, Reg::Rsi, BOARD_REG);
     a.mov_ri64(Reg::Rax, jit_ldp_slow as *const () as usize as u64);
@@ -281,10 +243,6 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     let stp_miss_off = a.pos();
     emit_save_cache_regs(&mut a, TRAMP_FRAME);
     a.mov_mr(true, Reg::Rsp, T_VA, Reg::Rdx);
-    a.mov_rr(false, Reg::Rdi, Reg::Rcx);
-    a.shr_ri(false, Reg::Rdi, 8);
-    a.and_ri(false, Reg::Rcx, 0xff);
-    a.mov_mr(true, Reg::Rsp, T_ARG7, Reg::Rdi);
     a.mov_rr(true, Reg::R8, Reg::Rax);
     a.mov_rr(true, Reg::R9, Reg::Rsi);
     a.mov_rr(true, Reg::Rdi, CPU_REG);
@@ -296,9 +254,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.ret();
 
     let offsets = T1TrampOffsets {
-        loop_off,
-        ret_plain_off,
-        ret_loop_off,
+        ret_off,
         promote_off,
         link_direct_off,
         rsb_patch_off,
@@ -772,24 +728,6 @@ impl T1Compiler {
             blk_labels[i] = (b.start, self.asm.label());
         }
 
-        // Check whether any intra-region edge exists (multi-block or self-loop).
-        let mut uses_loop_acc = region.len > 1;
-        if !uses_loop_acc {
-            let b = region.blocks[0];
-            uses_loop_acc = match insns[b.end - 1] {
-                Insn::Branch {
-                    link: false,
-                    offset,
-                }
-                | Insn::BranchCond { offset, .. }
-                | Insn::CompareBranch { offset, .. }
-                | Insn::TestBranch { offset, .. } => {
-                    page_target_idx(b.end - 1, offset) == Some(start_idx)
-                }
-                _ => false,
-            };
-        }
-
         let ret_exit_lbl = self.asm.label();
         let mut env = T1Env {
             a: &mut self.asm,
@@ -798,7 +736,6 @@ impl T1Compiler {
             cache: RegCache::default(),
             start_idx,
             flags,
-            uses_loop_acc,
             sp_aligned_known: false,
             exit_lbl,
             ret_exit_lbl,
@@ -869,7 +806,6 @@ struct T1Env<'a> {
     cache: RegCache,
     start_idx: usize,
     flags: u8,
-    uses_loop_acc: bool,
     sp_aligned_known: bool,
     exit_lbl: Label,
     ret_exit_lbl: Label,
@@ -918,11 +854,7 @@ impl T1Env<'_> {
         self.a.mov_rm(true, ENTRY_PC_REG, CPU_REG, OFF_PC);
         self.a.mov_rm(false, COUNTDOWN_REG, CPU_REG, OFF_COUNTDOWN);
         if self.user() {
-            self.a.mov_rm(true, USER_TLB_REG, CPU_REG, OFF_TLB_TABLES);
-        }
-        if self.uses_loop_acc {
-            self.a.xor_rr(false, Reg::Rax, Reg::Rax);
-            self.a.mov_mr(true, Reg::Rsp, STACK_RETIRED, Reg::Rax);
+            self.a.mov_rm(true, USER_TLB_REG, CPU_REG, OFF_TLB_MASKS);
         }
         if let Some(slot) = promote_slot {
             let stub_lbl = self.a.label();
@@ -943,23 +875,13 @@ impl T1Env<'_> {
     fn emit_epilogue_jump(&mut self) {
         self.a.bind(self.exit_lbl);
         self.a.mov_ri32(Reg::Rsi, self.flags as u32);
-        let addr = if self.uses_loop_acc {
-            self.tramp.epilogue_loop
-        } else {
-            self.tramp.epilogue_plain
-        };
-        self.a.mov_ri64(Reg::Rdi, addr as u64);
+        self.a.mov_ri64(Reg::Rdi, self.tramp.epilogue as u64);
         self.a.jmp_reg(Reg::Rdi);
 
         if self.has_ret {
             self.a.bind(self.ret_exit_lbl);
             self.a.mov_ri32(Reg::Rsi, self.flags as u32);
-            let addr = if self.uses_loop_acc {
-                self.tramp.epilogue_ret_loop
-            } else {
-                self.tramp.epilogue_ret_plain
-            };
-            self.a.mov_ri64(Reg::Rdi, addr as u64);
+            self.a.mov_ri64(Reg::Rdi, self.tramp.epilogue_ret as u64);
             self.a.jmp_reg(Reg::Rdi);
         }
     }
@@ -1552,8 +1474,8 @@ impl T1Env<'_> {
         self.a.jmp(self.exit_lbl);
     }
 
-    /// Advances `countdown` & `STACK_RETIRED` and jumps to intra-region `lbl`,
-    /// yielding to the epilogue when `countdown <= 0` on any backward edge.
+    /// Decrements `countdown` and jumps to intra-region `lbl`, yielding to the
+    /// epilogue when `countdown <= 0` on any backward edge.
     fn emit_intra_region_jump(
         &mut self,
         src_idx: usize,
@@ -1561,13 +1483,8 @@ impl T1Env<'_> {
         lbl: Label,
         block_insns: i64,
     ) {
-        debug_assert!(self.uses_loop_acc);
         self.a.sub_ri(false, COUNTDOWN_REG, block_insns as i32);
-        self.a.mov_rm(true, Reg::Rax, Reg::Rsp, STACK_RETIRED);
-        self.a.add_ri(true, Reg::Rax, block_insns as i32);
-        self.a.mov_mr(true, Reg::Rsp, STACK_RETIRED, Reg::Rax);
         if target_idx <= src_idx {
-            self.a.test_rr(false, COUNTDOWN_REG, COUNTDOWN_REG);
             self.a.jcc(Cc::G, lbl);
             self.emit_insn_pc(Reg::Rax, target_idx);
             self.a.mov_ri64(Reg::Rcx, 0);
@@ -1588,25 +1505,36 @@ impl T1Env<'_> {
         user: bool,
         miss_lbl: Label,
     ) {
+        self.a.mov_rr(true, Reg::Rcx, va_reg);
+        self.a.shr_ri(true, Reg::Rcx, 8);
         if user && self.user() {
-            self.a.mov_rr(true, Reg::Rdi, USER_TLB_REG);
+            let kind = (access as i32) + 3;
+            self.a
+                .mov_rm(true, Reg::Rdi, CPU_REG, OFF_TLB_TABLES + kind * 8);
+            self.a.and_rr(true, Reg::Rcx, USER_TLB_REG);
         } else if user {
-            self.a.mov_rm(true, Reg::Rdi, CPU_REG, OFF_TLB_TABLES);
+            let kind = (access as i32) + 3;
+            self.a
+                .mov_rm(true, Reg::Rdi, CPU_REG, OFF_TLB_TABLES + kind * 8);
+            self.a.and_rm(true, Reg::Rcx, CPU_REG, OFF_TLB_MASKS);
         } else {
+            let kind = access as i32;
             self.a.mov_rr(true, Reg::Rdi, va_reg);
             self.a.shr_ri(true, Reg::Rdi, 55);
             self.a.and_ri(false, Reg::Rdi, 1);
             self.a
-                .mov_rm_sib(true, Reg::Rdi, CPU_REG, Reg::Rdi, 8, OFF_TLB_TABLES);
+                .and_rm_sib(true, Reg::Rcx, CPU_REG, Reg::Rdi, 8, OFF_TLB_MASKS);
+            self.a.shl_ri(false, Reg::Rdi, 3);
+            self.a.mov_rm_sib(
+                true,
+                Reg::Rdi,
+                CPU_REG,
+                Reg::Rdi,
+                8,
+                OFF_TLB_TABLES + kind * 8,
+            );
         }
-
-        self.a.mov_rr(true, Reg::Rcx, va_reg);
-        self.a.shr_ri(true, Reg::Rcx, 12);
-        self.a.and_ri(false, Reg::Rcx, (TLB_SLOTS - 1) as i32);
-        self.a.shl_ri(false, Reg::Rcx, 4);
         self.a.add_rr(true, Reg::Rdi, Reg::Rcx);
-
-        let kind_off = (((access as i64) + 3 * (user as i64)) * TLB_SLOTS * TLB_ENTRY_BYTES) as i32;
 
         if bytes > 1 {
             self.a.lea(Reg::Rcx, va_reg, (bytes - 1) as i32);
@@ -1614,10 +1542,10 @@ impl T1Env<'_> {
             self.a.mov_rr(true, Reg::Rcx, va_reg);
         }
         self.a.and_ri(true, Reg::Rcx, !4095);
-        self.a.cmp_rm(true, Reg::Rcx, Reg::Rdi, kind_off);
+        self.a.cmp_rm(true, Reg::Rcx, Reg::Rdi, 0);
         self.a.jcc(Cc::Ne, miss_lbl);
 
-        self.a.mov_rm(true, host_dst, Reg::Rdi, kind_off + 8);
+        self.a.mov_rm(true, host_dst, Reg::Rdi, 8);
         self.a.add_rr(true, host_dst, va_reg);
     }
 
@@ -2128,7 +2056,7 @@ impl T1Env<'_> {
                     self.cache.flush_dirty(self.a);
                     self.a.mov_ri64(Reg::Rcx, block_insns as u64);
                     self.a.mov_ri64(Reg::Rdx, EXIT_CONTINUE);
-                    if rn == 30 && self.tramp.epilogue_ret_plain != 0 {
+                    if rn == 30 && self.tramp.epilogue_ret != 0 {
                         self.has_ret = true;
                         self.a.jmp(self.ret_exit_lbl);
                     } else {
@@ -3039,16 +2967,10 @@ impl T1Env<'_> {
                     self.a.sub_rr(false, COUNTDOWN_REG, Reg::Rcx);
                     self.a.jcc(Cc::Le, cd_zero_lbl);
 
-                    // Fast path (`countdown > 0`): commit pc/countdown/instructions,
+                    // Fast path (`countdown > 0`): commit pc/countdown,
                     // tear down frame, and execute the 8B-aligned patchable `JMP rel32`.
                     self.a.mov_mr(true, CPU_REG, OFF_PC, Reg::Rax);
                     self.a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
-                    if self.uses_loop_acc {
-                        self.a.add_rm(true, Reg::Rcx, Reg::Rsp, STACK_RETIRED);
-                    }
-                    self.a.mov_rm(true, Reg::Rdi, CPU_REG, OFF_INSTRUCTIONS);
-                    self.a.add_rr(true, Reg::Rdi, Reg::Rcx);
-                    self.a.mov_mr(true, CPU_REG, OFF_INSTRUCTIONS, Reg::Rdi);
                     self.a.mov_rr(true, Reg::Rdi, CPU_REG);
                     self.a.mov_rr(true, Reg::Rsi, BOARD_REG);
                     emit_teardown(self.a);

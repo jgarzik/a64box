@@ -1,6 +1,6 @@
 //! Shared dual-mapped W^X JIT code cache and Cranelift execution backend.
 //!
-//! Native x86-64 code is allocated inside a bounded 256 MiB `memfd_create`
+//! Native x86-64 code is allocated inside a bounded 384 MiB `memfd_create`
 //! arena mapped twice: once `PROT_READ | PROT_WRITE` for emission and once
 //! `PROT_READ | PROT_EXEC` for execution across all vCPU threads. This
 //! maintains strict W^X without `mprotect` syscalls or host TLB shootdowns.
@@ -39,10 +39,10 @@ pub use t1::{T1Compiler, T1Trampolines, is_lifted as t1_is_lifted};
 /// unpatched initial bytes of an 8-byte-aligned direct-link jump slot.
 pub(super) const PATCH_NOP8: [u8; 8] = [0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00];
 
-/// Default W^X code cache size (256 MiB, split into two 128 MiB ping-pong halves
+/// Default W^X code cache size (384 MiB, split into two 192 MiB ping-pong halves
 /// for epoch-quiescent reclamation). Demand-paged via `memfd_create` so small
 /// guests only allocate what they emit.
-const CODE_CACHE_BYTES: usize = 256 << 20;
+const CODE_CACHE_BYTES: usize = 384 << 20;
 /// Small W^X code cache size (`ARMEMU_DEBUG=small-cache`, two 1 MiB halves) used
 /// by `tools/archtest` and `tools/soak` to exercise live SMP arena reclamation.
 const SMALL_CODE_CACHE_BYTES: usize = 2 << 20;
@@ -145,6 +145,7 @@ pub const EXIT_CONTINUE: u64 = 0;
 pub const EXIT_FALLBACK: u64 = 1;
 pub const EXIT_FAULT: u64 = 2;
 pub const EXIT_SP_ALIGN: u64 = 3;
+pub const EXIT_IRQ_YIELD: u64 = 4;
 
 /// Status codes returned by slow memory/atomic helpers to JIT code.
 pub const STATUS_OK: u64 = 0;
@@ -647,10 +648,8 @@ impl JitCache {
         std::sync::atomic::fence(Ordering::Release);
         let tramp_base = tramp_arena.rx.as_ptr() as usize;
         let t1_tramp = T1Trampolines {
-            epilogue_plain: tramp_base,
-            epilogue_loop: tramp_base + offs.loop_off,
-            epilogue_ret_plain: tramp_base + offs.ret_plain_off,
-            epilogue_ret_loop: tramp_base + offs.ret_loop_off,
+            epilogue: tramp_base,
+            epilogue_ret: tramp_base + offs.ret_off,
             promote: tramp_base + offs.promote_off,
             link_direct: tramp_base + offs.link_direct_off,
             rsb_patch: tramp_base + offs.rsb_patch_off,
@@ -1135,6 +1134,9 @@ pub struct JitState {
     pub rsb: [RsbEntry; RSB_SLOTS],
     pub code_epoch: u64,
     pub reclaim_epoch: u64,
+    /// Scratch return slot populated by `PreserveAll` cold-helper trampolines
+    /// (since Cranelift's `CallConv::PreserveAll` is void-return).
+    pub helper_ret: u64,
     /// Direct-mapped exact-tagged hotness counters: each `u64` packs
     /// `(va & !0xffff) | (count as u64)`, pairing with the 14-bit index
     /// `(va >> 2) & 0x3fff` to match all 62 bits of aligned `va`.
@@ -1163,6 +1165,7 @@ impl Default for JitState {
             }; RSB_SLOTS],
             code_epoch: 0,
             reclaim_epoch: 0,
+            helper_ret: 0,
             hot: vec![0u64; HOT_SLOTS].into_boxed_slice(),
             compiler: None,
             t1_compiler: None,
@@ -1439,22 +1442,22 @@ pub(super) unsafe extern "C" fn jit_store_slow(
     }
 }
 
-/// Cold helper: slow guest integer `LDP`/`LDPSW`.
+/// Cold helper: slow guest integer `LDP`/`LDPSW` (`size_and_user = size | (user << 8)`).
 pub(super) unsafe extern "C" fn jit_ldp_slow(
     cpu: *mut Cpu,
     board: *const Board,
     va: u64,
-    size: u64,
+    size_and_user: u64,
     sign: u64,
-    user: u64,
     out_ptr: *mut [u64; 2],
 ) -> u64 {
     // SAFETY: `cpu`, `board`, and `out_ptr` are valid pointers passed from JIT code.
     unsafe {
         let cpu = &mut *cpu;
         let board = &*board;
+        let size = size_and_user & 0xff;
+        let u = (size_and_user >> 8) != 0;
         let bytes = 1u64 << size;
-        let u = user != 0;
         if let Err(fault) = cpu.probe_read_range(board, va, (2 * bytes) as usize, u) {
             cpu.pending_fault = Some(fault);
             return STATUS_FAULT;
@@ -1483,26 +1486,27 @@ pub(super) unsafe extern "C" fn jit_ldp_slow(
     }
 }
 
-/// Cold helper: slow guest integer `STP`.
+/// Cold helper: slow guest integer `STP` (`size_and_user = size | (user << 8)`).
 pub(super) unsafe extern "C" fn jit_stp_slow(
     cpu: *mut Cpu,
     board: *const Board,
     va: u64,
-    size: u64,
+    size_and_user: u64,
     v1: u64,
     v2: u64,
-    user: u64,
 ) -> u64 {
     // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
     unsafe {
         let cpu = &mut *cpu;
         let board = &*board;
+        let size = size_and_user & 0xff;
+        let user = (size_and_user >> 8) != 0;
         let bytes = 1u64 << size;
         let mask = (1u128 << (8 * bytes)) - 1;
         let both = (v1 as u128 & mask) | ((v2 as u128) << (8 * bytes));
         let before_code = cpu.ram.code_epoch();
         let before_l1 = cpu.jit.l1.epoch();
-        match cpu.store(board, va, (2 * bytes) as usize, both, user != 0) {
+        match cpu.store(board, va, (2 * bytes) as usize, both, user) {
             Ok(()) => {
                 if cpu.ram.code_epoch() != before_code || cpu.jit.l1.epoch() != before_l1 {
                     STATUS_SMC
@@ -1581,22 +1585,22 @@ pub(super) unsafe extern "C" fn jit_vstore_slow(
     }
 }
 
-/// Cold helper: slow vector pair load (`LDP s/d/q`).
+/// Cold helper: slow vector pair load (`LDP s/d/q`, `size_and_user = size | (user << 8)`).
 pub(super) unsafe extern "C" fn jit_vldp_slow(
     cpu: *mut Cpu,
     board: *const Board,
     va: u64,
-    size: u64,
+    size_and_user: u64,
     rt: u64,
     rt2: u64,
-    user: u64,
 ) -> u64 {
     // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
     unsafe {
         let cpu = &mut *cpu;
         let board = &*board;
+        let size = size_and_user & 0xff;
+        let u = (size_and_user >> 8) != 0;
         let bytes = 1u64 << size;
-        let u = user != 0;
         if let Err(fault) = cpu.probe_read_range(board, va, (2 * bytes) as usize, u) {
             cpu.pending_fault = Some(fault);
             return STATUS_FAULT;
@@ -1621,24 +1625,24 @@ pub(super) unsafe extern "C" fn jit_vldp_slow(
     }
 }
 
-/// Cold helper: slow vector pair store (`STP s/d/q`).
+/// Cold helper: slow vector pair store (`STP s/d/q`, `size_and_user = size | (user << 8)`).
 pub(super) unsafe extern "C" fn jit_vstp_slow(
     cpu: *mut Cpu,
     board: *const Board,
     va: u64,
-    size: u64,
+    size_and_user: u64,
     rt: u64,
     rt2: u64,
-    user: u64,
 ) -> u64 {
     // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
     unsafe {
         let cpu = &mut *cpu;
         let board = &*board;
+        let size = size_and_user & 0xff;
+        let u = (size_and_user >> 8) != 0;
         let first = cpu.arch.v[rt as usize];
         let second = cpu.arch.v[rt2 as usize];
         let bytes = 1u64 << size;
-        let u = user != 0;
         let before_code = cpu.ram.code_epoch();
         let before_l1 = cpu.jit.l1.epoch();
         let res = if size < 4 {
@@ -2135,6 +2139,186 @@ pub(super) unsafe extern "C" fn jit_simd_fp_slow(cpu: *mut Cpu, board: *const Bo
         let board = &*board;
         let _ = simd::execute(cpu, board, word as u32);
     }
+}
+
+/// Cold helper: materializes deferred cross-block lazy `NZCV` flags into
+/// `cpu.arch.nzcv` when a fault/yield/SMC exits a loop header before its
+/// flag-setting instruction executes.
+pub(super) unsafe extern "C" fn jit_lazy_nzcv(cpu: *mut Cpu, tag: u64, a: u64, b: u64) {
+    let nzcv = match tag {
+        1 => {
+            let r = a as u32;
+            (((r >> 31) as u8) << 3) | (u8::from(r == 0) << 2)
+        }
+        2 => (((a >> 63) as u8) << 3) | (u8::from(a == 0) << 2),
+        3 => {
+            let (x, y) = (a as u32, b as u32);
+            let r = x.wrapping_sub(y);
+            (((r >> 31) as u8) << 3)
+                | (u8::from(r == 0) << 2)
+                | (u8::from(x >= y) << 1)
+                | ((((x ^ y) & (x ^ r)) >> 31) as u8)
+        }
+        4 => {
+            let r = a.wrapping_sub(b);
+            (((r >> 63) as u8) << 3)
+                | (u8::from(r == 0) << 2)
+                | (u8::from(a >= b) << 1)
+                | ((((a ^ b) & (a ^ r)) >> 63) as u8)
+        }
+        5 => {
+            let (x, y) = (a as u32, b as u32);
+            let r = x.wrapping_add(y);
+            (((r >> 31) as u8) << 3)
+                | (u8::from(r == 0) << 2)
+                | (u8::from(r < x) << 1)
+                | ((((x ^ r) & (y ^ r)) >> 31) as u8)
+        }
+        _ => {
+            let r = a.wrapping_add(b);
+            (((r >> 63) as u8) << 3)
+                | (u8::from(r == 0) << 2)
+                | (u8::from(r < a) << 1)
+                | ((((a ^ r) & (b ^ r)) >> 63) as u8)
+        }
+    };
+    // SAFETY: `cpu` is a valid pointer passed from JIT code.
+    unsafe {
+        (*cpu).arch.nzcv = nzcv;
+    }
+}
+
+/// Process-wide `CallConv::PreserveAll` cold-helper trampoline table.
+///
+/// Each cold Rust helper (all taking `cpu: *mut Cpu` in `rdi` and `<= 6` args)
+/// gets a 17-byte stub inside one permanent 4 KiB W^X page that saves all
+/// volatile GPRs and `xmm0..xmm15`, invokes the C-ABI helper, writes returning
+/// helpers' `rax` to `[cpu + OFF_HELPER_RET]`, and restores every register.
+/// Calling these stubs with `CallConv::PreserveAll` (`NO_CLOBBERS`) lets
+/// Cranelift keep all 14 GPRs and 16 XMMs live across cold TLB/FP miss paths.
+struct PreserveAllTable {
+    _arena: WxArena,
+    entries: [(usize, usize); 23],
+}
+
+static PRESERVE_ALL_TRAMPS: OnceLock<PreserveAllTable> = OnceLock::new();
+
+fn preserve_all_table() -> &'static PreserveAllTable {
+    PRESERVE_ALL_TRAMPS.get_or_init(|| {
+        use x64_asm::{Asm, Reg};
+        let helpers: [(usize, bool); 23] = [
+            (jit_load_slow as *const () as usize, true),
+            (jit_store_slow as *const () as usize, true),
+            (jit_ldp_slow as *const () as usize, true),
+            (jit_stp_slow as *const () as usize, true),
+            (jit_vload_slow as *const () as usize, true),
+            (jit_vstore_slow as *const () as usize, true),
+            (jit_vldp_slow as *const () as usize, true),
+            (jit_vstp_slow as *const () as usize, true),
+            (jit_dc_zva_slow as *const () as usize, true),
+            (jit_patch_rsb_slot as *const () as usize, true),
+            (jit_ldxr as *const () as usize, true),
+            (jit_stxr as *const () as usize, true),
+            (jit_cas as *const () as usize, true),
+            (jit_atomic_rmw as *const () as usize, true),
+            (jit_fp_sqrt_slow as *const () as usize, true),
+            (jit_fp_binary_slow as *const () as usize, true),
+            (jit_fp_fma_slow as *const () as usize, true),
+            (jit_fp_cmp_slow as *const () as usize, true),
+            (jit_fp_cvt_slow as *const () as usize, true),
+            (jit_sync_tlb as *const () as usize, false),
+            (jit_clrex as *const () as usize, false),
+            (jit_simd_fp_slow as *const () as usize, false),
+            (jit_lazy_nzcv as *const () as usize, false),
+        ];
+
+        let mut a = Asm::with_capacity(1024);
+        let ret_body = a.label();
+        let void_body = a.label();
+        let restore_tail = a.label();
+
+        // Save all volatile GPRs (8 pushes after stub's `push r11` -> 16B aligned)
+        // and all 16 XMM registers (`sub rsp, 256` -> 16B aligned).
+        let emit_save = |a: &mut Asm| {
+            a.push(Reg::Rax);
+            a.push(Reg::Rdi);
+            a.push(Reg::Rsi);
+            a.push(Reg::Rdx);
+            a.push(Reg::Rcx);
+            a.push(Reg::R8);
+            a.push(Reg::R9);
+            a.push(Reg::R10);
+            a.sub_ri(true, Reg::Rsp, 256);
+            for xmm in 0..16u8 {
+                a.movdqu_mr(Reg::Rsp, (xmm as i32) * 16, xmm);
+            }
+        };
+
+        // Returning body: call helper, store `rax` into `[saved_rdi + OFF_HELPER_RET]`.
+        a.bind(ret_body);
+        emit_save(&mut a);
+        a.call_reg(Reg::R11);
+        // Saved `rdi` (`cpu_ptr`) sits at `[rsp + 256 + 6 * 8]` = `[rsp + 304]`.
+        a.mov_rm(true, Reg::Rcx, Reg::Rsp, 304);
+        a.mov_mr(true, Reg::Rcx, lift::OFF_HELPER_RET, Reg::Rax);
+
+        a.bind(restore_tail);
+        for xmm in 0..16u8 {
+            a.movdqu_rm(xmm, Reg::Rsp, (xmm as i32) * 16);
+        }
+        a.add_ri(true, Reg::Rsp, 256);
+        a.pop(Reg::R10);
+        a.pop(Reg::R9);
+        a.pop(Reg::R8);
+        a.pop(Reg::Rcx);
+        a.pop(Reg::Rdx);
+        a.pop(Reg::Rsi);
+        a.pop(Reg::Rdi);
+        a.pop(Reg::Rax);
+        a.pop(Reg::R11);
+        a.ret();
+
+        // Void body: call helper and restore everything without touching `helper_ret`.
+        a.bind(void_body);
+        emit_save(&mut a);
+        a.call_reg(Reg::R11);
+        a.jmp(restore_tail);
+
+        let mut stub_offs = [0usize; 23];
+        for (i, &(helper_ptr, has_ret)) in helpers.iter().enumerate() {
+            stub_offs[i] = a.pos();
+            a.push(Reg::R11);
+            a.mov_ri64(Reg::R11, helper_ptr as u64);
+            a.jmp(if has_ret { ret_body } else { void_body });
+        }
+
+        let code = a.finish();
+        assert!(code.len() <= 4096);
+        let arena = WxArena::new(4096).expect("allocate PreserveAll trampoline page");
+        // SAFETY: `code.len() <= 4096` fits in `arena.rw`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), arena.rw.as_ptr(), code.len());
+        }
+        std::sync::atomic::fence(Ordering::Release);
+        let rx_base = arena.rx.as_ptr() as usize;
+        let mut entries = [(0usize, 0usize); 23];
+        for (i, &(helper_ptr, _)) in helpers.iter().enumerate() {
+            entries[i] = (helper_ptr, rx_base + stub_offs[i]);
+        }
+        PreserveAllTable {
+            _arena: arena,
+            entries,
+        }
+    })
+}
+
+/// Returns the `CallConv::PreserveAll` trampoline address for `helper_ptr`, if wrapped.
+#[inline]
+pub(super) fn preserve_all_stub(helper_ptr: usize) -> Option<usize> {
+    preserve_all_table()
+        .entries
+        .iter()
+        .find_map(|&(h, s)| (h == helper_ptr).then_some(s))
 }
 
 #[cfg(test)]
@@ -3536,5 +3720,176 @@ mod tests {
                 "Pre-index writeback must not clobber subsequent load into Rn"
             );
         }
+    }
+
+    #[test]
+    fn t2_simd_ldst2_and_ldst1_lane() {
+        let run = |mode: JitMode| {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.sys.cpacr = 3 << 20;
+            // Populate 64 bytes of distinct byte values at 0x4002_0000.
+            let mut src = [0u8; 64];
+            for (i, b) in src.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(7).wrapping_add(0x11);
+            }
+            board.ram.write_bytes(0x4002_0000, &src).unwrap();
+            cpu.x[0] = 0x4002_0000;
+            cpu.x[1] = 0x4002_0100; // store buffer
+            cpu.x[2] = 0x4002_0000;
+            cpu.x[3] = 4; // register post-index step
+            // Pre-fill vector regs with non-zero sentinels to verify lane preservation & Q=0 zeroing.
+            for (r, v) in cpu.v.iter_mut().enumerate() {
+                *v = 0xa5a5_5a5a_f0f0_0f0f_dead_beef_cafe_babe_u128 ^ (r as u128);
+            }
+            let prog = [
+                // Warm Read/Write TLB on 0x4002_0000 so LD2/ST2 hit the fast path.
+                0xf940_0004u32, // ldr x4, [x0]
+                0xf900_0024,    // str x4, [x1]
+                // 128-bit LD2/ST2 across all 4 element sizes (16b, 8h, 4s, 2d).
+                0x4c40_8000, // ld2 {v0.16b, v1.16b}, [x0]
+                0x4c40_8402, // ld2 {v2.8h, v3.8h}, [x0]
+                0x4c40_8804, // ld2 {v4.4s, v5.4s}, [x0]  (exact 4c408800 family)
+                0x4c40_8c06, // ld2 {v6.2d, v7.2d}, [x0]
+                // 64-bit LD2 across all valid sizes (8b, 4h, 2s) + post-index #16 and X3.
+                0x0cdf_8008, // ld2 {v8.8b, v9.8b}, [x0], #16
+                0x0cc3_840a, // ld2 {v10.4h, v11.4h}, [x0], x3
+                0x0c40_881f, // ld2 {v31.2s, v0.2s}, [x0]  (rt=31 wraps to v0!)
+                // ST2 128-bit (4s) + post-index #32, and 64-bit (4h) + post-index #16.
+                0x4c9f_8824, // st2 {v4.4s, v5.4s}, [x1], #32
+                0x0c9f_842a, // st2 {v10.4h, v11.4h}, [x1], #16
+                // Single-lane LD1 across b/h/s/d (preserving untouched lanes!).
+                0x4d40_844c, // ld1 {v12.d}[1], [x2]      (exact 4d408400 family)
+                0x0d40_484d, // ld1 {v13.h}[1], [x2]      (exact 0d404800 family)
+                0x4ddf_1c4e, // ld1 {v14.b}[15], [x2], #1
+                0x4dc3_804f, // ld1 {v15.s}[2], [x2], x3
+                // Single-lane ST1 across b/h/s/d + post-index #imm / X3.
+                0x4d9f_842c, // st1 {v12.d}[1], [x1], #8
+                0x0d9f_482d, // st1 {v13.h}[1], [x1], #2
+                0x4d83_1c2e, // st1 {v14.b}[15], [x1], x3
+                0x4d80_802f, // st1 {v15.s}[2], [x1]
+                // PSCI poweroff
+                0xd2b0_8000,
+                0xf280_0100,
+                0xd400_0002,
+            ];
+            for &w in &prog[..prog.len() - 3] {
+                assert!(
+                    is_lifted(crate::cpu::decode::decode(w), FLAG_FP_ENABLED),
+                    "expected instruction {w:#010x} to be lifted natively in T2"
+                );
+            }
+            write_words(&board, 0x4000_0000, &prog);
+            cpu.run(&board);
+            let mut dst = [0u8; 64];
+            board.ram.read_bytes(0x4002_0100, &mut dst).unwrap();
+            (cpu.x[0], cpu.x[1], cpu.x[2], cpu.v, dst)
+        };
+        let t0 = run(JitMode::Off);
+        let t2 = run(JitMode::Sync);
+        assert_eq!(t2.0, t0.0, "x0 post-index mismatch");
+        assert_eq!(t2.1, t0.1, "x1 post-index mismatch");
+        assert_eq!(t2.2, t0.2, "x2 post-index mismatch");
+        assert_eq!(t2.3, t0.3, "vector register file mismatch");
+        assert_eq!(t2.4, t0.4, "stored memory mismatch");
+
+        // Faulting LD2 near end of RAM must leave destination registers and Rn untouched.
+        {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = JitMode::Sync;
+            cpu.sys.cpacr = 3 << 20;
+            cpu.sys.vbar = 0x4000_8000;
+            cpu.x[1] = 0x400f_fff0; // only 16B left before end of 1 MiB RAM
+            cpu.v[4] = 0x1111_2222;
+            cpu.v[5] = 0x3333_4444;
+            let prog = [0x4cdf_8824u32]; // ld2 {v4.4s, v5.4s}, [x1], #32 -> Data Abort
+            let vector = [0xd2b0_8000u32, 0xf280_0100, 0xd400_0002];
+            write_words(&board, 0x4000_0000, &prog);
+            write_words(&board, 0x4000_8200, &vector);
+            cpu.run(&board);
+            assert_eq!(cpu.sys.esr >> 26, 0x25);
+            assert_eq!(cpu.x[1], 0x400f_fff0);
+            assert_eq!(cpu.v[4], 0x1111_2222);
+            assert_eq!(cpu.v[5], 0x3333_4444);
+        }
+
+        // Unallocated LD2 (`size == 3 && !q`) must trap Undefined (EC=0) before FpDisabled!
+        {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = JitMode::Sync;
+            cpu.sys.cpacr = 0; // FP disabled
+            cpu.sys.vbar = 0x4000_8000;
+            let prog = [0x0c40_8c20u32]; // invalid ld2 {v0.1d, v1.1d}, [x1]
+            assert!(
+                !is_lifted(crate::cpu::decode::decode(prog[0]), FLAG_FP_ENABLED),
+                "unallocated LD2 must not be lifted"
+            );
+            let vector = [0xd2b0_8000u32, 0xf280_0100, 0xd400_0002];
+            write_words(&board, 0x4000_0000, &prog);
+            write_words(&board, 0x4000_8200, &vector);
+            cpu.run(&board);
+            assert_eq!(
+                cpu.sys.esr >> 26,
+                0x00,
+                "unallocated LD2 must be Undefined before FpDisabled"
+            );
+        }
+    }
+
+    #[test]
+    fn t2_cross_block_lazy_nzcv_preserves_exact_fault_flags_on_loop_iteration_2() {
+        // Loop header loads before `cmp w3, w5; b.ne loop` (classified `NzcvKill::ExceptFault`).
+        // Iteration 1 loads from valid RAM (0x400f_ffe0), sets NZCV from `cmp`, and takes the
+        // back-edge with lazy flags; iteration 2 loads from unmapped 0x4010_0000 and aborts.
+        // SPSR_EL1[31:28] must match T0 bit-for-bit (iteration 1's `cmp` flags, NOT entry NZCV).
+        let run = |mode: JitMode| {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.sys.vbar = 0x4000_8000;
+            cpu.arch.nzcv = 0b0100; // Z=1 sentinel at entry
+            cpu.x[0] = 0x400f_ffe0; // valid on iter 1, +32 -> 0x4010_0000 (unmapped) on iter 2
+            cpu.x[4] = 0;
+            cpu.x[5] = 0x7fff_ffff; // cmp (0x8000_0000 - 0x7fff_ffff): N=0, Z=0, C=1, V=1!
+            board
+                .ram
+                .write_bytes(0x400f_ffe8, &42u64.to_le_bytes())
+                .unwrap();
+            board
+                .ram
+                .write_bytes(0x400f_fff0, &0x8000_0000u32.to_le_bytes())
+                .unwrap();
+            let prog = [
+                0xf940_0402u32, // 0x00: ldr x2, [x0, #8]
+                0xb940_1003,    // 0x04: ldr w3, [x0, #16]
+                0x8b02_0084,    // 0x08: add x4, x4, x2
+                0x9100_8000,    // 0x0c: add x0, x0, #32
+                0x6b05_007f,    // 0x10: cmp w3, w5
+                0x54ff_ff61,    // 0x14: b.ne -20 (0x00)
+                0xd2b0_8000,
+                0xf280_0100,
+                0xd400_0002,
+            ];
+            let vector = [0xd2b0_8000u32, 0xf280_0100, 0xd400_0002];
+            write_words(&board, 0x4000_0000, &prog);
+            write_words(&board, 0x4000_8200, &vector);
+            cpu.run(&board);
+            (
+                cpu.sys.esr >> 26,
+                cpu.sys.elr,
+                cpu.sys.far,
+                cpu.sys.spsr >> 28,
+                cpu.x[4],
+            )
+        };
+        let t0 = run(JitMode::Off);
+        let t2 = run(JitMode::Sync);
+        assert_eq!(
+            t2, t0,
+            "lazy loop NZCV fault state must match T0 bit-for-bit"
+        );
+        assert_eq!(t2.0, 0x25);
+        assert_eq!(t2.1, 0x4000_0000);
+        assert_eq!(t2.3, 0b0011, "must capture iter 1 C=1,V=1 (not entry Z=1)");
+        assert_eq!(t2.4, 42);
     }
 }

@@ -24,11 +24,11 @@ use super::super::sysreg::{
 };
 use super::simd_lift;
 use super::{
-    EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_SP_ALIGN, L1_SLOTS, PATCH_NOP8, RSB_SLOTS,
-    STATUS_EXCL_FAIL, STATUS_SMC, jit_atomic_rmw, jit_cas, jit_clock_now, jit_clrex, jit_crc,
-    jit_dc_zva_slow, jit_ldp_slow, jit_ldxr, jit_load_slow, jit_patch_rsb_slot, jit_store_slow,
-    jit_stp_slow, jit_stxr, jit_sync_tlb, jit_vldp_slow, jit_vload_slow, jit_vstore_slow,
-    jit_vstp_slow,
+    EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_IRQ_YIELD, EXIT_SP_ALIGN, L1_SLOTS, PATCH_NOP8,
+    RSB_SLOTS, STATUS_EXCL_FAIL, STATUS_SMC, jit_atomic_rmw, jit_cas, jit_clock_now, jit_clrex,
+    jit_crc, jit_dc_zva_slow, jit_lazy_nzcv, jit_ldp_slow, jit_ldxr, jit_load_slow,
+    jit_patch_rsb_slot, jit_store_slow, jit_stp_slow, jit_stxr, jit_sync_tlb, jit_vldp_slow,
+    jit_vload_slow, jit_vstore_slow, jit_vstp_slow,
 };
 use crate::board::Board;
 use crate::cpu::Cpu;
@@ -59,14 +59,14 @@ pub const FLAG_DZE: u8 = 1 << 5;
 pub const FLAG_CRYPTO: u8 = 1 << 6;
 pub const FLAG_EL0_VCT: u8 = 1 << 7;
 
-const MAX_BLOCKS: usize = 4;
-const MAX_INSNS: usize = 64;
-const MAX_DIRECT_EXITS: usize = 4;
-const MAX_RSB_SLOTS: usize = 8;
+const MAX_BLOCKS: usize = 24;
+const MAX_INSNS: usize = 384;
+const MAX_DIRECT_EXITS: usize = 8;
+const MAX_RSB_SLOTS: usize = 16;
 
 // Internal exit-hint codes passed to `exit_blk` in the `ret_code` parameter.
-// All continue/hint codes satisfy `(code & 3) == 0` so `ret_blk` masks with
-// `& 3` to return exact `EXIT_CONTINUE` (0) while preserving 1/2/3 statuses.
+// All continue/hint codes satisfy `(code & 7) == 0` so `ret_blk` masks with
+// `& 7` to return exact `EXIT_CONTINUE` (0) while preserving 1..=4 statuses.
 const EXIT_HINT_RET: u64 = 0x10;
 const EXIT_HINT_DIRECT_BASE: u64 = 0x20;
 const NS_DIRECT_EXIT: u32 = 1;
@@ -87,9 +87,9 @@ pub(super) const OFF_FPSR: i32 =
     (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, fpsr)) as i32;
 pub(super) const OFF_V0: i32 =
     (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, v)) as i32;
-pub(super) const OFF_TLB_TABLES: i32 = offset_of!(Cpu, tlb) as i32;
+pub(super) const OFF_TLB_MASKS: i32 = offset_of!(Cpu, tlb) as i32;
+pub(super) const OFF_TLB_TABLES: i32 = OFF_TLB_MASKS + 16;
 pub(super) const OFF_COUNTDOWN: i32 = offset_of!(Cpu, countdown) as i32;
-pub(super) const OFF_INSTRUCTIONS: i32 = offset_of!(Cpu, instructions) as i32;
 const OFF_BANKED_SP0: i32 = offset_of!(Cpu, banked_sp) as i32;
 const OFF_CPU_TLB_EPOCH: i32 = offset_of!(Cpu, tlb_epoch) as i32;
 const OFF_CPU_CODE_EPOCH: i32 =
@@ -108,10 +108,9 @@ pub(super) const OFF_RSB_TOP: i32 =
 pub(super) const OFF_RSB: i32 = (offset_of!(Cpu, jit) + offset_of!(super::JitState, rsb)) as i32;
 pub(super) const OFF_T1_HITS: i32 =
     (offset_of!(Cpu, jit) + offset_of!(super::JitState, t1_hits)) as i32;
+pub(super) const OFF_HELPER_RET: i32 =
+    (offset_of!(Cpu, jit) + offset_of!(super::JitState, helper_ret)) as i32;
 const OFF_BOARD_TLB_EPOCH: i32 = offset_of!(Board, tlb_epoch) as i32;
-
-pub(super) const TLB_SLOTS: i64 = 1024;
-pub(super) const TLB_ENTRY_BYTES: i64 = 16;
 
 /// Shared immutable host TargetIsa (built once per process).
 static HOST_ISA: OnceLock<Arc<dyn TargetIsa>> = OnceLock::new();
@@ -148,7 +147,7 @@ impl Default for Compiler {
         Self {
             ctx: Context::new(),
             fbc: FunctionBuilderContext::new(),
-            final_buf: Vec::with_capacity(2048),
+            final_buf: Vec::with_capacity(4096),
         }
     }
 }
@@ -676,23 +675,38 @@ impl DiscoveredRegion {
 }
 
 /// Stack-allocated map from guest block start index to Cranelift [`Block`].
+/// How a basic block treats incoming `NZCV` before its first flag-setter.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NzcvKill {
+    /// May read `NZCV` or exit without unconditionally killing it.
+    Live,
+    /// Only pure ALU and faultable scalar/pair loads/stores precede an
+    /// unconditional flag-setter: incoming `NZCV` is observable ONLY on a
+    /// cold fault/SMC/SP-align exit (resolved lazily in `exit_blk`).
+    ExceptFault,
+    /// Only pure non-faulting ALU precedes an unconditional flag-setter.
+    Always,
+}
+
 struct RegionBlocks {
-    entries: [(usize, Block, bool); MAX_BLOCKS],
+    entries: [(usize, Block, NzcvKill); MAX_BLOCKS],
     len: usize,
 }
 
 impl RegionBlocks {
     #[inline]
-    fn get(&self, start: usize) -> Option<(Block, bool)> {
+    fn get(&self, start: usize) -> Option<(Block, NzcvKill)> {
         self.entries[..self.len]
             .iter()
             .find_map(|&(s, blk, kills)| (s == start).then_some((blk, kills)))
     }
 }
 
-/// Returns `true` if `blk` unconditionally overwrites all 4 bits of `NZCV`
-/// before any instruction that can read `NZCV`, fault, exit, or call a helper.
-fn block_kills_nzcv_before_obs(insns: &[Insn; 1024], blk: DiscoveredBlock) -> bool {
+/// Classifies whether `blk` unconditionally overwrites all 4 bits of `NZCV`
+/// before any instruction that can read `NZCV` (either always, or except on a
+/// cold memory fault/SMC/SP-align exit).
+fn classify_nzcv_kill(insns: &[Insn; 1024], blk: DiscoveredBlock) -> NzcvKill {
+    let mut saw_faultable = false;
     for &insn in &insns[blk.start..blk.end] {
         match insn {
             Insn::AddSubImm { flags: true, .. }
@@ -704,7 +718,13 @@ fn block_kills_nzcv_before_obs(insns: &[Insn; 1024], blk: DiscoveredBlock) -> bo
                 read: false,
                 key: NZCV,
                 ..
-            } => return true,
+            } => {
+                return if saw_faultable {
+                    NzcvKill::ExceptFault
+                } else {
+                    NzcvKill::Always
+                };
+            }
             Insn::AddSubImm { flags: false, .. }
             | Insn::AddSubShift { flags: false, .. }
             | Insn::AddSubExtend { flags: false, .. }
@@ -725,10 +745,16 @@ fn block_kills_nzcv_before_obs(insns: &[Insn; 1024], blk: DiscoveredBlock) -> bo
             }
             | Insn::Hint(0)
             | Insn::Prefetch => continue,
-            _ => return false,
+            Insn::Load { .. }
+            | Insn::Store { .. }
+            | Insn::LoadPair { .. }
+            | Insn::StorePair { .. } => {
+                saw_faultable = true;
+            }
+            _ => return NzcvKill::Live,
         }
     }
-    false
+    NzcvKill::Live
 }
 
 /// Discovers a bounded intra-page multi-block region starting at `start_idx`
@@ -855,8 +881,7 @@ pub(super) enum HelperSig {
     R4 = 4,
     R5 = 5,
     R6 = 6,
-    R7 = 7,
-    R3 = 8,
+    R3 = 7,
 }
 
 impl HelperSig {
@@ -870,7 +895,6 @@ impl HelperSig {
             Self::R4 => (4, true),
             Self::R5 => (5, true),
             Self::R6 => (6, true),
-            Self::R7 => (7, true),
             Self::R3 => (3, true),
         }
     }
@@ -918,18 +942,25 @@ pub(super) struct LiftEnv<'a, 'b> {
     sp_var: Option<Variable>,
     sp_aligned_known: bool,
     nzcv_var: Option<Variable>,
+    /// Cross-block lazy NZCV state `(tag: I8, a: I64, b: I64)` allocated only in
+    /// regions with an `NzcvKill::ExceptFault` block (typically loop headers with
+    /// loads/stores before `CMP`), avoiding 21-insn NZCV bit-packing per iteration.
+    lazy_nzcv: Option<(Variable, Variable, Variable)>,
     pending_flags: PendingFlags,
     countdown_var: Variable,
-    retired_var: Variable,
     written: RegMask,
     out_slot: Option<StackSlot>,
-    /// Hoisted `tlb.tables[0]` pointer for EL0 (`user == true`) regions; never
-    /// changes inside a JIT block and cannot match high-half (`bit 55 == 1`) VAs.
-    user_tlb0: Option<Value>,
+    /// Selectively hoisted low-half TLB `(mask, rd_table, wr_table)` for EL0
+    /// regions; only loads `rd_table`/`wr_table` when the region actually emits
+    /// a read/write so read-only loops never waste a register on `wr_table`.
+    user_tlb_mask: Option<Value>,
+    user_tlb_rd: Option<Value>,
+    user_tlb_wr: Option<Value>,
     exit_blk: Block,
     sig_tail: SigRef,
     helper_cc: CallConv,
-    sigs: [Option<SigRef>; 9],
+    sigs: [Option<SigRef>; 8],
+    pa_sigs: [Option<SigRef>; 7],
     /// Direct intra-page exit targets (`(target_idx, FuncRef)`), capped at `MAX_DIRECT_EXITS`.
     direct_exits: [(usize, Option<FuncRef>); MAX_DIRECT_EXITS],
     n_direct_exits: usize,
@@ -980,6 +1011,19 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         }
     }
 
+    fn pa_sig(&mut self, n_params: usize) -> SigRef {
+        if let Some(s) = self.pa_sigs[n_params] {
+            return s;
+        }
+        let mut s = Signature::new(CallConv::PreserveAll);
+        for _ in 0..n_params {
+            s.params.push(AbiParam::new(I64));
+        }
+        let sig_ref = self.b.import_signature(s);
+        self.pa_sigs[n_params] = Some(sig_ref);
+        sig_ref
+    }
+
     #[inline]
     pub(super) fn emit_helper_call(
         &mut self,
@@ -987,6 +1031,15 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         ptr: usize,
         args: &[Value],
     ) -> Value {
+        if let Some(stub) = super::preserve_all_stub(ptr) {
+            let sig = self.pa_sig(args.len());
+            let f = self.b.ins().iconst(I64, stub as i64);
+            self.b.ins().call_indirect(sig, f, args);
+            return self
+                .b
+                .ins()
+                .load(I64, MemFlagsData::trusted(), self.cpu_ptr, OFF_HELPER_RET);
+        }
         let sig = self.sig(sig_kind);
         let f = self.b.ins().iconst(I64, ptr as i64);
         let call = self.b.ins().call_indirect(sig, f, args);
@@ -995,6 +1048,12 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
 
     #[inline]
     pub(super) fn emit_helper_void(&mut self, sig_kind: HelperSig, ptr: usize, args: &[Value]) {
+        if let Some(stub) = super::preserve_all_stub(ptr) {
+            let sig = self.pa_sig(args.len());
+            let f = self.b.ins().iconst(I64, stub as i64);
+            self.b.ins().call_indirect(sig, f, args);
+            return;
+        }
         let sig = self.sig(sig_kind);
         let f = self.b.ins().iconst(I64, ptr as i64);
         self.b.ins().call_indirect(sig, f, args);
@@ -1029,7 +1088,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     }
 
     /// Checks whether unmasking `I` in `new_daif` with a pending `cpu.irq`
-    /// requires exiting immediately with `countdown = 0` to deliver the IRQ.
+    /// requires exiting immediately with `EXIT_IRQ_YIELD` to deliver the IRQ.
     fn emit_irq_unmask_exit(&mut self, new_daif: Value, pos: InsnPos) {
         let mem = MemFlagsData::trusted();
         let irq = self.b.ins().load(I8, mem, self.cpu_ptr, OFF_CPU_IRQ);
@@ -1042,10 +1101,8 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.b.set_cold_block(deliver_blk);
         self.b.ins().brif(deliver, deliver_blk, &[], cont_blk, &[]);
         self.b.switch_to_block(deliver_blk);
-        let z32 = self.b.ins().iconst(I32, 0);
-        self.b.def_var(self.countdown_var, z32);
         let next_pc = self.insn_pc(pos.idx + 1);
-        self.emit_exit(next_pc, pos.retired_before + 1, EXIT_CONTINUE);
+        self.emit_exit(next_pc, pos.retired_before + 1, EXIT_IRQ_YIELD);
         self.b.switch_to_block(cont_blk);
     }
 
@@ -1120,8 +1177,70 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     }
 
     #[inline]
+    fn clear_lazy_nzcv(&mut self) {
+        if let Some((tag_var, _, _)) = self.lazy_nzcv {
+            let z = self.b.ins().iconst(I8, 0);
+            self.b.def_var(tag_var, z);
+        }
+    }
+
+    #[inline]
+    fn set_pending_flags(&mut self, pf: PendingFlags) {
+        self.pending_flags = pf;
+        self.clear_lazy_nzcv();
+    }
+
+    /// Defers `self.pending_flags` into `(lazy_tag, lazy_a, lazy_b)` for an edge
+    /// targeting an `NzcvKill::ExceptFault` block (resolved only if a cold exit
+    /// occurs in `exit_blk`). Falls back to eager flush if `lazy_nzcv` is absent.
+    fn defer_pending_to_lazy(&mut self) {
+        let pf = std::mem::replace(&mut self.pending_flags, PendingFlags::None);
+        if matches!(pf, PendingFlags::None) {
+            return;
+        }
+        if let Some((tag_var, a_var, b_var)) = self.lazy_nzcv {
+            let (tag, a, b) = match pf {
+                PendingFlags::None => unreachable!(),
+                PendingFlags::Logic { wide, res } => {
+                    let a64 = if wide {
+                        res
+                    } else {
+                        self.b.ins().uextend(I64, res)
+                    };
+                    let z = self.b.ins().iconst(I64, 0);
+                    (if wide { 2i64 } else { 1i64 }, a64, z)
+                }
+                PendingFlags::Sub { wide, a, b, .. } => {
+                    let (a64, b64) = if wide {
+                        (a, b)
+                    } else {
+                        (self.b.ins().uextend(I64, a), self.b.ins().uextend(I64, b))
+                    };
+                    (if wide { 4i64 } else { 3i64 }, a64, b64)
+                }
+                PendingFlags::Add { wide, a, b, .. } => {
+                    let (a64, b64) = if wide {
+                        (a, b)
+                    } else {
+                        (self.b.ins().uextend(I64, a), self.b.ins().uextend(I64, b))
+                    };
+                    (if wide { 6i64 } else { 5i64 }, a64, b64)
+                }
+            };
+            let tv = self.b.ins().iconst(I8, tag);
+            self.b.def_var(tag_var, tv);
+            self.b.def_var(a_var, a);
+            self.b.def_var(b_var, b);
+        } else {
+            let val = self.emit_pending_nzcv(pf);
+            self.b.def_var(self.nzcv_var.unwrap(), val);
+        }
+    }
+
+    #[inline]
     pub(super) fn set_nzcv(&mut self, val: Value) {
         self.pending_flags = PendingFlags::None;
+        self.clear_lazy_nzcv();
         self.b.def_var(self.nzcv_var.unwrap(), val);
     }
 
@@ -1177,6 +1296,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         if !matches!(self.pending_flags, PendingFlags::None) {
             let val = self.emit_pending_nzcv(self.pending_flags);
             self.b.def_var(self.nzcv_var.unwrap(), val);
+            self.clear_lazy_nzcv();
         }
     }
 
@@ -1187,6 +1307,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         if !matches!(pf, PendingFlags::None) {
             let val = self.emit_pending_nzcv(pf);
             self.b.def_var(self.nzcv_var.unwrap(), val);
+            self.clear_lazy_nzcv();
         }
     }
 
@@ -1250,28 +1371,16 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.b.ins().store(mem, next_pc, self.cpu_ptr, OFF_PC);
     }
 
-    /// Commits `countdown` and `instructions` back to `Cpu` inside the single
-    /// shared function epilogue block, returning the clamped `countdown` (`I32`).
+    /// Commits signed `countdown` back to `Cpu` inside the single shared function
+    /// epilogue block, returning the updated `countdown` (`I32`). `Cpu::run`
+    /// derives exact retired instructions via `cd_before - cpu.countdown`.
     fn flush_counters_val(&mut self, extra_retired: Value) -> Value {
         let mem = MemFlagsData::trusted();
         let cd = self.b.use_var(self.countdown_var);
         let extra32 = self.b.ins().ireduce(I32, extra_retired);
         let cd = self.b.ins().isub(cd, extra32);
-        let zero32 = self.b.ins().iconst(I32, 0);
-        let neg = self.b.ins().icmp(IntCC::SignedLessThan, cd, zero32);
-        let cd_clamped = self.b.ins().select(neg, zero32, cd);
-        self.b
-            .ins()
-            .store(mem, cd_clamped, self.cpu_ptr, OFF_COUNTDOWN);
-
-        let ret = self.b.use_var(self.retired_var);
-        let total_delta = self.b.ins().iadd(ret, extra_retired);
-        let prev = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_INSTRUCTIONS);
-        let updated = self.b.ins().iadd(prev, total_delta);
-        self.b
-            .ins()
-            .store(mem, updated, self.cpu_ptr, OFF_INSTRUCTIONS);
-        cd_clamped
+        self.b.ins().store(mem, cd, self.cpu_ptr, OFF_COUNTDOWN);
+        cd
     }
 
     /// Allocates or reuses a direct intra-page exit slot for `target_idx`,
@@ -1288,7 +1397,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             .take(self.n_direct_exits)
         {
             if t == target_idx {
-                return EXIT_HINT_DIRECT_BASE + ((i as u64) << 2);
+                return EXIT_HINT_DIRECT_BASE + ((i as u64) << 3);
             }
         }
         if self.n_direct_exits >= MAX_DIRECT_EXITS {
@@ -1307,7 +1416,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         });
         self.direct_exits[id] = (target_idx, Some(fref));
         self.n_direct_exits += 1;
-        EXIT_HINT_DIRECT_BASE + ((id as u64) << 2)
+        EXIT_HINT_DIRECT_BASE + ((id as u64) << 3)
     }
 
     /// Emits an inline Software RSB push for `BL`/`BLR` whose same-page return
@@ -1850,27 +1959,52 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     ) {
         let mem = MemFlagsData::trusted();
 
-        // Select table: for EL0 (`user == true`) use hoisted `tlb.tables[0]`
-        // (tags in `tables[0]` always have bit 55 == 0, so high-half VAs always
-        // miss cleanly to the slow helper); for EL1 select `tlb.tables[(va >> 55) & 1]`.
-        let table = if user && let Some(t0) = self.user_tlb0 {
-            t0
+        // Select `(mask, table)`: for EL0 (`user == true`) reuse selectively
+        // hoisted `masks[0]` and `tables[3|4]` (never reallocated mid-block);
+        // for EL1 select `masks[high]` and `tables[high * 8 + kind]`.
+        let (mask, table) = if user {
+            let m = self
+                .user_tlb_mask
+                .unwrap_or_else(|| self.b.ins().load(I64, mem, self.cpu_ptr, OFF_TLB_MASKS));
+            let tbl = match access {
+                Access::Read => self.user_tlb_rd.unwrap_or_else(|| {
+                    self.b
+                        .ins()
+                        .load(I64, mem, self.cpu_ptr, OFF_TLB_TABLES + 3 * 8)
+                }),
+                Access::Write => self.user_tlb_wr.unwrap_or_else(|| {
+                    self.b
+                        .ins()
+                        .load(I64, mem, self.cpu_ptr, OFF_TLB_TABLES + 4 * 8)
+                }),
+                Access::Fetch => self
+                    .b
+                    .ins()
+                    .load(I64, mem, self.cpu_ptr, OFF_TLB_TABLES + 5 * 8),
+            };
+            (m, tbl)
         } else {
             let high_raw = self.b.ins().ushr_imm_u(va, 55);
             let high = self.b.ins().band_imm_u(high_raw, 1);
-            let tbl_off = self.b.ins().ishl_imm_u(high, 3);
-            let tbl_slot = self.b.ins().iadd(self.cpu_ptr, tbl_off);
-            self.b.ins().load(I64, mem, tbl_slot, OFF_TLB_TABLES)
+            let m_off = self.b.ins().ishl_imm_u(high, 3);
+            let m_ptr = self.b.ins().iadd(self.cpu_ptr, m_off);
+            let m = self.b.ins().load(I64, mem, m_ptr, OFF_TLB_MASKS);
+            let t_off = self.b.ins().ishl_imm_u(high, 6);
+            let t_ptr = self.b.ins().iadd(self.cpu_ptr, t_off);
+            let kind = access as i32;
+            let tbl = self
+                .b
+                .ins()
+                .load(I64, mem, t_ptr, OFF_TLB_TABLES + kind * 8);
+            (m, tbl)
         };
 
-        // Compute entry pointer: table + (((va >> 12) & 1023) << 4).
-        let vpn = self.b.ins().ushr_imm_u(va, 12);
-        let slot = self.b.ins().band_imm_u(vpn, TLB_SLOTS - 1);
-        let slot_bytes = self.b.ins().ishl_imm_u(slot, 4);
-        let entry_ptr = self.b.ins().iadd(table, slot_bytes);
-        let kind_offset = ((access as i64) + 3 * (user as i64)) * TLB_SLOTS * TLB_ENTRY_BYTES;
+        // Compute entry pointer: table + ((va >> 8) & mask), where mask = (slots - 1) << 4.
+        let shifted = self.b.ins().ushr_imm_u(va, 8);
+        let byte_off = self.b.ins().band(shifted, mask);
+        let entry_ptr = self.b.ins().iadd(table, byte_off);
 
-        let tag = self.b.ins().load(I64, mem, entry_ptr, kind_offset as i32);
+        let tag = self.b.ins().load(I64, mem, entry_ptr, 0);
         let end_va = if bytes > 1 {
             self.b.ins().iadd_imm_s(va, bytes - 1)
         } else {
@@ -1881,10 +2015,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
 
         // Speculatively load addend from the same cache line as `tag` and pass
         // `host = va + addend` directly into `hit_blk`, saving an entire block!
-        let addend = self
-            .b
-            .ins()
-            .load(I64, mem, entry_ptr, (kind_offset + 8) as i32);
+        let addend = self.b.ins().load(I64, mem, entry_ptr, 8);
         let host = self.b.ins().iadd(va, addend);
         self.b
             .ins()
@@ -2245,24 +2376,19 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     rt,
                     rt2,
                 } => {
-                    let size_v = self.b.ins().iconst(I64, size as i64);
+                    let size_user_v = self
+                        .b
+                        .ins()
+                        .iconst(I64, (size as i64) | ((user as i64) << 8));
                     let ok_blk = self.b.create_block();
                     self.b.set_cold_block(ok_blk);
                     if data == Data::Vector {
                         let rt_v = self.b.ins().iconst(I64, rt as i64);
                         let rt2_v = self.b.ins().iconst(I64, rt2 as i64);
                         let status = self.emit_helper_call(
-                            HelperSig::R7,
+                            HelperSig::R6,
                             jit_vldp_slow as *const () as usize,
-                            &[
-                                self.cpu_ptr,
-                                self.board_ptr,
-                                va_k,
-                                size_v,
-                                rt_v,
-                                rt2_v,
-                                user_v,
-                            ],
+                            &[self.cpu_ptr, self.board_ptr, va_k, size_user_v, rt_v, rt2_v],
                         );
                         self.emit_fault_check(status, pos_k, ok_blk);
                         self.b.switch_to_block(ok_blk);
@@ -2273,15 +2399,14 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         let out_ptr = self.b.ins().stack_addr(I64, slot, 0);
                         let sign_v = self.b.ins().iconst(I64, (data == Data::Sign64) as i64);
                         let status = self.emit_helper_call(
-                            HelperSig::R7,
+                            HelperSig::R6,
                             jit_ldp_slow as *const () as usize,
                             &[
                                 self.cpu_ptr,
                                 self.board_ptr,
                                 va_k,
-                                size_v,
+                                size_user_v,
                                 sign_v,
-                                user_v,
                                 out_ptr,
                             ],
                         );
@@ -2329,7 +2454,10 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     rt,
                     rt2,
                 } => {
-                    let size_v = self.b.ins().iconst(I64, size as i64);
+                    let size_user_v = self
+                        .b
+                        .ins()
+                        .iconst(I64, (size as i64) | ((user as i64) << 8));
                     let ok_blk = self.b.create_block();
                     self.b.set_cold_block(ok_blk);
                     let status = if vector {
@@ -2340,25 +2468,17 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         let rt_v = self.b.ins().iconst(I64, rt as i64);
                         let rt2_v = self.b.ins().iconst(I64, rt2 as i64);
                         self.emit_helper_call(
-                            HelperSig::R7,
+                            HelperSig::R6,
                             jit_vstp_slow as *const () as usize,
-                            &[
-                                self.cpu_ptr,
-                                self.board_ptr,
-                                va_k,
-                                size_v,
-                                rt_v,
-                                rt2_v,
-                                user_v,
-                            ],
+                            &[self.cpu_ptr, self.board_ptr, va_k, size_user_v, rt_v, rt2_v],
                         )
                     } else {
                         let v1 = self.get_reg(rt);
                         let v2 = self.get_reg(rt2);
                         self.emit_helper_call(
-                            HelperSig::R7,
+                            HelperSig::R6,
                             jit_stp_slow as *const () as usize,
-                            &[self.cpu_ptr, self.board_ptr, va_k, size_v, v1, v2, user_v],
+                            &[self.cpu_ptr, self.board_ptr, va_k, size_user_v, v1, v2],
                         )
                     };
                     self.emit_store_slow_epilogue(status, wb_k, pos_k, ok_blk);
@@ -2474,7 +2594,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         }
     }
 
-    fn emit_store_value(
+    pub(super) fn emit_store_value(
         &mut self,
         va: Value,
         size: u8,
@@ -2661,19 +2781,20 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.b.switch_to_block(miss_blk);
         let slot = self.out_slot();
         let out_ptr = self.b.ins().stack_addr(I64, slot, 0);
-        let size_v = self.b.ins().iconst(I64, size as i64);
+        let size_user_v = self
+            .b
+            .ins()
+            .iconst(I64, (size as i64) | ((user as i64) << 8));
         let sign_v = self.b.ins().iconst(I64, (data == Data::Sign64) as i64);
-        let user_v = self.b.ins().iconst(I64, user as i64);
         let status = self.emit_helper_call(
-            HelperSig::R7,
+            HelperSig::R6,
             jit_ldp_slow as *const () as usize,
             &[
                 self.cpu_ptr,
                 self.board_ptr,
                 va,
-                size_v,
+                size_user_v,
                 sign_v,
-                user_v,
                 out_ptr,
             ],
         );
@@ -2725,12 +2846,14 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.b.ins().jump(merge_blk, &[]);
 
         self.b.switch_to_block(miss_blk);
-        let size_v = self.b.ins().iconst(I64, size as i64);
-        let user_v = self.b.ins().iconst(I64, user as i64);
+        let size_user_v = self
+            .b
+            .ins()
+            .iconst(I64, (size as i64) | ((user as i64) << 8));
         let status = self.emit_helper_call(
-            HelperSig::R7,
+            HelperSig::R6,
             jit_stp_slow as *const () as usize,
-            &[self.cpu_ptr, self.board_ptr, va, size_v, v1, v2, user_v],
+            &[self.cpu_ptr, self.board_ptr, va, size_user_v, v1, v2],
         );
         self.emit_store_slow_epilogue(status, writeback, pos, merge_blk);
 
@@ -2917,22 +3040,16 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.b.ins().jump(merge_blk, &[h1.into(), h2.into()]);
 
         self.b.switch_to_block(miss_blk);
-        let size_v = self.b.ins().iconst(I64, size as i64);
+        let size_user_v = self
+            .b
+            .ins()
+            .iconst(I64, (size as i64) | ((user as i64) << 8));
         let rt_v = self.b.ins().iconst(I64, rt as i64);
         let rt2_v = self.b.ins().iconst(I64, rt2 as i64);
-        let user_v = self.b.ins().iconst(I64, user as i64);
         let status = self.emit_helper_call(
-            HelperSig::R7,
+            HelperSig::R6,
             jit_vldp_slow as *const () as usize,
-            &[
-                self.cpu_ptr,
-                self.board_ptr,
-                va,
-                size_v,
-                rt_v,
-                rt2_v,
-                user_v,
-            ],
+            &[self.cpu_ptr, self.board_ptr, va, size_user_v, rt_v, rt2_v],
         );
         self.emit_fault_check(status, pos, miss_ok_blk);
 
@@ -3009,22 +3126,16 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         if rt2 != rt {
             self.flush_vec(rt2);
         }
-        let size_v = self.b.ins().iconst(I64, size as i64);
+        let size_user_v = self
+            .b
+            .ins()
+            .iconst(I64, (size as i64) | ((user as i64) << 8));
         let rt_v = self.b.ins().iconst(I64, rt as i64);
         let rt2_v = self.b.ins().iconst(I64, rt2 as i64);
-        let user_v = self.b.ins().iconst(I64, user as i64);
         let status = self.emit_helper_call(
-            HelperSig::R7,
+            HelperSig::R6,
             jit_vstp_slow as *const () as usize,
-            &[
-                self.cpu_ptr,
-                self.board_ptr,
-                va,
-                size_v,
-                rt_v,
-                rt2_v,
-                user_v,
-            ],
+            &[self.cpu_ptr, self.board_ptr, va, size_user_v, rt_v, rt2_v],
         );
         self.emit_store_slow_epilogue(status, writeback, pos, merge_blk);
 
@@ -3074,12 +3185,8 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.b.switch_to_block(cont_blk);
     }
 
-    /// Updates `retired_var` and `countdown_var` by `count` instructions.
+    /// Decrements `countdown_var` by `count` instructions.
     fn advance_counters(&mut self, count: i64) {
-        let ret = self.b.use_var(self.retired_var);
-        let new_ret = self.b.ins().iadd_imm_s(ret, count);
-        self.b.def_var(self.retired_var, new_ret);
-
         let cd = self.b.use_var(self.countdown_var);
         let new_cd = self.b.ins().iadd_imm_s(cd, -count);
         self.b.def_var(self.countdown_var, new_cd);
@@ -3097,14 +3204,16 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         insns: &[Insn; 1024],
     ) {
         if let Some(t_idx) = target_idx
-            && let Some((dest_blk, dest_kills)) = clif_blocks.get(t_idx)
+            && let Some((dest_blk, dest_kill)) = clif_blocks.get(t_idx)
         {
+            match dest_kill {
+                NzcvKill::Live => self.flush_pending_flags(),
+                NzcvKill::ExceptFault => self.defer_pending_to_lazy(),
+                NzcvKill::Always => {}
+            }
             if t_idx <= from_idx {
                 // Backward edge (loop): yield to the vCPU loop when countdown expires
                 // so timers, IRQs and cross-vCPU TLBI shootdowns stay responsive.
-                if !dest_kills {
-                    self.flush_pending_flags();
-                }
                 let cd = self.b.use_var(self.countdown_var);
                 let zero = self.b.ins().iconst(I32, 0);
                 let expired = self.b.ins().icmp(IntCC::SignedLessThanOrEqual, cd, zero);
@@ -3126,9 +3235,6 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     self.emit_exit(target_pc, 0, EXIT_CONTINUE);
                 }
             } else {
-                if !dest_kills {
-                    self.flush_pending_flags();
-                }
                 self.b.ins().jump(dest_blk, &[]);
             }
             return;
@@ -3163,13 +3269,13 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         // deferred flags ONCE before the branch instead of duplicating the
         // computation in both `taken_blk` and `fall_blk` (and extending `a`/`b`
         // live ranges across the split).
-        let taken_kills = target_idx
+        let taken_defers = target_idx
             .and_then(|t| clif_blocks.get(t))
-            .is_some_and(|(_, k)| k);
-        let fall_kills = fall_idx
+            .is_some_and(|(_, k)| k != NzcvKill::Live);
+        let fall_defers = fall_idx
             .and_then(|t| clif_blocks.get(t))
-            .is_some_and(|(_, k)| k);
-        if !taken_kills && !fall_kills {
+            .is_some_and(|(_, k)| k != NzcvKill::Live);
+        if !taken_defers && !fall_defers {
             self.flush_pending_flags();
         }
         let saved_pf = self.pending_flags;
@@ -3259,7 +3365,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     } else {
                         None
                     };
-                    self.pending_flags = if sub {
+                    let pf = if sub {
                         PendingFlags::Sub {
                             wide,
                             a: a_op,
@@ -3274,6 +3380,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                             res: res_op,
                         }
                     };
+                    self.set_pending_flags(pf);
                 }
             }
             Insn::LogicImm {
@@ -3305,7 +3412,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         };
                         self.set_reg(rd, res64);
                     }
-                    self.pending_flags = PendingFlags::Logic { wide, res: res_op };
+                    self.set_pending_flags(PendingFlags::Logic { wide, res: res_op });
                 } else {
                     let res = self.trim(raw, wide);
                     self.set_reg_sp(rd, res);
@@ -3441,7 +3548,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         };
                         self.set_reg(rd, res64);
                     }
-                    self.pending_flags = PendingFlags::Logic { wide, res: res_op };
+                    self.set_pending_flags(PendingFlags::Logic { wide, res: res_op });
                 } else {
                     let res = self.trim(raw, wide);
                     self.set_reg(rd, res);
@@ -3497,7 +3604,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     } else {
                         None
                     };
-                    self.pending_flags = if sub {
+                    let pf = if sub {
                         PendingFlags::Sub {
                             wide,
                             a: a_op,
@@ -3512,6 +3619,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                             res: res_op,
                         }
                     };
+                    self.set_pending_flags(pf);
                 }
             }
             Insn::AddSubExtend {
@@ -3564,7 +3672,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     } else {
                         None
                     };
-                    self.pending_flags = if sub {
+                    let pf = if sub {
                         PendingFlags::Sub {
                             wide,
                             a: a_op,
@@ -3579,6 +3687,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                             res: res_op,
                         }
                     };
+                    self.set_pending_flags(pf);
                 }
             }
             Insn::AddSubCarry {
@@ -5028,12 +5137,31 @@ impl Compiler {
             let cd_init = b.ins().load(I32, mem, cpu_ptr, OFF_COUNTDOWN);
             b.def_var(countdown_var, cd_init);
 
-            let retired_var = b.declare_var(I64);
-            let zero64 = b.ins().iconst(I64, 0);
-            b.def_var(retired_var, zero64);
-
-            let user_tlb0 =
-                (flags & FLAG_USER != 0).then(|| b.ins().load(I64, mem, cpu_ptr, OFF_TLB_TABLES));
+            let (mut has_rd, mut has_wr) = (false, false);
+            if flags & FLAG_USER != 0 {
+                for blk in region.as_slice() {
+                    for &insn in &insns[blk.start..blk.end] {
+                        match insn {
+                            Insn::Load { .. } | Insn::LoadPair { .. } => has_rd = true,
+                            Insn::Store { .. } | Insn::StorePair { .. } => has_wr = true,
+                            Insn::Simd(w) if w & 0xbe00_0000 == 0x0c00_0000 => {
+                                if (w >> 22) & 1 != 0 {
+                                    has_rd = true;
+                                } else {
+                                    has_wr = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let user_tlb_mask =
+                (has_rd || has_wr).then(|| b.ins().load(I64, mem, cpu_ptr, OFF_TLB_MASKS));
+            let user_tlb_rd =
+                has_rd.then(|| b.ins().load(I64, mem, cpu_ptr, OFF_TLB_TABLES + 3 * 8));
+            let user_tlb_wr =
+                has_wr.then(|| b.ins().load(I64, mem, cpu_ptr, OFF_TLB_TABLES + 4 * 8));
 
             // Create a single shared exit epilogue block `(next_pc, extra_retired, code)`
             // so register and counter flushes are emitted once per region.
@@ -5043,14 +5171,26 @@ impl Compiler {
             b.append_block_param(exit_blk, I64);
 
             // Create a Cranelift block for each discovered guest basic block.
-            let mut entries = [(0usize, exit_blk, false); MAX_BLOCKS];
+            let mut entries = [(0usize, exit_blk, NzcvKill::Live); MAX_BLOCKS];
+            let mut has_except_fault = false;
             for (i, blk) in region.as_slice().iter().enumerate() {
-                entries[i] = (
-                    blk.start,
-                    b.create_block(),
-                    block_kills_nzcv_before_obs(insns, *blk),
-                );
+                let kill = classify_nzcv_kill(insns, *blk);
+                if kill == NzcvKill::ExceptFault {
+                    has_except_fault = true;
+                }
+                entries[i] = (blk.start, b.create_block(), kill);
             }
+            let lazy_nzcv = (has_except_fault && written.nzcv).then(|| {
+                let tv = b.declare_var(I8);
+                let av = b.declare_var(I64);
+                let bv = b.declare_var(I64);
+                let z8 = b.ins().iconst(I8, 0);
+                let z64 = b.ins().iconst(I64, 0);
+                b.def_var(tv, z8);
+                b.def_var(av, z64);
+                b.def_var(bv, z64);
+                (tv, av, bv)
+            });
             let clif_blocks = RegionBlocks {
                 entries,
                 len: region.len,
@@ -5069,16 +5209,19 @@ impl Compiler {
                 sp_var,
                 sp_aligned_known: false,
                 nzcv_var,
+                lazy_nzcv,
                 pending_flags: PendingFlags::None,
                 countdown_var,
-                retired_var,
                 written,
                 out_slot: None,
-                user_tlb0,
+                user_tlb_mask,
+                user_tlb_rd,
+                user_tlb_wr,
                 exit_blk,
                 sig_tail,
                 helper_cc,
-                sigs: [None; 9],
+                sigs: [None; 8],
+                pa_sigs: [None; 7],
                 direct_exits: [(0, None); MAX_DIRECT_EXITS],
                 n_direct_exits: 0,
                 n_rsb_slots: 0,
@@ -5149,11 +5292,30 @@ impl Compiler {
             let extra_retired = exit_params[1];
             let ret_code = exit_params[2];
             env.flush_arch_regs(next_pc);
+            if let Some((tag_var, a_var, b_var)) = env.lazy_nzcv {
+                let tag = env.b.use_var(tag_var);
+                let is_lazy = env.b.ins().icmp_imm_s(IntCC::NotEqual, tag, 0);
+                let lazy_blk = env.b.create_block();
+                let after_lazy = env.b.create_block();
+                env.b.set_cold_block(lazy_blk);
+                env.b.ins().brif(is_lazy, lazy_blk, &[], after_lazy, &[]);
+                env.b.switch_to_block(lazy_blk);
+                let tag64 = env.b.ins().uextend(I64, tag);
+                let a = env.b.use_var(a_var);
+                let b = env.b.use_var(b_var);
+                env.emit_helper_void(
+                    HelperSig::V3,
+                    jit_lazy_nzcv as *const () as usize,
+                    &[env.cpu_ptr, tag64, a, b],
+                );
+                env.b.ins().jump(after_lazy, &[]);
+                env.b.switch_to_block(after_lazy);
+            }
             let cd_clamped = env.flush_counters_val(extra_retired);
 
             let has_hints = env.n_direct_exits > 0 || env.has_ret;
             let raw_status = if has_hints {
-                env.b.ins().band_imm_u(ret_code, 3)
+                env.b.ins().band_imm_u(ret_code, 7)
             } else {
                 ret_code
             };
@@ -5172,9 +5334,15 @@ impl Compiler {
 
             env.b.switch_to_block(dispatch_blk);
             let mem = MemFlagsData::trusted();
+            if env.n_direct_exits > 0 || env.has_ret {
+                let is_plain = env.b.ins().icmp_imm_s(IntCC::Equal, ret_code, 0);
+                let hint_blk = env.b.create_block();
+                env.b.ins().brif(is_plain, probe_blk, &[], hint_blk, &[]);
+                env.b.switch_to_block(hint_blk);
+            }
             for i in 0..env.n_direct_exits {
                 let fref = env.direct_exits[i].1.unwrap();
-                let hint = (EXIT_HINT_DIRECT_BASE + ((i as u64) << 2)) as i64;
+                let hint = (EXIT_HINT_DIRECT_BASE + ((i as u64) << 3)) as i64;
                 let is_this = env.b.ins().icmp_imm_s(IntCC::Equal, ret_code, hint);
                 let direct_blk = env.b.create_block();
                 let next_check = env.b.create_block();

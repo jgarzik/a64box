@@ -707,10 +707,12 @@ def run_one(
         check=True,
         stdout=subprocess.DEVNULL,
     )
-    env = os.environ.copy()
+    env1 = os.environ.copy()
+    env2 = os.environ.copy()
     if engine == "armemu" and args.stats_dir:
         args.stats_dir.mkdir(parents=True, exist_ok=True)
-        env["ARMEMU_STATS"] = str(args.stats_dir / f"{tag}.stats")
+        env1["ARMEMU_STATS"] = str(args.stats_dir / f"{tag}-1.stats")
+        env2["ARMEMU_STATS"] = str(args.stats_dir / f"{tag}-2.stats")
 
     timings: dict[str, float] = {}
     metrics: dict[str, float | str] = {}
@@ -726,7 +728,7 @@ def run_one(
         cmd = vm_command(
             engine, args, guest_dir, overlay, root_uuid, ssh_port, pg_port
         )
-        vm, log_f = launch_vm(cmd, env, log1)
+        vm, log_f = launch_vm(cmd, env1, log1)
         try:
             boot_s = wait_for_pg(vm, pg_port, timeout=300)
             timings["boot_to_pg"] = round(boot_s, 3)
@@ -821,7 +823,7 @@ def run_one(
             engine, args, guest_dir, overlay, root_uuid, ssh_port2, pg_port2
         )
         t_rb = time.monotonic()
-        vm2, log_f2 = launch_vm(cmd2, env, log2)
+        vm2, log_f2 = launch_vm(cmd2, env2, log2)
         try:
             wait_for_pg(vm2, pg_port2, timeout=300)
             check_guest_health(ssh_port2, key, args.smp)
