@@ -929,7 +929,7 @@ impl Cpu {
             self.jit.l1.insert(pc, flags, board.jit.rx_base(), func);
             return JitLookup::Hit(func);
         }
-        if !self.jit.bump_hot(pc) {
+        if self.jit.mode == jit::JitMode::Async && !self.jit.bump_hot(pc) {
             return JitLookup::Cold;
         }
         // SAFETY: `page` is a valid 4 KiB page inside `self.ram`.
@@ -944,7 +944,7 @@ impl Cpu {
         if !jit::is_lifted(insns_arc[start_idx], flags) {
             return JitLookup::Unlifted;
         }
-        if !self.jit.sync {
+        if self.jit.mode == jit::JitMode::Async {
             board.jit.enqueue(jit::CompileJob {
                 phys_addr: pa,
                 flags,
@@ -1111,7 +1111,7 @@ impl Cpu {
             match insn {
                 Ok(insn) => {
                     if self.diag.stats.is_some()
-                        && self.jit.enabled
+                        && self.jit.mode != jit::JitMode::Off
                         && !jit::is_lifted(insn, self.jit_flags())
                     {
                         self.record_fallback_kind(insn);
@@ -1153,7 +1153,7 @@ impl Cpu {
                 }
                 self.irq = false;
             }
-            if self.jit.enabled {
+            if self.jit.mode != jit::JitMode::Off {
                 while self.countdown > 0 {
                     let pc = self.arch.pc;
                     if !self.arch.illegal && (pc & 3) == 0 {
@@ -1230,7 +1230,7 @@ impl Cpu {
                 }
                 continue;
             }
-            // T0-only fallback loop (`ARMEMU_JIT=0`).
+            // T0-only fallback loop (`ARMEMU_DEBUG=nojit`).
             while self.countdown > 0 {
                 if let Err(stop) = self.step_t0(board) {
                     return Self::finish_stop(board, stop);

@@ -3,7 +3,7 @@
 
 Boots a real aarch64 Linux kernel + initrd on armemu with:
   - -smp 4 -cpu neoverse-n1 -m 1024
-  - ARMEMU_CODE_CACHE_MIB=8 (bounded W^X ping-pong reclamation)
+  - ARMEMU_DEBUG=small-cache (2 MiB bounded W^X ping-pong reclamation)
   - 2 virtio-blk drives: raw disk (io_uring) + QCOW2 CoW overlay over
     a zlib-compressed QCOW2 base (verified after shutdown with qemu-img check)
   - virtio-rng-device
@@ -89,7 +89,6 @@ def main():
     parser.add_argument("boot", type=Path, help="directory containing Image and initrd")
     parser.add_argument("--armemu", default="target/release/armemu")
     parser.add_argument("--smp", type=int, default=4)
-    parser.add_argument("--cache-mib", type=int, default=8)
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory(prefix="armemu-soak-") as tmp:
@@ -127,7 +126,7 @@ def main():
         fwd_port = free_port()
 
         env = os.environ.copy()
-        env["ARMEMU_CODE_CACHE_MIB"] = str(args.cache_mib)
+        env["ARMEMU_DEBUG"] = "small-cache"
         cmd = [
             args.armemu,
             "-machine", "virt",
@@ -153,7 +152,7 @@ def main():
         try:
             prompt(vm)
             boot_s = time.monotonic() - t0
-            print(f"soak/boot               ok ({boot_s:.2f}s, smp={args.smp}, cache={args.cache_mib}MiB)")
+            print(f"soak/boot               ok ({boot_s:.2f}s, smp={args.smp}, small-cache)")
 
             # 1. CPU count, Neoverse-N1 HWCAPs (aes/pmull/sha1/sha2/atomics/crc32), and PAN
             out = prompt(vm, b"grep -c ^processor /proc/cpuinfo; grep -m1 ^Features /proc/cpuinfo; dmesg | grep -iE 'PAN|Privileged Access|virtio' | head -n 20").decode(errors="replace")

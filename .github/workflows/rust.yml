@@ -27,7 +27,7 @@ jobs:
       - run: tools/difftest
       - name: JIT differential tests (Cranelift T2)
         env:
-          ARMEMU_JIT_THRESHOLD: "1"
+          ARMEMU_DEBUG: "jit-sync"
         run: tools/difftest --count 50
       - name: RISU multi-block, fault, and SMC differential tests
         run: tools/risu --count 40

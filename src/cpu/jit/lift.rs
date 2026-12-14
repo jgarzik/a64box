@@ -94,9 +94,7 @@ static HOST_ISA: OnceLock<Arc<dyn TargetIsa>> = OnceLock::new();
 pub fn host_isa() -> &'static Arc<dyn TargetIsa> {
     HOST_ISA.get_or_init(|| {
         let mut flags = settings::builder();
-        let opt = std::env::var("ARMEMU_JIT_OPT").unwrap_or_else(|_| "none".to_owned());
-        let opt_level = if opt == "speed" { "speed" } else { "none" };
-        flags.set("opt_level", opt_level).unwrap();
+        flags.set("opt_level", "none").unwrap();
         // Required by Cranelift's x86-64 `CallConv::Tail` `return_call_indirect` emitter.
         flags.set("preserve_frame_pointers", "true").unwrap();
         // Our W^X code cache never registers DWARF unwind tables.

@@ -390,6 +390,7 @@ fn open_drive(drive: &Drive) -> Result<VirtioBlock, Box<dyn Error>> {
 }
 
 fn run(config: Config) -> Result<(), Box<dyn Error>> {
+    cpu::jit::init_debug_from_env()?;
     if !cpu::host_supported() {
         return Err("this host lacks x86-64-v3 CPU features required by armemu".into());
     }
