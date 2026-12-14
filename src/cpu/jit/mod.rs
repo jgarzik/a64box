@@ -638,7 +638,7 @@ impl JitCache {
 /// Laid out `#[repr(C)]` so JIT epilogues probe it inline for tail-call chaining.
 /// Each 16-byte slot packs `(va: u64, meta: u32, rx_off: u32)` where `rx_off` is
 /// the byte offset from `WxArena::rx`, fitting 4 slots per 64-byte cache line.
-pub const L1_SLOTS: usize = 16384;
+pub const L1_SLOTS: usize = 65536;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -662,7 +662,7 @@ const _: () = {
 
 #[inline]
 fn l1_slot_index(va: u64) -> usize {
-    ((va >> 2) as usize) & (L1_SLOTS - 1)
+    (((va >> 2) ^ (va >> 18)) as usize) & (L1_SLOTS - 1)
 }
 
 #[inline]
@@ -2405,6 +2405,34 @@ mod tests {
             (cpu.sys.spsr >> 28) & 0xf,
             0x3,
             "SPSR_EL1.NZCV must preserve exact deferred CMP flags across Data Abort"
+        );
+    }
+
+    #[test]
+    fn jit_l1_xor_hash_avoids_64k_and_256k_aliasing_and_matches_inline_probe() {
+        let mut l1 = JitL1::default();
+        let rx_base = 0x7f00_0000_0000usize;
+        // Two VAs separated by 64 KiB and 256 KiB must land in distinct slots.
+        let va0 = 0x0000_aaaa_b000_0100u64;
+        let va_64k = va0 + (64 << 10);
+        let va_256k = va0 + (256 << 10);
+        assert_ne!(l1_slot_index(va0), l1_slot_index(va_64k));
+        assert_ne!(l1_slot_index(va0), l1_slot_index(va_256k));
+        // Verify algebraic equivalence with the inline JIT epilogue formula:
+        // `((va ^ (va >> 16)) << 2) & ((L1_SLOTS - 1) << 4) == l1_slot_index(va) * 16`.
+        for va in [va0, va_64k, va_256k, 0xffff_c0cc_a831_a280] {
+            let inline_off = ((va ^ (va >> 16)) << 2) & (((L1_SLOTS - 1) as u64) << 4);
+            assert_eq!(inline_off as usize, l1_slot_index(va) * 16);
+        }
+        // SAFETY: dummy non-null code addresses for L1 table lookup verification only.
+        let f0 = unsafe { code_addr_to_fn(rx_base + 0x100) };
+        let f1 = unsafe { code_addr_to_fn(rx_base + 0x200) };
+        l1.insert(va0, 0, rx_base, f0);
+        l1.insert(va_256k, 0, rx_base, f1);
+        assert_eq!(l1.lookup(va0, 0).map(|f| f as usize), Some(rx_base + 0x100));
+        assert_eq!(
+            l1.lookup(va_256k, 0).map(|f| f as usize),
+            Some(rx_base + 0x200)
         );
     }
 }

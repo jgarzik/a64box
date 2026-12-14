@@ -889,6 +889,7 @@ pub(super) struct LiftEnv<'a, 'b> {
     gpr_vars: [Option<Variable>; 31],
     v_vars: [Option<Variable>; 32],
     sp_var: Option<Variable>,
+    sp_aligned_known: bool,
     nzcv_var: Option<Variable>,
     pending_flags: PendingFlags,
     countdown_var: Variable,
@@ -1039,6 +1040,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     #[inline]
     pub(super) fn set_reg_sp(&mut self, r: u8, val: Value) {
         if r == 31 {
+            self.sp_aligned_known = false;
             self.b.def_var(self.sp_var.unwrap(), val);
         } else {
             self.b.def_var(self.gpr_vars[r as usize].unwrap(), val);
@@ -1624,7 +1626,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     /// `rn == 31` and `SCTLR.SA`/`SA0` is set in the block context.
     pub(super) fn emit_base(&mut self, rn: u8, pos: InsnPos) -> Value {
         let base = self.get_reg_sp(rn);
-        if rn == 31 && self.sp_align() {
+        if rn == 31 && self.sp_align() && !self.sp_aligned_known {
             let rem = self.b.ins().band_imm_u(base, 15);
             let bad = self.b.ins().icmp_imm_s(IntCC::NotEqual, rem, 0);
             let ok_blk = self.b.create_block();
@@ -1650,6 +1652,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     .jump(self.exit_blk, &[pc.into(), extra.into(), code.into()]);
             }
             self.b.switch_to_block(ok_blk);
+            self.sp_aligned_known = true;
         }
         base
     }
@@ -1913,6 +1916,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.b.ins().brif(is_ok, merge_blk, &[], non_ok_blk, &[]);
 
         self.b.switch_to_block(non_ok_blk);
+        let saved_sp_aligned = self.sp_aligned_known;
         self.materialize_pending_into_nzcv();
         let is_smc = self
             .b
@@ -1946,6 +1950,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 .ins()
                 .jump(self.exit_blk, &[pc.into(), extra.into(), code.into()]);
         }
+        self.sp_aligned_known = saved_sp_aligned;
     }
 
     /// Handles a helper returning `STATUS_OK`, `STATUS_SMC`, or `STATUS_FAULT`
@@ -2598,7 +2603,12 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     } else {
                         self.b.ins().uextend(I64, res_op)
                     };
+                    let keep_sp_align =
+                        self.sp_aligned_known && rd == 31 && rn == 31 && (imm & 15 == 0);
                     self.set_reg_sp(rd, res);
+                    if keep_sp_align {
+                        self.sp_aligned_known = true;
+                    }
                 } else {
                     let ty = if wide { I64 } else { I32 };
                     let b_op = self.b.ins().iconst(ty, imm as i64);
@@ -3376,7 +3386,11 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     self.set_reg(rt2, v2);
                 }
                 if let Some(wb) = writeback {
+                    let keep_sp_align = self.sp_aligned_known && rn == 31 && (offset & 15 == 0);
                     self.set_reg_sp(rn, wb);
+                    if keep_sp_align {
+                        self.sp_aligned_known = true;
+                    }
                 }
             }
             Insn::StorePair {
@@ -3390,6 +3404,8 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             } => {
                 let (va, writeback) =
                     self.emit_address(rn, Address::Immediate { offset, index }, pos);
+                let keep_sp_align =
+                    self.sp_aligned_known && rn == 31 && writeback.is_some() && (offset & 15 == 0);
                 let wb_pair = writeback.map(|wb| (rn, wb));
                 if vector {
                     self.emit_vstore_pair(va, size, rt, rt2, wb_pair, pos);
@@ -3397,6 +3413,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     let v1 = self.get_reg(rt);
                     let v2 = self.get_reg(rt2);
                     self.emit_store_pair(va, size, v1, v2, wb_pair, pos);
+                }
+                if keep_sp_align {
+                    self.sp_aligned_known = true;
                 }
             }
             Insn::System {
@@ -4009,6 +4028,7 @@ impl Compiler {
                 gpr_vars,
                 v_vars,
                 sp_var,
+                sp_aligned_known: false,
                 nzcv_var,
                 pending_flags: PendingFlags::None,
                 countdown_var,
@@ -4025,6 +4045,7 @@ impl Compiler {
             for (i, blk) in region.as_slice().iter().enumerate() {
                 env.b.switch_to_block(clif_blocks.entries[i].1);
                 env.pending_flags = PendingFlags::None;
+                env.sp_aligned_known = false;
                 let block_insns = (blk.end - blk.start) as i64;
                 let mut terminated = false;
                 let mut idx = blk.start;
@@ -4093,7 +4114,9 @@ impl Compiler {
             env.b.switch_to_block(probe_blk);
             let mem = MemFlagsData::trusted();
             let l1_ptr = env.b.ins().load(I64, mem, env.cpu_ptr, OFF_L1_PTR);
-            let shifted = env.b.ins().ishl_imm_u(next_pc, 2);
+            let hi = env.b.ins().ushr_imm_u(next_pc, 16);
+            let mixed = env.b.ins().bxor(next_pc, hi);
+            let shifted = env.b.ins().ishl_imm_u(mixed, 2);
             let slot_off = env
                 .b
                 .ins()
