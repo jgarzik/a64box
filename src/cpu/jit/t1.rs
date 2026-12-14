@@ -1,56 +1,66 @@
-//! Single-pass multi-block baseline A64 → x86-64-v3 JIT emitter (T1).
+//! Single-pass zero-prologue persistent-frame A64 → x86-64-v3 JIT emitter (T1).
 //!
-//! Bridges the T0 interpreter and T2 Cranelift optimizer: compiles warm
-//! intra-page regions (up to 4 basic blocks / 64 instructions) synchronously
-//! in ~1–3 µs using the exact same [`super::JitFn`] / `WxArena` / `JitL1`
-//! tail-call ABI as T2. All T1 blocks share one permanent 4 KiB trampoline
-//! page (epilogues, slow-memory helpers, direct-link patching, and T2
-//! promotion) so T1 code stays tiny (~150–250 B/region) and never thrashes
-//! the W^X code cache.
+//! Compiles warm and pure-scalar hot intra-page regions (up to 16 basic blocks /
+//! 256 instructions / 8 direct exits) synchronously in ~1–3 µs inside one shared
+//! `enter_t1` persistent host frame (`CPU_REG=r12`, `BOARD_REG=r13`,
+//! `ENTRY_PC_REG=r14`, `COUNTDOWN_REG=ebx`, `USER_TLB_REG=r15`, `SP_REG=rbp`),
+//! bridging seamlessly to/from T2 Cranelift via `ENTRY_TIER2_BIT` in `JitL1` /
+//! `RsbEntry`. All T1 blocks share one permanent 4 KiB trampoline page
+//! (frame entry, epilogues, slow-memory helpers, direct-link patching, and
+//! selective T2 promotion) so T1 code stays compact and L1i-friendly.
 
+use super::super::TIMER_HZ;
 use super::super::decode::{
     Address, BarrierKind, Binary, Bitfield, Data, Index, Insn, Logic, MoveWide, Multiply, Select,
     Shift, Unary,
 };
 use super::super::mmu::Access;
-use super::super::sysreg::{DCZID, DCZID_EL0, NZCV, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0};
+use super::super::sysreg::{
+    CNTFRQ_EL0, CTR, CTR_EL0, CURRENT_EL, DCZID, DCZID_EL0, ELR_EL1, ESR_EL1, FAR_EL1, NZCV,
+    SP_EL0, SPSR_EL1, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0, TTBR0_EL1, TTBR1_EL1, VBAR_EL1,
+};
 use super::lift::{
-    FLAG_FP_ENABLED, FLAG_SP_ALIGN, FLAG_USER, OFF_COUNTDOWN, OFF_L1_EPOCH, OFF_L1_PTR,
-    OFF_L1_RX_BASE, OFF_NZCV, OFF_PC, OFF_RSB, OFF_RSB_TOP, OFF_SP, OFF_T1_HITS, OFF_TLB_MASKS,
-    OFF_TLB_TABLES, OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0, OFF_V0, OFF_X0,
+    FLAG_EL0_VCT, FLAG_FP_ENABLED, FLAG_SP_ALIGN, FLAG_SP_SEL, FLAG_USER, OFF_BANKED_SP0,
+    OFF_COUNTDOWN, OFF_ELR, OFF_ESR, OFF_FAR, OFF_L1_EPOCH, OFF_L1_PTR, OFF_L1_RX_BASE, OFF_NZCV,
+    OFF_PC, OFF_RSB, OFF_RSB_TOP, OFF_SP, OFF_SPSR, OFF_T1_HITS, OFF_TLB_MASKS, OFF_TLB_TABLES,
+    OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0, OFF_TTBR0, OFF_TTBR1, OFF_V0, OFF_VBAR, OFF_X0,
 };
 use super::x64_asm::{Asm, Cc, Label, Reg};
 use super::{
     EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_SP_ALIGN, L1_SLOTS, RSB_SLOTS, STATUS_SMC,
-    jit_crc, jit_ldp_slow, jit_link_direct, jit_load_slow, jit_patch_rsb_slot, jit_promote_t1,
-    jit_store_slow, jit_stp_slow,
+    jit_crc, jit_ldp_slow, jit_link_direct, jit_link_direct_t1, jit_load_slow, jit_patch_rsb_slot,
+    jit_promote_t1, jit_store_slow, jit_stp_slow,
 };
 
-const T1_MAX_BLOCKS: usize = 4;
-const T1_MAX_INSNS: usize = 64;
-const T1_MAX_DIRECT_EXITS: usize = 2;
+const T1_MAX_BLOCKS: usize = 16;
+const T1_MAX_INSNS: usize = 256;
+const T1_MAX_DIRECT_EXITS: usize = 8;
+const T1_MAX_MEM_RUN: usize = 8;
 
 // Stack frame layout (`sub rsp, 24` after 6 callee-saved pushes -> 16B aligned).
 const FRAME_BYTES: i32 = 24;
 const STACK_SCRATCH: i32 = 8; // temporary spill across cold `rsb_patch` calls on `BLR`
 
-// Fixed pinned callee-saved host registers across the entire T1 function.
+// Fixed pinned callee-saved host registers across the entire persistent T1 frame.
 const CPU_REG: Reg = Reg::R12;
 const BOARD_REG: Reg = Reg::R13;
 const ENTRY_PC_REG: Reg = Reg::R14;
 const USER_TLB_REG: Reg = Reg::R15;
 const COUNTDOWN_REG: Reg = Reg::Rbx;
+const SP_REG: Reg = Reg::Rbp;
 
-// Four-slot 1-pass dirty guest GPR cache (`X0..X30` and `SP = 31`).
+// Four-slot 1-pass dirty guest GPR cache (`X0..X30`; `SP` is pinned in `SP_REG`).
 const CACHE_REGS: [Reg; 4] = [Reg::R8, Reg::R9, Reg::R10, Reg::R11];
 
 /// Shared permanent T1 trampoline entry addresses (allocated once per `JitCache`).
 #[derive(Clone, Copy)]
 pub struct T1Trampolines {
+    pub enter_t1: usize,
     pub epilogue: usize,
     pub epilogue_ret: usize,
     pub promote: usize,
     pub link_direct: usize,
+    pub link_direct_t1: usize,
     pub rsb_patch: usize,
     pub load_miss: usize,
     pub store_miss: usize,
@@ -60,9 +70,11 @@ pub struct T1Trampolines {
 
 /// Offsets inside the permanent 4 KiB T1 trampoline buffer.
 pub struct T1TrampOffsets {
+    pub enter_t1_off: usize,
     pub ret_off: usize,
     pub promote_off: usize,
     pub link_direct_off: usize,
+    pub link_direct_t1_off: usize,
     pub rsb_patch_off: usize,
     pub load_miss_off: usize,
     pub store_miss_off: usize,
@@ -72,16 +84,15 @@ pub struct T1TrampOffsets {
 
 /// Generates all shared permanent T1/T2 trampolines into one compact buffer (<1.5 KiB).
 pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
-    let mut a = Asm::with_capacity(1024);
+    let mut a = Asm::with_capacity(1280);
     let l1_probe_lbl = a.label();
     let ret_lbl = a.label();
     let tail_chain_lbl = a.label();
+    let chain_t2_lbl = a.label();
 
-    // 1. `epilogue` (offset 0):
-    //    rax = next_pc, rcx = extra_retired, rdx = exit_code, rsi = flags.
+    // 1. `epilogue` (offset 0): zero-prologue T1 persistent-frame exit / chain.
+    //    In: rax = next_pc, rcx = extra_retired, rdx = exit_code, rsi = flags.
     a.sub_rr(false, COUNTDOWN_REG, Reg::Rcx);
-    a.mov_mr(true, CPU_REG, OFF_PC, Reg::Rax);
-    a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
 
     a.test_rr(true, Reg::Rdx, Reg::Rdx);
     a.jcc(Cc::Ne, ret_lbl);
@@ -102,25 +113,58 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.cmp_rm(false, Reg::Rdi, Reg::Rcx, 8);
     a.jcc(Cc::Ne, ret_lbl);
 
-    a.mov_rm(false, Reg::Rax, Reg::Rcx, 12);
+    a.mov_rm(false, Reg::Rdi, Reg::Rcx, 12);
     a.bind(tail_chain_lbl);
-    a.add_rm(true, Reg::Rax, CPU_REG, OFF_L1_RX_BASE);
+    a.test_rr(false, Reg::Rdi, Reg::Rdi);
+    a.jcc(Cc::S, chain_t2_lbl);
+    // Fast path (T1 -> T1): stay inside the persistent frame with zero push/pop!
+    a.mov_rr(true, ENTRY_PC_REG, Reg::Rax);
+    a.add_rm(true, Reg::Rdi, CPU_REG, OFF_L1_RX_BASE);
+    a.jmp_reg(Reg::Rdi);
+
+    // Bridge (T1 -> T2 Cranelift): commit PC/countdown/SP, tear down T1 frame, tail-jump.
+    a.bind(chain_t2_lbl);
+    a.and_ri(false, Reg::Rdi, 0x7fff_ffff);
+    a.add_rm(true, Reg::Rdi, CPU_REG, OFF_L1_RX_BASE);
+    a.mov_mr(true, CPU_REG, OFF_PC, Reg::Rax);
+    a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
+    a.mov_mr(true, CPU_REG, OFF_SP, SP_REG);
+    a.mov_rr(true, Reg::Rdx, Reg::Rdi);
     a.mov_rr(true, Reg::Rdi, CPU_REG);
     a.mov_rr(true, Reg::Rsi, BOARD_REG);
     emit_teardown(&mut a);
-    a.jmp_reg(Reg::Rax);
+    a.jmp_reg(Reg::Rdx);
 
     a.bind(ret_lbl);
+    a.mov_mr(true, CPU_REG, OFF_PC, Reg::Rax);
+    a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
+    a.mov_mr(true, CPU_REG, OFF_SP, SP_REG);
     a.mov_rr(true, Reg::Rax, Reg::Rdx);
     emit_teardown(&mut a);
     a.ret();
+
+    // 1a. `enter_t1`: single-entry persistent T1 frame (`extern "C" fn(cpu, board, entry) -> u64`).
+    //     Saves callee-saved regs ONCE per slice and pins CPU/BOARD/PC/COUNTDOWN/USER_TLB_MASK/SP.
+    let enter_t1_off = a.pos();
+    a.push(Reg::Rbp);
+    a.push(Reg::Rbx);
+    a.push(Reg::R12);
+    a.push(Reg::R13);
+    a.push(Reg::R14);
+    a.push(Reg::R15);
+    a.sub_ri(true, Reg::Rsp, FRAME_BYTES);
+    a.mov_rr(true, CPU_REG, Reg::Rdi);
+    a.mov_rr(true, BOARD_REG, Reg::Rsi);
+    a.mov_rm(true, ENTRY_PC_REG, CPU_REG, OFF_PC);
+    a.mov_rm(false, COUNTDOWN_REG, CPU_REG, OFF_COUNTDOWN);
+    a.mov_rm(true, USER_TLB_REG, CPU_REG, OFF_TLB_MASKS);
+    a.mov_rm(true, SP_REG, CPU_REG, OFF_SP);
+    a.jmp_reg(Reg::Rdx);
 
     // 1b. `epilogue_ret`: Software RSB pop for `RET`, falling straight into `l1_probe_lbl` on miss.
     //     In: rax = next_pc, rcx = extra_retired, rdx = 0 (EXIT_CONTINUE), rsi = flags.
     let ret_off = a.pos();
     a.sub_rr(false, COUNTDOWN_REG, Reg::Rcx);
-    a.mov_mr(true, CPU_REG, OFF_PC, Reg::Rax);
-    a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
     a.test_rr(false, COUNTDOWN_REG, COUNTDOWN_REG);
     a.jcc(Cc::Le, ret_lbl);
 
@@ -137,7 +181,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.or_rr(false, Reg::Rdi, Reg::Rsi);
     a.cmp_rm(false, Reg::Rdi, Reg::Rcx, 8);
     a.jcc(Cc::Ne, l1_probe_lbl);
-    a.mov_rm(false, Reg::Rax, Reg::Rcx, 12);
+    a.mov_rm(false, Reg::Rdi, Reg::Rcx, 12);
     a.jmp(tail_chain_lbl);
 
     // 2. `promote`: called at T1 prologue (`r8..r11` empty), `rcx = flags`.
@@ -153,7 +197,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.add_ri(true, Reg::Rsp, 8);
     a.ret();
 
-    // 2b. `link_direct`: shared by both T1 and T2 unpatched intra-page exit stubs.
+    // 2b. `link_direct`: T2 unpatched intra-page exit stubs (SysV frame already torn down).
     //     In: rdi = cpu, rsi = board, rdx = patch_rx_addr, rcx = meta, rsp % 16 == 8.
     let link_direct_off = a.pos();
     let link_ret_lbl = a.label();
@@ -169,6 +213,38 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.jcc(Cc::E, link_ret_lbl);
     a.jmp_reg(Reg::Rax);
     a.bind(link_ret_lbl);
+    a.ret();
+
+    // 2b'. `link_direct_t1`: T1 unpatched intra-page exit stubs (persistent T1 frame active).
+    //      In: r14 = target_va, rdx = patch_rx_addr, rcx = meta, rsp % 16 == 0.
+    let link_direct_t1_off = a.pos();
+    let link_t1_miss_lbl = a.label();
+    let link_t1_t2_lbl = a.label();
+    a.mov_mr(true, CPU_REG, OFF_PC, ENTRY_PC_REG);
+    a.mov_rr(true, Reg::Rdi, CPU_REG);
+    a.mov_rr(true, Reg::Rsi, BOARD_REG);
+    a.mov_ri64(Reg::Rax, jit_link_direct_t1 as *const () as usize as u64);
+    a.call_reg(Reg::Rax);
+    a.test_rr(true, Reg::Rax, Reg::Rax);
+    a.jcc(Cc::E, link_t1_miss_lbl);
+    a.test_ri(false, Reg::Rax, 1);
+    a.jcc(Cc::Ne, link_t1_t2_lbl);
+    // Target is T1 zero-prologue: jump straight in, preserving persistent frame and `r14`.
+    a.jmp_reg(Reg::Rax);
+    a.bind(link_t1_t2_lbl);
+    a.sub_ri(true, Reg::Rax, 1);
+    a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
+    a.mov_mr(true, CPU_REG, OFF_SP, SP_REG);
+    a.mov_rr(true, Reg::Rdx, Reg::Rax);
+    a.mov_rr(true, Reg::Rdi, CPU_REG);
+    a.mov_rr(true, Reg::Rsi, BOARD_REG);
+    emit_teardown(&mut a);
+    a.jmp_reg(Reg::Rdx);
+    a.bind(link_t1_miss_lbl);
+    a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
+    a.mov_mr(true, CPU_REG, OFF_SP, SP_REG);
+    a.xor_rr(false, Reg::Rax, Reg::Rax);
+    emit_teardown(&mut a);
     a.ret();
 
     // 2c. `rsb_patch`: called from T1 `BL`/`BLR` cold path (cache already flushed).
@@ -254,9 +330,11 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.ret();
 
     let offsets = T1TrampOffsets {
+        enter_t1_off,
         ret_off,
         promote_off,
         link_direct_off,
+        link_direct_t1_off,
         rsb_patch_off,
         load_miss_off,
         store_miss_off,
@@ -334,10 +412,22 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
         }
         | Insn::Barrier(BarrierKind::DmbLd | BarrierKind::DmbSt | BarrierKind::DmbFull) => true,
         Insn::Hint(h) => h != 1 && h != 2,
-        Insn::System { read, key, .. } => match key {
+        Insn::System {
+            read: true, key, ..
+        } => match key {
+            TPIDR_EL0 | TPIDRRO_EL0 | NZCV | DCZID_EL0 => true,
+            TPIDR_EL1 | CURRENT_EL | CTR_EL0 | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1
+            | VBAR_EL1 | TTBR0_EL1 | TTBR1_EL1 => !user,
+            CNTFRQ_EL0 => !user || (flags & FLAG_EL0_VCT != 0),
+            SP_EL0 => !user && (flags & FLAG_SP_SEL != 0),
+            _ => false,
+        },
+        Insn::System {
+            read: false, key, ..
+        } => match key {
             TPIDR_EL0 | NZCV => true,
-            TPIDRRO_EL0 | DCZID_EL0 => read,
-            TPIDR_EL1 => !user,
+            TPIDR_EL1 | TPIDRRO_EL0 | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1 => !user,
+            SP_EL0 => !user && (flags & FLAG_SP_SEL != 0),
             _ => false,
         },
         _ => false,
@@ -414,6 +504,10 @@ struct T1Block {
 struct T1Region {
     blocks: [T1Block; T1_MAX_BLOCKS],
     len: usize,
+    /// True if any edge in this region stops at an instruction that T2 Cranelift
+    /// lifts natively (`SIMD`, `FP`, `Crypto`, `LSE`, `LL/SC`, `CNTVCT`, `DC ZVA`)
+    /// so promoting this region to T2 avoids falling back or bouncing across tiers.
+    needs_t2: bool,
 }
 
 /// Discovers up to `T1_MAX_BLOCKS` reachable intra-page basic blocks without
@@ -427,13 +521,19 @@ fn discover_t1_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Opti
     let mut n_leaders = 1usize;
     let mut head = 0usize;
     let mut visited = 0usize;
+    let mut needs_t2 = false;
 
-    let push = |leaders: &mut [usize; T1_MAX_BLOCKS], n: &mut usize, t: usize| {
-        if *n < T1_MAX_BLOCKS && is_lifted(insns[t], flags) && !leaders[..*n].contains(&t) {
-            leaders[*n] = t;
-            *n += 1;
-        }
-    };
+    let push =
+        |leaders: &mut [usize; T1_MAX_BLOCKS], n: &mut usize, needs_t2: &mut bool, t: usize| {
+            if is_lifted(insns[t], flags) {
+                if *n < T1_MAX_BLOCKS && !leaders[..*n].contains(&t) {
+                    leaders[*n] = t;
+                    *n += 1;
+                }
+            } else if super::lift::is_lifted(insns[t], flags) {
+                *needs_t2 = true;
+            }
+        };
 
     while head < n_leaders {
         let mut idx = leaders[head];
@@ -441,6 +541,9 @@ fn discover_t1_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Opti
         while idx < 1024 && visited < T1_MAX_INSNS {
             let insn = insns[idx];
             if !is_lifted(insn, flags) {
+                if super::lift::is_lifted(insn, flags) {
+                    needs_t2 = true;
+                }
                 break;
             }
             visited += 1;
@@ -450,7 +553,7 @@ fn discover_t1_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Opti
                     offset,
                 } => {
                     if let Some(t) = page_target_idx(idx, offset) {
-                        push(&mut leaders, &mut n_leaders, t);
+                        push(&mut leaders, &mut n_leaders, &mut needs_t2, t);
                     }
                     break;
                 }
@@ -459,10 +562,10 @@ fn discover_t1_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Opti
                 | Insn::CompareBranch { offset, .. }
                 | Insn::TestBranch { offset, .. } => {
                     if let Some(t) = page_target_idx(idx, offset) {
-                        push(&mut leaders, &mut n_leaders, t);
+                        push(&mut leaders, &mut n_leaders, &mut needs_t2, t);
                     }
                     if idx + 1 < 1024 {
-                        push(&mut leaders, &mut n_leaders, idx + 1);
+                        push(&mut leaders, &mut n_leaders, &mut needs_t2, idx + 1);
                     }
                     break;
                 }
@@ -508,6 +611,7 @@ fn discover_t1_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Opti
     Some(T1Region {
         blocks,
         len: n_blocks,
+        needs_t2,
     })
 }
 
@@ -626,6 +730,220 @@ enum WritebackKind {
     Post(u8, i32),
 }
 
+#[derive(Clone, Copy)]
+enum T1MemRunOp {
+    Load {
+        size: u8,
+        data: Data,
+        rt: u8,
+    },
+    LoadPair {
+        size: u8,
+        signed: bool,
+        rt: u8,
+        rt2: u8,
+    },
+    Store {
+        size: u8,
+        rt: u8,
+    },
+    StorePair {
+        size: u8,
+        rt: u8,
+        rt2: u8,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct T1MemRunItem {
+    off: i64,
+    op: T1MemRunOp,
+}
+
+#[derive(Clone, Copy)]
+struct T1MemRun {
+    is_write: bool,
+    rn: u8,
+    pre_off: i64,
+    post_off: i64,
+    min_off: i64,
+    span: i64,
+    items: [T1MemRunItem; T1_MAX_MEM_RUN],
+    len: usize,
+}
+
+/// Detects a run of 2..=`T1_MAX_MEM_RUN` consecutive same-base, same-direction
+/// integer scalar/pair loads or stores within a single 4 KiB window so they
+/// share one inline software TLB probe.
+fn detect_t1_mem_run(insns: &[Insn; 1024], start: usize, end: usize) -> Option<T1MemRun> {
+    if end - start < 2 {
+        return None;
+    }
+    let mut is_write = false;
+    let mut rn = 0u8;
+    let mut pre_off = 0i64;
+    let mut post_off = 0i64;
+    let mut min_off = i64::MAX;
+    let mut max_end = i64::MIN;
+    let mut items = [T1MemRunItem {
+        off: 0,
+        op: T1MemRunOp::Store { size: 0, rt: 31 },
+    }; T1_MAX_MEM_RUN];
+    let mut len = 0usize;
+
+    let mut idx = start;
+    while idx < end && len < T1_MAX_MEM_RUN {
+        let (w, base, addr, access_bytes, op, clobbers_base, reads_base) = match insns[idx] {
+            Insn::Load {
+                size,
+                data: data @ (Data::Zero | Data::Sign32 | Data::Sign64),
+                rt,
+                rn: r,
+                address,
+                unprivileged: false,
+            } => (
+                false,
+                r,
+                address,
+                1i64 << size,
+                T1MemRunOp::Load { size, data, rt },
+                r < 31 && rt == r,
+                false,
+            ),
+            Insn::LoadPair {
+                size: size @ (2 | 3),
+                data: data @ (Data::Zero | Data::Sign64),
+                rt,
+                rt2,
+                rn: r,
+                offset,
+                index,
+            } => (
+                false,
+                r,
+                Address::Immediate { offset, index },
+                2i64 << size,
+                T1MemRunOp::LoadPair {
+                    size,
+                    signed: data == Data::Sign64,
+                    rt,
+                    rt2,
+                },
+                r < 31 && (rt == r || rt2 == r),
+                false,
+            ),
+            Insn::Store {
+                size,
+                vector: false,
+                rt,
+                rn: r,
+                address,
+                unprivileged: false,
+            } => (
+                true,
+                r,
+                address,
+                1i64 << size,
+                T1MemRunOp::Store { size, rt },
+                false,
+                r < 31 && rt == r,
+            ),
+            Insn::StorePair {
+                size: size @ (2 | 3),
+                vector: false,
+                rt,
+                rt2,
+                rn: r,
+                offset,
+                index,
+            } => (
+                true,
+                r,
+                Address::Immediate { offset, index },
+                2i64 << size,
+                T1MemRunOp::StorePair { size, rt, rt2 },
+                false,
+                r < 31 && (rt == r || rt2 == r),
+            ),
+            _ => break,
+        };
+        let Address::Immediate { offset, index } = addr else {
+            break;
+        };
+        let off64 = offset as i64;
+        if len == 0 {
+            is_write = w;
+            rn = base;
+            let eff_off = match index {
+                Index::Offset => off64,
+                Index::Pre => {
+                    pre_off = off64;
+                    0
+                }
+                Index::Post => break, // Post-index on item 0 mutates base immediately.
+            };
+            if ((clobbers_base || reads_base) && pre_off != 0) || (rn == 31 && (pre_off & 15) != 0)
+            {
+                break;
+            }
+            min_off = eff_off;
+            max_end = eff_off + access_bytes - 1;
+            items[0] = T1MemRunItem { off: eff_off, op };
+            len = 1;
+            if clobbers_base {
+                break;
+            }
+        } else {
+            if w != is_write || base != rn {
+                break;
+            }
+            if pre_off != 0 && reads_base {
+                break;
+            }
+            let (eff_off, stop_after) = match index {
+                Index::Offset => (off64, false),
+                Index::Post => {
+                    if pre_off != 0 || clobbers_base {
+                        break;
+                    }
+                    post_off = off64;
+                    (0, true)
+                }
+                Index::Pre => break,
+            };
+            if clobbers_base && pre_off != 0 {
+                break;
+            }
+            let next_min = min_off.min(eff_off);
+            let next_max = max_end.max(eff_off + access_bytes - 1);
+            if next_max - next_min >= 4096 {
+                break;
+            }
+            min_off = next_min;
+            max_end = next_max;
+            items[len] = T1MemRunItem { off: eff_off, op };
+            len += 1;
+            if stop_after || clobbers_base {
+                break;
+            }
+        }
+        idx += 1;
+    }
+    if len < 2 {
+        return None;
+    }
+    Some(T1MemRun {
+        is_write,
+        rn,
+        pre_off,
+        post_off,
+        min_off,
+        span: max_end - min_off + 1,
+        items,
+        len,
+    })
+}
+
 enum ColdStub {
     Exit {
         lbl: Label,
@@ -687,6 +1005,16 @@ enum ColdStub {
         merge: Label,
         slot_lbl: Label,
     },
+    MemRunMiss {
+        lbl: Label,
+        merge: Label,
+        idx: usize,
+        retired_before: i64,
+        user: bool,
+        run: T1MemRun,
+        cache_before: RegCache,
+        cache_after: RegCache,
+    },
 }
 
 /// Reusable single-pass T1 x86-64-v3 compiler state (one per vCPU).
@@ -698,17 +1026,18 @@ pub struct T1Compiler {
 impl Default for T1Compiler {
     fn default() -> Self {
         Self {
-            asm: Asm::with_capacity(2048),
-            stubs: Vec::with_capacity(16),
+            asm: Asm::with_capacity(4096),
+            stubs: Vec::with_capacity(32),
         }
     }
 }
 
 impl T1Compiler {
-    /// Compiles an intra-page multi-block region (up to 4 blocks / 64 insns)
-    /// starting at `start_idx` into x86-64-v3 code matching [`super::JitFn`].
-    /// When `promote_slot` is `Some(s)`, emits a deterministic 64-hit T1 → T2
-    /// tier-up counter on `cpu.jit.t1_hits[s]`.
+    /// Compiles an intra-page multi-block region (up to 16 blocks / 256 insns)
+    /// starting at `start_idx` into zero-prologue persistent-frame x86-64-v3 code
+    /// entered via `T1Trampolines::enter_t1`. When `promote_slot` is `Some(s)` and
+    /// the region reaches a T2-only instruction, emits a deterministic 256-hit
+    /// T1 → T2 promotion counter on `cpu.jit.t1_hits[s]`.
     pub fn compile_block(
         &mut self,
         insns: &[Insn; 1024],
@@ -748,7 +1077,8 @@ impl T1Compiler {
             tramp,
         };
 
-        env.emit_prologue(promote_slot);
+        let effective_promote = if region.needs_t2 { promote_slot } else { None };
+        env.emit_prologue(effective_promote);
         // Jump straight to entry block if `start_idx` is not the lowest-address block.
         if region.blocks[0].start != start_idx {
             let entry_lbl = env.find_block_label(start_idx).unwrap();
@@ -768,6 +1098,11 @@ impl T1Compiler {
             while idx < blk.end {
                 let next = (idx + 1 < blk.end).then(|| insns[idx + 1]);
                 let retired_before = (idx - blk.start) as i64;
+                if let Some(run) = detect_t1_mem_run(insns, idx, blk.end) {
+                    env.emit_mem_run(run, idx, retired_before);
+                    idx += run.len;
+                    continue;
+                }
                 if let Some(consumed) =
                     env.try_emit_fused_flag_pair(insns, idx, blk.end, block_insns, next)
                 {
@@ -840,22 +1175,9 @@ impl T1Env<'_> {
     }
 
     fn emit_prologue(&mut self, promote_slot: Option<usize>) {
-        self.a.push(Reg::Rbp);
-        self.a.mov_rr(true, Reg::Rbp, Reg::Rsp);
-        self.a.push(Reg::Rbx);
-        self.a.push(Reg::R12);
-        self.a.push(Reg::R13);
-        self.a.push(Reg::R14);
-        self.a.push(Reg::R15);
-        self.a.sub_ri(true, Reg::Rsp, FRAME_BYTES);
-
-        self.a.mov_rr(true, CPU_REG, Reg::Rdi);
-        self.a.mov_rr(true, BOARD_REG, Reg::Rsi);
-        self.a.mov_rm(true, ENTRY_PC_REG, CPU_REG, OFF_PC);
-        self.a.mov_rm(false, COUNTDOWN_REG, CPU_REG, OFF_COUNTDOWN);
-        if self.user() {
-            self.a.mov_rm(true, USER_TLB_REG, CPU_REG, OFF_TLB_MASKS);
-        }
+        // Zero-prologue persistent T1 frame: `enter_t1` already saved callee-saved
+        // registers and pinned `CPU_REG`, `BOARD_REG`, `ENTRY_PC_REG`, `COUNTDOWN_REG`,
+        // `USER_TLB_REG`, and `SP_REG` once for the entire execution slice.
         if let Some(slot) = promote_slot {
             let stub_lbl = self.a.label();
             let ret_lbl = self.a.label();
@@ -972,6 +1294,10 @@ impl T1Env<'_> {
     }
 
     fn read_sp_into(&mut self, r: u8, dst: Reg, avoid: Option<usize>) {
+        if r == 31 {
+            self.a.mov_rr(true, dst, SP_REG);
+            return;
+        }
         let (_, h) = self.cache.get(self.a, r, avoid);
         self.a.mov_rr(true, dst, h);
     }
@@ -987,6 +1313,8 @@ impl T1Env<'_> {
     fn write_sp(&mut self, rd: u8, src: Reg) {
         if rd == 31 {
             self.sp_aligned_known = false;
+            self.a.mov_rr(true, SP_REG, src);
+            return;
         }
         self.cache.set(self.a, rd, src);
     }
@@ -1418,7 +1746,7 @@ impl T1Env<'_> {
     /// Emits an edge from `src_idx` to an intra-page target `target_idx` (or
     /// region exit to `next_pc_idx` if `target_idx` is outside the region).
     fn try_emit_direct_exit(&mut self, target_idx: usize, block_insns: i64) -> bool {
-        if self.tramp.link_direct == 0
+        if self.tramp.link_direct_t1 == 0
             || self.direct_exits >= T1_MAX_DIRECT_EXITS
             || !super::is_lifted(self.insns[target_idx], self.flags)
         {
@@ -1558,6 +1886,17 @@ impl T1Env<'_> {
     ) -> WritebackKind {
         match address {
             Address::Immediate { offset, index } => {
+                if rn == 31
+                    && matches!(index, Index::Offset)
+                    && (!self.sp_align() || self.sp_aligned_known)
+                {
+                    if offset != 0 {
+                        self.a.lea(Reg::Rdx, SP_REG, offset);
+                    } else {
+                        self.a.mov_rr(true, Reg::Rdx, SP_REG);
+                    }
+                    return WritebackKind::None;
+                }
                 self.emit_base(rn, Reg::Rdx, idx, retired_before);
                 match index {
                     Index::Offset => {
@@ -1614,6 +1953,19 @@ impl T1Env<'_> {
                 rn,
                 imm,
             } => {
+                if !flags && wide && rd == 31 && rn == 31 {
+                    if imm != 0 {
+                        if sub {
+                            self.a.sub_ri(true, SP_REG, imm as i32);
+                        } else {
+                            self.a.add_ri(true, SP_REG, imm as i32);
+                        }
+                        if imm & 15 != 0 {
+                            self.sp_aligned_known = false;
+                        }
+                    }
+                    return false;
+                }
                 self.read_sp_into(rn, Reg::Rax, None);
                 if sub {
                     self.a.sub_ri(wide, Reg::Rax, imm as i32);
@@ -2467,6 +2819,133 @@ impl T1Env<'_> {
         }
     }
 
+    /// Emits a fused memory run (`2..=T1_MAX_MEM_RUN` same-base scalar/pair loads
+    /// or stores) under one inline software TLB probe. On miss/cross-page/MMIO/SMC,
+    /// `ColdStub::MemRunMiss` replays items sequentially with exact fault/writeback
+    /// semantics and syncs `RegCache` before merging.
+    fn emit_mem_run(&mut self, run: T1MemRun, idx: usize, retired_before: i64) {
+        let user = self.user();
+        let access = if run.is_write {
+            Access::Write
+        } else {
+            Access::Read
+        };
+        let miss_lbl = self.a.label();
+        let merge_lbl = self.a.label();
+
+        // Compute `rdx = va_base = old_base + pre_off` (checking SP alignment once).
+        if run.rn == 31 && (!self.sp_align() || self.sp_aligned_known) {
+            if run.pre_off != 0 {
+                self.a.lea(Reg::Rdx, SP_REG, run.pre_off as i32);
+            } else {
+                self.a.mov_rr(true, Reg::Rdx, SP_REG);
+            }
+        } else {
+            self.emit_base(run.rn, Reg::Rdx, idx, retired_before);
+            if run.pre_off != 0 {
+                self.a.add_ri(true, Reg::Rdx, run.pre_off as i32);
+            }
+        }
+        // Snapshot `RegCache` AFTER `emit_base` (which may load `run.rn` and evict
+        // an older slot) so `MemRunMiss` flushes the exact live registers at `miss_lbl`.
+        let cache_before = self.cache;
+        // Compute `rax = va_min = va_base + min_off`, probe TLB into `rsi = host_min`.
+        if run.min_off != 0 {
+            self.a.lea(Reg::Rax, Reg::Rdx, run.min_off as i32);
+        } else {
+            self.a.mov_rr(true, Reg::Rax, Reg::Rdx);
+        }
+        self.emit_tlb_probe(Reg::Rax, Reg::Rsi, run.span, access, user, miss_lbl);
+
+        // Fast path: all `run.len` accesses hit one verified host RAM page.
+        for item in &run.items[..run.len] {
+            let d = (item.off - run.min_off) as i32;
+            match item.op {
+                T1MemRunOp::Load { size, data, rt } => {
+                    match (data, size) {
+                        (Data::Zero, 0) => self.a.movzx_rm8(Reg::Rax, Reg::Rsi, d),
+                        (Data::Zero, 1) => self.a.movzx_rm16(Reg::Rax, Reg::Rsi, d),
+                        (Data::Zero, 2) => self.a.mov_rm(false, Reg::Rax, Reg::Rsi, d),
+                        (Data::Zero, _) => self.a.mov_rm(true, Reg::Rax, Reg::Rsi, d),
+                        (Data::Sign64, 0) => self.a.movsx_rm8(true, Reg::Rax, Reg::Rsi, d),
+                        (Data::Sign64, 1) => self.a.movsx_rm16(true, Reg::Rax, Reg::Rsi, d),
+                        (Data::Sign64, 2) => self.a.movsxd_rm32(Reg::Rax, Reg::Rsi, d),
+                        (Data::Sign64, _) => self.a.mov_rm(true, Reg::Rax, Reg::Rsi, d),
+                        (Data::Sign32, 0) => self.a.movsx_rm8(false, Reg::Rax, Reg::Rsi, d),
+                        (Data::Sign32, 1) => self.a.movsx_rm16(false, Reg::Rax, Reg::Rsi, d),
+                        (Data::Sign32, _) => self.a.mov_rm(false, Reg::Rax, Reg::Rsi, d),
+                        (Data::Vector, _) => unreachable!(),
+                    }
+                    self.write_zr(rt, Reg::Rax);
+                }
+                T1MemRunOp::LoadPair {
+                    size,
+                    signed,
+                    rt,
+                    rt2,
+                } => {
+                    if size == 3 {
+                        self.a.mov_rm(true, Reg::Rax, Reg::Rsi, d);
+                        self.a.mov_rm(true, Reg::Rcx, Reg::Rsi, d + 8);
+                    } else if signed {
+                        self.a.movsxd_rm32(Reg::Rax, Reg::Rsi, d);
+                        self.a.movsxd_rm32(Reg::Rcx, Reg::Rsi, d + 4);
+                    } else {
+                        self.a.mov_rm(false, Reg::Rax, Reg::Rsi, d);
+                        self.a.mov_rm(false, Reg::Rcx, Reg::Rsi, d + 4);
+                    }
+                    self.write_zr(rt, Reg::Rax);
+                    self.write_zr(rt2, Reg::Rcx);
+                }
+                T1MemRunOp::Store { size, rt } => {
+                    self.read_zr_into(rt, Reg::Rax, None);
+                    match size {
+                        0 => self.a.mov_mr8(Reg::Rsi, d, Reg::Rax),
+                        1 => self.a.mov_mr16(Reg::Rsi, d, Reg::Rax),
+                        2 => self.a.mov_mr(false, Reg::Rsi, d, Reg::Rax),
+                        _ => self.a.mov_mr(true, Reg::Rsi, d, Reg::Rax),
+                    }
+                }
+                T1MemRunOp::StorePair { size, rt, rt2 } => {
+                    self.read_zr_into(rt, Reg::Rax, None);
+                    self.read_zr_into(rt2, Reg::Rcx, None);
+                    if size == 3 {
+                        self.a.mov_mr(true, Reg::Rsi, d, Reg::Rax);
+                        self.a.mov_mr(true, Reg::Rsi, d + 8, Reg::Rcx);
+                    } else {
+                        self.a.mov_mr(false, Reg::Rsi, d, Reg::Rax);
+                        self.a.mov_mr(false, Reg::Rsi, d + 4, Reg::Rcx);
+                    }
+                }
+            }
+        }
+        // Apply base writeback on fast path after all memory accesses succeeded.
+        if run.pre_off != 0 || run.post_off != 0 {
+            let keep_sp =
+                self.sp_aligned_known && run.rn == 31 && ((run.pre_off + run.post_off) & 15 == 0);
+            if run.post_off != 0 {
+                self.a.add_ri(true, Reg::Rdx, run.post_off as i32);
+            }
+            self.write_sp(run.rn, Reg::Rdx);
+            if keep_sp {
+                self.sp_aligned_known = true;
+            }
+        }
+
+        let cache_after = self.cache;
+        self.stubs.push(ColdStub::MemRunMiss {
+            lbl: miss_lbl,
+            merge: merge_lbl,
+            idx,
+            retired_before,
+            user,
+            run,
+            cache_before,
+            cache_after,
+        });
+        self.a.bind(merge_lbl);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_scalar_load(
         &mut self,
@@ -2795,28 +3274,51 @@ impl T1Env<'_> {
     }
 
     fn emit_move_sys(&mut self, reg: u16, rt: u8, write: bool) {
-        match reg {
-            TPIDR_EL0 => {
-                if write {
-                    self.read_zr_into(rt, Reg::Rax, None);
-                    self.a.mov_mr(true, CPU_REG, OFF_TPIDR_EL0, Reg::Rax);
-                } else {
-                    self.a.mov_rm(true, Reg::Rax, CPU_REG, OFF_TPIDR_EL0);
-                    self.write_zr(rt, Reg::Rax);
-                }
-            }
-            TPIDRRO_EL0 => {
-                self.a.mov_rm(true, Reg::Rax, CPU_REG, OFF_TPIDRRO_EL0);
+        let off = match reg {
+            TPIDR_EL0 => Some(OFF_TPIDR_EL0),
+            TPIDRRO_EL0 => Some(OFF_TPIDRRO_EL0),
+            TPIDR_EL1 => Some(OFF_TPIDR_EL1),
+            SPSR_EL1 => Some(OFF_SPSR),
+            ELR_EL1 => Some(OFF_ELR),
+            ESR_EL1 => Some(OFF_ESR),
+            FAR_EL1 => Some(OFF_FAR),
+            SP_EL0 => Some(OFF_BANKED_SP0),
+            TTBR0_EL1 if !write => Some(OFF_TTBR0),
+            TTBR1_EL1 if !write => Some(OFF_TTBR1),
+            _ => None,
+        };
+        if let Some(off) = off {
+            if write {
+                self.read_zr_into(rt, Reg::Rax, None);
+                self.a.mov_mr(true, CPU_REG, off, Reg::Rax);
+            } else {
+                self.a.mov_rm(true, Reg::Rax, CPU_REG, off);
                 self.write_zr(rt, Reg::Rax);
             }
-            TPIDR_EL1 => {
+            return;
+        }
+        match reg {
+            VBAR_EL1 => {
                 if write {
                     self.read_zr_into(rt, Reg::Rax, None);
-                    self.a.mov_mr(true, CPU_REG, OFF_TPIDR_EL1, Reg::Rax);
+                    self.a.and_ri(true, Reg::Rax, !0x7ff);
+                    self.a.mov_mr(true, CPU_REG, OFF_VBAR, Reg::Rax);
                 } else {
-                    self.a.mov_rm(true, Reg::Rax, CPU_REG, OFF_TPIDR_EL1);
+                    self.a.mov_rm(true, Reg::Rax, CPU_REG, OFF_VBAR);
                     self.write_zr(rt, Reg::Rax);
                 }
+            }
+            CURRENT_EL => {
+                self.a.mov_ri32(Reg::Rax, 4);
+                self.write_zr(rt, Reg::Rax);
+            }
+            CTR_EL0 => {
+                self.a.mov_ri64(Reg::Rax, CTR);
+                self.write_zr(rt, Reg::Rax);
+            }
+            CNTFRQ_EL0 => {
+                self.a.mov_ri64(Reg::Rax, TIMER_HZ);
+                self.write_zr(rt, Reg::Rax);
             }
             DCZID_EL0 => {
                 self.a.mov_ri64(Reg::Rax, DCZID);
@@ -2962,29 +3464,27 @@ impl T1Env<'_> {
                     self.a.bind(lbl);
                     let cd_zero_lbl = self.a.label();
                     let patch_lbl = self.a.label();
-                    self.emit_insn_pc(Reg::Rax, target_idx);
-                    self.a.mov_ri32(Reg::Rcx, block_insns as u32);
-                    self.a.sub_rr(false, COUNTDOWN_REG, Reg::Rcx);
+                    self.a.sub_ri(false, COUNTDOWN_REG, block_insns as i32);
                     self.a.jcc(Cc::Le, cd_zero_lbl);
 
-                    // Fast path (`countdown > 0`): commit pc/countdown,
-                    // tear down frame, and execute the 8B-aligned patchable `JMP rel32`.
-                    self.a.mov_mr(true, CPU_REG, OFF_PC, Reg::Rax);
-                    self.a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
-                    self.a.mov_rr(true, Reg::Rdi, CPU_REG);
-                    self.a.mov_rr(true, Reg::Rsi, BOARD_REG);
-                    emit_teardown(self.a);
+                    // Fast path (`countdown > 0`): update `ENTRY_PC_REG` in-place and
+                    // execute the 8B-aligned patchable `JMP rel32` staying in the T1 frame!
+                    let delta = ((target_idx as i64) - (self.start_idx as i64)) * 4;
+                    if delta != 0 {
+                        self.a.add_ri(true, ENTRY_PC_REG, delta as i32);
+                    }
 
                     self.a.align(8);
                     self.a.bind(patch_lbl);
                     self.a.nop8();
                     self.a.lea_rip(Reg::Rdx, patch_lbl);
                     self.a.mov_ri32(Reg::Rcx, (1u32 << 8) | (self.flags as u32));
-                    self.a.mov_ri64(Reg::Rax, self.tramp.link_direct as u64);
+                    self.a.mov_ri64(Reg::Rax, self.tramp.link_direct_t1 as u64);
                     self.a.jmp_reg(Reg::Rax);
 
                     self.a.bind(cd_zero_lbl);
-                    self.a.add_rr(false, COUNTDOWN_REG, Reg::Rcx);
+                    self.emit_insn_pc(Reg::Rax, target_idx);
+                    self.a.xor_rr(false, Reg::Rcx, Reg::Rcx);
                     self.a.xor_rr(false, Reg::Rdx, Reg::Rdx);
                     self.a.jmp(self.exit_lbl);
                 }
@@ -3000,6 +3500,169 @@ impl T1Env<'_> {
                     self.a.mov_ri64(Reg::Rdi, self.tramp.rsb_patch as u64);
                     self.a.call_reg(Reg::Rdi);
                     self.a.mov_rr(false, Reg::Rcx, Reg::Rax);
+                    self.a.jmp(merge);
+                }
+                ColdStub::MemRunMiss {
+                    lbl,
+                    merge,
+                    idx,
+                    retired_before,
+                    user,
+                    run,
+                    cache_before,
+                    cache_after,
+                } => {
+                    self.a.bind(lbl);
+                    // Flush all pre-run dirty cache slots and preserve `va_base` (`rdx`) on stack.
+                    cache_before.emit_flush_snapshot(self.a);
+                    self.a.mov_mr(true, Reg::Rsp, STACK_SCRATCH, Reg::Rdx);
+
+                    for (k, item) in run.items[..run.len].iter().enumerate() {
+                        let cur_idx = idx + k;
+                        let cur_ret = retired_before + (k as i64);
+                        let item_wb = if k == 0 && run.pre_off != 0 {
+                            WritebackKind::Pre(run.rn)
+                        } else if k + 1 == run.len && run.post_off != 0 {
+                            WritebackKind::Post(run.rn, run.post_off as i32)
+                        } else {
+                            WritebackKind::None
+                        };
+                        self.a.mov_rm(true, Reg::Rdx, Reg::Rsp, STACK_SCRATCH);
+                        if item.off != 0 {
+                            self.a.add_ri(true, Reg::Rdx, item.off as i32);
+                        }
+                        match item.op {
+                            T1MemRunOp::Load { size, data, rt } => {
+                                self.a.mov_ri32(Reg::Rcx, 1u32 << size);
+                                self.a.mov_ri32(Reg::Rsi, user as u32);
+                                self.a.mov_ri64(Reg::Rax, self.tramp.load_miss as u64);
+                                self.a.call_reg(Reg::Rax);
+                                let fault_lbl = self.a.label();
+                                self.a.test_rr(true, Reg::Rax, Reg::Rax);
+                                self.a.jcc(Cc::Ne, fault_lbl);
+                                // `rcx` holds loaded value; sign-extend if needed and store to `Cpu`.
+                                match (data, size) {
+                                    (Data::Sign64, 0) => self.a.movsx_rr8(true, Reg::Rcx, Reg::Rcx),
+                                    (Data::Sign64, 1) => {
+                                        self.a.movsx_rr16(true, Reg::Rcx, Reg::Rcx)
+                                    }
+                                    (Data::Sign64, 2) => self.a.movsxd_rr32(Reg::Rcx, Reg::Rcx),
+                                    (Data::Sign32, 0) => {
+                                        self.a.movsx_rr8(false, Reg::Rcx, Reg::Rcx)
+                                    }
+                                    (Data::Sign32, 1) => {
+                                        self.a.movsx_rr16(false, Reg::Rcx, Reg::Rcx)
+                                    }
+                                    (Data::Sign32, _) => self.a.mov_rr(false, Reg::Rcx, Reg::Rcx),
+                                    _ => {}
+                                }
+                                if rt < 31 {
+                                    self.a.mov_mr(true, CPU_REG, gpr_off(rt), Reg::Rcx);
+                                }
+                                let next_lbl = self.a.label();
+                                self.a.jmp(next_lbl);
+                                self.a.bind(fault_lbl);
+                                self.emit_insn_pc(Reg::Rax, cur_idx);
+                                self.a.mov_ri32(Reg::Rcx, (cur_ret + 1) as u32);
+                                self.a.mov_ri32(Reg::Rdx, EXIT_FAULT as u32);
+                                self.a.jmp(self.exit_lbl);
+                                self.a.bind(next_lbl);
+                            }
+                            T1MemRunOp::LoadPair {
+                                size,
+                                signed,
+                                rt,
+                                rt2,
+                            } => {
+                                self.a.mov_ri32(Reg::Rcx, size as u32);
+                                self.a.mov_ri32(Reg::Rax, signed as u32);
+                                self.a.mov_ri32(Reg::Rsi, user as u32);
+                                self.a.mov_ri64(Reg::Rdi, self.tramp.ldp_miss as u64);
+                                self.a.call_reg(Reg::Rdi);
+                                let fault_lbl = self.a.label();
+                                self.a.test_rr(true, Reg::Rax, Reg::Rax);
+                                self.a.jcc(Cc::Ne, fault_lbl);
+                                if rt < 31 {
+                                    self.a.mov_mr(true, CPU_REG, gpr_off(rt), Reg::Rcx);
+                                }
+                                if rt2 < 31 {
+                                    self.a.mov_mr(true, CPU_REG, gpr_off(rt2), Reg::Rsi);
+                                }
+                                let next_lbl = self.a.label();
+                                self.a.jmp(next_lbl);
+                                self.a.bind(fault_lbl);
+                                self.emit_insn_pc(Reg::Rax, cur_idx);
+                                self.a.mov_ri32(Reg::Rcx, (cur_ret + 1) as u32);
+                                self.a.mov_ri32(Reg::Rdx, EXIT_FAULT as u32);
+                                self.a.jmp(self.exit_lbl);
+                                self.a.bind(next_lbl);
+                            }
+                            T1MemRunOp::Store { size, rt } => {
+                                if rt < 31 {
+                                    self.a.mov_rm(true, Reg::Rax, CPU_REG, gpr_off(rt));
+                                } else {
+                                    self.a.xor_rr(false, Reg::Rax, Reg::Rax);
+                                }
+                                self.a.mov_ri32(Reg::Rcx, 1u32 << size);
+                                self.a.mov_ri32(Reg::Rsi, user as u32);
+                                self.a.mov_ri64(Reg::Rdi, self.tramp.store_miss as u64);
+                                self.a.call_reg(Reg::Rdi);
+                                let next_lbl = self.a.label();
+                                self.emit_store_tramp_epilogue(next_lbl, cur_idx, cur_ret, item_wb);
+                                self.a.bind(next_lbl);
+                            }
+                            T1MemRunOp::StorePair { size, rt, rt2 } => {
+                                if rt < 31 {
+                                    self.a.mov_rm(true, Reg::Rax, CPU_REG, gpr_off(rt));
+                                } else {
+                                    self.a.xor_rr(false, Reg::Rax, Reg::Rax);
+                                }
+                                if rt2 < 31 {
+                                    self.a.mov_rm(true, Reg::Rsi, CPU_REG, gpr_off(rt2));
+                                } else {
+                                    self.a.xor_rr(false, Reg::Rsi, Reg::Rsi);
+                                }
+                                self.a
+                                    .mov_ri32(Reg::Rcx, (size as u32) | ((user as u32) << 8));
+                                self.a.mov_ri64(Reg::Rdi, self.tramp.stp_miss as u64);
+                                self.a.call_reg(Reg::Rdi);
+                                let next_lbl = self.a.label();
+                                self.emit_store_tramp_epilogue(next_lbl, cur_idx, cur_ret, item_wb);
+                                self.a.bind(next_lbl);
+                            }
+                        }
+                        // Commit item-scoped pre/post writeback immediately upon success so
+                        // any subsequent item fault observes exact architectural base state.
+                        match item_wb {
+                            WritebackKind::None => {}
+                            WritebackKind::Pre(r) => {
+                                if r == 31 {
+                                    self.a.mov_rr(true, SP_REG, Reg::Rdx);
+                                } else {
+                                    self.a.mov_mr(true, CPU_REG, gpr_off(r), Reg::Rdx);
+                                }
+                            }
+                            WritebackKind::Post(r, off) => {
+                                if off != 0 {
+                                    self.a.add_ri(true, Reg::Rdx, off);
+                                }
+                                if r == 31 {
+                                    self.a.mov_rr(true, SP_REG, Reg::Rdx);
+                                } else {
+                                    self.a.mov_mr(true, CPU_REG, gpr_off(r), Reg::Rdx);
+                                }
+                            }
+                        }
+                    }
+
+                    // Reload `cache_after` slots from `Cpu` so both fast and miss paths
+                    // enter `merge` with identical `CACHE_REGS` contents.
+                    for (slot_i, slot) in cache_after.slots.iter().enumerate() {
+                        if let Some(c) = slot {
+                            self.a
+                                .mov_rm(true, CACHE_REGS[slot_i], CPU_REG, gpr_off(c.guest));
+                        }
+                    }
                     self.a.jmp(merge);
                 }
             }
@@ -3030,13 +3693,21 @@ impl T1Env<'_> {
         match wb {
             WritebackKind::None => {}
             WritebackKind::Pre(rn) => {
-                self.a.mov_mr(true, CPU_REG, gpr_off(rn), Reg::Rdx);
+                if rn == 31 {
+                    self.a.mov_rr(true, SP_REG, Reg::Rdx);
+                } else {
+                    self.a.mov_mr(true, CPU_REG, gpr_off(rn), Reg::Rdx);
+                }
             }
             WritebackKind::Post(rn, offset) => {
                 if offset != 0 {
                     self.a.add_ri(true, Reg::Rdx, offset);
                 }
-                self.a.mov_mr(true, CPU_REG, gpr_off(rn), Reg::Rdx);
+                if rn == 31 {
+                    self.a.mov_rr(true, SP_REG, Reg::Rdx);
+                } else {
+                    self.a.mov_mr(true, CPU_REG, gpr_off(rn), Reg::Rdx);
+                }
             }
         }
         self.emit_insn_pc(Reg::Rax, idx + 1);

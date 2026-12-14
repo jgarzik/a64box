@@ -159,6 +159,19 @@ pub const STATUS_EXCL_FAIL: u64 = 3;
 /// `EXIT_CONTINUE`, `EXIT_FALLBACK`, `EXIT_FAULT`, or `EXIT_SP_ALIGN`.
 pub type JitFn = unsafe extern "C" fn(*mut Cpu, *const Board) -> u64;
 
+/// Function signature for the persistent-frame T1 entry trampoline.
+pub type EnterT1Fn = unsafe extern "C" fn(*mut Cpu, *const Board, usize) -> u64;
+
+/// Converts a permanent T1 entry trampoline address into [`EnterT1Fn`].
+///
+/// # Safety
+/// `addr` must be `T1Trampolines::enter_t1` in mapped RX memory.
+#[inline]
+pub unsafe fn enter_t1_addr_to_fn(addr: usize) -> EnterT1Fn {
+    // SAFETY: Caller guarantees `addr` is `T1Trampolines::enter_t1` in RX memory.
+    unsafe { std::mem::transmute::<usize, EnterT1Fn>(addr) }
+}
+
 /// Converts a verified executable code address inside [`WxArena::rx`] into a
 /// [`JitFn`] function pointer.
 ///
@@ -443,7 +456,7 @@ impl JitInner {
         ic_all_epoch: u64,
         machine_code: &[u8],
         tier: u8,
-    ) -> Option<JitFn> {
+    ) -> Option<(JitFn, u8)> {
         if machine_code.is_empty() || machine_code.len() > self.half_len {
             return None;
         }
@@ -460,7 +473,7 @@ impl JitInner {
                 && existing.ic_all_epoch == ic_all_epoch
             {
                 // SAFETY: `existing` was published into `self.arena.rx`.
-                return Some(unsafe { existing.func(rx_base) });
+                return Some((unsafe { existing.func(rx_base) }, existing.tier()));
             }
         }
         let half_end = (st.active_half + 1) * self.half_len;
@@ -512,7 +525,7 @@ impl JitInner {
             Entry::new(pfn, aligned, tier, page_epoch, ic_all_epoch),
         );
         self.compiled.fetch_add(1, Ordering::Relaxed);
-        Some(func)
+        Some((func, tier))
     }
 
     fn worker_loop(self: Arc<Self>) {
@@ -559,6 +572,7 @@ impl JitInner {
                         job.start_idx,
                         job.flags,
                         self.t1_tramp.link_direct,
+                        self.t1_tramp.enter_t1,
                     ) {
                         code_buf.extend_from_slice(c);
                         true
@@ -648,10 +662,12 @@ impl JitCache {
         std::sync::atomic::fence(Ordering::Release);
         let tramp_base = tramp_arena.rx.as_ptr() as usize;
         let t1_tramp = T1Trampolines {
+            enter_t1: tramp_base + offs.enter_t1_off,
             epilogue: tramp_base,
             epilogue_ret: tramp_base + offs.ret_off,
             promote: tramp_base + offs.promote_off,
             link_direct: tramp_base + offs.link_direct_off,
+            link_direct_t1: tramp_base + offs.link_direct_t1_off,
             rsb_patch: tramp_base + offs.rsb_patch_off,
             load_miss: tramp_base + offs.load_miss_off,
             store_miss: tramp_base + offs.store_miss_off,
@@ -818,7 +834,9 @@ impl JitCache {
 
     /// Allocates space in the W^X arena, copies `machine_code` into the `RW`
     /// mapping, publishes the corresponding `RX` function pointer into the
-    /// sharded table with compilation `tier` (`1` = T1, `2` = T2), and returns it.
+    /// sharded table with compilation `tier` (`1` = T1, `2` = T2), and returns
+    /// `(func, actual_tier)` (`actual_tier` is `2` if a live T2 entry already
+    /// existed and prevented downgrade).
     #[allow(clippy::too_many_arguments)]
     pub fn publish_tier(
         &self,
@@ -829,7 +847,7 @@ impl JitCache {
         ic_all_epoch: u64,
         machine_code: &[u8],
         tier: u8,
-    ) -> Option<JitFn> {
+    ) -> Option<(JitFn, u8)> {
         self.inner.publish(
             phys_addr,
             flags,
@@ -885,7 +903,7 @@ impl JitCache {
         let Some(slot_off) = slot_rx_addr.checked_sub(rx_base) else {
             return false;
         };
-        let target_off = target_rx_off as usize;
+        let target_off = (target_rx_off & !ENTRY_TIER2_BIT) as usize;
         if (slot_off & 3) != 0 || slot_off + 4 > len || target_off >= len {
             return false;
         }
@@ -926,6 +944,7 @@ impl JitCache {
             machine_code,
             2,
         )
+        .map(|(f, _)| f)
     }
 }
 
@@ -1066,31 +1085,38 @@ impl JitL1 {
     }
 
     #[inline]
-    pub fn lookup(&self, va: u64, flags: u8) -> Option<JitFn> {
+    pub fn lookup(&self, va: u64, flags: u8) -> Option<(JitFn, u8)> {
         let slot = &self.slots[l1_slot_index(va)];
         let want = self.epoch_shifted | (flags as u32);
         if slot.va == va && slot.meta == want {
-            let addr = (self.rx_base as usize) + (slot.rx_off as usize);
-            // SAFETY: `rx_base + rx_off` was stored from a valid `JitFn` in `Self::insert`.
-            Some(unsafe { code_addr_to_fn(addr) })
+            let tier = if slot.rx_off & ENTRY_TIER2_BIT != 0 {
+                2
+            } else {
+                1
+            };
+            let off = (slot.rx_off & !ENTRY_TIER2_BIT) as usize;
+            let addr = (self.rx_base as usize) + off;
+            // SAFETY: `rx_base + off` was stored from a valid `JitFn` in `Self::insert`.
+            Some((unsafe { code_addr_to_fn(addr) }, tier))
         } else {
             None
         }
     }
 
     #[inline]
-    pub fn insert(&mut self, va: u64, flags: u8, rx_base: usize, func: JitFn) {
+    pub fn insert(&mut self, va: u64, flags: u8, rx_base: usize, func: JitFn, tier: u8) {
         if self.rx_base == 0 {
             self.rx_base = rx_base as u64;
         }
         debug_assert_eq!(self.rx_base, rx_base as u64);
         let off = (func as usize) - rx_base;
-        debug_assert!(off < (1024 << 20));
+        debug_assert!(off < (ENTRY_TIER2_BIT as usize));
+        let tag = if tier >= 2 { ENTRY_TIER2_BIT } else { 0 };
         let idx = l1_slot_index(va);
         let slot = &mut self.slots[idx];
         slot.va = va;
         slot.meta = self.epoch_shifted | (flags as u32);
-        slot.rx_off = off as u32;
+        slot.rx_off = (off as u32) | tag;
         let (h1, h2) = page_bloom_hashes(va);
         self.pages[h1 >> 6] |= 1u64 << (h1 & 63);
         self.pages[h2 >> 6] |= 1u64 << (h2 & 63);
@@ -1232,10 +1258,10 @@ impl JitState {
 }
 
 /// Cold helper called from an unpatched intra-page direct-link exit stub.
-/// Looks up the same-page target block in `board.jit`, atomically patches
-/// `patch_rx_addr` into `JMP rel32` when eligible (`src_tier == 1 || dst_tier >= 2`
-/// and same `WxArena` half), and returns the target `JitFn` address (or 0 if
-/// not yet compiled so the trampoline returns `EXIT_CONTINUE` to Rust).
+/// Looks up the same-page target block in `board.jit` for a T2 Cranelift caller,
+/// atomically patching `patch_rx_addr` into `JMP rel32` when the target is also T2
+/// (`dst_tier >= 2` and same `WxArena` half), and returns the T2 `JitFn` address
+/// (or 0 if uncompiled or T1-only so the trampoline returns `EXIT_CONTINUE`).
 pub(super) unsafe extern "C" fn jit_link_direct(
     cpu: *mut Cpu,
     board: *const Board,
@@ -1250,7 +1276,50 @@ pub(super) unsafe extern "C" fn jit_link_direct(
             return 0;
         }
         let flags = (meta & 0xff) as u8;
-        let src_tier = ((meta >> 8) & 0xff) as u8;
+        let user = (flags & FLAG_USER) != 0;
+        let target_va = cpu.arch.pc;
+        let page_va = target_va & !4095;
+        let page = if let Some(host) = cpu.tlb.lookup(page_va, Access::Fetch, user) {
+            host
+        } else {
+            match cpu.resolve(target_va, Access::Fetch, user) {
+                Ok(Ok(host)) => host.wrapping_sub((target_va & 4095) as usize),
+                _ => return 0,
+            }
+        };
+        let target_pa = cpu.ram.pa_of_host_ptr(page) + (target_va & 4095);
+        if let Some((func, epoch, dst_tier)) = board.jit.lookup_tier(&cpu.ram, target_pa, flags) {
+            if cpu.jit.code_epoch != epoch || dst_tier < 2 {
+                return 0;
+            }
+            board
+                .jit
+                .try_patch_direct_jump(patch_rx_addr, func as usize);
+            return func as usize;
+        }
+        0
+    }
+}
+
+/// Looks up the same-page target block in `board.jit` for a zero-prologue T1 caller.
+/// - If target is T1 (`dst_tier == 1`): atomically patches `JMP rel32` and returns `func as usize`.
+/// - If target is T2 (`dst_tier >= 2`): leaves stub unpatched and returns `(func as usize) | 1`
+///   so `link_direct_t1` tears down the persistent T1 frame and tail-jumps into T2.
+/// - Otherwise returns `0` (`EXIT_CONTINUE`).
+pub(super) unsafe extern "C" fn jit_link_direct_t1(
+    cpu: *mut Cpu,
+    board: *const Board,
+    patch_rx_addr: usize,
+    meta: u64,
+) -> usize {
+    // SAFETY: `cpu` and `board` are valid pointers passed from `link_direct_t1`.
+    unsafe {
+        let cpu = &mut *cpu;
+        let board = &*board;
+        if cpu.jit.reclaim_epoch != board.jit.reclaim_epoch() {
+            return 0;
+        }
+        let flags = (meta & 0xff) as u8;
         let user = (flags & FLAG_USER) != 0;
         let target_va = cpu.arch.pc;
         let page_va = target_va & !4095;
@@ -1267,12 +1336,13 @@ pub(super) unsafe extern "C" fn jit_link_direct(
             if cpu.jit.code_epoch != epoch {
                 return 0;
             }
-            if src_tier == 1 || dst_tier >= 2 {
+            if dst_tier == 1 {
                 board
                     .jit
                     .try_patch_direct_jump(patch_rx_addr, func as usize);
+                return func as usize;
             }
-            return func as usize;
+            return (func as usize) | 1;
         }
         0
     }
@@ -1313,7 +1383,10 @@ pub(super) unsafe extern "C" fn jit_patch_rsb_slot(
             if cpu.jit.code_epoch != epoch {
                 return u32::MAX as u64;
             }
-            let rx_off = ((func as usize) - board.jit.rx_base()) as u32;
+            let mut rx_off = ((func as usize) - board.jit.rx_base()) as u32;
+            if dst_tier >= 2 {
+                rx_off |= ENTRY_TIER2_BIT;
+            }
             if src_tier == 1 || dst_tier >= 2 {
                 board.jit.try_patch_u32_slot(slot_rx_addr, rx_off);
             }
@@ -1355,7 +1428,7 @@ pub(super) unsafe extern "C" fn jit_promote_t1(
                     cpu.invalidate_fetch();
                     cpu.jit.code_epoch = epoch;
                 }
-                cpu.jit.l1.insert(pc, flags, board.jit.rx_base(), func);
+                cpu.jit.l1.insert(pc, flags, board.jit.rx_base(), func, 2);
                 return;
             }
             // Confirm hotness with the exact-tagged table so modulo collisions
@@ -2380,7 +2453,7 @@ mod tests {
         let mut l1 = JitL1::default();
         assert!(l1.lookup(pa, 0).is_none());
         assert!(!l1.may_contain_page(pa));
-        l1.insert(pa, 0, cache.rx_base(), f);
+        l1.insert(pa, 0, cache.rx_base(), f, 2);
         assert!(l1.lookup(pa, 0).is_some());
         assert!(l1.may_contain_page(pa));
         // Tagged alias in the top byte must match the same page Bloom entry.
@@ -2392,7 +2465,7 @@ mod tests {
         l1.set_asid_slot(3);
         assert_eq!(l1.epoch(), ep_before);
         assert!(l1.lookup(pa, 0).is_none());
-        l1.insert(other_va, 0, cache.rx_base(), f);
+        l1.insert(other_va, 0, cache.rx_base(), f, 2);
         assert!(l1.lookup(other_va, 0).is_some());
         // Switching back to slot 0 restores `pa` still warm while isolating `other_va`.
         l1.set_asid_slot(0);
@@ -3130,12 +3203,15 @@ mod tests {
         // SAFETY: dummy non-null code addresses for L1 table lookup verification only.
         let f0 = unsafe { code_addr_to_fn(rx_base + 0x100) };
         let f1 = unsafe { code_addr_to_fn(rx_base + 0x200) };
-        l1.insert(va0, 0, rx_base, f0);
-        l1.insert(va_256k, 0, rx_base, f1);
-        assert_eq!(l1.lookup(va0, 0).map(|f| f as usize), Some(rx_base + 0x100));
+        l1.insert(va0, 0, rx_base, f0, 1);
+        l1.insert(va_256k, 0, rx_base, f1, 2);
         assert_eq!(
-            l1.lookup(va_256k, 0).map(|f| f as usize),
-            Some(rx_base + 0x200)
+            l1.lookup(va0, 0).map(|(f, t)| (f as usize, t)),
+            Some((rx_base + 0x100, 1))
+        );
+        assert_eq!(
+            l1.lookup(va_256k, 0).map(|(f, t)| (f as usize, t)),
+            Some((rx_base + 0x200, 2))
         );
     }
 
@@ -3302,23 +3378,26 @@ mod tests {
         board.ram.mark_code_page(pfn);
         let pe = board.ram.page_epoch(pfn);
         let ic = board.ram.ic_all_epoch();
-        let f_t1 = board
+        let (f_t1, t1) = board
             .jit
             .publish_tier(pa, 0, pfn, pe, ic, &[0xc3], 1)
             .unwrap();
+        assert_eq!(t1, 1);
         assert_eq!(board.jit.lookup_tier(&board.ram, pa, 0).unwrap().2, 1);
-        let f_t2 = board
+        let (f_t2, t2) = board
             .jit
             .publish_tier(pa, 0, pfn, pe, ic, &[0x90, 0xc3], 2)
             .unwrap();
+        assert_eq!(t2, 2);
         assert_ne!(f_t1 as usize, f_t2 as usize);
         assert_eq!(board.jit.lookup_tier(&board.ram, pa, 0).unwrap().2, 2);
-        // Attempting to publish T1 over live T2 returns the existing T2 function.
-        let kept = board
+        // Attempting to publish T1 over live T2 returns the existing T2 function AND tier 2.
+        let (kept, kept_tier) = board
             .jit
             .publish_tier(pa, 0, pfn, pe, ic, &[0xc3], 1)
             .unwrap();
         assert_eq!(kept as usize, f_t2 as usize);
+        assert_eq!(kept_tier, 2);
         assert_eq!(board.jit.lookup_tier(&board.ram, pa, 0).unwrap().2, 2);
     }
 
@@ -3511,8 +3590,8 @@ mod tests {
         // 3. Verify `JitState::invalidate_page` clears only target page (incl. TBI) in L1 & RSB.
         let mut st = JitState::default();
         let f_dummy = unsafe { code_addr_to_fn(rx_base + 16) };
-        st.l1.insert(0x4000_1000, 0, rx_base, f_dummy);
-        st.l1.insert(0x4000_2000, 0, rx_base, f_dummy);
+        st.l1.insert(0x4000_1000, 0, rx_base, f_dummy, 2);
+        st.l1.insert(0x4000_2000, 0, rx_base, f_dummy, 2);
         st.rsb[0] = RsbEntry {
             ret_va: 0xab00_0000_4000_1004,
             meta: st.l1.epoch_shifted,
@@ -3891,5 +3970,215 @@ mod tests {
         assert_eq!(t2.1, 0x4000_0000);
         assert_eq!(t2.3, 0b0011, "must capture iter 1 C=1,V=1 (not entry Z=1)");
         assert_eq!(t2.4, 42);
+    }
+
+    #[test]
+    fn t1_mem_run_fusion_matches_t0_including_cross_page_and_faults() {
+        // 1. Prologue `stp !` + offset `stp`s + epilogue `ldp` + post-index `ldp` across
+        //    both aligned RAM (fast path) and a 4 KiB page boundary (MemRunMiss slow path).
+        for sp_init in [0x4002_0200u64, 0x4002_1020u64] {
+            let run = |mode: JitMode| {
+                let (mut cpu, board) = crate::cpu::tests::machine();
+                cpu.jit.mode = mode;
+                cpu.sp = sp_init;
+                for i in 0..8usize {
+                    cpu.x[19 + i] = 0x1000_0000_0000_0000u64 + (i as u64) * 0x1111_2222;
+                }
+                cpu.x[29] = 0xdead_beef_cafe_babe;
+                cpu.x[30] = 0x4000_0100;
+                let prog = [
+                    0xa9bc_7bfd_u32, // stp x29, x30, [sp, #-64]!
+                    0xa901_53f3,     // stp x19, x20, [sp, #16]
+                    0xa902_5bf5,     // stp x21, x22, [sp, #32]
+                    0xa903_63f7,     // stp x23, x24, [sp, #48]
+                    // Clobber regs to prove reload comes from memory.
+                    0xd280_0013, // mov x19, #0
+                    0xd280_0014, // mov x20, #0
+                    0xd280_0015, // mov x21, #0
+                    0xd280_0016, // mov x22, #0
+                    0xd280_001d, // mov x29, #0
+                    0xd280_001e, // mov x30, #0
+                    // Epilogue load run with post-index writeback.
+                    0xa941_53f3, // ldp x19, x20, [sp, #16]
+                    0xa942_5bf5, // ldp x21, x22, [sp, #32]
+                    0xa943_63f7, // ldp x23, x24, [sp, #48]
+                    0xa8c4_7bfd, // ldp x29, x30, [sp], #64
+                    0xd2b0_8000,
+                    0xf280_0100,
+                    0xd400_0002,
+                ];
+                write_words(&board, 0x4000_0000, &prog);
+                cpu.run(&board);
+                (cpu.sp, cpu.x)
+            };
+            let t0 = run(JitMode::Off);
+            let t1 = run(JitMode::T1Sync);
+            assert_eq!(t1, t0, "T1 MemRun mismatch for sp_init={sp_init:#x}");
+        }
+
+        // 2. Item-1 fault after item-0 pre-index store must preserve item-0's SP writeback
+        //    and report ELR at item 1 (matching T0 bit-for-bit).
+        let run_fault = |mode: JitMode| {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.sys.vbar = 0x4000_8000;
+            cpu.sp = 0x4010_0000; // [sp - 16] = 0x400f_fff0 (valid RAM), [sp + 16] = 0x4010_0000 (unmapped!)
+            cpu.x[29] = 0xaaaa_bbbb;
+            cpu.x[30] = 0xcccc_dddd;
+            cpu.x[19] = 0x1111_2222;
+            cpu.x[20] = 0x3333_4444;
+            let prog = [
+                0xa9bf_7bfd_u32, // 0x00: stp x29, x30, [sp, #-16]! -> succeeds, sp=0x400f_fff0
+                0xa901_53f3,     // 0x04: stp x19, x20, [sp, #16]   -> faults at 0x4010_0000
+                0xd2b0_8000,
+                0xf280_0100,
+                0xd400_0002,
+            ];
+            let vector = [0xd2b0_8000u32, 0xf280_0100, 0xd400_0002];
+            write_words(&board, 0x4000_0000, &prog);
+            write_words(&board, 0x4000_8200, &vector);
+            cpu.run(&board);
+            (cpu.sp, cpu.sys.elr, cpu.sys.far, cpu.sys.esr >> 26)
+        };
+        let t0 = run_fault(JitMode::Off);
+        let t1 = run_fault(JitMode::T1Sync);
+        assert_eq!(t1, t0, "T1 MemRun item-1 fault must match T0 bit-for-bit");
+        assert_eq!(t1.0, 0x400f_fff0);
+        assert_eq!(t1.1, 0x4000_0004);
+        assert_eq!(t1.2, 0x4010_0000);
+
+        // 3. Full dirty RegCache (4 slots: x1..x4) evicted by `emit_base(x0)` before a
+        //    cross-page MemRunMiss must NOT corrupt the evicted guest register!
+        let run_evict = |mode: JitMode| {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.x[0] = 0x4002_0ff8; // straddles 0x4002_1000 -> triggers MemRunMiss!
+            let prog = [
+                0xd280_0221_u32, // mov x1, #0x11
+                0xd280_0442,     // mov x2, #0x22
+                0xd280_0663,     // mov x3, #0x33
+                0xd280_0884,     // mov x4, #0x44 (all 4 RegCache slots now dirty!)
+                0xf900_0001,     // str x1, [x0, #0]  (emit_base(x0) evicts x1!)
+                0xf900_0402,     // str x2, [x0, #8]  (cross-page -> MemRunMiss!)
+                0xd2b0_8000,
+                0xf280_0100,
+                0xd400_0002,
+            ];
+            write_words(&board, 0x4000_0000, &prog);
+            cpu.run(&board);
+            let mut buf = [0u8; 16];
+            board.ram.read_bytes(0x4002_0ff8, &mut buf).unwrap();
+            (cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[4], buf)
+        };
+        assert_eq!(
+            run_evict(JitMode::T1Sync),
+            run_evict(JitMode::Off),
+            "MemRunMiss after emit_base eviction must preserve all dirty registers"
+        );
+    }
+
+    #[test]
+    fn t1_and_t2_el1_sysregs_match_t0_and_trap_at_el0() {
+        use super::super::sysreg::{
+            CNTFRQ_EL0, CTR_EL0, CURRENT_EL, ELR_EL1, ESR_EL1, FAR_EL1, SP_EL0, SPSR_EL1,
+            TPIDRRO_EL0, TTBR0_EL1, TTBR1_EL1, VBAR_EL1,
+        };
+        let enc_sys = |read: bool, k: u16, rt: u8| -> u32 {
+            0xd500_0000 | ((read as u32) << 21) | ((k as u32) << 5) | (rt as u32 & 31)
+        };
+
+        // 1. EL1 round-trip of all newly lifted zero-side-effect sysregs across T0, T1, and T2.
+        let run_el1 = |mode: JitMode| {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.regime.ttbr[0] = 0x0001_0000_4123_4000;
+            cpu.regime.ttbr[1] = 0x0002_0000_4567_8000;
+            cpu.x[0] = 0x6000_03c5;
+            cpu.x[1] = 0xffff_8000_1234_5678;
+            cpu.x[2] = 0x9600_0045;
+            cpu.x[3] = 0x0000_dead_beef_cafe;
+            cpu.x[4] = 0x4000_97ff; // low 11 bits must be masked off by VBAR_EL1 write!
+            cpu.x[5] = 0x0000_7fff_1234_5000;
+            cpu.x[6] = 0x1122_3344_5566_7788;
+            let prog = [
+                enc_sys(false, SPSR_EL1, 0),
+                enc_sys(false, ELR_EL1, 1),
+                enc_sys(false, ESR_EL1, 2),
+                enc_sys(false, FAR_EL1, 3),
+                enc_sys(false, VBAR_EL1, 4),
+                enc_sys(false, SP_EL0, 5),
+                enc_sys(false, TPIDRRO_EL0, 6),
+                enc_sys(true, SPSR_EL1, 10),
+                enc_sys(true, ELR_EL1, 11),
+                enc_sys(true, ESR_EL1, 12),
+                enc_sys(true, FAR_EL1, 13),
+                enc_sys(true, VBAR_EL1, 14),
+                enc_sys(true, TTBR0_EL1, 15),
+                enc_sys(true, TTBR1_EL1, 16),
+                enc_sys(true, SP_EL0, 17),
+                enc_sys(true, TPIDRRO_EL0, 18),
+                enc_sys(true, CURRENT_EL, 19),
+                enc_sys(true, CTR_EL0, 20),
+                enc_sys(true, CNTFRQ_EL0, 21),
+                0xd2b0_8000, // PSCI_SYSTEM_OFF
+                0xf280_0100,
+                0xd400_0002,
+            ];
+            write_words(&board, 0x4000_0000, &prog);
+            cpu.run(&board);
+            (
+                cpu.x[10..=21].to_vec(),
+                cpu.sys.spsr,
+                cpu.sys.elr,
+                cpu.sys.esr,
+                cpu.sys.far,
+                cpu.sys.vbar,
+                cpu.sys.tpidrro_el0,
+                *cpu.sp_el0(),
+            )
+        };
+        let t0 = run_el1(JitMode::Off);
+        let t1 = run_el1(JitMode::T1Sync);
+        let t2 = run_el1(JitMode::Sync);
+        assert_eq!(t1, t0, "T1 EL1 sysregs must match T0 bit-for-bit");
+        assert_eq!(t2, t0, "T2 EL1 sysregs must match T0 bit-for-bit");
+        assert_eq!(t1.5, 0x4000_9000, "VBAR_EL1 write must mask low 11 bits");
+        assert_eq!(t1.0[9], 4, "CurrentEL at EL1 must read 4");
+
+        // 2. Verify EL0 cannot execute any lifted EL1-only sysreg (both T1 and T2 reject lifting).
+        for &(read, k) in &[
+            (true, SPSR_EL1),
+            (false, SPSR_EL1),
+            (true, ELR_EL1),
+            (false, ELR_EL1),
+            (true, ESR_EL1),
+            (false, ESR_EL1),
+            (true, FAR_EL1),
+            (false, FAR_EL1),
+            (true, VBAR_EL1),
+            (false, VBAR_EL1),
+            (true, TTBR0_EL1),
+            (true, TTBR1_EL1),
+            (false, TTBR1_EL1),
+            (true, CTR_EL0),
+            (true, SP_EL0),
+            (false, SP_EL0),
+        ] {
+            let insn = super::super::decode::decode(enc_sys(read, k, 0));
+            assert!(
+                !t1::is_lifted(insn, FLAG_USER),
+                "T1 must not lift privileged sysreg {k:#x} (read={read}) at EL0"
+            );
+            assert!(
+                !lift::is_lifted(insn, FLAG_USER),
+                "T2 must not lift privileged sysreg {k:#x} (read={read}) at EL0"
+            );
+        }
+        // SP_EL0 at EL1t (`sp_sel == false`) must also NOT be lifted.
+        for read in [true, false] {
+            let insn = super::super::decode::decode(enc_sys(read, SP_EL0, 0));
+            assert!(!t1::is_lifted(insn, 0));
+            assert!(!lift::is_lifted(insn, 0));
+        }
     }
 }

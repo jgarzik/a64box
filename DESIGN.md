@@ -229,7 +229,7 @@ not yet lifted (rare AdvSIMD/FP forms, rare system registers and exceptions).
 | Tier | Implementation |
 |---|---|
 | T0 | Interpreter: cold blocks, unlifted instructions, fallback, diagnostics. Exists. |
-| T1 | Single-pass multi-block x86-64-v3 emitter for warm blocks with shared trampolines and deterministic T2 promotion. Exists. |
+| T1 | Zero-prologue persistent-frame single-pass multi-block x86-64-v3 emitter for warm and pure-scalar hot regions, with pinned `SP`, fused same-base memory runs, shared trampolines, and selective T2 promotion. Exists. |
 | T2 | Cranelift multi-block hot regions on async background workers. Exists. |
 
 Cranelift (`cranelift-codegen` / `cranelift-frontend` / `cranelift-native`,
@@ -261,9 +261,26 @@ Current T2 architecture:
   modulo collisions before handing an `Arc` of the decoded page to a
   lazily-spawned background worker pool (1–8 threads, bounded 512-job queue)
   without stalling the vCPU.
-- **Multi-block intra-page regions, SSA promotion & tail-call chaining (`lift.rs`, `simd_lift.rs`).**
+- **Zero-prologue persistent-frame T1 ABI & selective T2 promotion (`t1.rs`).**
+  A single `enter_t1(cpu, board, entry)` trampoline saves callee-saved host
+  registers once per execution slice and pins `CPU_REG` (`r12`), `BOARD_REG`
+  (`r13`), `ENTRY_PC_REG` (`r14`), `COUNTDOWN_REG` (`ebx`), `USER_TLB_REG`
+  (`r15`), and guest `SP` (`rbp`) across all T1 blocks. T1 blocks emit zero
+  prologue/epilogue and zero `pc`/`countdown` memory commits across T1→T1
+  `JitL1`/`RSB` chains and patched `JMP rel32` direct exits; `L1Slot::rx_off`
+  and `RsbEntry::rx_off` carry `ENTRY_TIER2_BIT` (`0x8000_0000`) so T1↔T2
+  transitions bridge transparently. T1 compiles up to 16 basic blocks / 256
+  instructions / 8 direct exits per 4 KiB page, fuses consecutive same-base
+  scalar/pair loads and stores (2–8 instructions within 4 KiB) under one inline
+  TLB probe with sequential slow-path replay, lifts hot zero-side-effect EL1
+  sysregs (`SPSR_EL1`, `ELR_EL1`, `ESR_EL1`, `FAR_EL1`, `VBAR_EL1`,
+  `TTBR0/1_EL1` reads, `SP_EL0`, `CTR_EL0`), and selectively promotes to
+  Cranelift T2 only when a region reaches T2-only operations (`AdvSIMD`, `FP`,
+  `Crypto`, `LSE`, `LL/SC`, `CNTVCT_EL0`, `DC ZVA`), keeping pure scalar
+  code in compact zero-prologue T1.
+- **Multi-block intra-page T2 regions, SSA promotion & tail-call chaining (`lift.rs`, `simd_lift.rs`).**
   T2 regions lift up to 24 basic blocks / 384 instructions within one 4 KiB
-  page (while T1 stays compact at 4 blocks / 64 instructions) using Cranelift `opt_level = "none"` (measured faster end-to-end
+  page using Cranelift `opt_level = "none"` (measured faster end-to-end
   than `"speed"` due to ~2× lower compile cost and less host spilling) and
   `CallConv::Tail` (with frame pointers enabled). Used GPRs (`X0..X30`),
   `SP`, `NZCV`, and vector registers (`V0..V31` as `I8X16` in host XMM
@@ -272,8 +289,8 @@ Current T2 architecture:
   `SUBS`/`ADDS`/`TST`/`ANDS` + `B.cond`/`CSEL`/`FCSEL` directly to native
   compares and skips flag packing on edges whose target overwrites `NZCV`
   before any read or fault, while `sp_aligned_known` deduplicates repeated
-  `SP` alignment check deduplication within a block. For intra-page direct
-  exits beyond a region's 4-block boundary, T1 and T2 emit 8-byte-aligned
+  `SP` alignment checks within a block. For intra-page direct
+  exits beyond a region's block boundary, T1 and T2 emit 8-byte-aligned
   patchable exit slots (`PATCH_NOP8` atomically CAS-patched via `WxArena::rw`
   into `JMP rel32`, enforcing the same-half invariant `src_half == dst_half`
   so ping-pong reclamation never leaves dangling cross-half links). Each vCPU
@@ -285,8 +302,10 @@ Current T2 architecture:
   tail-call chaining. `JitL1` survives EL0/EL1 and KPTI/context switches via
   its ASID-slot and context-flag tag; single-page `TLBI VAE1` scans only the
   affected 1,024-slot window (plus the 16 RSB entries) guarded by a 2-hash
-  4096-bit TBI-aware page Bloom filter, and `TLBI ASIDE1` skips wiping `JitL1`
-  on vCPUs whose TLB sets do not hold that ASID.
+  4096-bit TBI-aware page Bloom filter, `TLBI ASIDE1` skips wiping `JitL1`
+  on vCPUs whose TLB sets do not hold that ASID, and `IC IVAU` tracks
+  `Board::synced_code_epoch` to coalesce redundant per-cache-line SMP
+  `CodeSync` shootdowns while preserving exact SMC coherence.
 - **Native AdvSIMD (NEON) & guarded IEEE-754 FP lifting (`simd_lift.rs`).**
   Hot integer AdvSIMD operations (bitwise/ternary select, arithmetic,
   min/max, pairwise/across reductions, widening 3-diff, shifts, permutes,
@@ -312,7 +331,7 @@ Current T2 architecture:
   reducing callee-saved prologue/epilogue pushes across hot T2 loops. Consecutive
   same-base, same-direction `LDR`/`STR`/`LDP`/`STP` runs
   (up to 8 instructions, including pre-index prologues and post-index
-  epilogues) are fused in T2 under a single combined-span TLB probe, issuing
+  epilogues) are fused in both T1 and T2 under a single combined-span TLB probe, issuing
   direct host RAM accesses on hit and delegating sequentially to per-instruction
   slow helpers on miss so mid-run page-boundary faults, writebacks, MMIO, and
   SMC remain exact. Faulting helpers record `Cpu::pending_fault` and return a

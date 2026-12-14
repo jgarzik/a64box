@@ -709,6 +709,7 @@ const OUTPUT: u64 = 0x0000_ffff_ffff_f000;
 pub const PA_BITS: u32 = 40;
 
 /// The translation controls a walk depends on.
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Regime {
     pub sctlr: u64,

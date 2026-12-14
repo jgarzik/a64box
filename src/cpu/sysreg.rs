@@ -34,7 +34,7 @@ const ID_AA64MMFR0: u64 = 0x0f00_0022;
 /// ARMv8.1 `FEAT_PAN` (bits 23:20 = 1) on Neoverse-N1.
 const ID_AA64MMFR1_N1: u64 = 0x0010_0000;
 /// 64-byte cache lines, 16-byte exclusive reservation granule.
-const CTR: u64 = 0x8444_c004;
+pub(super) const CTR: u64 = 0x8444_c004;
 /// DC ZVA clears 64 bytes.
 pub(super) const DCZID: u64 = 4;
 const ZERO_BLOCK: u64 = 64;
@@ -130,16 +130,16 @@ const CCSIDR_EL1: u16 = key(3, 1, 0, 0, 0);
 const CLIDR_EL1: u16 = key(3, 1, 0, 0, 1);
 const AIDR_EL1: u16 = key(3, 1, 0, 0, 7);
 const CSSELR_EL1: u16 = key(3, 2, 0, 0, 0);
-const CTR_EL0: u16 = el0(0, 0, 1);
+pub(super) const CTR_EL0: u16 = el0(0, 0, 1);
 pub(super) const DCZID_EL0: u16 = el0(0, 0, 7);
 const SCTLR_EL1: u16 = el1(1, 0, 0);
 const ACTLR_EL1: u16 = el1(1, 0, 1);
 const CPACR_EL1: u16 = el1(1, 0, 2);
-const TTBR0_EL1: u16 = el1(2, 0, 0);
-const TTBR1_EL1: u16 = el1(2, 0, 1);
+pub(super) const TTBR0_EL1: u16 = el1(2, 0, 0);
+pub(super) const TTBR1_EL1: u16 = el1(2, 0, 1);
 const TCR_EL1: u16 = el1(2, 0, 2);
-const SPSR_EL1: u16 = el1(4, 0, 0);
-const ELR_EL1: u16 = el1(4, 0, 1);
+pub(super) const SPSR_EL1: u16 = el1(4, 0, 0);
+pub(super) const ELR_EL1: u16 = el1(4, 0, 1);
 pub(super) const SP_EL0: u16 = el1(4, 1, 0);
 const SPSEL: u16 = el1(4, 2, 0);
 pub(super) const CURRENT_EL: u16 = el1(4, 2, 2);
@@ -150,12 +150,12 @@ const FPCR: u16 = el0(4, 4, 0);
 const FPSR: u16 = el0(4, 4, 1);
 const AFSR0_EL1: u16 = el1(5, 1, 0);
 const AFSR1_EL1: u16 = el1(5, 1, 1);
-const ESR_EL1: u16 = el1(5, 2, 0);
-const FAR_EL1: u16 = el1(6, 0, 0);
+pub(super) const ESR_EL1: u16 = el1(5, 2, 0);
+pub(super) const FAR_EL1: u16 = el1(6, 0, 0);
 const PAR_EL1: u16 = el1(7, 4, 0);
 const MAIR_EL1: u16 = el1(10, 2, 0);
 const AMAIR_EL1: u16 = el1(10, 3, 0);
-const VBAR_EL1: u16 = el1(12, 0, 0);
+pub(super) const VBAR_EL1: u16 = el1(12, 0, 0);
 const ISR_EL1: u16 = el1(12, 1, 0);
 const CONTEXTIDR_EL1: u16 = el1(13, 0, 1);
 pub(super) const TPIDR_EL1: u16 = el1(13, 0, 4);
@@ -556,38 +556,50 @@ impl Cpu {
             // cached decoded or translated pages refresh. `crm == 1` is
             // inner-shareable (`IC IALLUIS`) and synchronizes across vCPUs.
             (0, 7, 1 | 5, 0) => {
-                self.ram.bump_ic_all_epoch();
+                let ep = self.ram.bump_ic_all_epoch();
                 self.invalidate_fetch();
                 if crm == 1 {
                     self.shootdown_tlb(board, TlbOp::CodeSync);
+                    board.mark_code_synced(ep);
                 }
             }
             (3, 7, 5, 1) => {
-                let pa = self
-                    .walk_ignoring_pan(value, Access::Read, self.el == 0)
-                    .map_err(|code| Fault::Abort {
-                        va: value,
-                        code,
-                        access: Access::Read,
-                        cache: true,
-                    })?;
-                if let Some(pfn) = self.ram.pfn(pa) {
-                    self.decode_cache.invalidate_pfn(pfn);
+                let pa = if let Some(host) = self.tlb.lookup(value, Access::Read, self.el == 0) {
+                    self.ram.pa_of_host_ptr(host)
+                } else {
+                    self.walk_ignoring_pan(value, Access::Read, self.el == 0)
+                        .map_err(|code| Fault::Abort {
+                            va: value,
+                            code,
+                            access: Access::Read,
+                            cache: true,
+                        })?
+                };
+                let invalidated = self.ram.invalidate_code_range(pa & !4095, 4096);
+                let ep = self.ram.code_epoch();
+                if invalidated || board.code_sync_needed(ep) {
+                    if let Some(pfn) = self.ram.pfn(pa) {
+                        self.decode_cache.invalidate_pfn(pfn);
+                    }
+                    self.invalidate_fetch();
+                    self.shootdown_tlb(board, TlbOp::CodeSync);
+                    board.mark_code_synced(ep);
                 }
-                self.ram.invalidate_code_range(pa & !4095, 4096);
-                self.invalidate_fetch();
-                self.shootdown_tlb(board, TlbOp::CodeSync);
             }
             // Data cache maintenance by VA validates translation/read permissions
-            // (raising a CM=1 Data Abort on unmapped/inaccessible VAs).
+            // (raising a CM=1 Data Abort on unmapped/inaccessible VAs). A Read-TLB
+            // hit already proves stage-1 read permission (even under PAN, which is
+            // strictly narrower than `walk_ignoring_pan`).
             (3, 7, 10 | 11 | 14, 1) => {
-                self.walk_ignoring_pan(value, Access::Read, self.el == 0)
-                    .map_err(|code| Fault::Abort {
-                        va: value,
-                        code,
-                        access: Access::Read,
-                        cache: true,
-                    })?;
+                if self.tlb.lookup(value, Access::Read, self.el == 0).is_none() {
+                    self.walk_ignoring_pan(value, Access::Read, self.el == 0)
+                        .map_err(|code| Fault::Abort {
+                            va: value,
+                            code,
+                            access: Access::Read,
+                            cache: true,
+                        })?;
+                }
             }
             // `DC IVAC` (EL1 data cache invalidate by VA) requires stage-1 write permission.
             (0, 7, 6, 1) => {
@@ -1071,6 +1083,73 @@ mod tests {
         assert_eq!(
             cpu.system_write(&board, key(1, 0, 7, 10, 1), 0),
             Err(Fault::Undefined)
+        );
+    }
+
+    #[test]
+    fn ic_ivau_coalesces_redundant_smp_code_sync_and_preserves_smc_coherence() {
+        use crate::ram::Ram;
+        use std::sync::Arc;
+
+        let ram = Arc::new(Ram::new(0x4000_0000, 1 << 20).unwrap());
+        let board = Board::new(Arc::clone(&ram), 2, None);
+        let mut cpu = Cpu::new(Arc::clone(&ram), 0x4000_0000, 0);
+
+        let page_pa = 0x4001_0000u64;
+        let pfn = ram.pfn(page_pa).unwrap();
+
+        // 1. 64 cache lines of `IC IVAU` on a non-code page trigger ZERO shootdowns.
+        for off in (0..4096u64).step_by(64) {
+            cpu.x[0] = page_pa + off;
+            assert_eq!(cpu.system_write(&board, IC_IVAU, 0), Ok(()));
+            assert_eq!(cpu.system_write(&board, DC_CVAU, 0), Ok(()));
+        }
+        assert_eq!(
+            board.tlb_epoch(),
+            0,
+            "non-code page IC IVAU must not broadcast redundant CodeSync shootdowns"
+        );
+
+        // 2. After marking & modifying a code page (`clear_code_page` bumps `code_epoch`),
+        //    the first `IC IVAU` broadcasts exactly ONE `CodeSync`, and the remaining 63
+        //    cache lines on that page broadcast ZERO additional shootdowns.
+        ram.mark_code_page(pfn);
+        assert!(ram.clear_code_page(pfn));
+        for off in (0..4096u64).step_by(64) {
+            cpu.x[0] = page_pa + off;
+            assert_eq!(cpu.system_write(&board, IC_IVAU, 0), Ok(()));
+        }
+        assert_eq!(
+            board.tlb_epoch(),
+            1,
+            "64x IC IVAU across one modified code page must broadcast exactly 1 CodeSync"
+        );
+
+        // 3. If the page is still marked as a code page when `IC IVAU` arrives (e.g.
+        //    written via non-SMC path or unmarked alias), iteration 0 invalidates it and
+        //    broadcasts exactly ONE `CodeSync`; iterations 1..63 broadcast zero.
+        ram.mark_code_page(pfn);
+        for off in (0..4096u64).step_by(64) {
+            cpu.x[0] = page_pa + off;
+            assert_eq!(cpu.system_write(&board, IC_IVAU, 0), Ok(()));
+        }
+        assert_eq!(
+            board.tlb_epoch(),
+            2,
+            "64x IC IVAU on a live code page must invalidate and broadcast exactly 1 CodeSync"
+        );
+
+        // 4. `IC IALLUIS` bumps `code_epoch` and syncs it, so subsequent non-code `IC IVAU`
+        //    does not emit an extra redundant `CodeSync`.
+        const IC_IALLUIS: u16 = key(1, 0, 7, 1, 0);
+        assert_eq!(cpu.system_write(&board, IC_IALLUIS, 0), Ok(()));
+        assert_eq!(board.tlb_epoch(), 3);
+        cpu.x[0] = page_pa;
+        assert_eq!(cpu.system_write(&board, IC_IVAU, 0), Ok(()));
+        assert_eq!(
+            board.tlb_epoch(),
+            3,
+            "IC IALLUIS must mark its bumped code_epoch synced"
         );
     }
 }

@@ -210,7 +210,7 @@ pub(super) struct Exclusive {
 }
 
 enum JitLookup {
-    Hit(jit::JitFn),
+    Hit(jit::JitFn, u8),
     Cold,
     Unlifted,
 }
@@ -926,14 +926,16 @@ impl Cpu {
         };
         let pfn = self.ram.pfn_of_host_ptr(page);
         let pa = self.ram.pa_of_host_ptr(page) + (pc & 4095);
-        if let Some((func, epoch, _tier)) = board.jit.lookup_tier(&self.ram, pa, flags) {
+        if let Some((func, epoch, tier)) = board.jit.lookup_tier(&self.ram, pa, flags) {
             self.tlb.evict_write_host_page(page, pfn);
             if self.jit.code_epoch != epoch {
                 self.invalidate_fetch();
                 self.jit.code_epoch = epoch;
             }
-            self.jit.l1.insert(pc, flags, board.jit.rx_base(), func);
-            return JitLookup::Hit(func);
+            self.jit
+                .l1
+                .insert(pc, flags, board.jit.rx_base(), func, tier);
+            return JitLookup::Hit(func, tier);
         }
         if self.jit.mode == jit::JitMode::Async {
             let ready = if self.jit.no_t1 {
@@ -984,12 +986,14 @@ impl Cpu {
             return JitLookup::Cold;
         }
         let t0 = std::time::Instant::now();
-        let link_tramp = board.jit.t1_trampolines().link_direct;
-        let Some(code) = self
-            .jit
-            .compiler()
-            .compile_region(&insns_arc, start_idx, flags, link_tramp)
-        else {
+        let tramp = board.jit.t1_trampolines();
+        let Some(code) = self.jit.compiler().compile_region(
+            &insns_arc,
+            start_idx,
+            flags,
+            tramp.link_direct,
+            tramp.enter_t1,
+        ) else {
             return JitLookup::Unlifted;
         };
         board.jit.record_compile_ns(t0.elapsed().as_nanos() as u64);
@@ -1006,8 +1010,8 @@ impl Cpu {
             self.invalidate_fetch();
             self.jit.code_epoch = code_epoch;
         }
-        self.jit.l1.insert(pc, flags, board.jit.rx_base(), func);
-        JitLookup::Hit(func)
+        self.jit.l1.insert(pc, flags, board.jit.rx_base(), func, 2);
+        JitLookup::Hit(func, 2)
     }
 
     #[cold]
@@ -1043,7 +1047,7 @@ impl Cpu {
         {
             return JitLookup::Cold;
         }
-        let Some(func) = board
+        let Some((func, actual_tier)) = board
             .jit
             .publish_tier(pa, flags, pfn, page_epoch, ic_all, code, 1)
         else {
@@ -1053,8 +1057,10 @@ impl Cpu {
             self.invalidate_fetch();
             self.jit.code_epoch = code_epoch;
         }
-        self.jit.l1.insert(pc, flags, board.jit.rx_base(), func);
-        JitLookup::Hit(func)
+        self.jit
+            .l1
+            .insert(pc, flags, board.jit.rx_base(), func, actual_tier);
+        JitLookup::Hit(func, actual_tier)
     }
 
     #[cold]
@@ -1235,8 +1241,8 @@ impl Cpu {
                     let pc = self.arch.pc;
                     if !self.arch.illegal && (pc & 3) == 0 {
                         let flags = self.jit_flags();
-                        let lookup = if let Some(f) = self.jit.l1.lookup(pc, flags) {
-                            JitLookup::Hit(f)
+                        let lookup = if let Some((f, tier)) = self.jit.l1.lookup(pc, flags) {
+                            JitLookup::Hit(f, tier)
                         } else {
                             if let Some(diag) = self.diag.as_deref_mut() {
                                 diag.jit_l1_misses += 1;
@@ -1244,14 +1250,24 @@ impl Cpu {
                             self.jit_lookup_or_compile(board, pc)
                         };
                         match lookup {
-                            JitLookup::Hit(f) => {
+                            JitLookup::Hit(f, tier) => {
                                 self.tlb.service_pending_grow();
                                 if let Some(diag) = self.diag.as_deref_mut() {
                                     diag.jit_execs += 1;
                                 }
                                 let cd_before = self.countdown;
-                                // SAFETY: `f` lives in `board.jit`'s RX arena and obeys `JitFn`.
-                                let status = unsafe { f(self as *mut Cpu, board as *const Board) };
+                                // SAFETY: `f` lives in `board.jit`'s RX arena: T1 uses the
+                                // zero-prologue persistent frame via `enter_t1`, T2 uses `JitFn`.
+                                let status = unsafe {
+                                    if tier == 1 {
+                                        let enter = jit::enter_t1_addr_to_fn(
+                                            board.jit.t1_trampolines().enter_t1,
+                                        );
+                                        enter(self as *mut Cpu, board as *const Board, f as usize)
+                                    } else {
+                                        f(self as *mut Cpu, board as *const Board)
+                                    }
+                                };
                                 self.instructions += (cd_before - self.countdown) as u64;
                                 match status {
                                     jit::EXIT_CONTINUE => {
@@ -1429,7 +1445,7 @@ pub mod tests {
         let mut insns = [decode::decode(0xd503_201f); 1024];
         insns[0] = decode::decode(0x9100_0400); // add x0, x0, #1
         insns[1] = decode::decode(0xd65f_03c0); // ret
-        let code = compiler.compile_region(&insns, 0, 0, 0).unwrap();
+        let code = compiler.compile_region(&insns, 0, 0, 0, 0).unwrap();
         let pfn = board.ram.pfn(pa).unwrap();
         let f = board
             .jit
@@ -1443,7 +1459,7 @@ pub mod tests {
             )
             .unwrap();
         cpu.sync_code_epoch();
-        cpu.jit.l1.insert(pa, 0, board.jit.rx_base(), f);
+        cpu.jit.l1.insert(pa, 0, board.jit.rx_base(), f, 2);
         // Simulate an empty `fetch_page` with a stale `code_epoch` (e.g. after TLBI/TTBR0).
         cpu.fetch_page.va = EMPTY_FETCH;
         cpu.fetch_page.code_epoch = 0;
