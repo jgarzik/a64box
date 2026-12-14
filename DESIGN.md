@@ -241,7 +241,7 @@ as a compiler library, not as a JIT runtime.
 Current T2 architecture:
 
 - **Epoch-quiescent ping-pong W^X code cache (`WxArena`).** A bounded
-  256 MiB anonymous `memfd_create` arena (or 2 MiB under
+  384 MiB anonymous `memfd_create` arena (or 2 MiB under
   `ARMEMU_DEBUG=small-cache`) is split into two equal halves, each
   mapped twice (`PROT_READ|PROT_WRITE` for publication and
   `PROT_READ|PROT_EXEC` for execution, strictly enforcing W^X with no

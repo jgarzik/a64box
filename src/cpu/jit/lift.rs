@@ -24,11 +24,11 @@ use super::super::sysreg::{
 };
 use super::simd_lift;
 use super::{
-    EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_SP_ALIGN, L1_SLOTS, PATCH_NOP8, RSB_SLOTS,
-    STATUS_EXCL_FAIL, STATUS_SMC, jit_atomic_rmw, jit_cas, jit_clock_now, jit_clrex, jit_crc,
-    jit_dc_zva_slow, jit_ldp_slow, jit_ldxr, jit_load_slow, jit_patch_rsb_slot, jit_store_slow,
-    jit_stp_slow, jit_stxr, jit_sync_tlb, jit_vldp_slow, jit_vload_slow, jit_vstore_slow,
-    jit_vstp_slow,
+    EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_IRQ_YIELD, EXIT_SP_ALIGN, L1_SLOTS, PATCH_NOP8,
+    RSB_SLOTS, STATUS_EXCL_FAIL, STATUS_SMC, jit_atomic_rmw, jit_cas, jit_clock_now, jit_clrex,
+    jit_crc, jit_dc_zva_slow, jit_ldp_slow, jit_ldxr, jit_load_slow, jit_patch_rsb_slot,
+    jit_store_slow, jit_stp_slow, jit_stxr, jit_sync_tlb, jit_vldp_slow, jit_vload_slow,
+    jit_vstore_slow, jit_vstp_slow,
 };
 use crate::board::Board;
 use crate::cpu::Cpu;
@@ -65,8 +65,8 @@ const MAX_DIRECT_EXITS: usize = 8;
 const MAX_RSB_SLOTS: usize = 16;
 
 // Internal exit-hint codes passed to `exit_blk` in the `ret_code` parameter.
-// All continue/hint codes satisfy `(code & 3) == 0` so `ret_blk` masks with
-// `& 3` to return exact `EXIT_CONTINUE` (0) while preserving 1/2/3 statuses.
+// All continue/hint codes satisfy `(code & 7) == 0` so `ret_blk` masks with
+// `& 7` to return exact `EXIT_CONTINUE` (0) while preserving 1..=4 statuses.
 const EXIT_HINT_RET: u64 = 0x10;
 const EXIT_HINT_DIRECT_BASE: u64 = 0x20;
 const NS_DIRECT_EXIT: u32 = 1;
@@ -90,7 +90,6 @@ pub(super) const OFF_V0: i32 =
 pub(super) const OFF_TLB_MASKS: i32 = offset_of!(Cpu, tlb) as i32;
 pub(super) const OFF_TLB_TABLES: i32 = OFF_TLB_MASKS + 16;
 pub(super) const OFF_COUNTDOWN: i32 = offset_of!(Cpu, countdown) as i32;
-pub(super) const OFF_INSTRUCTIONS: i32 = offset_of!(Cpu, instructions) as i32;
 const OFF_BANKED_SP0: i32 = offset_of!(Cpu, banked_sp) as i32;
 const OFF_CPU_TLB_EPOCH: i32 = offset_of!(Cpu, tlb_epoch) as i32;
 const OFF_CPU_CODE_EPOCH: i32 =
@@ -918,7 +917,6 @@ pub(super) struct LiftEnv<'a, 'b> {
     nzcv_var: Option<Variable>,
     pending_flags: PendingFlags,
     countdown_var: Variable,
-    retired_var: Variable,
     written: RegMask,
     out_slot: Option<StackSlot>,
     /// Hoisted low-half TLB `(mask, rd_table, wr_table)` for EL0 (`user == true`)
@@ -1041,10 +1039,8 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.b.set_cold_block(deliver_blk);
         self.b.ins().brif(deliver, deliver_blk, &[], cont_blk, &[]);
         self.b.switch_to_block(deliver_blk);
-        let z32 = self.b.ins().iconst(I32, 0);
-        self.b.def_var(self.countdown_var, z32);
         let next_pc = self.insn_pc(pos.idx + 1);
-        self.emit_exit(next_pc, pos.retired_before + 1, EXIT_CONTINUE);
+        self.emit_exit(next_pc, pos.retired_before + 1, EXIT_IRQ_YIELD);
         self.b.switch_to_block(cont_blk);
     }
 
@@ -1249,28 +1245,16 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.b.ins().store(mem, next_pc, self.cpu_ptr, OFF_PC);
     }
 
-    /// Commits `countdown` and `instructions` back to `Cpu` inside the single
-    /// shared function epilogue block, returning the clamped `countdown` (`I32`).
+    /// Commits signed `countdown` back to `Cpu` inside the single shared function
+    /// epilogue block, returning the updated `countdown` (`I32`). `Cpu::run`
+    /// derives exact retired instructions via `cd_before - cpu.countdown`.
     fn flush_counters_val(&mut self, extra_retired: Value) -> Value {
         let mem = MemFlagsData::trusted();
         let cd = self.b.use_var(self.countdown_var);
         let extra32 = self.b.ins().ireduce(I32, extra_retired);
         let cd = self.b.ins().isub(cd, extra32);
-        let zero32 = self.b.ins().iconst(I32, 0);
-        let neg = self.b.ins().icmp(IntCC::SignedLessThan, cd, zero32);
-        let cd_clamped = self.b.ins().select(neg, zero32, cd);
-        self.b
-            .ins()
-            .store(mem, cd_clamped, self.cpu_ptr, OFF_COUNTDOWN);
-
-        let ret = self.b.use_var(self.retired_var);
-        let total_delta = self.b.ins().iadd(ret, extra_retired);
-        let prev = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_INSTRUCTIONS);
-        let updated = self.b.ins().iadd(prev, total_delta);
-        self.b
-            .ins()
-            .store(mem, updated, self.cpu_ptr, OFF_INSTRUCTIONS);
-        cd_clamped
+        self.b.ins().store(mem, cd, self.cpu_ptr, OFF_COUNTDOWN);
+        cd
     }
 
     /// Allocates or reuses a direct intra-page exit slot for `target_idx`,
@@ -1287,7 +1271,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             .take(self.n_direct_exits)
         {
             if t == target_idx {
-                return EXIT_HINT_DIRECT_BASE + ((i as u64) << 2);
+                return EXIT_HINT_DIRECT_BASE + ((i as u64) << 3);
             }
         }
         if self.n_direct_exits >= MAX_DIRECT_EXITS {
@@ -1306,7 +1290,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         });
         self.direct_exits[id] = (target_idx, Some(fref));
         self.n_direct_exits += 1;
-        EXIT_HINT_DIRECT_BASE + ((id as u64) << 2)
+        EXIT_HINT_DIRECT_BASE + ((id as u64) << 3)
     }
 
     /// Emits an inline Software RSB push for `BL`/`BLR` whose same-page return
@@ -3093,12 +3077,8 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.b.switch_to_block(cont_blk);
     }
 
-    /// Updates `retired_var` and `countdown_var` by `count` instructions.
+    /// Decrements `countdown_var` by `count` instructions.
     fn advance_counters(&mut self, count: i64) {
-        let ret = self.b.use_var(self.retired_var);
-        let new_ret = self.b.ins().iadd_imm_s(ret, count);
-        self.b.def_var(self.retired_var, new_ret);
-
         let cd = self.b.use_var(self.countdown_var);
         let new_cd = self.b.ins().iadd_imm_s(cd, -count);
         self.b.def_var(self.countdown_var, new_cd);
@@ -5047,10 +5027,6 @@ impl Compiler {
             let cd_init = b.ins().load(I32, mem, cpu_ptr, OFF_COUNTDOWN);
             b.def_var(countdown_var, cd_init);
 
-            let retired_var = b.declare_var(I64);
-            let zero64 = b.ins().iconst(I64, 0);
-            b.def_var(retired_var, zero64);
-
             let user_tlb = (flags & FLAG_USER != 0).then(|| {
                 let m = b.ins().load(I64, mem, cpu_ptr, OFF_TLB_MASKS);
                 let rd = b.ins().load(I64, mem, cpu_ptr, OFF_TLB_TABLES + 3 * 8);
@@ -5094,7 +5070,6 @@ impl Compiler {
                 nzcv_var,
                 pending_flags: PendingFlags::None,
                 countdown_var,
-                retired_var,
                 written,
                 out_slot: None,
                 user_tlb,
@@ -5176,7 +5151,7 @@ impl Compiler {
 
             let has_hints = env.n_direct_exits > 0 || env.has_ret;
             let raw_status = if has_hints {
-                env.b.ins().band_imm_u(ret_code, 3)
+                env.b.ins().band_imm_u(ret_code, 7)
             } else {
                 ret_code
             };
@@ -5197,7 +5172,7 @@ impl Compiler {
             let mem = MemFlagsData::trusted();
             for i in 0..env.n_direct_exits {
                 let fref = env.direct_exits[i].1.unwrap();
-                let hint = (EXIT_HINT_DIRECT_BASE + ((i as u64) << 2)) as i64;
+                let hint = (EXIT_HINT_DIRECT_BASE + ((i as u64) << 3)) as i64;
                 let is_this = env.b.ins().icmp_imm_s(IntCC::Equal, ret_code, hint);
                 let direct_blk = env.b.create_block();
                 let next_check = env.b.create_block();

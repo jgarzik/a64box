@@ -1,6 +1,6 @@
 //! Shared dual-mapped W^X JIT code cache and Cranelift execution backend.
 //!
-//! Native x86-64 code is allocated inside a bounded 256 MiB `memfd_create`
+//! Native x86-64 code is allocated inside a bounded 384 MiB `memfd_create`
 //! arena mapped twice: once `PROT_READ | PROT_WRITE` for emission and once
 //! `PROT_READ | PROT_EXEC` for execution across all vCPU threads. This
 //! maintains strict W^X without `mprotect` syscalls or host TLB shootdowns.
@@ -39,10 +39,10 @@ pub use t1::{T1Compiler, T1Trampolines, is_lifted as t1_is_lifted};
 /// unpatched initial bytes of an 8-byte-aligned direct-link jump slot.
 pub(super) const PATCH_NOP8: [u8; 8] = [0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00];
 
-/// Default W^X code cache size (256 MiB, split into two 128 MiB ping-pong halves
+/// Default W^X code cache size (384 MiB, split into two 192 MiB ping-pong halves
 /// for epoch-quiescent reclamation). Demand-paged via `memfd_create` so small
 /// guests only allocate what they emit.
-const CODE_CACHE_BYTES: usize = 256 << 20;
+const CODE_CACHE_BYTES: usize = 384 << 20;
 /// Small W^X code cache size (`ARMEMU_DEBUG=small-cache`, two 1 MiB halves) used
 /// by `tools/archtest` and `tools/soak` to exercise live SMP arena reclamation.
 const SMALL_CODE_CACHE_BYTES: usize = 2 << 20;
@@ -145,6 +145,7 @@ pub const EXIT_CONTINUE: u64 = 0;
 pub const EXIT_FALLBACK: u64 = 1;
 pub const EXIT_FAULT: u64 = 2;
 pub const EXIT_SP_ALIGN: u64 = 3;
+pub const EXIT_IRQ_YIELD: u64 = 4;
 
 /// Status codes returned by slow memory/atomic helpers to JIT code.
 pub const STATUS_OK: u64 = 0;
@@ -647,10 +648,8 @@ impl JitCache {
         std::sync::atomic::fence(Ordering::Release);
         let tramp_base = tramp_arena.rx.as_ptr() as usize;
         let t1_tramp = T1Trampolines {
-            epilogue_plain: tramp_base,
-            epilogue_loop: tramp_base + offs.loop_off,
-            epilogue_ret_plain: tramp_base + offs.ret_plain_off,
-            epilogue_ret_loop: tramp_base + offs.ret_loop_off,
+            epilogue: tramp_base,
+            epilogue_ret: tramp_base + offs.ret_off,
             promote: tramp_base + offs.promote_off,
             link_direct: tramp_base + offs.link_direct_off,
             rsb_patch: tramp_base + offs.rsb_patch_off,
