@@ -30,11 +30,12 @@ use std::sync::Arc;
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 compile_error!("armemu requires x86-64 Linux");
 
+const VERSION: &str = concat!("armemu ", env!("CARGO_PKG_VERSION"));
 const USAGE: &str = "armemu -kernel Image [-initrd FILE] [-append CMDLINE] [-m MiB] \
 [-drive file=FILE,format=raw|qcow2,if=virtio|none[,id=ID][,readonly=on]] \
 [-netdev user,id=ID[,hostfwd=tcp|udp::H-:G] | tap,id=ID,ifname=NAME|fd=N] \
 [-device virtio-blk-device,drive=ID | virtio-net-device,netdev=ID[,mac=..] | virtio-rng-device] \
-[-machine virt] [-cpu cortex-a57|neoverse-n1] [-smp 1..=8] [-nographic]";
+[-machine virt] [-cpu cortex-a57|neoverse-n1] [-smp 1..=8] [-nographic] [--version] [--help]";
 const MAX_MIB: u64 = 64 << 10;
 const MAX_SMP: usize = 8;
 
@@ -189,8 +190,15 @@ fn parse_netdev(text: &str) -> Result<NetdevSpec, String> {
     }
 }
 
-/// Parses the command line. `Ok(None)` means help was requested.
-fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, String> {
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Run(Box<Config>),
+    Help,
+    Version,
+}
+
+/// Parses the command line.
+fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
     let mut args = args.into_iter();
     let mut kernel = None;
     let mut initrd = None;
@@ -203,6 +211,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, Str
     let mut netdevs: Vec<NetdevSpec> = Vec::new();
     let mut net_devices: Vec<NetDeviceSpec> = Vec::new();
     let mut rng_count = 0usize;
+    let mut show_help = false;
+    let mut show_version = false;
     let usage = || USAGE.to_owned();
     while let Some(option) = args.next() {
         let mut value = || args.next().ok_or_else(usage);
@@ -282,9 +292,16 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, Str
                     .ok_or_else(|| format!("expected -smp 1..={MAX_SMP}"))?
             }
             Some("-nographic") => (),
-            Some("--help") => return Ok(None),
+            Some("--help") => show_help = true,
+            Some("--version" | "-version") => show_version = true,
             _ => return Err(format!("unsupported argument {option:?}\n{USAGE}")),
         }
+    }
+    if show_help {
+        return Ok(Action::Help);
+    }
+    if show_version {
+        return Ok(Action::Version);
     }
     if !(128..=MAX_MIB).contains(&mib) || cmdline.len() >= 2048 {
         return Err(format!(
@@ -346,7 +363,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, Str
     if drives.len() + net_devices.len() + rng_count > MAX_VIRTIO {
         return Err(format!("at most {MAX_VIRTIO} VirtIO devices are supported"));
     }
-    Ok(Some(Config {
+    Ok(Action::Run(Box::new(Config {
         kernel: kernel.ok_or_else(usage)?,
         initrd,
         cmdline,
@@ -357,7 +374,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, Str
         netdevs,
         net_devices,
         rng_count,
-    }))
+    })))
 }
 
 fn open_net(spec: &NetdevSpec, mac: [u8; 6]) -> Result<VirtioNet, Box<dyn Error>> {
@@ -447,9 +464,13 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
 
 fn main() -> ExitCode {
     let result = match parse(std::env::args_os().skip(1)) {
-        Ok(Some(config)) => run(config),
-        Ok(None) => {
+        Ok(Action::Run(config)) => run(*config),
+        Ok(Action::Help) => {
             println!("{USAGE}");
+            Ok(())
+        }
+        Ok(Action::Version) => {
+            println!("{VERSION}");
             Ok(())
         }
         Err(message) => Err(message.into()),
@@ -467,13 +488,20 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    fn args(list: &[&str]) -> Result<Option<Config>, String> {
+    fn args(list: &[&str]) -> Result<Action, String> {
         parse(list.iter().map(OsString::from))
+    }
+
+    fn run_config(list: &[&str]) -> Config {
+        match args(list).unwrap() {
+            Action::Run(cfg) => *cfg,
+            other => panic!("expected Action::Run, got {other:?}"),
+        }
     }
 
     #[test]
     fn accepts_qemu_style_options() {
-        let config = args(&[
+        let config = run_config(&[
             "-machine",
             "virt",
             "-cpu",
@@ -489,9 +517,7 @@ mod tests {
             "rd",
             "-append",
             "quiet",
-        ])
-        .unwrap()
-        .unwrap();
+        ]);
         assert_eq!(
             config,
             Config {
@@ -507,19 +533,23 @@ mod tests {
                 rng_count: 0,
             }
         );
-        let minimal = args(&["-kernel", "Image"]).unwrap().unwrap();
+        let minimal = run_config(&["-kernel", "Image"]);
         assert_eq!(
             (minimal.initrd, minimal.mib, minimal.smp, minimal.cpu),
             (None, 2048, 1, Profile::CortexA57)
         );
-        assert_eq!(args(&["--help"]), Ok(None));
+        assert_eq!(args(&["--help"]), Ok(Action::Help));
+        assert_eq!(args(&["--version"]), Ok(Action::Version));
+        assert_eq!(args(&["-version"]), Ok(Action::Version));
     }
 
     #[test]
     fn drives() {
         let drive = |text| {
-            args(&["-kernel", "Image", "-drive", text])
-                .map(|c| c.unwrap().drives.into_iter().next().unwrap())
+            args(&["-kernel", "Image", "-drive", text]).map(|a| match a {
+                Action::Run(c) => c.drives.into_iter().next().unwrap(),
+                other => panic!("expected Action::Run, got {other:?}"),
+            })
         };
         assert_eq!(
             drive("file=disk.img,format=raw,if=virtio"),
@@ -562,7 +592,7 @@ mod tests {
         assert!(pair("virtio-net-device").is_err());
         assert!(args(&["-kernel", "Image", "-device", "virtio-blk-device,drive=d0"]).is_err());
         // Multiple drives and virtio-rng-device are supported up to MAX_VIRTIO.
-        let multi = args(&[
+        let multi = run_config(&[
             "-kernel",
             "Image",
             "-drive",
@@ -573,14 +603,12 @@ mod tests {
             "virtio-blk-device,drive=cidata",
             "-device",
             "virtio-rng-device,id=rng0",
-        ])
-        .unwrap()
-        .unwrap();
+        ]);
         assert_eq!(multi.drives.len(), 2);
         assert_eq!(multi.rng_count, 1);
 
         // User-mode networking with hostfwd and TAP networking CLI parsing.
-        let net = args(&[
+        let net = run_config(&[
             "-kernel",
             "Image",
             "-netdev",
@@ -591,9 +619,7 @@ mod tests {
             "tap,id=n1,ifname=tap0,script=no,downscript=no",
             "-device",
             "virtio-net-device,netdev=n1",
-        ])
-        .unwrap()
-        .unwrap();
+        ]);
         assert_eq!(net.netdevs.len(), 2);
         assert_eq!(net.net_devices.len(), 2);
         assert_eq!(net.net_devices[0].mac, [0x52, 0x54, 0x00, 0x01, 0x02, 0x03]);
@@ -612,6 +638,9 @@ mod tests {
         assert!(args(&["-kernel", "Image", "-m", "lots"]).is_err());
         assert!(args(&["-kernel", "Image", "-cpu", "max"]).is_err());
         assert!(args(&["-kernel", "Image", "-append", &"x".repeat(2048)]).is_err());
+        assert!(args(&["--version", "--bogus"]).is_err());
+        assert!(args(&["-version", "--bogus"]).is_err());
+        assert!(args(&["--help", "--bogus"]).is_err());
         // Strict MAC, TAP fd, and drive option validation.
         assert!(parse_mac("+1:02:03:04:05:06").is_err());
         assert!(parse_mac("1:02:03:04:05:06").is_err());

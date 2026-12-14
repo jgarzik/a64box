@@ -10,9 +10,8 @@ other documents only when a task needs them.
 
 ## Setup
 
-armemu builds on x86-64-v3 Linux with a stable Rust toolchain that supports
-the 2024 edition. The guest checks and benchmark also need Python 3 and these
-Ubuntu packages.
+armemu builds on x86-64-v3 Linux with Rust 1.96 or newer. The guest checks
+and benchmark also need Python 3 and these Ubuntu packages.
 
 ```bash
 sudo apt install binutils-aarch64-linux-gnu qemu-system-arm xorriso zstd
@@ -132,5 +131,16 @@ cargo run --release --locked --manifest-path experiments/Cargo.toml
 - Keep the runtime in Rust. CI rejects C and C++ sources and the `cc`,
   `cmake` and `bindgen` crates.
 - Open pull requests against `main`.
+
+## Releasing
+
+1. Bump `version` in `Cargo.toml`, refresh `Cargo.lock` (`cargo check --offline`),
+   and merge through a PR with green CI on `main`.
+2. Verify `target/release/armemu --version` matches the target version.
+3. Push an annotated tag matching `Cargo.toml` (`git tag -a vX.Y.Z -m "armemu vX.Y.Z" && git push origin vX.Y.Z`).
+4. `.github/workflows/release.yml` re-runs the full test/difftest/risu/archtest
+   gate, builds the stripped x86-64-v3 release tarball + `SHA256SUMS`, signs
+   GitHub build provenance, and publishes the GitHub Release with notes
+   generated from git history.
 
 Contributions use the project license, [GPL-3.0-only](LICENSE).

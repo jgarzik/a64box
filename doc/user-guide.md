@@ -13,6 +13,7 @@ armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB]
        [-device virtio-blk-device,drive=ID | virtio-net-device,netdev=ID[,mac=...]
         | virtio-rng-device]
        [-machine virt] [-cpu cortex-a57|neoverse-n1] [-smp 1..=8] [-nographic]
+       [--version] [--help]
 ```
 
 | Option | Meaning |
@@ -27,6 +28,8 @@ armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB]
 | `-cpu MODEL` | `cortex-a57` (default, ARMv8.0) or `neoverse-n1` (adds LSE atomics, `FEAT_PAN`, and ARMv8.0 Crypto `AES`/`PMULL`/`SHA1`/`SHA256`). |
 | `-smp N` | Number of vCPUs, 1–8 (GICv2). Default 1. |
 | `-machine virt`, `-nographic` | Accepted for QEMU compatibility. |
+| `--version`, `-version` | Print `armemu VERSION` and exit. |
+| `--help` | Print command-line usage and exit. |
 
 Option names match `qemu-system-aarch64`. Any other option or value is an
 error; armemu never ignores an argument.
