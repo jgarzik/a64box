@@ -182,10 +182,28 @@ pub struct CompileJob {
     pub insns: Arc<[Insn; 1024]>,
 }
 
-/// Fast non-cryptographic `u64` hasher for internal `JitCache` shards
-/// (avoids SipHash overhead on millions of `JitL1`-miss lookups).
-#[derive(Default)]
+/// Fast non-cryptographic `u64` hasher for internal `JitCache` shards, seeded
+/// once per process from OS entropy so guests cannot craft hash collisions.
+fn fast_hash_seed() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    *SEED.get_or_init(|| {
+        let mut bytes = [0u8; 8];
+        if crate::loader::fill_random(&mut bytes).is_ok() {
+            u64::from_ne_bytes(bytes) | 1
+        } else {
+            0x9e37_79b9_7f4a_7c15
+        }
+    })
+}
+
 struct FastHasher(u64);
+
+impl Default for FastHasher {
+    #[inline]
+    fn default() -> Self {
+        Self(fast_hash_seed())
+    }
+}
 
 impl Hasher for FastHasher {
     #[inline]
@@ -197,7 +215,7 @@ impl Hasher for FastHasher {
 
     #[inline]
     fn write_u64(&mut self, i: u64) {
-        self.0 = i.wrapping_mul(0x517c_c1b7_2722_0a95);
+        self.0 = (i ^ self.0).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
 
     #[inline]
@@ -331,31 +349,56 @@ impl JitInner {
                 }
             };
             let key = block_key(job.phys_addr, job.flags);
+            struct InFlightGuard<'a> {
+                queue: &'a Mutex<CompileQueue>,
+                key: u64,
+            }
+            impl Drop for InFlightGuard<'_> {
+                fn drop(&mut self) {
+                    let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    q.in_flight.remove(&self.key);
+                }
+            }
+            let _guard = InFlightGuard {
+                queue: &self.queue,
+                key,
+            };
             if self.ram.is_code_page(job.pfn)
                 && self.ram.page_epoch(job.pfn) == job.page_epoch
                 && self.ram.ic_all_epoch() == job.ic_all_epoch
             {
                 let t0 = std::time::Instant::now();
-                if let Some(code) = compiler.compile_region(&job.insns, job.start_idx, job.flags) {
-                    self.compile_ns
-                        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    if self.ram.is_code_page(job.pfn)
-                        && self.ram.page_epoch(job.pfn) == job.page_epoch
-                        && self.ram.ic_all_epoch() == job.ic_all_epoch
-                    {
-                        let _ = self.publish(
-                            job.phys_addr,
-                            job.flags,
-                            job.pfn,
-                            job.page_epoch,
-                            job.ic_all_epoch,
-                            code,
-                        );
+                let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    compiler
+                        .compile_region(&job.insns, job.start_idx, job.flags)
+                        .map(|c| c.to_vec())
+                }));
+                match compiled {
+                    Ok(Some(code)) => {
+                        self.compile_ns
+                            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        if self.ram.is_code_page(job.pfn)
+                            && self.ram.page_epoch(job.pfn) == job.page_epoch
+                            && self.ram.ic_all_epoch() == job.ic_all_epoch
+                        {
+                            let _ = self.publish(
+                                job.phys_addr,
+                                job.flags,
+                                job.pfn,
+                                job.page_epoch,
+                                job.ic_all_epoch,
+                                &code,
+                            );
+                        }
+                    }
+                    Ok(None) => (),
+                    Err(_) => {
+                        // Reset compiler state after an unexpected Cranelift panic so the
+                        // worker stays alive and guest code falls back cleanly to T0.
+                        compiler = Compiler::default();
                     }
                 }
             }
-            let mut q = self.queue.lock().unwrap();
-            q.in_flight.remove(&key);
         }
     }
 }
@@ -869,6 +912,10 @@ pub(super) unsafe extern "C" fn jit_ldp_slow(
         let board = &*board;
         let bytes = 1u64 << size;
         let u = user != 0;
+        if let Err(fault) = cpu.probe_read_range(board, va, (2 * bytes) as usize, u) {
+            cpu.pending_fault = Some(fault);
+            return STATUS_FAULT;
+        }
         let first = match cpu.load(board, va, bytes as usize, u) {
             Ok(v) => v,
             Err(fault) => {
@@ -1007,6 +1054,10 @@ pub(super) unsafe extern "C" fn jit_vldp_slow(
         let board = &*board;
         let bytes = 1u64 << size;
         let u = user != 0;
+        if let Err(fault) = cpu.probe_read_range(board, va, (2 * bytes) as usize, u) {
+            cpu.pending_fault = Some(fault);
+            return STATUS_FAULT;
+        }
         let first = match cpu.load(board, va, bytes as usize, u) {
             Ok(v) => v,
             Err(fault) => {
@@ -1072,11 +1123,13 @@ pub(super) unsafe extern "C" fn jit_vstp_slow(
     }
 }
 
-/// Cold helper: applies pending cross-vCPU TLB/IC shootdowns on a barrier.
+/// Cold helper: applies pending cross-vCPU TLB/IC shootdowns and code-epoch
+/// invalidations on a barrier.
 pub(super) unsafe extern "C" fn jit_sync_tlb(cpu: *mut Cpu, board: *const Board) {
     // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
     unsafe {
         (*cpu).sync_tlb(&*board);
+        (*cpu).sync_code_epoch();
     }
 }
 
@@ -1118,10 +1171,7 @@ pub(super) unsafe extern "C" fn jit_dc_zva_slow(
         };
         let before_code = cpu.ram.code_epoch();
         let before_l1 = cpu.jit.l1.epoch();
-        if let Err(fault) = cpu
-            .probe_write_address(board, aligned, u)
-            .map_err(map_abort)
-        {
+        if let Err(fault) = cpu.probe_write_ram_block(aligned, u).map_err(map_abort) {
             cpu.pending_fault = Some(fault);
             return STATUS_FAULT;
         }

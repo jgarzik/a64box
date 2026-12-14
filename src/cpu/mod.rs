@@ -45,6 +45,10 @@ pub enum Fault {
         rt: u8,
         read: bool,
     },
+    /// EL0 `WFI` or `WFE` trapped by `SCTLR_EL1.nTWI` / `nTWE`.
+    WfiTrap {
+        wfe: bool,
+    },
     FpDisabled,
     Abort {
         va: u64,
@@ -89,7 +93,7 @@ impl Profile {
 }
 
 /// Why the machine or a vCPU stopped.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stop {
     CpuOff,
     PowerOff,
@@ -228,6 +232,8 @@ pub struct Cpu {
     /// Shared guest RAM owned alongside the TLB so cached host pointers
     /// can never outlive the underlying mapping.
     ram: Arc<Ram>,
+    /// Pointer to `ram.code_epoch` for inline JIT barrier checks.
+    pub(super) ram_code_epoch: *const std::sync::atomic::AtomicU64,
     /// Reservation marked by the last exclusive load.
     pub(super) exclusive: Option<Exclusive>,
     /// Deferred synchronous fault recorded by a JIT slow-memory helper.
@@ -275,6 +281,7 @@ impl Cpu {
         let mut x = [0; 31];
         x[0] = x0;
         let ram_pages = (ram.len() as usize).div_ceil(4096);
+        let ram_code_epoch = ram.code_epoch_ptr();
         Self {
             arch: ArchState {
                 x,
@@ -302,6 +309,7 @@ impl Cpu {
             decode_cache: DecodeCache::default(),
             jit: jit::JitState::default(),
             ram,
+            ram_code_epoch,
             exclusive: None,
             pending_fault: None,
             tlb_epoch: 0,
@@ -497,6 +505,7 @@ impl Cpu {
                 let iss = op0 << 20 | op2 << 17 | op1 << 14 | crn << 10 | crm << 1;
                 (0x18, iss | (rt as u64) << 5 | read as u64)
             }
+            Fault::WfiTrap { wfe } => (0x01, 1 << 24 | 0xe << 20 | wfe as u64),
             Fault::FpDisabled => (0x07, 1 << 24 | 0xe << 20),
             Fault::Abort {
                 va,
@@ -569,6 +578,11 @@ impl Cpu {
                             }
                         }
                         TlbOp::CodeSync => flush_all = true,
+                        TlbOp::EvictWritePfn(pfn) => {
+                            if let Some(page) = self.ram.page_ptr_by_pfn(pfn) {
+                                self.tlb.evict_write_host_page(page, pfn);
+                            }
+                        }
                     }
                 }
                 if flush_all {
@@ -834,6 +848,16 @@ impl Cpu {
             | (u8::from(self.profile.has_crypto()) * jit::FLAG_CRYPTO)
     }
 
+    /// Marks `pfn` as a tracked code page and evicts matching Write-TLB entries
+    /// locally and across sibling online vCPUs on SMP before instruction decode.
+    pub(super) fn ensure_code_page_marked(&mut self, board: &Board, page: *mut u8, pfn: usize) {
+        let was_marked = self.ram.mark_code_page(pfn);
+        self.tlb.evict_write_host_page(page, pfn);
+        if !was_marked {
+            self.shootdown_tlb(board, TlbOp::EvictWritePfn(pfn));
+        }
+    }
+
     /// Resolves a JIT L1 miss against the shared `board.jit` cache or compiles
     /// the intra-page region once `pc` crosses the hotness threshold.
     #[cold]
@@ -868,7 +892,7 @@ impl Cpu {
         if let Some((func, epoch)) = board.jit.lookup(&self.ram, pa, flags) {
             self.tlb.evict_write_host_page(page, pfn);
             if self.jit.code_epoch != epoch {
-                self.jit.l1.invalidate();
+                self.invalidate_fetch();
                 self.jit.code_epoch = epoch;
             }
             self.jit.l1.insert(pc, flags, board.jit.rx_base(), func);
@@ -876,6 +900,9 @@ impl Cpu {
         }
         if !self.jit.bump_hot(pc) {
             return JitLookup::Cold;
+        }
+        if !self.ram.is_code_page(pfn) {
+            self.ensure_code_page_marked(board, page, pfn);
         }
         // SAFETY: `page` is a valid 4 KiB page inside `self.ram`.
         let (insns_arc, code_epoch, page_epoch, ic_all) = unsafe {
@@ -922,7 +949,7 @@ impl Cpu {
             return JitLookup::Cold;
         };
         if self.jit.code_epoch != code_epoch {
-            self.jit.l1.invalidate();
+            self.invalidate_fetch();
             self.jit.code_epoch = code_epoch;
         }
         self.jit.l1.insert(pc, flags, board.jit.rx_base(), func);
@@ -978,7 +1005,10 @@ impl Cpu {
         let pc = self.arch.pc;
         let result = if !self.arch.illegal && (pc & 3) == 0 {
             let user = self.arch.el == 0;
-            let insn = if (pc & !4095) == self.fetch_page.va && self.fetch_page.user == user {
+            let insn = if (pc & !4095) == self.fetch_page.va
+                && self.fetch_page.user == user
+                && self.fetch_page.code_epoch == self.ram.code_epoch()
+            {
                 // SAFETY: `fetch_page.insns` points to 1024 decoded entries in `decode_cache`.
                 Ok(unsafe { *self.fetch_page.insns.add(((pc & 4095) >> 2) as usize) })
             } else {
@@ -1011,11 +1041,9 @@ impl Cpu {
     #[cold]
     fn finish_stop(board: &Board, stop: Stop) -> Stop {
         if stop != Stop::CpuOff {
-            board.request_stop(stop);
-            Stop::PowerOff
-        } else {
-            Stop::CpuOff
+            board.request_stop(stop.clone());
         }
+        stop
     }
 
     fn run_loop(&mut self, board: &Board) -> Stop {
@@ -1586,5 +1614,133 @@ pub mod tests {
             None,
         );
         assert_eq!(stop, Stop::PowerOff);
+    }
+
+    #[test]
+    fn el0_wfi_and_wfe_trap_when_ntwi_ntwe_clear_and_reset_stop_preserved() {
+        let ram = Arc::new(Ram::new(0x4000_0000, 1 << 20).unwrap());
+        let board = Board::new(Arc::clone(&ram), 1, None);
+
+        // 1. EL0 WFI and WFE trap with EC=0x01 when SCTLR.nTWI / nTWE are clear.
+        let mut cpu = Cpu::new(Arc::clone(&ram), 0x4000_0000, 0);
+        cpu.sys.vbar = 0x4000_2000;
+        ram.write_bytes(0x4000_0000, &0xd503_207fu32.to_le_bytes()) // wfi
+            .unwrap();
+        ram.write_bytes(0x4000_0004, &0xd503_205fu32.to_le_bytes()) // wfe
+            .unwrap();
+        cpu.set_mode(0, false);
+        cpu.step(&board).unwrap();
+        assert_eq!(cpu.el, 1);
+        assert_eq!(cpu.pc, 0x4000_2400);
+        assert_eq!(cpu.sys.elr, 0x4000_0000);
+        assert_eq!(cpu.sys.esr >> 26, 0x01);
+        assert_eq!(cpu.sys.esr & 1, 0); // TI=0 (WFI)
+        assert_eq!(cpu.diag.waits, 0);
+
+        cpu.pc = 0x4000_0004;
+        cpu.set_mode(0, false);
+        cpu.step(&board).unwrap();
+        assert_eq!(cpu.el, 1);
+        assert_eq!(cpu.sys.elr, 0x4000_0004);
+        assert_eq!(cpu.sys.esr >> 26, 0x01);
+        assert_eq!(cpu.sys.esr & 1, 1); // TI=1 (WFE)
+
+        // 2. Cpu::run returns Stop::Reset (not Stop::PowerOff) on PSCI_SYSTEM_RESET.
+        let reset_prog: [u32; 3] = [
+            0xd2b0_8000, // movz x0, #0x8400, lsl #16
+            0xf280_0120, // movk x0, #0x0009 (PSCI_SYSTEM_RESET)
+            0xd400_0002, // hvc  #0
+        ];
+        for (i, w) in reset_prog.iter().enumerate() {
+            ram.write_bytes(0x4000_0100 + 4 * i as u64, &w.to_le_bytes())
+                .unwrap();
+        }
+        let mut cpu2 = Cpu::new(Arc::clone(&ram), 0x4000_0100, 0);
+        assert_eq!(cpu2.run(&board), Stop::Reset);
+    }
+
+    #[test]
+    fn dma_write_followed_by_barrier_invalidates_cached_fetch_within_quantum() {
+        let ram = Arc::new(Ram::new(0x4000_0000, 1 << 20).unwrap());
+        let board = Board::new(Arc::clone(&ram), 1, None);
+        let mut cpu = Cpu::new(Arc::clone(&ram), 0x4000_0000, 0);
+        // Page 0: movz x1, #1; dsb sy; isb; movz x2, #7
+        let prog: [u32; 4] = [
+            0xd280_0021, // movz x1, #1
+            0xd503_3f9f, // dsb sy
+            0xd503_3fdf, // isb
+            0xd280_00e2, // movz x2, #7
+        ];
+        for (i, w) in prog.iter().enumerate() {
+            ram.write_bytes(0x4000_0000 + 4 * i as u64, &w.to_le_bytes())
+                .unwrap();
+        }
+        cpu.countdown = 4096;
+        // Execute `movz x1, #1` to warm `fetch_page`.
+        cpu.step_t0(&board).unwrap();
+        assert_eq!(cpu.x[1], 1);
+        // Simulate background DMA overwriting instruction 3 with `movz x2, #42`.
+        ram.write_bytes(0x4000_000c, &0xd280_0542u32.to_le_bytes())
+            .unwrap();
+        // Execute dsb, isb, and the patched instruction within the same quantum.
+        cpu.step_t0(&board).unwrap();
+        cpu.step_t0(&board).unwrap();
+        cpu.step_t0(&board).unwrap();
+        assert_eq!(cpu.x[2], 42);
+    }
+
+    #[test]
+    fn smp_stlr_ldar_store_buffering_preserves_rcsc() {
+        // 2-vCPU Store-Buffering (SB) litmus test:
+        // vCPU 0: STLR #1, [X]; LDAR r0, [Y]
+        // vCPU 1: STLR #1, [Y]; LDAR r1, [X]
+        // ARMv8 RCsc forbids observing (r0, r1) == (0, 0).
+        let ram = Arc::new(Ram::new(0x4000_0000, 1 << 20).unwrap());
+        let board = Arc::new(Board::new(Arc::clone(&ram), 2, None));
+        let x_pa = 0x4000_4000u64;
+        let y_pa = 0x4000_4040u64;
+        let flag = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let iters = 4000usize;
+
+        let b1 = Arc::clone(&board);
+        let r1 = Arc::clone(&ram);
+        let f1 = Arc::clone(&flag);
+        let t1 = std::thread::spawn(move || {
+            let mut cpu = Cpu::new(r1, 0x4000_0000, 0);
+            cpu.arch.vcpu_id = 1;
+            let mut observed = Vec::with_capacity(iters);
+            for round in 1..=iters {
+                while f1.load(std::sync::atomic::Ordering::Acquire) != round {
+                    std::hint::spin_loop();
+                }
+                cpu.atomic_store_release(&b1, y_pa, 8, 1, false).unwrap();
+                let (v, _) = cpu.atomic_load(&b1, x_pa, 8, false).unwrap();
+                observed.push(v as u64);
+                f1.store(round + iters, std::sync::atomic::Ordering::Release);
+            }
+            observed
+        });
+
+        let mut cpu0 = Cpu::new(Arc::clone(&ram), 0x4000_0000, 0);
+        let mut obs0 = Vec::with_capacity(iters);
+        for round in 1..=iters {
+            ram.write_bytes(x_pa, &0u64.to_le_bytes()).unwrap();
+            ram.write_bytes(y_pa, &0u64.to_le_bytes()).unwrap();
+            flag.store(round, std::sync::atomic::Ordering::Release);
+            cpu0.atomic_store_release(&board, x_pa, 8, 1, false)
+                .unwrap();
+            let (v, _) = cpu0.atomic_load(&board, y_pa, 8, false).unwrap();
+            obs0.push(v as u64);
+            while flag.load(std::sync::atomic::Ordering::Acquire) != round + iters {
+                std::hint::spin_loop();
+            }
+        }
+        let obs1 = t1.join().unwrap();
+        for (i, (&a, &b)) in obs0.iter().zip(obs1.iter()).enumerate() {
+            assert!(
+                !(a == 0 && b == 0),
+                "RCsc SB violation on round {i}: (0, 0)"
+            );
+        }
     }
 }

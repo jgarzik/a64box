@@ -1201,7 +1201,8 @@ fn structure(cpu: &mut Cpu, board: &Board, word: u32) -> Result<(), Fault> {
     let position = |e: usize| (shape.lane.unwrap_or(e)) << (shape.size + 3);
     let width = if shape.q { u128::MAX } else { u64::MAX as u128 };
     if shape.load {
-        // Read everything before changing a register, so a fault is precise.
+        // Probe the whole transfer before reading any MMIO chunk or updating a register.
+        cpu.probe_read_range(board, base, total, user)?;
         let mut data = [0u64; 64];
         for (i, slot) in data.iter_mut().enumerate().take(total / bytes) {
             *slot = cpu.load(board, base.wrapping_add((i * bytes) as u64), bytes, user)? as u64;

@@ -95,6 +95,18 @@ impl Ram {
         Some(unsafe { self.ptr.as_ptr().add(offset) })
     }
 
+    /// Host pointer to the start of the 4 KiB page at `pfn`, for remote Write-TLB eviction.
+    #[inline]
+    pub fn page_ptr_by_pfn(&self, pfn: usize) -> Option<*mut u8> {
+        let offset = pfn.checked_shl(12)?;
+        if offset.checked_add(4096)? <= self.len {
+            // SAFETY: `offset + 4096 <= self.len`, so the pointer lies in the mapping.
+            Some(unsafe { self.ptr.as_ptr().add(offset) })
+        } else {
+            None
+        }
+    }
+
     /// Host pointer to the start of the 4 KiB page at `pa`, for the TLB.
     #[inline]
     pub fn page_ptr(&self, pa: u64) -> Option<*mut u8> {
@@ -195,6 +207,12 @@ impl Ram {
     #[inline]
     pub fn code_epoch(&self) -> u64 {
         self.code_epoch.load(Ordering::Acquire)
+    }
+
+    /// Raw pointer to the monotonic global code-invalidation epoch (for JIT barriers).
+    #[inline]
+    pub fn code_epoch_ptr(&self) -> *const AtomicU64 {
+        &self.code_epoch as *const AtomicU64
     }
 
     #[inline]

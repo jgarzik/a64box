@@ -66,6 +66,9 @@ const OFF_COUNTDOWN: i32 = offset_of!(Cpu, countdown) as i32;
 const OFF_INSTRUCTIONS: i32 = offset_of!(Cpu, instructions) as i32;
 const OFF_BANKED_SP0: i32 = offset_of!(Cpu, banked_sp) as i32;
 const OFF_CPU_TLB_EPOCH: i32 = offset_of!(Cpu, tlb_epoch) as i32;
+const OFF_CPU_CODE_EPOCH: i32 =
+    (offset_of!(Cpu, jit) + offset_of!(super::JitState, code_epoch)) as i32;
+const OFF_RAM_CODE_EPOCH_PTR: i32 = offset_of!(Cpu, ram_code_epoch) as i32;
 const OFF_CPU_IRQ: i32 = offset_of!(Cpu, irq) as i32;
 const OFF_TPIDR_EL0: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, tpidr_el0)) as i32;
 const OFF_TPIDRRO_EL0: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, tpidrro_el0)) as i32;
@@ -174,7 +177,7 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
             read: false, key, ..
         } => match key {
             TPIDR_EL0 | NZCV => true,
-            TPIDR_EL1 | TPIDRRO_EL0 | DAIF | DC_CVAC | DC_CVAU | DC_CIVAC => !user,
+            TPIDR_EL1 | TPIDRRO_EL0 | DAIF => !user,
             DC_ZVA => !user || dze,
             SP_EL0 => !user && sp_sel,
             _ => false,
@@ -2744,7 +2747,6 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             } => {
                 let mem = MemFlagsData::trusted();
                 match key {
-                    DC_CVAC | DC_CVAU | DC_CIVAC => (),
                     DC_ZVA => {
                         let va = self.get_reg(rt);
                         let aligned = self.b.ins().band_imm_s(va, !63i64);
@@ -2823,12 +2825,23 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             Insn::Barrier => {
                 let mem = MemFlagsData::trusted();
                 self.b.ins().fence();
-                let local = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_CPU_TLB_EPOCH);
-                let global = self
+                let local_tlb = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_CPU_TLB_EPOCH);
+                let global_tlb = self
                     .b
                     .ins()
                     .load(I64, mem, self.board_ptr, OFF_BOARD_TLB_EPOCH);
-                let stale = self.b.ins().icmp(IntCC::NotEqual, local, global);
+                let tlb_stale = self.b.ins().icmp(IntCC::NotEqual, local_tlb, global_tlb);
+                let local_code = self
+                    .b
+                    .ins()
+                    .load(I64, mem, self.cpu_ptr, OFF_CPU_CODE_EPOCH);
+                let code_ptr = self
+                    .b
+                    .ins()
+                    .load(I64, mem, self.cpu_ptr, OFF_RAM_CODE_EPOCH_PTR);
+                let global_code = self.b.ins().load(I64, mem, code_ptr, 0);
+                let code_stale = self.b.ins().icmp(IntCC::NotEqual, local_code, global_code);
+                let stale = self.b.ins().bor(tlb_stale, code_stale);
                 let sync_blk = self.b.create_block();
                 let cont_blk = self.b.create_block();
                 self.b.set_cold_block(sync_blk);
@@ -2839,8 +2852,8 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     jit_sync_tlb as *const () as usize,
                     &[self.cpu_ptr, self.board_ptr],
                 );
-                // A remote TLBI or CodeSync shootdown may have invalidated this page;
-                // exit cleanly past the barrier so the next fetch re-validates.
+                // A remote TLBI, DMA write, or CodeSync shootdown may have invalidated
+                // this page; exit cleanly past the barrier so the next fetch re-validates.
                 let next_pc = self.insn_pc(idx + 1);
                 self.emit_exit(next_pc, pos.retired_before + 1, EXIT_CONTINUE);
                 self.b.switch_to_block(cont_blk);

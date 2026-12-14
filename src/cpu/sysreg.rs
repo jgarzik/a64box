@@ -290,6 +290,10 @@ impl Cpu {
     }
 
     fn read_register(&mut self, board: &Board, k: u16, rt: u8) -> Result<u64, Fault> {
+        // `op0 == 1` (`SYSL`) cache/TLB/AT operations have no readable register encoding here.
+        if k >> 14 == 1 {
+            return Err(Fault::Undefined);
+        }
         self.check_level(k)?;
         if self.el == 0 {
             self.check_el0(k, rt, true)?;
@@ -389,8 +393,34 @@ impl Cpu {
         })
     }
 
+    fn is_read_only_sysreg(k: u16, el: u8) -> bool {
+        let (op0, op1, crn, _, _) = fields(k);
+        (op0, op1, crn) == (3, 0, 0)
+            || (k == TPIDRRO_EL0 && el == 0)
+            || matches!(
+                k,
+                CTR_EL0
+                    | DCZID_EL0
+                    | CNTFRQ_EL0
+                    | CNTPCT_EL0
+                    | CNTVCT_EL0
+                    | ISR_EL1
+                    | CCSIDR_EL1
+                    | CLIDR_EL1
+                    | AIDR_EL1
+                    | MDRAR_EL1
+                    | OSLSR_EL1
+                    | CURRENT_EL
+            )
+    }
+
     fn write_register(&mut self, board: &Board, k: u16, rt: u8) -> Result<(), Fault> {
         self.check_level(k)?;
+        // Read-only registers are architecturally UNDEFINED on write, even at EL0
+        // before EL0 read-trap controls (`SCTLR.UCT`, `CNTKCTL`).
+        if Self::is_read_only_sysreg(k, self.el) {
+            return Err(Fault::Undefined);
+        }
         if self.el == 0 {
             self.check_el0(k, rt, false)?;
         }
@@ -483,25 +513,8 @@ impl Cpu {
                         return Err(Fault::Unimplemented);
                     }
                     self.sys.debug[op2 as usize - 4][crm as usize] = value;
-                } else if absent(k)
-                    || (op0, op1, crn) == (3, 0, 0)
-                    || matches!(
-                        k,
-                        TPIDRRO_EL0
-                            | CTR_EL0
-                            | DCZID_EL0
-                            | CNTPCT_EL0
-                            | CNTVCT_EL0
-                            | ISR_EL1
-                            | CCSIDR_EL1
-                            | CLIDR_EL1
-                            | AIDR_EL1
-                            | MDRAR_EL1
-                            | OSLSR_EL1
-                            | CURRENT_EL
-                    )
-                {
-                    // Read-only registers: a write is undefined.
+                } else if absent(k) || Self::is_read_only_sysreg(k, self.el) {
+                    // Read-only or absent extension registers: a write is undefined.
                     return Err(Fault::Undefined);
                 } else {
                     return Err(Fault::Unimplemented);
@@ -533,8 +546,7 @@ impl Cpu {
                     },
                     other => other,
                 };
-                self.probe_write_address(board, va, user)
-                    .map_err(map_abort)?;
+                self.probe_write_ram_block(va, user).map_err(map_abort)?;
                 for offset in (0..ZERO_BLOCK).step_by(16) {
                     self.store(board, va + offset, 16, 0, user)
                         .map_err(map_abort)?;
@@ -551,17 +563,34 @@ impl Cpu {
                 }
             }
             (3, 7, 5, 1) => {
-                if let Ok(pa) = self.walk_ignoring_pan(value, Access::Read, self.el == 0) {
-                    if let Some(pfn) = self.ram.pfn(pa) {
-                        self.decode_cache.invalidate_pfn(pfn);
-                    }
-                    self.ram.invalidate_code_range(pa & !4095, 4096);
+                let pa = self
+                    .walk_ignoring_pan(value, Access::Read, self.el == 0)
+                    .map_err(|code| Fault::Abort {
+                        va: value,
+                        code,
+                        access: Access::Read,
+                        cache: true,
+                    })?;
+                if let Some(pfn) = self.ram.pfn(pa) {
+                    self.decode_cache.invalidate_pfn(pfn);
                 }
+                self.ram.invalidate_code_range(pa & !4095, 4096);
                 self.invalidate_fetch();
                 self.shootdown_tlb(board, TlbOp::CodeSync);
             }
-            // Data cache maintenance needs no action on coherent host RAM.
-            (0, 7, 6 | 10 | 14, 1 | 2) | (3, 7, 10 | 11 | 14, 1) => (),
+            // Data cache maintenance by VA validates translation/read permissions
+            // (raising a CM=1 Data Abort on unmapped/inaccessible VAs).
+            (3, 7, 10 | 11 | 14, 1) => {
+                self.walk_ignoring_pan(value, Access::Read, self.el == 0)
+                    .map_err(|code| Fault::Abort {
+                        va: value,
+                        code,
+                        access: Access::Read,
+                        cache: true,
+                    })?;
+            }
+            // Data cache maintenance by set/way needs no action on coherent host RAM.
+            (0, 7, 6 | 10 | 14, 1 | 2) => (),
             (0, 7, 8, 0..=3) => {
                 let access = if op2 & 1 != 0 {
                     Access::Write
@@ -966,5 +995,54 @@ mod tests {
         n1.set_mode(0, false);
         assert_eq!(n1.system_read(&board, PAN, 0), Err(Fault::Undefined));
         assert_eq!(n1.pstate_write(0, 1, 4), Err(Fault::Undefined));
+    }
+
+    #[test]
+    fn el0_ro_sysreg_writes_cntfrq_and_cache_maint_faults() {
+        let (mut cpu, board) = machine();
+        // EL1 writing read-only CNTFRQ_EL0 must be Undefined (not Unimplemented).
+        assert_eq!(
+            cpu.system_write(&board, CNTFRQ_EL0, 0),
+            Err(Fault::Undefined)
+        );
+        // SYSL (`op0 == 1` read) is Undefined.
+        assert_eq!(cpu.system_read(&board, DC_ZVA, 0), Err(Fault::Undefined));
+
+        // At EL0 with SCTLR_UCT=0 and CNTKCTL=0, writing read-only EL0 registers must
+        // raise Undefined rather than SystemTrap.
+        cpu.set_mode(0, false);
+        assert_eq!(cpu.system_write(&board, CTR_EL0, 0), Err(Fault::Undefined));
+        assert_eq!(
+            cpu.system_write(&board, CNTVCT_EL0, 0),
+            Err(Fault::Undefined)
+        );
+        assert_eq!(
+            cpu.system_write(&board, CNTFRQ_EL0, 0),
+            Err(Fault::Undefined)
+        );
+
+        // IC IVAU and DC CVAC on an unmapped VA (MMU on, T0SZ=25, empty TTBR0) must
+        // raise Data Abort with `cache: true`.
+        cpu.set_mode(1, true);
+        cpu.regime.tcr = 25 | (25 << 16) | (2 << 32);
+        cpu.regime.ttbr = [0x4000_2000, 0x4000_2000];
+        cpu.regime.sctlr |= 1;
+        cpu.x[0] = 0x1000;
+        assert!(matches!(
+            cpu.system_write(&board, IC_IVAU, 0),
+            Err(Fault::Abort {
+                va: 0x1000,
+                cache: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            cpu.system_write(&board, DC_CVAC, 0),
+            Err(Fault::Abort {
+                va: 0x1000,
+                cache: true,
+                ..
+            })
+        ));
     }
 }

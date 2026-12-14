@@ -74,6 +74,7 @@ pub enum TlbOp {
     Asid(u16),
     Page { va: u64, asid: Option<u16> },
     CodeSync,
+    EvictWritePfn(usize),
 }
 
 const TLB_LOG: usize = 64;
