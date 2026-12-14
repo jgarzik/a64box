@@ -860,6 +860,48 @@ impl Cpu {
         }
     }
 
+    /// Looks up or decodes the 4 KiB RAM page at `page`, guaranteeing that any
+    /// `0 -> 1` code-page mark broadcasts `TlbOp::EvictWritePfn` before decoding.
+    ///
+    /// # Safety
+    /// `page` must point to a valid 4 KiB page inside `self.ram`.
+    pub(super) unsafe fn decode_page(
+        &mut self,
+        board: &Board,
+        page: *mut u8,
+    ) -> (*const decode::Insn, u64, u64) {
+        let pfn = self.ram.pfn_of_host_ptr(page);
+        if let Some(hit) = self.decode_cache.lookup(&self.ram, pfn) {
+            return hit;
+        }
+        self.ensure_code_page_marked(board, page, pfn);
+        // SAFETY: `page` is a valid 4 KiB page inside `self.ram` matching `pfn`,
+        // and `ensure_code_page_marked` just marked `pfn` and shot down remote Write-TLBs.
+        let (arc, code_epoch, page_epoch, _) =
+            unsafe { self.decode_cache.refill(&self.ram, page, pfn) };
+        (arc.as_ptr(), code_epoch, page_epoch)
+    }
+
+    /// Like [`Self::decode_page`], returning an [`Arc`] clone of the decoded page
+    /// together with `(code_epoch, page_epoch, ic_all_epoch)`.
+    ///
+    /// # Safety
+    /// `page` must point to a valid 4 KiB page inside `self.ram`.
+    unsafe fn decode_page_arc(
+        &mut self,
+        board: &Board,
+        page: *mut u8,
+    ) -> (Arc<[decode::Insn; 1024]>, u64, u64, u64) {
+        let pfn = self.ram.pfn_of_host_ptr(page);
+        if let Some(hit) = self.decode_cache.lookup_arc(&self.ram, pfn) {
+            return hit;
+        }
+        self.ensure_code_page_marked(board, page, pfn);
+        // SAFETY: `page` is a valid 4 KiB page inside `self.ram` matching `pfn`,
+        // and `ensure_code_page_marked` just marked `pfn` and shot down remote Write-TLBs.
+        unsafe { self.decode_cache.refill(&self.ram, page, pfn) }
+    }
+
     /// Resolves a JIT L1 miss against the shared `board.jit` cache or compiles
     /// the intra-page region once `pc` crosses the hotness threshold.
     #[cold]
@@ -903,14 +945,9 @@ impl Cpu {
         if !self.jit.bump_hot(pc) {
             return JitLookup::Cold;
         }
-        if !self.ram.is_code_page(pfn) {
-            self.ensure_code_page_marked(board, page, pfn);
-        }
         // SAFETY: `page` is a valid 4 KiB page inside `self.ram`.
-        let (insns_arc, code_epoch, page_epoch, ic_all) = unsafe {
-            self.decode_cache
-                .get_or_decode_arc(&self.ram, &mut self.tlb, page)
-        };
+        let (insns_arc, code_epoch, page_epoch, ic_all) =
+            unsafe { self.decode_page_arc(board, page) };
         self.fetch_page = FetchPage {
             va: page_va,
             user,
@@ -1744,5 +1781,47 @@ pub mod tests {
                 "RCsc SB violation on round {i}: (0, 0)"
             );
         }
+    }
+
+    #[test]
+    fn decode_page_refill_shoots_down_remote_write_tlb() {
+        let ram = Arc::new(Ram::new(0x4000_0000, 1 << 20).unwrap());
+        let board = Arc::new(Board::new(Arc::clone(&ram), 2, None));
+        let mut cpu0 = Cpu::new(Arc::clone(&ram), 0x4000_0000, 0);
+        let mut cpu1 = Cpu::new(Arc::clone(&ram), 0x4000_0000, 0);
+        cpu1.arch.vcpu_id = 1;
+        cpu0.tlb_epoch = board.register_vcpu(0);
+        cpu1.tlb_epoch = board.register_vcpu(1);
+
+        let page_va = 0x4000_1000u64;
+        // vCPU 1 resolves a Write-TLB entry while the page is not yet marked as code.
+        let host = cpu1
+            .resolve(page_va, Access::Write, false)
+            .unwrap()
+            .unwrap();
+        let pfn = ram.pfn_of_host_ptr(host);
+        assert!(cpu1.tlb.lookup(page_va, Access::Write, false).is_some());
+        assert!(!ram.is_code_page(pfn));
+
+        // Park vCPU 1 as sleeping so cpu0's shootdown doesn't block waiting for vCPU 1's thread,
+        // then simulate vCPU 1 waking and calling `sync_tlb` after cpu0 refills `decode_page`.
+        board.set_sleeping(1, true);
+        let epoch_before = board.tlb_epoch();
+        // SAFETY: `host` points to the 4 KiB page at `page_va` inside `ram`.
+        let _ = unsafe { cpu0.decode_page(&board, host) };
+        assert!(ram.is_code_page(pfn));
+        assert!(
+            board.tlb_epoch() > epoch_before,
+            "decode_page refill must broadcast EvictWritePfn on 0 -> 1 mark"
+        );
+        board.set_sleeping(1, false);
+        cpu1.sync_tlb(&board);
+        assert!(
+            cpu1.tlb.lookup(page_va, Access::Write, false).is_none(),
+            "remote Write-TLB entry must be evicted when sibling decodes the page"
+        );
+
+        board.unregister_vcpu(1);
+        board.unregister_vcpu(0);
     }
 }

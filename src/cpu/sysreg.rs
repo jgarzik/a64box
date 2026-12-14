@@ -175,9 +175,9 @@ const DBGPRCR_EL1: u16 = key(2, 0, 1, 4, 4);
 
 pub(super) const DC_ZVA: u16 = key(1, 3, 7, 4, 1);
 const IC_IVAU: u16 = key(1, 3, 7, 5, 1);
-pub(super) const DC_CVAC: u16 = key(1, 3, 7, 10, 1);
-pub(super) const DC_CVAU: u16 = key(1, 3, 7, 11, 1);
-pub(super) const DC_CIVAC: u16 = key(1, 3, 7, 14, 1);
+const DC_CVAC: u16 = key(1, 3, 7, 10, 1);
+const DC_CVAU: u16 = key(1, 3, 7, 11, 1);
+const DC_CIVAC: u16 = key(1, 3, 7, 14, 1);
 
 fn fields(k: u16) -> (u16, u16, u16, u16, u16) {
     (k >> 14, k >> 11 & 7, k >> 7 & 15, k >> 3 & 15, k & 7)
@@ -384,7 +384,7 @@ impl Cpu {
                     }
                 } else if (op0, op1, crn) == (2, 0, 0) && op2 >= 4 {
                     self.sys.debug[op2 as usize - 4][crm as usize]
-                } else if absent(k) || op0 == 1 {
+                } else if absent(k) {
                     return Err(Fault::Undefined);
                 } else {
                     return Err(Fault::Unimplemented);
@@ -513,8 +513,8 @@ impl Cpu {
                         return Err(Fault::Unimplemented);
                     }
                     self.sys.debug[op2 as usize - 4][crm as usize] = value;
-                } else if absent(k) || Self::is_read_only_sysreg(k, self.el) {
-                    // Read-only or absent extension registers: a write is undefined.
+                } else if absent(k) {
+                    // Absent extension registers: a write is undefined.
                     return Err(Fault::Undefined);
                 } else {
                     return Err(Fault::Unimplemented);
@@ -589,8 +589,19 @@ impl Cpu {
                         cache: true,
                     })?;
             }
-            // Data cache maintenance by set/way needs no action on coherent host RAM.
-            (0, 7, 6 | 10 | 14, 1 | 2) => (),
+            // `DC IVAC` (EL1 data cache invalidate by VA) requires stage-1 write permission.
+            (0, 7, 6, 1) => {
+                self.regime
+                    .walk(|pa| self.ram.read_u64(pa), value, Access::Write, false)
+                    .map_err(|code| Fault::Abort {
+                        va: value,
+                        code,
+                        access: Access::Write,
+                        cache: true,
+                    })?;
+            }
+            // Data cache maintenance by set/way (`DC ISW`/`CSW`/`CISW`) needs no action on coherent host RAM.
+            (0, 7, 6 | 10 | 14, 2) => (),
             (0, 7, 8, 0..=3) => {
                 let access = if op2 & 1 != 0 {
                     Access::Write
@@ -1044,5 +1055,21 @@ mod tests {
                 ..
             })
         ));
+        // DC IVAC on an unmapped VA must raise Data Abort with Write + cache=true.
+        const DC_IVAC: u16 = key(1, 0, 7, 6, 1);
+        assert!(matches!(
+            cpu.system_write(&board, DC_IVAC, 0),
+            Err(Fault::Abort {
+                va: 0x1000,
+                access: Access::Write,
+                cache: true,
+                ..
+            })
+        ));
+        // Unallocated (op1=0, crn=7, crm=10, op2=1) must fault as Undefined (not no-op).
+        assert_eq!(
+            cpu.system_write(&board, key(1, 0, 7, 10, 1), 0),
+            Err(Fault::Undefined)
+        );
     }
 }

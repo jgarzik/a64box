@@ -1023,7 +1023,8 @@ impl Cpu {
             Err(pa)
                 if (0..size)
                     .step_by(4)
-                    .all(|done| board.decodes(pa + done as u64)) =>
+                    .all(|done| board.decodes(pa + done as u64))
+                    && board.decodes(pa + (size - 1) as u64) =>
             {
                 Ok(())
             }
@@ -1068,7 +1069,8 @@ impl Cpu {
             Err(pa)
                 if (0..size)
                     .step_by(4)
-                    .all(|done| board.decodes(pa + done as u64)) =>
+                    .all(|done| board.decodes(pa + done as u64))
+                    && board.decodes(pa + (size - 1) as u64) =>
             {
                 Ok(())
             }
@@ -1335,15 +1337,8 @@ impl Cpu {
         };
         match host_page {
             Ok(page) => {
-                let pfn = self.ram.pfn_of_host_ptr(page);
-                if !self.ram.is_code_page(pfn) {
-                    self.ensure_code_page_marked(board, page, pfn);
-                }
                 // SAFETY: `page` is a 4 KiB page pointer inside `self.ram`.
-                let (insns, code_epoch, _) = unsafe {
-                    self.decode_cache
-                        .get_or_decode(&self.ram, &mut self.tlb, page)
-                };
+                let (insns, code_epoch, _) = unsafe { self.decode_page(board, page) };
                 self.fetch_page = super::FetchPage {
                     va: page_va,
                     user,
@@ -1931,6 +1926,26 @@ mod tests {
             cpu.store(&board, 0x0a00_01fc, 8, 0x1234_5678_9abc_def0, false),
             Err(Fault::Abort {
                 va: 0x0a00_01fc,
+                code: EXTERNAL,
+                access: Access::Write,
+                cache: false,
+            })
+        );
+        // Unaligned multi-byte SIMD probes straddling the end of VirtIO slot 0
+        // (0x0a00_01ff..0x0a00_0201) must also abort upfront with EXTERNAL.
+        assert_eq!(
+            cpu.probe_read_range(&board, 0x0a00_01ff, 2, false),
+            Err(Fault::Abort {
+                va: 0x0a00_01ff,
+                code: EXTERNAL,
+                access: Access::Read,
+                cache: false,
+            })
+        );
+        assert_eq!(
+            cpu.probe_write_range(&board, 0x0a00_01ff, 2, false),
+            Err(Fault::Abort {
+                va: 0x0a00_01ff,
                 code: EXTERNAL,
                 access: Access::Write,
                 cache: false,

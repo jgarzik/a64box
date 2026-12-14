@@ -9,7 +9,6 @@
 //! and DMA transfers.
 
 use super::decode::{self, Insn};
-use super::mmu::Tlb;
 use crate::ram::Ram;
 use std::sync::Arc;
 
@@ -70,20 +69,10 @@ fn set_index(pfn: usize) -> usize {
 }
 
 impl DecodeCache {
-    /// Returns a pointer to the 1024 decoded instructions for the 4 KiB RAM page
-    /// at `host_page` together with `(code_epoch, page_epoch)` observed before
-    /// reading guest instructions, decoding on a miss or invalidation.
-    ///
-    /// # Safety
-    /// `host_page` must point to a valid 4 KiB page inside `ram`.
+    /// Looks up a valid decoded page in the cache, returning `(ptr, code_epoch, page_epoch)`
+    /// if `pfn` is still marked as a tracked code page at the current epochs.
     #[inline]
-    pub unsafe fn get_or_decode(
-        &mut self,
-        ram: &Ram,
-        tlb: &mut Tlb,
-        host_page: *const u8,
-    ) -> (*const Insn, u64, u64) {
-        let pfn = ram.pfn_of_host_ptr(host_page);
+    pub fn lookup(&mut self, ram: &Ram, pfn: usize) -> Option<(*const Insn, u64, u64)> {
         let idx = set_index(pfn);
         let cur_code = ram.code_epoch();
         let cur_page = ram.page_epoch(pfn);
@@ -97,28 +86,21 @@ impl DecodeCache {
                 && ram.is_code_page(pfn)
             {
                 set.victim = (way ^ 1) as u8;
-                return (slot.insns.as_ref().unwrap().as_ptr(), cur_code, cur_page);
+                return Some((slot.insns.as_ref().unwrap().as_ptr(), cur_code, cur_page));
             }
         }
-        // SAFETY: forwarded from caller.
-        let (arc, code_epoch, page_epoch, _) =
-            unsafe { self.refill(ram, tlb, host_page, pfn, idx) };
-        (arc.as_ptr(), code_epoch, page_epoch)
+        None
     }
 
-    /// Like [`Self::get_or_decode`], returning an [`Arc`] clone of the decoded
-    /// page together with `(code_epoch, page_epoch, ic_all_epoch)` suitable for
+    /// Like [`Self::lookup`], returning an [`Arc`] clone of the decoded page
+    /// together with `(code_epoch, page_epoch, ic_all_epoch)` suitable for
     /// zero-copy handoff to background JIT compiler threads.
-    ///
-    /// # Safety
-    /// `host_page` must point to a valid 4 KiB page inside `ram`.
-    pub unsafe fn get_or_decode_arc(
+    #[inline]
+    pub fn lookup_arc(
         &mut self,
         ram: &Ram,
-        tlb: &mut Tlb,
-        host_page: *const u8,
-    ) -> (Arc<[Insn; INSNS_PER_PAGE]>, u64, u64, u64) {
-        let pfn = ram.pfn_of_host_ptr(host_page);
+        pfn: usize,
+    ) -> Option<(Arc<[Insn; INSNS_PER_PAGE]>, u64, u64, u64)> {
         let idx = set_index(pfn);
         let cur_code = ram.code_epoch();
         let cur_page = ram.page_epoch(pfn);
@@ -132,32 +114,34 @@ impl DecodeCache {
                 && ram.is_code_page(pfn)
             {
                 set.victim = (way ^ 1) as u8;
-                return (
+                return Some((
                     Arc::clone(slot.insns.as_ref().unwrap()),
                     cur_code,
                     cur_page,
                     cur_ic,
-                );
+                ));
             }
         }
-        // SAFETY: forwarded from caller.
-        unsafe { self.refill(ram, tlb, host_page, pfn, idx) }
+        None
     }
 
+    /// Decodes the 4 KiB RAM page at `host_page` into the cache and returns its
+    /// [`Arc`] buffer together with `(code_epoch, page_epoch, ic_all_epoch)`
+    /// sampled before reading guest instruction words.
+    ///
+    /// # Safety
+    /// - `host_page` must point to a valid 4 KiB page inside `ram` matching `pfn`.
+    /// - Caller MUST have already marked `pfn` as a code page and evicted local
+    ///   and remote SMP Write-TLB entries (`Cpu::ensure_code_page_marked`) before
+    ///   calling `refill`.
     #[cold]
-    unsafe fn refill(
+    pub unsafe fn refill(
         &mut self,
         ram: &Ram,
-        tlb: &mut Tlb,
         host_page: *const u8,
         pfn: usize,
-        idx: usize,
     ) -> (Arc<[Insn; INSNS_PER_PAGE]>, u64, u64, u64) {
-        // Mark the page and evict any local Write-TLB entry BEFORE sampling the
-        // epochs and reading instructions so any concurrent write racing with
-        // decode clears the bit and advances `page_epoch` and `code_epoch`.
-        ram.mark_code_page(pfn);
-        tlb.evict_write_host_page(host_page as *mut u8, pfn);
+        let idx = set_index(pfn);
         let decode_code = ram.code_epoch();
         let decode_page = ram.page_epoch(pfn);
         let decode_ic = ram.ic_all_epoch();

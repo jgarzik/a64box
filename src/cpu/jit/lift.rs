@@ -19,8 +19,8 @@ use super::super::decode::{
 };
 use super::super::mmu::Access;
 use super::super::sysreg::{
-    CNTFRQ_EL0, CNTPCT_EL0, CNTVCT_EL0, CURRENT_EL, DAIF, DC_CIVAC, DC_CVAC, DC_CVAU, DC_ZVA, NZCV,
-    SP_EL0, Sys, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0,
+    CNTFRQ_EL0, CNTPCT_EL0, CNTVCT_EL0, CURRENT_EL, DAIF, DC_ZVA, NZCV, SP_EL0, Sys, TPIDR_EL0,
+    TPIDR_EL1, TPIDRRO_EL0,
 };
 use super::{
     EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_SP_ALIGN, L1_SLOTS, STATUS_EXCL_FAIL,
@@ -454,7 +454,7 @@ fn scan_regs(insn: Insn, read: &mut RegMask, write: &mut RegMask) {
                 if key == NZCV {
                     read.nzcv = true;
                 }
-            } else if !matches!(key, DC_CVAC | DC_CVAU | DC_CIVAC) {
+            } else {
                 read.add_gpr(rt);
                 if key == NZCV {
                     write.nzcv = true;
