@@ -21,6 +21,7 @@ pub fn build(
     let mut fdt = FdtWriter::new()?;
     let root = fdt.begin_node("")?;
     fdt.property_string("compatible", "linux,dummy-virt")?;
+    fdt.property_string("model", "linux,dummy-virt")?;
     fdt.property_u32("#address-cells", 2)?;
     fdt.property_u32("#size-cells", 2)?;
     fdt.property_u32("interrupt-parent", 1)?;
@@ -132,7 +133,8 @@ mod tests {
         let initrd = Some(0x4800_0000..0x4900_0000);
         let tree = build(1 << 30, initrd, "quiet", &seed, 0, 4).unwrap();
         assert_eq!(tree[..4], [0xd0, 0x0d, 0xfe, 0xed]);
-        let expected: [&[u8]; 7] = [
+        let expected: [&[u8]; 8] = [
+            b"model\0",
             b"arm,pl011",
             b"arm,pl031",
             b"arm,psci-0.2",
