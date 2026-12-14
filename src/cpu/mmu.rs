@@ -21,7 +21,7 @@ pub enum Access {
     Fetch,
 }
 
-const SLOTS: usize = 1024;
+pub(super) const SLOTS: usize = 1024;
 const SETS: usize = 32;
 const KINDS: usize = 6;
 const EMPTY: u64 = 1;

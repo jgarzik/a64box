@@ -3537,4 +3537,118 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn t2_simd_ldst2_and_ldst1_lane() {
+        let run = |mode: JitMode| {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.sys.cpacr = 3 << 20;
+            // Populate 64 bytes of distinct byte values at 0x4002_0000.
+            let mut src = [0u8; 64];
+            for (i, b) in src.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(7).wrapping_add(0x11);
+            }
+            board.ram.write_bytes(0x4002_0000, &src).unwrap();
+            cpu.x[0] = 0x4002_0000;
+            cpu.x[1] = 0x4002_0100; // store buffer
+            cpu.x[2] = 0x4002_0000;
+            cpu.x[3] = 4; // register post-index step
+            // Pre-fill vector regs with non-zero sentinels to verify lane preservation & Q=0 zeroing.
+            for (r, v) in cpu.v.iter_mut().enumerate() {
+                *v = 0xa5a5_5a5a_f0f0_0f0f_dead_beef_cafe_babe_u128 ^ (r as u128);
+            }
+            let prog = [
+                // Warm Read/Write TLB on 0x4002_0000 so LD2/ST2 hit the fast path.
+                0xf940_0004u32, // ldr x4, [x0]
+                0xf900_0024,    // str x4, [x1]
+                // 128-bit LD2/ST2 across all 4 element sizes (16b, 8h, 4s, 2d).
+                0x4c40_8000, // ld2 {v0.16b, v1.16b}, [x0]
+                0x4c40_8402, // ld2 {v2.8h, v3.8h}, [x0]
+                0x4c40_8804, // ld2 {v4.4s, v5.4s}, [x0]  (exact 4c408800 family)
+                0x4c40_8c06, // ld2 {v6.2d, v7.2d}, [x0]
+                // 64-bit LD2 across all valid sizes (8b, 4h, 2s) + post-index #16 and X3.
+                0x0cdf_8008, // ld2 {v8.8b, v9.8b}, [x0], #16
+                0x0cc3_840a, // ld2 {v10.4h, v11.4h}, [x0], x3
+                0x0c40_881f, // ld2 {v31.2s, v0.2s}, [x0]  (rt=31 wraps to v0!)
+                // ST2 128-bit (4s) + post-index #32, and 64-bit (4h) + post-index #16.
+                0x4c9f_8824, // st2 {v4.4s, v5.4s}, [x1], #32
+                0x0c9f_842a, // st2 {v10.4h, v11.4h}, [x1], #16
+                // Single-lane LD1 across b/h/s/d (preserving untouched lanes!).
+                0x4d40_844c, // ld1 {v12.d}[1], [x2]      (exact 4d408400 family)
+                0x0d40_484d, // ld1 {v13.h}[1], [x2]      (exact 0d404800 family)
+                0x4ddf_1c4e, // ld1 {v14.b}[15], [x2], #1
+                0x4dc3_804f, // ld1 {v15.s}[2], [x2], x3
+                // Single-lane ST1 across b/h/s/d + post-index #imm / X3.
+                0x4d9f_842c, // st1 {v12.d}[1], [x1], #8
+                0x0d9f_482d, // st1 {v13.h}[1], [x1], #2
+                0x4d83_1c2e, // st1 {v14.b}[15], [x1], x3
+                0x4d80_802f, // st1 {v15.s}[2], [x1]
+                // PSCI poweroff
+                0xd2b0_8000,
+                0xf280_0100,
+                0xd400_0002,
+            ];
+            for &w in &prog[..prog.len() - 3] {
+                assert!(
+                    is_lifted(crate::cpu::decode::decode(w), FLAG_FP_ENABLED),
+                    "expected instruction {w:#010x} to be lifted natively in T2"
+                );
+            }
+            write_words(&board, 0x4000_0000, &prog);
+            cpu.run(&board);
+            let mut dst = [0u8; 64];
+            board.ram.read_bytes(0x4002_0100, &mut dst).unwrap();
+            (cpu.x[0], cpu.x[1], cpu.x[2], cpu.v, dst)
+        };
+        let t0 = run(JitMode::Off);
+        let t2 = run(JitMode::Sync);
+        assert_eq!(t2.0, t0.0, "x0 post-index mismatch");
+        assert_eq!(t2.1, t0.1, "x1 post-index mismatch");
+        assert_eq!(t2.2, t0.2, "x2 post-index mismatch");
+        assert_eq!(t2.3, t0.3, "vector register file mismatch");
+        assert_eq!(t2.4, t0.4, "stored memory mismatch");
+
+        // Faulting LD2 near end of RAM must leave destination registers and Rn untouched.
+        {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = JitMode::Sync;
+            cpu.sys.cpacr = 3 << 20;
+            cpu.sys.vbar = 0x4000_8000;
+            cpu.x[1] = 0x400f_fff0; // only 16B left before end of 1 MiB RAM
+            cpu.v[4] = 0x1111_2222;
+            cpu.v[5] = 0x3333_4444;
+            let prog = [0x4cdf_8824u32]; // ld2 {v4.4s, v5.4s}, [x1], #32 -> Data Abort
+            let vector = [0xd2b0_8000u32, 0xf280_0100, 0xd400_0002];
+            write_words(&board, 0x4000_0000, &prog);
+            write_words(&board, 0x4000_8200, &vector);
+            cpu.run(&board);
+            assert_eq!(cpu.sys.esr >> 26, 0x25);
+            assert_eq!(cpu.x[1], 0x400f_fff0);
+            assert_eq!(cpu.v[4], 0x1111_2222);
+            assert_eq!(cpu.v[5], 0x3333_4444);
+        }
+
+        // Unallocated LD2 (`size == 3 && !q`) must trap Undefined (EC=0) before FpDisabled!
+        {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = JitMode::Sync;
+            cpu.sys.cpacr = 0; // FP disabled
+            cpu.sys.vbar = 0x4000_8000;
+            let prog = [0x0c40_8c20u32]; // invalid ld2 {v0.1d, v1.1d}, [x1]
+            assert!(
+                !is_lifted(crate::cpu::decode::decode(prog[0]), FLAG_FP_ENABLED),
+                "unallocated LD2 must not be lifted"
+            );
+            let vector = [0xd2b0_8000u32, 0xf280_0100, 0xd400_0002];
+            write_words(&board, 0x4000_0000, &prog);
+            write_words(&board, 0x4000_8200, &vector);
+            cpu.run(&board);
+            assert_eq!(
+                cpu.sys.esr >> 26,
+                0x00,
+                "unallocated LD2 must be Undefined before FpDisabled"
+            );
+        }
+    }
 }

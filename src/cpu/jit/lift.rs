@@ -110,7 +110,7 @@ pub(super) const OFF_T1_HITS: i32 =
     (offset_of!(Cpu, jit) + offset_of!(super::JitState, t1_hits)) as i32;
 const OFF_BOARD_TLB_EPOCH: i32 = offset_of!(Board, tlb_epoch) as i32;
 
-pub(super) const TLB_SLOTS: i64 = 1024;
+pub(super) const TLB_SLOTS: i64 = super::super::mmu::SLOTS as i64;
 pub(super) const TLB_ENTRY_BYTES: i64 = 16;
 
 /// Shared immutable host TargetIsa (built once per process).
@@ -2474,7 +2474,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         }
     }
 
-    fn emit_store_value(
+    pub(super) fn emit_store_value(
         &mut self,
         va: Value,
         size: u8,

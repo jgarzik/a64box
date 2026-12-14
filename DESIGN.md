@@ -286,7 +286,8 @@ Current T2 architecture:
   Hot integer AdvSIMD operations (bitwise/ternary select, arithmetic,
   min/max, pairwise/across reductions, widening 3-diff, shifts, permutes,
   extracts, 1-register `TBL`/`TBX`, indexed multiply/MLA/MLS, and
-  contiguous 1–4 register `LD1`/`ST1`/`LD1R` with single-TLB-probe fast
+  contiguous 1–4 register `LD1`/`ST1`/`LD1R`, 2-register interleaved
+  `LD2`/`ST2`, and single-lane `LD1`/`ST1` with inline TLB-probe fast
   paths) and bit-exact scalar FP ops (`FMOV`, `FABS`, `FNEG`, `FCSEL`)
   lift unconditionally into native x86-64-v3 SSE/AVX2 Cranelift IR. Scalar
   and vector FP arithmetic, FMA, sqrt, compares, and conversions lift via
