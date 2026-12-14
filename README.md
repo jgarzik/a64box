@@ -1,12 +1,13 @@
 # armemu
 
-armemu is a full-system AArch64 emulator for x86-64 Linux hosts. It aims to
+armemu is a full-system AArch64 emulator for x86-64-v3 Linux hosts. It aims to
 replace `qemu-system-aarch64` for common ARM guest, kernel development,
 server and CI runner workloads, and to run them substantially faster than
 QEMU's TCG.
 
-QEMU pays for host portability. armemu supports one host ISA, so every x86-64
-instruction, CPU feature and MMU technique is available to it:
+QEMU pays for host portability. armemu supports one host ISA (`x86-64-v3`
+Linux), so every x86-64-v3 instruction, CPU feature and MMU technique is
+available to it:
 
 - Dynamic translation specialized for the AArch64-to-x86-64 pair.
 - Guest address translation on the x86 MMU, optionally inside KVM.
@@ -27,27 +28,42 @@ under mixed load for months.
 
 ## Non-goals
 
-- Hosts other than x86-64, and guests other than AArch64. The first
+- Hosts other than x86-64-v3 Linux, and guests other than AArch64. The first
   supported host is Ubuntu on Intel and AMD CPUs.
 - User-mode emulation in the style of `qemu-user`.
 - A kernel-boot demo. Booting Linux is a milestone, not the product.
 
 ## Status
 
-armemu is an early prototype. A Cranelift x86-64 JIT (`T2`, dual-mapped W^X
-code cache, inline software TLB, tail-call block chaining and async
-background compilation) backed by a Rust reference interpreter (`T0`)
-executes 1–8 vCPUs (SMP) at EL0 and EL1 on a minimal `virt` board with a
-GICv2, generic timers, PL011 console, PL031 RTC and PSCI, supporting both
-`cortex-a57` (default) and `neoverse-n1` (ARMv8.1 LSE atomics) profiles.
-On matched Ubuntu 26.04.1 initramfs benchmarks against QEMU 8.2.2
-TCG/MTTCG (Intel Core Ultra 9 285K, 3-run medians), armemu runs at
-1.02–1.08× on SMP boot, 1.52–2.30× on SHA-512 and 1.14–2.85× on gzip while
-using ~240–305 MiB less peak RSS. Differential tests check every
-implemented instruction class (including LSE atomics) against QEMU. A
-VirtIO block device attaches one raw disk image. The guest has no network
-device yet, and hardware-assisted memory (KVM shadow tables) is planned
-next. The [roadmap](doc/roadmap.md) lists what remains.
+armemu runs unmodified AArch64 Linux servers with a Cranelift x86-64 JIT
+(`T2`, epoch-quiescent ping-pong dual-mapped W^X code cache, inline software
+TLB, tail-call block chaining and async background compilation) backed by a
+Rust reference interpreter (`T0`) across 1–8 vCPUs (SMP) at EL0 and EL1.
+
+Supported machine and CPU features:
+- **CPU profiles:** `cortex-a57` (default, ARMv8.0 FP/AdvSIMD/CRC32) and
+  `neoverse-n1` (adds ARMv8.1 LSE atomics, `FEAT_PAN`, and ARMv8.0 Crypto
+  `AES`/`PMULL`/`SHA1`/`SHA256` with hand-coded x86-64 AES-NI/PCLMULQDQ/SHA-NI
+  asm stubs and fused `AESE+AESMC` / `AESD+AESIMC` rounds).
+- **Platform:** GICv2, generic timers, PL011 console, PL031 RTC, PSCI, and an
+  8-slot VirtIO-MMIO v2 bus.
+- **Storage:** Multi-drive `virtio-blk-device` with off-CPU async worker using
+  Linux `io_uring` (coalesced `READV`/`WRITEV`, `FALLOCATE`, and automatic POSIX
+  fallback), supporting both `raw` and pure-Rust R/W `qcow2` v2/v3 (zlib
+  compressed clusters, backing CoW overlays, and cached L2/refcount writeback).
+- **Networking & entropy:** `virtio-net-device` backed by `io_uring` (`eventfd`
+  wakeup, `POLL_ADD`/`RECV`/`SEND`/`ACCEPT`) with rootless `-netdev user`
+  (ARP/IPv4/ICMP/DHCP/DNS/TCP+UDP NAT, RFC-7323 Window Scale, `CSUM`/`TSO4`
+  offloads, and `hostfwd`) and Linux `-netdev tap`, plus `virtio-rng-device`.
+- **Unified `io_uring` I/O:** Boot image loading, block storage, networking, and
+  console stdin all use `src/io_uring.rs` by default.
+
+Verification covers single-instruction differential testing (`tools/difftest`
+on T0 and Cranelift T2), RISU multi-block/fault/SMC testing (`tools/risu`),
+bare-metal architectural and 4-vCPU SMP litmus tests (`tools/archtest`),
+structured fuzzing (`cargo test` / `tools/fuzz`), and end-to-end Linux guest
+soak testing (`tools/soak`). The [roadmap](doc/roadmap.md) lists remaining
+work (UEFI, GICv3, KVM shadow tables).
 
 ## Quick start
 
@@ -71,12 +87,17 @@ cargo fmt --check
 cargo test --release --locked
 tools/check-entry
 tools/difftest
+ARMEMU_JIT_THRESHOLD=1 tools/difftest --count 50
+tools/risu
+tools/archtest
 ```
 
-`tools/check-entry` runs the same bare-metal guest on QEMU and armemu.
-`tools/difftest` runs random instructions on both and compares the results.
-Set `ARMEMU_TRACE=1` to log every executed instruction with register state.
-[CONTRIBUTING.md](CONTRIBUTING.md) covers setup and debugging in full.
+`tools/check-entry` and `tools/archtest` run bare-metal architectural and
+4-vCPU SMP litmus guests on QEMU and armemu. `tools/difftest` and `tools/risu`
+differentially compare single instructions and multi-block/fault/SMC programs
+across QEMU, T0 and Cranelift T2. Set `ARMEMU_TRACE=1` to log every executed
+instruction with register state. [CONTRIBUTING.md](CONTRIBUTING.md) covers
+setup, fuzzing (`tools/fuzz`), soak testing (`tools/soak`) and debugging.
 
 ## Documentation
 

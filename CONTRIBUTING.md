@@ -10,8 +10,8 @@ other documents only when a task needs them.
 
 ## Setup
 
-armemu builds on x86-64 Linux with a stable Rust toolchain that supports the
-2024 edition. The guest checks and benchmark also need Python 3 and these
+armemu builds on x86-64-v3 Linux with a stable Rust toolchain that supports
+the 2024 edition. The guest checks and benchmark also need Python 3 and these
 Ubuntu packages.
 
 ```bash
@@ -31,11 +31,16 @@ cargo test --locked
 cargo build --release --locked
 tools/check-entry
 tools/difftest
+ARMEMU_JIT_THRESHOLD=1 tools/difftest --count 50
+tools/risu --count 40
+tools/archtest
 ```
 
-The debug-profile test run keeps integer overflow checks on. Guest input
-must never panic armemu, and an unchecked sum of guest-supplied values only
-shows up there.
+The debug-profile test run keeps integer overflow checks on (including the
+structured fuzz tests in `src/fuzz_tests.rs`; run `tools/fuzz` for scaled
+multi-seed fuzzing and `tools/soak target/boot` for end-to-end Linux guest
+soak testing). Guest input must never panic armemu, and an unchecked sum of
+guest-supplied values only shows up there.
 
 `tools/check-entry` assembles `tests/entry.S` and boots it on QEMU and on
 armemu. The guest checks the boot registers, the device tree magic, a

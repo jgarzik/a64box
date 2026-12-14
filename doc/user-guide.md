@@ -7,7 +7,11 @@ How to boot a guest with armemu. For installation and host setup, see the
 
 ```bash
 armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB]
-       [-drive file=FILE,format=raw,if=virtio[,readonly=on]]
+       [-drive file=FILE[,format=raw|qcow2][,if=virtio|none][,id=ID][,readonly=on]]
+       [-netdev user,id=ID[,hostfwd=tcp|udp:[ADDR]:HPORT-[GADDR]:GPORT]
+        | tap,id=ID,ifname=IF|fd=N]
+       [-device virtio-blk-device,drive=ID | virtio-net-device,netdev=ID[,mac=...]
+        | virtio-rng-device]
        [-machine virt] [-cpu cortex-a57|neoverse-n1] [-smp 1..=8] [-nographic]
 ```
 
@@ -17,9 +21,10 @@ armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB]
 | `-initrd FILE` | Initial ramdisk. |
 | `-append TEXT` | Kernel command line. Default `console=ttyAMA0`. |
 | `-m MiB` | Guest RAM, 128–65536. Default 2048. |
-| `-drive OPTIONS` | One raw disk image on a VirtIO block device. |
-| `-device virtio-blk-device,drive=ID` | Attaches a drive declared with `if=none,id=ID`. |
-| `-cpu MODEL` | `cortex-a57` (default, ARMv8.0) or `neoverse-n1` (adds LSE atomics). |
+| `-drive OPTIONS` | Disk image (`raw` or R/W `qcow2` v2/v3) on a VirtIO block device. Repeatable (up to 8 total VirtIO devices). |
+| `-netdev OPTIONS` | Network backend: rootless `user` (`10.0.2.0/24` NAT + `hostfwd`) or Linux `tap` (`ifname=`/`fd=`). |
+| `-device OPTIONS` | Attach `virtio-blk-device`, `virtio-net-device`, or `virtio-rng-device` to the 8-slot VirtIO-MMIO bus. |
+| `-cpu MODEL` | `cortex-a57` (default, ARMv8.0) or `neoverse-n1` (adds LSE atomics, `FEAT_PAN`, and ARMv8.0 Crypto `AES`/`PMULL`/`SHA1`/`SHA256`). |
 | `-smp N` | Number of vCPUs, 1–8 (GICv2). Default 1. |
 | `-machine virt`, `-nographic` | Accepted for QEMU compatibility. |
 
@@ -30,32 +35,50 @@ error; armemu never ignores an argument.
 
 | Component | Provided |
 |---|---|
-| CPU | 1–8 cores (`cortex-a57` ARMv8.0 or `neoverse-n1` + LSE atomics); FP, AdvSIMD, CRC32; EL0/EL1; 4 KiB pages |
+| CPU | 1–8 cores (`cortex-a57` ARMv8.0 or `neoverse-n1` + LSE atomics, `FEAT_PAN`, AES/PMULL/SHA1/SHA256); FP, AdvSIMD, CRC32; EL0/EL1; 4 KiB pages |
 | Interrupts | GICv2 |
 | Timers | ARM generic timers on host wall-clock time |
 | Console | PL011 at `ttyAMA0` |
 | Clock | PL031 real-time clock that follows host time |
-| Storage | One VirtIO block device over MMIO, when `-drive` is given |
+| Storage | Multi-drive VirtIO block devices over MMIO (`raw` and R/W `qcow2` v2/v3 with zlib compression and backing CoW, via `io_uring`) |
+| Network | VirtIO-net over MMIO via `io_uring`, with rootless `-netdev user` (ARP/IPv4/ICMP/DHCP/DNS/TCP+UDP NAT, WScale, `CSUM`/`TSO4`, `hostfwd`) or Linux `-netdev tap` |
+| Entropy | VirtIO-RNG (`/dev/hwrng`) via `-device virtio-rng-device` |
 | Power | PSCI `CPU_ON`/`CPU_OFF`/`AFFINITY_INFO` for SMP, plus power-off and reset |
-
-The guest has no network device.
 
 ## Disks
 
-`-drive` takes QEMU's comma-separated options. armemu accepts these:
+`-drive` takes QEMU's comma-separated options (repeatable, up to 8 total
+VirtIO devices across block, net and rng). armemu accepts:
 
 | Option | Meaning |
 |---|---|
 | `file=FILE` | The image. Required. |
-| `format=raw` | The only format. It is also the default. |
-| `if=virtio` | Attach to the VirtIO block device. The default. |
+| `format=raw\|qcow2` | Raw image (default) or QCOW2 v2/v3 (R/W, zlib-compressed clusters, backing CoW overlays). |
+| `if=virtio` | Attach to a VirtIO block slot immediately. The default. |
 | `if=none,id=ID` | Declare only; attach with `-device virtio-blk-device,drive=ID`. |
 | `readonly=on` | Open the image read-only and tell the guest. |
 | `media=cdrom` | Same as `readonly=on`. |
 
-The guest sees the disk as `/dev/vda`. Without `readonly=on`, guest writes
-go straight to the image file. armemu serves each request before the guest
-continues, so a slow host disk slows the guest.
+The guest sees drives as `/dev/vda`, `/dev/vdb`, etc. Block I/O runs on an
+off-CPU worker thread backed by Linux `io_uring` (with automatic POSIX
+`pread`/`pwrite` fallback when `io_uring` is blocked by seccomp).
+
+## Networking
+
+Attach a network interface with `-netdev` and `-device virtio-net-device`:
+
+```bash
+armemu -kernel Image -initrd initrd \
+    -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22 \
+    -device virtio-net-device,netdev=n0
+```
+
+- `user`: rootless virtual LAN (`10.0.2.0/24`, guest DHCP `10.0.2.15`,
+  gateway/host alias `10.0.2.2`, DNS proxy `10.0.2.3`), driven by `io_uring`
+  with outbound non-blocking TCP/UDP NAT, RFC-7323 Window Scale, `CSUM`/`TSO4`
+  offloads, and `hostfwd=tcp|udp:[hostaddr]:hostport-[guestaddr]:guestport`.
+- `tap,id=ID,ifname=tap0` (or `fd=N`): attaches to a pre-configured Linux
+  TAP interface (`IFF_TAP | IFF_NO_PI`) driven by `io_uring`.
 
 ## Boot files
 
@@ -105,11 +128,10 @@ unchanged. A guest `poweroff -f` also ends the process.
 
 ## Limitations
 
-- The CPU has no cryptographic extension. Its ID registers say so, and
-  guests fall back to generic code.
-- AdvSIMD and floating-point instructions currently fall back to the
+- AdvSIMD and scalar floating-point instructions currently fall back to the
   reference interpreter rather than native JIT code.
-- Up to 8 vCPUs (GICv2), one raw disk, no network, no UEFI.
+- Up to 8 vCPUs (GICv2), up to 8 VirtIO-MMIO devices, direct-kernel boot only
+  (no UEFI/PCI yet).
 
 The [roadmap](roadmap.md) tracks each of these.
 
@@ -120,7 +142,7 @@ The [roadmap](roadmap.md) tracks each of these.
 | `unsupported argument` | An option armemu does not implement. |
 | `boot files exceed guest RAM` | Raise `-m`, or shrink the initramfs. |
 | `unimplemented instruction XXXXXXXX at ...` | The guest ran an instruction armemu lacks. Report the encoding. |
-| `this host lacks FMA` | The host CPU predates x86-64-v3, which armemu requires. |
+| `this host lacks x86-64-v3 CPU features` | The host CPU predates x86-64-v3 (AVX2/BMI1/BMI2/FMA/LZCNT/POPCNT/SSE4.2/CX16), which armemu requires. |
 
 Set `ARMEMU_TRACE=1` to log every executed instruction to stderr when
 preparing a report.

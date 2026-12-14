@@ -331,9 +331,19 @@ fn host(op: Host, double: bool, mut a: u64, b: u64, c: u64, mxcsr: u32) -> (u64,
     (if double { a } else { a as u32 as u64 }, status)
 }
 
-/// Whether this host can run the floating-point instructions armemu emits.
+/// Whether this host satisfies armemu's baseline `x86-64-v3` requirement.
 pub fn host_supported() -> bool {
-    std::arch::is_x86_feature_detected!("fma") && std::arch::is_x86_feature_detected!("cmpxchg16b")
+    std::arch::is_x86_feature_detected!("avx")
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("bmi1")
+        && std::arch::is_x86_feature_detected!("bmi2")
+        && std::arch::is_x86_feature_detected!("f16c")
+        && std::arch::is_x86_feature_detected!("fma")
+        && std::arch::is_x86_feature_detected!("lzcnt")
+        && std::arch::is_x86_feature_detected!("movbe")
+        && std::arch::is_x86_feature_detected!("popcnt")
+        && std::arch::is_x86_feature_detected!("sse4.2")
+        && std::arch::is_x86_feature_detected!("cmpxchg16b")
 }
 
 /// Runs a host operation on non-NaN operands and applies ARM's result rules.

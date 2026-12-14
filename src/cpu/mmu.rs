@@ -69,6 +69,11 @@ pub struct Tlb {
     high_has_global: bool,
     /// True if a global (`nG=0`) low-half page was ever cached in an ASID set.
     low_has_global: bool,
+    /// True if an EL0-accessible page (`AP[1]==1` and not restricted by
+    /// `APTable[0]`) was cached into an EL1 (`user=false`) Read/Write TLB slot.
+    /// Lets `PSTATE.PAN` `0 -> 1` transitions flush EL1 data slots only when
+    /// needed (zero cost when EL1 never touched a user page with `PAN=0`).
+    el1_has_user_page: bool,
     /// Per-ASID tables for low-half (`TTBR0`) and KPTI high-half translations.
     sets: Box<[Set]>,
     current: usize,
@@ -149,6 +154,7 @@ impl Tlb {
             kpti_mode: false,
             high_has_global: false,
             low_has_global: false,
+            el1_has_user_page: false,
             sets,
             current: 0,
             tick: 1,
@@ -179,7 +185,11 @@ impl Tlb {
         pfn: usize,
         shift: u8,
         non_global: bool,
+        user_access: bool,
     ) {
+        if !user && access != Access::Fetch && user_access {
+            self.el1_has_user_page = true;
+        }
         if shift > 12 {
             if shift > 21 {
                 self.large |= 1 << (va >> 30 & 63);
@@ -280,6 +290,7 @@ impl Tlb {
         self.kpti_mode = false;
         self.high_has_global = false;
         self.low_has_global = false;
+        self.el1_has_user_page = false;
         for set in &mut self.sets {
             set.entries.fill(Entry {
                 tag: EMPTY,
@@ -319,6 +330,37 @@ impl Tlb {
                 }
             }
         }
+    }
+
+    /// Clears EL1 (`user=false`) Read and Write TLB slots when an EL0-accessible
+    /// page may have been cached while `PSTATE.PAN == 0`. EL1 Fetch slots and
+    /// all EL0 / `LDTR`/`STTR` (`user=true`) slots remain warm.
+    #[inline]
+    pub fn flush_el1_data_if_needed(&mut self) {
+        if !self.el1_has_user_page {
+            return;
+        }
+        self.flush_el1_data_slow();
+    }
+
+    #[cold]
+    fn flush_el1_data_slow(&mut self) {
+        let empty = Entry {
+            tag: EMPTY,
+            addend: 0,
+        };
+        if !self.kpti_mode {
+            self.global[..2 * SLOTS].fill(empty);
+        }
+        for set in &mut self.sets {
+            if set.asid.is_some() {
+                set.entries[..2 * SLOTS].fill(empty);
+                if let Some(high) = &mut set.high {
+                    high[..2 * SLOTS].fill(empty);
+                }
+            }
+        }
+        self.el1_has_user_page = false;
     }
 
     fn flush_table_range(entries: &mut [Entry], va: u64, first: usize, count: usize, mask: u64) {
@@ -459,6 +501,8 @@ pub struct Regime {
     pub sctlr: u64,
     pub tcr: u64,
     pub ttbr: [u64; 2],
+    /// `PSTATE.PAN` (Privileged Access Never, ARMv8.1 `FEAT_PAN`).
+    pub pan: bool,
 }
 
 /// Result of a stage-one page-table walk.
@@ -469,6 +513,8 @@ pub struct Mapping {
     pub shift: u8,
     /// Descriptor bit 11 (nG): true if the translation is ASID-specific.
     pub non_global: bool,
+    /// True if EL0 has read (and possibly write) permission on this page.
+    pub user_access: bool,
 }
 
 impl Regime {
@@ -515,6 +561,7 @@ impl Regime {
                     pa: va,
                     shift: 12,
                     non_global: false,
+                    user_access: false,
                 })
             };
         }
@@ -574,8 +621,8 @@ impl Regime {
                         && limits & 2 == 0
                         && !(wxn && writable)
                 }
-                (false, Access::Read) => true,
-                (false, Access::Write) => writable,
+                (false, Access::Read) => !(self.pan && user_access),
+                (false, Access::Write) => writable && !(self.pan && user_access),
                 // EL1 never executes a page that EL0 can write.
                 (false, Access::Fetch) => {
                     descriptor & 1 << 53 == 0
@@ -589,6 +636,7 @@ impl Regime {
                     pa,
                     shift: shift as u8,
                     non_global: descriptor & (1 << 11) != 0,
+                    user_access,
                 })
             } else {
                 fault(PERMISSION)
@@ -783,10 +831,14 @@ fn apply_rmw_value(bytes: usize, op: AtomicOp, old: u64, operand: u64) -> u64 {
 }
 
 impl Cpu {
-    /// Translates without touching the TLB. The error is a status code.
-    pub fn walk(&self, va: u64, access: Access, user: bool) -> Result<u64, u8> {
-        self.regime
-            .walk(|pa| self.ram.read_u64(pa), va, access, user)
+    /// Translates without touching the TLB, ignoring `PSTATE.PAN` (as required
+    /// for `AT S1E1R/W`, `AT S1E0R/W`, and `IC IVAU`).
+    pub fn walk_ignoring_pan(&self, va: u64, access: Access, user: bool) -> Result<u64, u8> {
+        let regime = Regime {
+            pan: false,
+            ..self.regime
+        };
+        regime.walk(|pa| self.ram.read_u64(pa), va, access, user)
     }
 
     fn abort(va: u64, code: u8, access: Access) -> Fault {
@@ -831,6 +883,7 @@ impl Cpu {
                     pfn,
                     mapping.shift,
                     mapping.non_global,
+                    mapping.user_access,
                 );
                 Ok(page.wrapping_add((va & 4095) as usize))
             }
@@ -1211,6 +1264,7 @@ mod tests {
             sctlr: 1,
             tcr: 25 | 25 << 16,
             ttbr: [0x1000, 0x9000],
+            pan: false,
         }
     }
 
@@ -1377,7 +1431,16 @@ mod tests {
     fn tlb_sets_survive_switches() {
         let mut tlb = Tlb::default();
         let mut page = [0u8; 4096];
-        tlb.insert(0x7000, Access::Read, false, page.as_mut_ptr(), 0, 12, true);
+        tlb.insert(
+            0x7000,
+            Access::Read,
+            false,
+            page.as_mut_ptr(),
+            0,
+            12,
+            true,
+            false,
+        );
         assert!(tlb.lookup(0x7008, Access::Read, false).is_some());
         assert!(tlb.lookup(0x7008, Access::Write, false).is_none());
         assert!(tlb.lookup(0x7008, Access::Read, true).is_none());
@@ -1405,6 +1468,7 @@ mod tests {
             0,
             21,
             true,
+            false,
         );
         tlb.insert(
             0x40_3000,
@@ -1414,6 +1478,7 @@ mod tests {
             0,
             12,
             true,
+            false,
         );
         tlb.insert(
             0x7700_0000_0060_0000,
@@ -1422,6 +1487,7 @@ mod tests {
             page.as_mut_ptr(),
             0,
             12,
+            true,
             true,
         );
         tlb.flush_page(0x3f_f000, None);
@@ -1440,6 +1506,7 @@ mod tests {
             0,
             30,
             true,
+            false,
         );
         tlb.flush_page(0x7fff_f000, None);
         assert!(tlb.lookup(0x4000_5000, Access::Read, false).is_none());
@@ -1453,6 +1520,7 @@ mod tests {
             0,
             12,
             true,
+            false,
         );
         tlb.insert(
             0x1_0020_2000,
@@ -1462,6 +1530,7 @@ mod tests {
             0,
             12,
             true,
+            false,
         );
         tlb.insert(
             0x1_8020_0000,
@@ -1471,12 +1540,22 @@ mod tests {
             0,
             21,
             true,
+            false,
         );
         tlb.flush_page(0x1_0020_1000, None);
         assert!(tlb.lookup(0x1_0020_1000, Access::Read, false).is_none());
         assert!(tlb.lookup(0x1_0020_2000, Access::Read, false).is_some());
         // More address spaces than sets: the LRU set is recycled.
-        tlb.insert(0x7000, Access::Read, false, page.as_mut_ptr(), 0, 12, true);
+        tlb.insert(
+            0x7000,
+            Access::Read,
+            false,
+            page.as_mut_ptr(),
+            0,
+            12,
+            true,
+            false,
+        );
         for asid in 10..(10 + SETS as u16 + 10) {
             tlb.switch(asid);
         }
@@ -1492,10 +1571,37 @@ mod tests {
         let uva = 0x0000_0000_0040_1000;
         // Global kernel entry in TTBR1 and user entries in ASID 1 and ASID 2.
         tlb.switch(1);
-        tlb.insert(kva, Access::Fetch, false, page.as_mut_ptr(), 0, 12, false);
-        tlb.insert(uva, Access::Read, true, page.as_mut_ptr(), 0, 12, true);
+        tlb.insert(
+            kva,
+            Access::Fetch,
+            false,
+            page.as_mut_ptr(),
+            0,
+            12,
+            false,
+            false,
+        );
+        tlb.insert(
+            uva,
+            Access::Read,
+            true,
+            page.as_mut_ptr(),
+            0,
+            12,
+            true,
+            true,
+        );
         tlb.switch(2);
-        tlb.insert(uva, Access::Read, true, page.as_mut_ptr(), 0, 12, true);
+        tlb.insert(
+            uva,
+            Access::Read,
+            true,
+            page.as_mut_ptr(),
+            0,
+            12,
+            true,
+            true,
+        );
         // Cycling through > SETS ASIDs keeps global kernel translations intact.
         for asid in 100..(100 + SETS as u16 * 2) {
             tlb.switch(asid);
@@ -1503,18 +1609,148 @@ mod tests {
         }
         // ASID-scoped page flush drops only the named ASID, not another ASID.
         tlb.switch(1);
-        tlb.insert(uva, Access::Read, true, page.as_mut_ptr(), 0, 12, true);
+        tlb.insert(
+            uva,
+            Access::Read,
+            true,
+            page.as_mut_ptr(),
+            0,
+            12,
+            true,
+            true,
+        );
         tlb.switch(2);
-        tlb.insert(uva, Access::Read, true, page.as_mut_ptr(), 0, 12, true);
+        tlb.insert(
+            uva,
+            Access::Read,
+            true,
+            page.as_mut_ptr(),
+            0,
+            12,
+            true,
+            true,
+        );
         tlb.flush_page(uva, Some(1));
         assert!(tlb.lookup(uva, Access::Read, true).is_some());
         tlb.switch(1);
         assert!(tlb.lookup(uva, Access::Read, true).is_none());
         // Non-global TTBR1 entry (KPTI) is isolated per ASID and survives switching back.
-        tlb.insert(kva, Access::Read, false, page.as_mut_ptr(), 0, 12, true);
+        tlb.insert(
+            kva,
+            Access::Read,
+            false,
+            page.as_mut_ptr(),
+            0,
+            12,
+            true,
+            false,
+        );
         tlb.switch(2);
         assert!(tlb.lookup(kva, Access::Read, false).is_none());
         tlb.switch(1);
         assert!(tlb.lookup(kva, Access::Read, false).is_some());
+    }
+
+    #[test]
+    fn pan_blocks_el1_access_to_user_pages_and_flushes_el1_data_tlb() {
+        let mut tables = HashMap::new();
+        // L1 -> L2 -> L3: VA 0x1000 user RW (AP=0b01 -> bit 6), VA 0x2000 kernel-only RW (AP=0b00).
+        tables.insert(0x1000, 0x2000 | 3);
+        tables.insert(0x2000, 0x3000 | 3);
+        tables.insert(0x3000 + 8, 0x10_1000 | VALID | 1 << 6);
+        tables.insert(0x3000 + 16, 0x10_2000 | VALID);
+        let mut regime = regime();
+        // With PAN=0, EL1 can read/write user pages.
+        assert_eq!(
+            walk(&tables, &regime, 0x1000, Access::Read, false),
+            Ok(0x10_1000)
+        );
+        assert_eq!(
+            walk(&tables, &regime, 0x1000, Access::Write, false),
+            Ok(0x10_1000)
+        );
+        // With PAN=1, EL1 Read/Write on user page faults with L3 PERMISSION (0x0f),
+        // while unprivileged (EL0 / LDTR / STTR) and kernel-only pages remain allowed.
+        regime.pan = true;
+        assert_eq!(
+            walk(&tables, &regime, 0x1000, Access::Read, false),
+            Err(PERMISSION | 3)
+        );
+        assert_eq!(
+            walk(&tables, &regime, 0x1000, Access::Write, false),
+            Err(PERMISSION | 3)
+        );
+        assert_eq!(
+            walk(&tables, &regime, 0x1000, Access::Read, true),
+            Ok(0x10_1000)
+        );
+        assert_eq!(
+            walk(&tables, &regime, 0x1000, Access::Write, true),
+            Ok(0x10_1000)
+        );
+        assert_eq!(
+            walk(&tables, &regime, 0x2000, Access::Read, false),
+            Ok(0x10_2000)
+        );
+        assert_eq!(
+            walk(&tables, &regime, 0x2000, Access::Write, false),
+            Ok(0x10_2000)
+        );
+
+        // TLB selective flush: if no user page was cached by EL1, EL1 data entries stay warm.
+        let mut tlb = Tlb::default();
+        let mut page = [0u8; 4096];
+        tlb.insert(
+            0x2000,
+            Access::Read,
+            false,
+            page.as_mut_ptr(),
+            0,
+            12,
+            false,
+            false,
+        );
+        tlb.insert(
+            0x3000,
+            Access::Fetch,
+            false,
+            page.as_mut_ptr(),
+            0,
+            12,
+            false,
+            false,
+        );
+        tlb.insert(
+            0x1000,
+            Access::Read,
+            true,
+            page.as_mut_ptr(),
+            0,
+            12,
+            true,
+            true,
+        );
+        tlb.flush_el1_data_if_needed();
+        assert!(tlb.lookup(0x2000, Access::Read, false).is_some());
+        assert!(tlb.lookup(0x3000, Access::Fetch, false).is_some());
+        assert!(tlb.lookup(0x1000, Access::Read, true).is_some());
+
+        // Once EL1 caches a user page (under PAN=0), enabling PAN clears EL1 R/W
+        // while keeping EL1 Fetch and EL0/LDTR slots warm.
+        tlb.insert(
+            0x1000,
+            Access::Read,
+            false,
+            page.as_mut_ptr(),
+            0,
+            12,
+            true,
+            true,
+        );
+        tlb.flush_el1_data_if_needed();
+        assert!(tlb.lookup(0x1000, Access::Read, false).is_none());
+        assert!(tlb.lookup(0x2000, Access::Read, false).is_none());
+        assert!(tlb.lookup(0x3000, Access::Fetch, false).is_some());
+        assert!(tlb.lookup(0x1000, Access::Read, true).is_some());
     }
 }

@@ -5,6 +5,7 @@
 //! faultable work before their first register write.
 
 mod cache;
+mod crypto;
 pub mod decode;
 mod exec;
 mod fp;
@@ -66,13 +67,23 @@ pub enum Profile {
     /// ARMv8.0 Cortex-A57 r1p0 (FP, AdvSIMD, CRC32).
     #[default]
     CortexA57,
-    /// ARMv8.2 Neoverse-N1 r1p0 (adds ARMv8.1 LSE atomics).
+    /// ARMv8.2 Neoverse-N1 r1p0 (adds LSE atomics, FEAT_PAN, and ARMv8.0 Crypto).
     NeoverseN1,
 }
 
 impl Profile {
     #[inline]
     pub fn has_lse(self) -> bool {
+        matches!(self, Self::NeoverseN1)
+    }
+
+    #[inline]
+    pub fn has_pan(self) -> bool {
+        matches!(self, Self::NeoverseN1)
+    }
+
+    #[inline]
+    pub fn has_crypto(self) -> bool {
         matches!(self, Self::NeoverseN1)
     }
 }
@@ -408,8 +419,18 @@ impl Cpu {
         }
     }
 
+    #[inline]
+    pub(super) fn set_pan(&mut self, pan: bool) {
+        let old = self.regime.pan;
+        self.regime.pan = pan;
+        if pan && !old {
+            self.tlb.flush_el1_data_if_needed();
+        }
+    }
+
     pub fn pstate(&self) -> u64 {
         (self.nzcv as u64) << 28
+            | (self.regime.pan as u64) << 22
             | (self.illegal as u64) << 20
             | (self.daif as u64) << 6
             | (self.el as u64) << 2
@@ -422,6 +443,9 @@ impl Cpu {
         let sp_sel = spsr & 1 != 0;
         self.nzcv = (spsr >> 28) as u8 & 15;
         self.daif = (spsr >> 6) as u8 & 15;
+        if self.profile.has_pan() {
+            self.set_pan(spsr >> 22 & 1 != 0);
+        }
         self.exclusive = None;
         self.pc = self.sys.elr;
         // AArch32, a higher level, a reserved mode or EL0 with SP_EL1.
@@ -446,6 +470,9 @@ impl Cpu {
         self.sys.spsr = self.pstate();
         self.sys.elr = return_pc;
         self.set_mode(1, true);
+        if self.profile.has_pan() && self.regime.sctlr & sysreg::SCTLR_SPAN == 0 {
+            self.set_pan(true);
+        }
         self.daif = 15;
         self.illegal = false;
         self.exclusive = None;
@@ -602,6 +629,12 @@ impl Cpu {
         }
         board.poll();
         self.irq = board.irq_pending(vcpu);
+        let reclaim = board.jit.reclaim_epoch();
+        if self.jit.reclaim_epoch != reclaim {
+            self.jit.l1.invalidate();
+            self.jit.reclaim_epoch = reclaim;
+            board.jit.ack_reclaim(vcpu, reclaim);
+        }
         self.sync_code_epoch();
     }
 
@@ -665,13 +698,22 @@ impl Cpu {
                 .filter(|t| t.control & 3 == 1 && !t.fired(now))
                 .map(|t| t.compare.wrapping_sub(now))
                 .min();
-            // Mark sleeping before parking so cross-vCPU TLBI shootdowns do not
-            // wait on a parked vCPU; re-sync TLB before and immediately after.
+            // Mark sleeping before parking so cross-vCPU TLBI shootdowns and
+            // W^X code-cache reclamation do not wait on a parked vCPU; re-sync
+            // TLB and JIT reclaim epoch immediately after waking.
             board.set_sleeping(vcpu, true);
+            board.jit.set_vcpu_active(vcpu, false);
             self.sync_tlb(board);
             if board.irq_pending(vcpu) || board.is_stopped() {
+                board.jit.set_vcpu_active(vcpu, true);
                 board.set_sleeping(vcpu, false);
                 self.sync_tlb(board);
+                let reclaim = board.jit.reclaim_epoch();
+                if self.jit.reclaim_epoch != reclaim {
+                    self.jit.l1.invalidate();
+                    self.jit.reclaim_epoch = reclaim;
+                    board.jit.ack_reclaim(vcpu, reclaim);
+                }
                 self.irq = board.irq_pending(vcpu);
                 self.countdown = 0;
                 return;
@@ -679,8 +721,15 @@ impl Cpu {
             board.wait(deadline.map(|ticks| {
                 std::time::Duration::from_nanos(ticks.saturating_mul(1_000_000_000 / TIMER_HZ))
             }));
+            board.jit.set_vcpu_active(vcpu, true);
             board.set_sleeping(vcpu, false);
             self.sync_tlb(board);
+            let reclaim = board.jit.reclaim_epoch();
+            if self.jit.reclaim_epoch != reclaim {
+                self.jit.l1.invalidate();
+                self.jit.reclaim_epoch = reclaim;
+                board.jit.ack_reclaim(vcpu, reclaim);
+            }
         }
     }
 
@@ -782,6 +831,7 @@ impl Cpu {
             | (u8::from(self.arch.sp_sel) * jit::FLAG_SP_SEL)
             | (u8::from(self.profile.has_lse()) * jit::FLAG_LSE)
             | (u8::from(dze) * jit::FLAG_DZE)
+            | (u8::from(self.profile.has_crypto()) * jit::FLAG_CRYPTO)
     }
 
     /// Resolves a JIT L1 miss against the shared `board.jit` cache or compiles

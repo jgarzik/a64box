@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""RISU-style multi-instruction / multi-block / fault / SMC differential test.
+
+Generates random multi-block AArch64 programs (loops, branches, flag chains,
+cross-page loads/stores, LSE atomics, ARMv8 Crypto, deliberate faulting aborts,
+and same-page SMC) and compares full architectural state byte-for-byte across:
+  1. QEMU TCG (-cpu neoverse-n1)
+  2. armemu interpreter (ARMEMU_NO_JIT=1)
+  3. armemu Cranelift JIT (ARMEMU_JIT_THRESHOLD=1)
+"""
+
+import argparse
+import os
+from pathlib import Path
+import random
+import struct
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+OUT_SIZE = 0x340
+PROG_WORDS = 64
+MASK64 = (1 << 64) - 1
+NOP = 0xd503201f
+
+# Scratch GPRs available for test instructions (x24..x27 are pinned base pointers:
+# x24=unmapped, x25=code_page, x26=aligned scratch, x27=cross-page scratch;
+# x28..x30 reserved for loop counter/temps so generated loops always terminate).
+WORK_REGS = list(range(0, 20))
+
+
+def make_set(rng):
+    words = []
+    for _ in range(31):
+        kind = rng.randrange(5)
+        if kind == 0:
+            words.append(rng.choice([0, 1, 2, MASK64, 1 << 63, (1 << 32) - 1, 0x55aa55aa]))
+        elif kind == 1:
+            words.append(rng.getrandbits(16))
+        else:
+            words.append(rng.getrandbits(64))
+    words.append(rng.getrandbits(4) << 28)  # NZCV
+    words += [rng.getrandbits(64) for _ in range(64)]  # V0..V31
+    return struct.pack("<96Q", *words)
+
+
+# ---------------------------------------------------------------------------
+# AArch64 encoders (exact ARMv8 encodings)
+# ---------------------------------------------------------------------------
+
+def add_imm(rd, rn, imm12, wide=1, sub=0, flags=0):
+    return (wide << 31) | (sub << 30) | (flags << 29) | (0x11 << 24) | ((imm12 & 0xfff) << 10) | (rn << 5) | rd
+
+
+def add_reg(rd, rn, rm, wide=1, sub=0, flags=0, shift=0, amt=0):
+    return ((wide << 31) | (sub << 30) | (flags << 29) | (0x0b << 24)
+            | (shift << 22) | (rm << 16) | ((amt & 0x3f) << 10) | (rn << 5) | rd)
+
+
+def logic_reg(rd, rn, rm, opc, wide=1, inv=0, shift=0, amt=0):
+    return ((wide << 31) | (opc << 29) | (0x0a << 24) | (shift << 22) | (inv << 21)
+            | (rm << 16) | ((amt & 0x3f) << 10) | (rn << 5) | rd)
+
+
+def csel(rd, rn, rm, cond, op2=0, wide=1, inv=0):
+    return ((wide << 31) | (inv << 30) | (0xd4 << 21) | (rm << 16)
+            | (cond << 12) | (op2 << 10) | (rn << 5) | rd)
+
+
+def madd(rd, rn, rm, ra, wide=1, sub=0):
+    return (wide << 31) | (0x1b << 24) | (rm << 16) | (sub << 15) | (ra << 10) | (rn << 5) | rd
+
+
+def udiv(rd, rn, rm, wide=1, signed=0):
+    return (wide << 31) | (0xd6 << 21) | (rm << 16) | ((2 + signed) << 10) | (rn << 5) | rd
+
+
+def movz(rd, imm16, hw=0, wide=1):
+    return (wide << 31) | (0x294 << 21) | (hw << 21) | ((imm16 & 0xffff) << 5) | rd
+
+
+def b_cond(cond, rel_insns):
+    return 0x54000000 | ((rel_insns & 0x7ffff) << 5) | (cond & 0xf)
+
+
+def cbz(rt, rel_insns, nz=0, wide=1):
+    return (wide << 31) | (0x34 << 24) | (nz << 24) | ((rel_insns & 0x7ffff) << 5) | rt
+
+
+def tbz(rt, bit, rel_insns, nz=0):
+    b5 = (bit >> 5) & 1
+    b40 = bit & 0x1f
+    return (b5 << 31) | (0x36 << 24) | (nz << 24) | (b40 << 19) | ((rel_insns & 0x3fff) << 5) | rt
+
+
+def ldr_uoff(rt, rn, imm_bytes, size=3):
+    return (size << 30) | (0x394 << 20) | (((imm_bytes >> size) & 0xfff) << 10) | (rn << 5) | rt
+
+
+def str_uoff(rt, rn, imm_bytes, size=3):
+    return (size << 30) | (0x390 << 20) | (((imm_bytes >> size) & 0xfff) << 10) | (rn << 5) | rt
+
+
+def ldr_post(rt, rn, simm9, size=3):
+    return (size << 30) | (0x384 << 20) | ((simm9 & 0x1ff) << 12) | (1 << 10) | (rn << 5) | rt
+
+
+def str_post(rt, rn, simm9, size=3):
+    return (size << 30) | (0x380 << 20) | ((simm9 & 0x1ff) << 12) | (1 << 10) | (rn << 5) | rt
+
+
+def ldp_q(rt, rt2, rn, simm7_16):
+    return 0xad400000 | ((simm7_16 & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt
+
+
+def stp_q(rt, rt2, rn, simm7_16):
+    return 0xad000000 | ((simm7_16 & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt
+
+
+def lse_op(op_code, rs, rt, rn, size=3):
+    # LDADD/LDCLR/LDEOR/LDSET/SWP (A=1, R=1)
+    return (size << 30) | (0x38e << 20) | (rs << 16) | (op_code << 12) | (rn << 5) | rt
+
+
+def cas_x(rs, rt, rn):
+    return 0xc8e0fc00 | (rs << 16) | (rn << 5) | rt
+
+
+def ldaxr_x(rt, rn):
+    return 0xc85ffc00 | (rn << 5) | rt
+
+
+def stlxr_x(rs, rt, rn):
+    return 0xc800fc00 | (rs << 16) | (rn << 5) | rt
+
+
+def rand_alu(rng):
+    kind = rng.randrange(7)
+    rd = rng.choice(WORK_REGS)
+    rn = rng.choice(WORK_REGS)
+    rm = rng.choice(WORK_REGS)
+    wide = rng.randrange(2)
+    if kind == 0:
+        return add_imm(rd, rn, rng.randrange(0, 4096), wide, rng.randrange(2), rng.randrange(2))
+    if kind == 1:
+        amt = rng.randrange(0, 64 if wide else 32)
+        return add_reg(rd, rn, rm, wide, rng.randrange(2), rng.randrange(2), rng.randrange(3), amt)
+    if kind == 2:
+        amt = rng.randrange(0, 64 if wide else 32)
+        return logic_reg(rd, rn, rm, rng.randrange(4), wide, rng.randrange(2), rng.randrange(4), amt)
+    if kind == 3:
+        return csel(rd, rn, rm, rng.randrange(16), rng.randrange(2), wide, rng.randrange(2))
+    if kind == 4:
+        return madd(rd, rn, rm, rng.choice(WORK_REGS), wide, rng.randrange(2))
+    if kind == 5:
+        return udiv(rd, rn, rm, wide, rng.randrange(2))
+    return movz(rd, rng.getrandbits(16), rng.randrange(4 if wide else 2), wide)
+
+
+# ---------------------------------------------------------------------------
+# 5 program generators (each returns <= PROG_WORDS instructions, padded with NOP)
+# ---------------------------------------------------------------------------
+
+def gen_alu_cfg(rng):
+    """Multi-block ALU + flags + forward branches + bounded countdown loop."""
+    insns = [movz(28, rng.randrange(3, 8))]  # x28 = loop count 3..7
+    loop_top = len(insns)
+    for _ in range(10):
+        insns.append(rand_alu(rng))
+    # Forward conditional branch skipping 3..6 instructions
+    skip = rng.randrange(3, 7)
+    insns.append(b_cond(rng.randrange(14), skip + 1))
+    for _ in range(skip):
+        insns.append(rand_alu(rng))
+    # TBZ forward branch skipping 2..4 instructions
+    skip2 = rng.randrange(2, 5)
+    insns.append(tbz(rng.choice(WORK_REGS), rng.randrange(64), skip2 + 1, rng.randrange(2)))
+    for _ in range(skip2):
+        insns.append(rand_alu(rng))
+    # Decrement loop counter and branch back
+    insns.append(add_imm(28, 28, 1, wide=1, sub=1, flags=1))
+    insns.append(cbz(28, loop_top - len(insns), nz=1, wide=1))
+    while len(insns) < 52:
+        insns.append(rand_alu(rng))
+    return insns[:PROG_WORDS]
+
+
+def gen_mem_atomic(rng):
+    """Aligned loads/stores, cross-page accesses, vector pairs, LL/SC, LSE."""
+    insns = [
+        add_imm(20, 26, 0),  # x20 = aligned base copy (safe for post-index)
+        add_imm(21, 27, 0),  # x21 = cross-page base copy
+        movz(28, 3),         # 3-iteration loop to trigger JIT + exercise caches
+    ]
+    loop_top = len(insns)
+    for _ in range(18):
+        kind = rng.randrange(8)
+        rt = rng.choice(WORK_REGS)
+        rs = rng.choice(WORK_REGS)
+        if kind == 0:
+            insns.append(str_uoff(rt, 26, rng.randrange(0, 16) * 8, 3))
+        elif kind == 1:
+            insns.append(ldr_uoff(rt, 26, rng.randrange(0, 16) * 8, 3))
+        elif kind == 2:
+            # Cross-page 8-byte store/load spanning 4 KiB boundary at x27 = SCRATCH + 0xff8
+            off = rng.choice([0, 4, 5, 6, 7])  # 4..7 cross the 0x1000 boundary!
+            insns.append(add_imm(22, 27, off))
+            if rng.randrange(2):
+                insns.append(str_uoff(rt, 22, 0, 3))
+            else:
+                insns.append(ldr_uoff(rt, 22, 0, 3))
+        elif kind == 3:
+            # Post-index load/store on scratch copy x20 (keep in range)
+            insns.append(add_imm(20, 26, 64))
+            step = rng.choice([-16, -8, 8, 16])
+            insns.append(ldr_post(rt, 20, step, 3) if rng.randrange(2) else str_post(rt, 20, step, 3))
+        elif kind == 4:
+            # Vector 32-byte LDP/STP Q
+            v1, v2 = rng.sample(range(0, 16), 2)
+            slot = rng.randrange(-4, 5)
+            insns.append(stp_q(v1, v2, 26, slot) if rng.randrange(2) else ldp_q(v1, v2, 26, slot))
+        elif kind == 5:
+            # LSE atomic RMW (LDADD=0, LDCLR=1, LDEOR=2, LDSET=3, SWP=8)
+            op = rng.choice([0, 1, 2, 3, 8])
+            insns.append(lse_op(op, rs, rt, 26, rng.choice([0, 1, 2, 3])))
+        elif kind == 6:
+            # LSE CAS
+            insns.append(cas_x(rs, rt, 26))
+        else:
+            # LL/SC pair
+            st = rng.choice([r for r in WORK_REGS if r not in (rs, rt)])
+            insns.append(ldaxr_x(rt, 26))
+            insns.append(add_imm(rt, rt, 1))
+            insns.append(stlxr_x(st, rt, 26))
+        if len(insns) >= 54:
+            break
+    insns.append(add_imm(28, 28, 1, wide=1, sub=1, flags=1))
+    insns.append(cbz(28, loop_top - len(insns), nz=1, wide=1))
+    return insns[:PROG_WORDS]
+
+
+def gen_crypto_mix(rng):
+    """Hot loop mixing ARMv8 Crypto (AES/PMULL/SHA1/SHA256) with vector mem + ALU."""
+    insns = [movz(28, 4)]
+    loop_top = len(insns)
+    for _ in range(28):
+        kind = rng.randrange(6)
+        rd = rng.randrange(16)
+        rn = rng.randrange(16)
+        rm = rng.randrange(16)
+        if kind == 0:
+            # Emit both standalone AES ops and canonical fused `aese; aesmc` / `aesd; aesimc` pairs.
+            if rng.randrange(2):
+                enc = rng.randrange(2)
+                insns.append((0x4e284800 if enc else 0x4e285800) | (rn << 5) | rd)
+                insns.append((0x4e286800 if enc else 0x4e287800) | (rd << 5) | rd)
+            else:
+                op = rng.choice([0x4e284800, 0x4e285800, 0x4e286800, 0x4e287800])
+                insns.append(op | (rn << 5) | rd)
+        elif kind == 1:
+            op = rng.choice([0x0ee0e000, 0x4ee0e000])
+            insns.append(op | (rm << 16) | (rn << 5) | rd)
+        elif kind == 2:
+            op = rng.choice([0x5e000000, 0x5e001000, 0x5e002000, 0x5e003000,
+                             0x5e004000, 0x5e005000, 0x5e006000])
+            insns.append(op | (rm << 16) | (rn << 5) | rd)
+        elif kind == 3:
+            op = rng.choice([0x5e280800, 0x5e281800, 0x5e282800])
+            insns.append(op | (rn << 5) | rd)
+        elif kind == 4:
+            v2 = (rd + 1) & 15
+            slot = rng.randrange(-2, 3)
+            insns.append(stp_q(rd, v2, 26, slot) if rng.randrange(2) else ldp_q(rd, v2, 26, slot))
+        else:
+            insns.append(rand_alu(rng))
+    insns.append(add_imm(28, 28, 1, wide=1, sub=1, flags=1))
+    insns.append(cbz(28, loop_top - len(insns), nz=1, wide=1))
+    return insns[:PROG_WORDS]
+
+
+def gen_fault_recover(rng):
+    """Deliberate SVC, BRK, and unmapped data aborts with post-index writeback."""
+    insns = [movz(28, 2)]
+    loop_top = len(insns)
+    for _ in range(8):
+        insns.append(rand_alu(rng))
+    # Unmapped post-index load: must fault precisely WITHOUT modifying x24 or rd!
+    rd = rng.choice(WORK_REGS)
+    insns.append(ldr_post(rd, 24, 16, 3))
+    insns.append(rand_alu(rng))
+    # SVC #imm (ELR already points to next insn)
+    insns.append(0xd4000001 | (rng.randrange(1, 256) << 5))
+    insns.append(rand_alu(rng))
+    # Unmapped store with post-index writeback: x24 must remain untouched!
+    insns.append(str_post(rng.choice(WORK_REGS), 24, -8, 3))
+    # BRK #imm
+    insns.append(0xd4200000 | (rng.randrange(1, 256) << 5))
+    for _ in range(6):
+        insns.append(rand_alu(rng))
+    insns.append(add_imm(28, 28, 1, wide=1, sub=1, flags=1))
+    insns.append(cbz(28, loop_top - len(insns), nz=1, wide=1))
+    return insns[:PROG_WORDS]
+
+
+def gen_smc_patch(rng):
+    """Same-page self-modifying code: patch an instruction slot, sync I-cache, run it."""
+    insns = []
+    # Run initial ALU work so the page enters JIT before SMC happens!
+    insns.append(movz(28, 3))
+    top = len(insns)
+    for _ in range(5):
+        insns.append(rand_alu(rng))
+    insns.append(add_imm(28, 28, 1, wide=1, sub=1, flags=1))
+    insns.append(cbz(28, top - len(insns), nz=1, wide=1))
+
+    # Build a new `ADD x0, x0, #imm12` encoding in w29 and overwrite slot at target_idx
+    imm_a = rng.randrange(1, 2048)
+    patched_word = add_imm(0, 0, imm_a, wide=1, sub=0, flags=0)
+    insns.append(movz(29, patched_word & 0xffff, 0, wide=0))
+    insns.append(0x72a00000 | ((patched_word >> 16) << 5) | 29)  # movk w29, #hi, lsl #16
+    target_idx = len(insns) + 7  # exact slot index after store + cache sync
+    insns.append(add_imm(22, 25, target_idx * 4))
+    insns.append(str_uoff(29, 22, 0, size=2))      # str w29, [x22] (same-page SMC!)
+    insns.append(0xd50b7b20 | 22)                  # dc cvau, x22
+    insns.append(0xd5033b9f)                       # dsb ish
+    insns.append(0xd50b7520 | 22)                  # ic ivau, x22
+    insns.append(0xd5033b9f)                       # dsb ish
+    insns.append(0xd5033fdf)                       # isb
+    assert len(insns) == target_idx
+    # Original instruction in target_idx (different immediate; must NOT run after patch!)
+    insns.append(add_imm(0, 0, (imm_a ^ 0x555) & 0xfff, wide=1, sub=1, flags=0))
+    for _ in range(8):
+        insns.append(rand_alu(rng))
+    return insns[:PROG_WORDS]
+
+
+SUITES = {
+    "alu-cfg": gen_alu_cfg,
+    "mem-atomic": gen_mem_atomic,
+    "crypto-mix": gen_crypto_mix,
+    "fault-recover": gen_fault_recover,
+    "smc-patch": gen_smc_patch,
+}
+
+
+def build_runner(work):
+    obj = work / "risu.o"
+    binary = work / "risu.bin"
+    subprocess.run(["aarch64-linux-gnu-as", ROOT / "tests/risu.S", "-o", obj], check=True)
+    subprocess.run(["aarch64-linux-gnu-objcopy", "-O", "binary", obj, binary], check=True)
+    return binary.read_bytes()
+
+
+def pack_case(set_idx, words):
+    padded = list(words[:PROG_WORDS]) + [NOP] * max(0, PROG_WORDS - len(words))
+    return struct.pack("<4I64I", set_idx, 0, 0, 0, *padded)
+
+
+def make_image(runner, sets, cases, first, count, verbose):
+    blob = bytearray(runner) + b"".join(sets) + b"".join(pack_case(s, w) for _, s, w in cases)
+    struct.pack_into("<Q", blob, 16, len(blob) + (1 << 20))
+    struct.pack_into("<4Q", blob, 64, first, count, verbose, len(sets))
+    return bytes(blob)
+
+
+def run_engine(engine, args, blob, work, expect):
+    path = work / "Image"
+    path.write_bytes(blob)
+    env = os.environ.copy()
+    for k in ("ARMEMU_JIT", "ARMEMU_NO_JIT", "ARMEMU_JIT_THRESHOLD"):
+        env.pop(k, None)
+    if engine == "qemu":
+        cmd = [args.qemu, "-accel", "tcg", "-machine", "virt-8.2,gic-version=2",
+               "-cpu", "neoverse-n1", "-nodefaults", "-display", "none",
+               "-serial", "stdio", "-m", "256", "-kernel", path]
+    elif engine == "armemu-t0":
+        env["ARMEMU_JIT"] = "0"
+        cmd = [args.armemu, "-cpu", "neoverse-n1", "-m", "256", "-kernel", path]
+    else:
+        env["ARMEMU_JIT_THRESHOLD"] = "1"
+        cmd = [args.armemu, "-cpu", "neoverse-n1", "-m", "256", "-kernel", path]
+    try:
+        res = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL,
+                             capture_output=True, timeout=args.timeout)
+        out, err = res.stdout, res.stderr.decode(errors="replace")
+    except subprocess.TimeoutExpired as exc:
+        out, err = exc.stdout or b"", "timeout"
+    if len(out) != expect:
+        tail = err.strip().splitlines()[-1][:240] if err.strip() else ""
+        print(f"{engine}: {len(out)} of {expect} bytes. {tail}", file=sys.stderr)
+    return out
+
+
+def state_names():
+    res = [f"x{i}" for i in range(31)]
+    res += ["sp", "nzcv", "fpsr", "exc_count", "exc_hash", "", "", "", ""]
+    for i in range(32):
+        res += [f"v{i}.lo", f"v{i}.hi"]
+    res += [f"memA+{8 * i:03x}" for i in range(64)]
+    res += [f"memX+{8 * i:03x}" for i in range(64)]
+    return res
+
+
+def explain(args, runner, sets, cases, idx, work):
+    expect = OUT_SIZE + 1024
+    blob = make_image(runner, sets, cases, idx, 1, 1)
+    states = {}
+    for eng in ("qemu", "armemu-t0", "armemu-t2"):
+        out = run_engine(eng, args, blob, work, expect)
+        states[eng] = struct.unpack(f"<{len(out) // 8}Q", out[:len(out) // 8 * 8])
+    suite, _, words = cases[idx]
+    print(f"\nMISMATCH {suite} #{idx}:")
+    for label, q, t0, t2 in zip(state_names(), states["qemu"], states["armemu-t0"], states["armemu-t2"]):
+        if not (q == t0 == t2):
+            print(f"  {label:10} qemu={q:016x} t0={t0:016x} t2={t2:016x}")
+    # Disassemble the failing program
+    p = work / "prog.bin"
+    p.write_bytes(struct.pack(f"<{len(words)}I", *words))
+    dis = subprocess.run(["aarch64-linux-gnu-objdump", "-D", "-b", "binary", "-maarch64", p],
+                         capture_output=True, text=True).stdout
+    print("\n".join(dis.splitlines()[7:35]))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("suites", nargs="*", help="suites to run; default all")
+    parser.add_argument("--qemu", default="qemu-system-aarch64")
+    parser.add_argument("--armemu", default=str(ROOT / "target/release/armemu"))
+    parser.add_argument("--count", type=int, default=60, help="programs per suite")
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--timeout", type=int, default=60)
+    args = parser.parse_args()
+
+    chosen = args.suites or list(SUITES)
+    unknown = [s for s in chosen if s not in SUITES]
+    if unknown:
+        parser.error(f"unknown suites {unknown}")
+
+    rng = random.Random(args.seed)
+    sets = [make_set(rng) for _ in range(32)]
+    cases = []
+    for name in chosen:
+        for _ in range(args.count):
+            cases.append((name, rng.randrange(len(sets)), SUITES[name](rng)))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        runner = build_runner(work)
+        blob = make_image(runner, sets, cases, 0, len(cases), 0)
+        expect = 8 * len(cases)
+        outs = {eng: run_engine(eng, args, blob, work, expect)
+                for eng in ("qemu", "armemu-t0", "armemu-t2")}
+        bad = []
+        for i in range(len(cases)):
+            sl = slice(8 * i, 8 * i + 8)
+            q, t0, t2 = outs["qemu"][sl], outs["armemu-t0"][sl], outs["armemu-t2"][sl]
+            if len(q) < 8 or not (q == t0 == t2):
+                bad.append(i)
+        failed = {}
+        for i in bad:
+            failed.setdefault(cases[i][0], []).append(i)
+        for name in chosen:
+            status = f"{len(failed[name])} mismatches" if name in failed else "ok"
+            print(f"risu/{name:14} {args.count:4} progs  {status}")
+        for i in bad[:3]:
+            explain(args, runner, sets, cases, i, work)
+        return int(bool(bad))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -25,3 +25,11 @@ jobs:
       - run: cargo build --release --locked
       - run: tools/check-entry
       - run: tools/difftest
+      - name: JIT differential tests (Cranelift T2)
+        env:
+          ARMEMU_JIT_THRESHOLD: "1"
+        run: tools/difftest --count 50
+      - name: RISU multi-block, fault, and SMC differential tests
+        run: tools/risu --count 40
+      - name: Bare-metal architectural and SMP litmus tests
+        run: tools/archtest

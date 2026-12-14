@@ -1,7 +1,7 @@
 //! Device tree for the virt board (1..=8 vCPUs, GICv2).
 use crate::board::{
-    GIC_BASE, RAM_BASE, RTC_BASE, RTC_SIZE, RTC_SPI, UART_BASE, UART_SIZE, UART_SPI, VIRTIO_BASE,
-    VIRTIO_SIZE, VIRTIO_SPI,
+    GIC_BASE, MAX_VIRTIO, RAM_BASE, RTC_BASE, RTC_SIZE, RTC_SPI, UART_BASE, UART_SIZE, UART_SPI,
+    VIRTIO_BASE, VIRTIO_SIZE, VIRTIO_SPI,
 };
 use vm_fdt::{Error, FdtWriter};
 
@@ -10,10 +10,14 @@ pub fn build(
     initrd: Option<std::ops::Range<u64>>,
     args: &str,
     seed: &[u8; 40],
-    disk: bool,
+    virtio_count: usize,
     vcpus: usize,
 ) -> Result<Vec<u8>, Error> {
     assert!((1..=8).contains(&vcpus), "GICv2 supports 1..=8 vCPUs");
+    assert!(
+        virtio_count <= MAX_VIRTIO,
+        "virtio_count exceeds MAX_VIRTIO ({MAX_VIRTIO})"
+    );
     let mut fdt = FdtWriter::new()?;
     let root = fdt.begin_node("")?;
     fdt.property_string("compatible", "linux,dummy-virt")?;
@@ -100,11 +104,13 @@ pub fn build(
     fdt.property_string("clock-names", "apb_pclk")?;
     fdt.end_node(node)?;
 
-    if disk {
-        let node = fdt.begin_node("virtio_mmio@a000000")?;
+    for slot in 0..virtio_count {
+        let addr = VIRTIO_BASE + (slot as u64) * VIRTIO_SIZE;
+        let name = format!("virtio_mmio@{addr:x}");
+        let node = fdt.begin_node(&name)?;
         fdt.property_string("compatible", "virtio,mmio")?;
-        fdt.property_array_u64("reg", &[VIRTIO_BASE, VIRTIO_SIZE])?;
-        fdt.property_array_u32("interrupts", &[0, VIRTIO_SPI as u32, 4])?;
+        fdt.property_array_u64("reg", &[addr, VIRTIO_SIZE])?;
+        fdt.property_array_u32("interrupts", &[0, (VIRTIO_SPI + slot) as u32, 4])?;
         fdt.property_null("dma-coherent")?;
         fdt.end_node(node)?;
     }
@@ -124,7 +130,7 @@ mod tests {
     fn describes_the_configured_machine() {
         let seed = [7; 40];
         let initrd = Some(0x4800_0000..0x4900_0000);
-        let tree = build(1 << 30, initrd, "quiet", &seed, false, 4).unwrap();
+        let tree = build(1 << 30, initrd, "quiet", &seed, 0, 4).unwrap();
         assert_eq!(tree[..4], [0xd0, 0x0d, 0xfe, 0xed]);
         let expected: [&[u8]; 7] = [
             b"arm,pl011",
@@ -137,10 +143,11 @@ mod tests {
         ];
         assert!(expected.iter().all(|text| contains(&tree, text)));
         assert!(!contains(&tree, b"virtio,mmio"));
-        // Without an initramfs the properties are absent; a disk adds a node.
-        let tree = build(1 << 30, None, "", &seed, true, 1).unwrap();
+        // Without an initramfs the properties are absent; multiple VirtIO slots emit distinct nodes.
+        let tree = build(1 << 30, None, "", &seed, 2, 1).unwrap();
         assert!(!contains(&tree, b"linux,initrd-end"));
         assert!(!contains(&tree, b"cpu@1"));
-        assert!(contains(&tree, b"virtio,mmio"));
+        assert!(contains(&tree, b"virtio_mmio@a000000"));
+        assert!(contains(&tree, b"virtio_mmio@a000200"));
     }
 }

@@ -242,6 +242,10 @@ def classes(slot):
         "mem-excl": ("xx001000xxx xxxxx x xxxxx xxxxx xxxxx", mem_exclusive),
         "lse-cas": ("xx001000xx1 xxxxx x 11111 xxxxx xxxxx", mem_lse_cas),
         "lse-op": ("xx111000xx1 xxxxx xxxx 00 xxxxx xxxxx", mem_lse_op),
+        "crypto-aes": ("01001110 00 101000 01xx 10 xxxxx xxxxx", plain),
+        "crypto-pmull": ("0x001110 11 1 xxxxx 1110 00 xxxxx xxxxx", plain),
+        "crypto-sha3": ("01011110 000 xxxxx 0 xxx 00 xxxxx xxxxx", plain),
+        "crypto-sha2": ("01011110 00 101000 00 xx 10 xxxxx xxxxx", plain),
         "fp-dp1": ("00011110 xx 1 xxxxxx 10000 xxxxx xxxxx", plain),
         "fp-dp2": ("00011110 xx 1 xxxxx xxxx 10 xxxxx xxxxx", plain),
         "fp-dp3": ("00011111 xx x xxxxx x xxxxx xxxxx xxxxx", plain),
@@ -395,14 +399,20 @@ def main():
         if args.list:
             print("\n".join(table))
             return 0
-        chosen = args.classes or [name for name in table
-                                  if args.cpu == "neoverse-n1" or not name.startswith("lse-")]
+        chosen = args.classes or [
+            name for name in table
+            if args.cpu == "neoverse-n1"
+            or not name.startswith(("lse-", "crypto-"))
+        ]
         unknown = [name for name in chosen if name not in table]
         if unknown:
             parser.error(f"unknown classes {unknown}")
         batches = [(args.cpu, chosen)]
         if not args.classes and args.cpu == "cortex-a57":
-            batches.append(("neoverse-n1", ["lse-cas", "lse-op"]))
+            batches.append((
+                "neoverse-n1",
+                ["lse-cas", "lse-op", "crypto-aes", "crypto-pmull", "crypto-sha3", "crypto-sha2"],
+            ))
         rng = random.Random(args.seed)
         sets = [make_set(rng) for _ in range(64)]
         any_bad = False

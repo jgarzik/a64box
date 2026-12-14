@@ -5,7 +5,8 @@
 //! `-nographic` mode, Ctrl-A is the escape key: Ctrl-A x leaves armemu and
 //! Ctrl-A Ctrl-A sends one Ctrl-A. Piped input passes through untouched.
 
-use std::io::Read;
+use crate::io_uring::IoRing;
+use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, OnceLock};
@@ -100,20 +101,30 @@ pub fn start(wake: impl Fn() + Send + 'static) -> Console {
     let quit_flag = Arc::clone(&quit);
     let mut escape = raw_mode().then(Escape::default);
     std::thread::spawn(move || {
-        for byte in std::io::stdin().lock().bytes().map_while(Result::ok) {
-            let key = escape
-                .as_mut()
-                .map_or(Key::Send(byte), |escape| escape.feed(byte));
-            match key {
-                Key::Send(byte) if tx.send(byte).is_err() => break,
-                Key::Send(_) => wake(),
-                Key::Nothing => (),
-                Key::Quit => {
-                    // First Ctrl-A x requests a clean shutdown; a second one forces exit.
-                    if quit_flag.swap(true, Ordering::SeqCst) {
-                        std::process::exit(0);
+        let mut ring = IoRing::new(8);
+        let mut buf = [0u8; 64];
+        loop {
+            let n = match ring.read_stream(libc::STDIN_FILENO, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            for &byte in &buf[..n] {
+                let key = escape
+                    .as_mut()
+                    .map_or(Key::Send(byte), |escape| escape.feed(byte));
+                match key {
+                    Key::Send(byte) if tx.send(byte).is_err() => return,
+                    Key::Send(_) => wake(),
+                    Key::Nothing => (),
+                    Key::Quit => {
+                        // First Ctrl-A x requests a clean shutdown; a second one forces exit.
+                        if quit_flag.swap(true, Ordering::SeqCst) {
+                            std::process::exit(0);
+                        }
+                        wake();
                     }
-                    wake();
                 }
             }
         }

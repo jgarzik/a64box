@@ -968,6 +968,16 @@ impl Cpu {
                 self.check_fp()?;
                 self.float(insn);
             }
+            Insn::Crypto { op, rd, rn, rm } => {
+                if !self.profile.has_crypto() {
+                    return Err(Fault::Undefined);
+                }
+                self.check_fp()?;
+                let d = self.v[rd as usize];
+                let n = self.v[rn as usize];
+                let m = self.v[rm as usize];
+                self.v[rd as usize] = super::crypto::execute(op, d, n, m);
+            }
             Insn::Simd(word) => simd::execute(self, board, word)?,
             Insn::Undefined => return Err(Fault::Undefined),
         }
@@ -1399,5 +1409,38 @@ mod tests {
         run(&mut cpu, &board, &[0xf820_8041]);
         assert_eq!(cpu.x[1], 52);
         assert_eq!(board.ram.read_u64(data), Some(10));
+    }
+
+    #[test]
+    fn crypto_profile_and_fp_trapping() {
+        let (mut cpu, board) = machine();
+        cpu.sys.vbar = 0x4000_8000;
+        // aese v1.16b, v2.16b = 0x4e28_4841.
+        // On Cortex-A57, unallocated encoding precedes FP-disabled trap -> EC=0x00.
+        cpu.sys.cpacr = 0;
+        run(&mut cpu, &board, &[0x4e28_4841]);
+        assert_eq!(cpu.sys.esr >> 26, 0x00);
+
+        // On Neoverse-N1 with FP disabled -> EC=0x07 (FpDisabled).
+        cpu.profile = super::super::Profile::NeoverseN1;
+        cpu.pc = 0x4000_0000;
+        run(&mut cpu, &board, &[0x4e28_4841]);
+        assert_eq!(cpu.sys.esr >> 26, 0x07);
+
+        // With FP enabled, executes cleanly and updates v1.
+        cpu.sys.cpacr = 3 << 20;
+        cpu.v[1] = 0x0011_2233_4455_6677_8899_aabb_ccdd_eeff;
+        cpu.v[2] = 0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100;
+        cpu.pc = 0x4000_0000;
+        run(&mut cpu, &board, &[0x4e28_4841]);
+        assert_eq!(
+            cpu.v[1],
+            super::super::crypto::execute(
+                super::super::decode::CryptoOp::Aese,
+                0x0011_2233_4455_6677_8899_aabb_ccdd_eeff,
+                0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100,
+                0,
+            )
+        );
     }
 }

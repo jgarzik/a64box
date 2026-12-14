@@ -15,6 +15,7 @@ pub const SCTLR_RESET: u64 = 0x30d0_0800;
 const SCTLR_UMA: u64 = 1 << 9;
 pub(super) const SCTLR_DZE: u64 = 1 << 14;
 const SCTLR_UCT: u64 = 1 << 15;
+pub(super) const SCTLR_SPAN: u64 = 1 << 23;
 const SCTLR_UCI: u64 = 1 << 26;
 
 /// Cortex-A57 r1p0. Linux keys errata handling off this value.
@@ -25,11 +26,13 @@ const MIDR_NEOVERSE_N1: u64 = 0x411f_d0c0;
 const ID_AA64PFR0: u64 = 0x1100_0000_0000_0011;
 /// Debug v8, six breakpoints, four watchpoints, no PMU.
 const ID_AA64DFR0: u64 = 0x1030_5006;
-/// CRC32 (Cortex-A57) and CRC32 + ARMv8.1 LSE atomics (Neoverse-N1).
+/// CRC32 (Cortex-A57) and AES+PMULL+SHA1+SHA256+CRC32+LSE (Neoverse-N1).
 const ID_AA64ISAR0_A57: u64 = 0x0001_0000;
-const ID_AA64ISAR0_N1: u64 = 0x0021_0000;
+const ID_AA64ISAR0_N1: u64 = 0x0021_1120;
 /// 4 KiB granule only, 16-bit ASIDs, 40-bit physical addresses.
 const ID_AA64MMFR0: u64 = 0x0f00_0022;
+/// ARMv8.1 `FEAT_PAN` (bits 23:20 = 1) on Neoverse-N1.
+const ID_AA64MMFR1_N1: u64 = 0x0010_0000;
 /// 64-byte cache lines, 16-byte exclusive reservation granule.
 const CTR: u64 = 0x8444_c004;
 /// DC ZVA clears 64 bytes.
@@ -140,6 +143,7 @@ const ELR_EL1: u16 = el1(4, 0, 1);
 pub(super) const SP_EL0: u16 = el1(4, 1, 0);
 const SPSEL: u16 = el1(4, 2, 0);
 pub(super) const CURRENT_EL: u16 = el1(4, 2, 2);
+const PAN: u16 = el1(4, 2, 3);
 pub(super) const NZCV: u16 = el0(4, 2, 0);
 pub(super) const DAIF: u16 = el0(4, 2, 1);
 const FPCR: u16 = el0(4, 4, 0);
@@ -315,6 +319,7 @@ impl Cpu {
             SP_EL0 => return Err(Fault::Undefined),
             SPSEL => self.sp_sel as u64,
             CURRENT_EL => (self.el as u64) << 2,
+            PAN if self.profile.has_pan() => (self.regime.pan as u64) << 22,
             NZCV => (self.nzcv as u64) << 28,
             DAIF => (self.daif as u64) << 6,
             FPCR => {
@@ -367,6 +372,10 @@ impl Cpu {
                             Profile::NeoverseN1 => ID_AA64ISAR0_N1,
                         },
                         (7, 0) => ID_AA64MMFR0,
+                        (7, 1) => match self.profile {
+                            Profile::CortexA57 => 0,
+                            Profile::NeoverseN1 => ID_AA64MMFR1_N1,
+                        },
                         _ => 0,
                     }
                 } else if (op0, op1, crn) == (2, 0, 0) && op2 >= 4 {
@@ -419,6 +428,7 @@ impl Cpu {
             SP_EL0 if self.sp_sel => *self.sp_el0() = value,
             SP_EL0 => return Err(Fault::Undefined),
             SPSEL => self.set_mode(self.el, value & 1 != 0),
+            PAN if self.profile.has_pan() => self.set_pan(value >> 22 & 1 != 0),
             NZCV => self.nzcv = (value >> 28) as u8 & 15,
             DAIF => {
                 self.daif = (value >> 6) as u8 & 15;
@@ -541,7 +551,7 @@ impl Cpu {
                 }
             }
             (3, 7, 5, 1) => {
-                if let Ok(pa) = self.walk(value, Access::Read, self.el == 0) {
+                if let Ok(pa) = self.walk_ignoring_pan(value, Access::Read, self.el == 0) {
                     if let Some(pfn) = self.ram.pfn(pa) {
                         self.decode_cache.invalidate_pfn(pfn);
                     }
@@ -558,7 +568,7 @@ impl Cpu {
                 } else {
                     Access::Read
                 };
-                self.sys.par = match self.walk(value, access, op2 & 2 != 0) {
+                self.sys.par = match self.walk_ignoring_pan(value, access, op2 & 2 != 0) {
                     Ok(pa) => pa & 0x0000_ffff_ffff_f000 | 1 << 11,
                     Err(code) => 1 | (code as u64) << 1 | 1 << 11,
                 };
@@ -615,6 +625,7 @@ impl Cpu {
     /// MSR to a PSTATE field.
     pub fn pstate_write(&mut self, op1: u8, crm: u8, op2: u8) -> Result<(), Fault> {
         match (op1, op2) {
+            (0, 4) if self.el > 0 && self.profile.has_pan() => self.set_pan(crm & 1 != 0),
             (0, 5) if self.el > 0 => self.set_mode(self.el, crm & 1 != 0),
             (3, 6 | 7) => {
                 if self.el == 0 && self.regime.sctlr & SCTLR_UMA == 0 {
@@ -803,6 +814,7 @@ mod tests {
             sctlr: 1,
             tcr: 25 | 25 << 16 | 1 << 37,
             ttbr: [0x4000_1000, 0],
+            pan: false,
         };
         (cpu, board)
     }
@@ -912,5 +924,47 @@ mod tests {
         cpu.system_write(&board, CNTV_CTL_EL0, 0).unwrap();
         assert_eq!(cpu.system_read(&board, CNTV_CTL_EL0, 0), Ok(1));
         assert_eq!(cpu.timer_lines(board.clock.now()), [false, false]);
+    }
+
+    #[test]
+    fn feat_pan_profile_gating_span_and_eret() {
+        // Cortex-A57 advertises PAN=0 and treats PAN sysreg/MSR imm as Undefined.
+        let (mut a57, board) = machine();
+        assert_eq!(a57.system_read(&board, el1(0, 7, 1), 0), Ok(0));
+        assert_eq!(a57.system_read(&board, PAN, 0), Err(Fault::Undefined));
+        assert_eq!(a57.system_write(&board, PAN, 0), Err(Fault::Undefined));
+        assert_eq!(a57.pstate_write(0, 1, 4), Err(Fault::Undefined));
+
+        // Neoverse-N1 advertises ID_AA64MMFR1_EL1.PAN=1 and supports MRS/MSR PAN,
+        // MSR PAN #imm, SCTLR_EL1.SPAN on exception entry, and SPSR.PAN on ERET.
+        let (mut n1, board) = machine();
+        n1.profile = Profile::NeoverseN1;
+        assert_eq!(n1.system_read(&board, el1(0, 7, 1), 0), Ok(ID_AA64MMFR1_N1));
+        assert_eq!(n1.system_read(&board, PAN, 0), Ok(0));
+        n1.pstate_write(0, 1, 4).unwrap();
+        assert_eq!(n1.system_read(&board, PAN, 0), Ok(1 << 22));
+        assert_eq!(n1.pstate() & (1 << 22), 1 << 22);
+        n1.x[0] = 0;
+        n1.system_write(&board, PAN, 0).unwrap();
+        assert_eq!(n1.system_read(&board, PAN, 0), Ok(0));
+
+        // With SCTLR_EL1.SPAN=1 (reset), taking an exception keeps PAN=0.
+        assert_ne!(n1.regime.sctlr & SCTLR_SPAN, 0);
+        n1.enter(0, 0x1000);
+        assert!(!n1.regime.pan);
+
+        // Clearing SCTLR_EL1.SPAN makes exception entry set PAN=1 while saving
+        // old PAN=0 into SPSR_EL1[22], and ERET restores PAN=0.
+        n1.regime.sctlr &= !SCTLR_SPAN;
+        n1.enter(0, 0x2000);
+        assert!(n1.regime.pan);
+        assert_eq!(n1.sys.spsr & (1 << 22), 0);
+        n1.exception_return();
+        assert!(!n1.regime.pan);
+
+        // EL0 cannot access PAN via MRS/MSR or MSR PAN, #imm.
+        n1.set_mode(0, false);
+        assert_eq!(n1.system_read(&board, PAN, 0), Err(Fault::Undefined));
+        assert_eq!(n1.pstate_write(0, 1, 4), Err(Fault::Undefined));
     }
 }

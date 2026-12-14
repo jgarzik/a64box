@@ -10,7 +10,7 @@
 //! increments [`Ram::code_epoch`] so readers invalidate stale translations.
 
 use memmap2::{Advice, MmapMut};
-use std::io::{Error, ErrorKind, Result};
+use std::io::{Error, Result};
 use std::os::fd::RawFd;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -85,6 +85,14 @@ impl Ram {
     pub fn pfn(&self, pa: u64) -> Option<usize> {
         let offset = pa.wrapping_sub(self.base);
         (offset < self.len as u64).then_some((offset >> 12) as usize)
+    }
+
+    /// Host pointer to `[pa .. pa + len)` if the entire range lies inside guest RAM.
+    #[inline]
+    pub fn host_range(&self, pa: u64, len: usize) -> Option<*mut u8> {
+        let offset = self.offset(pa, len)?;
+        // SAFETY: `offset + len <= self.len`, so the pointer lies in the mapping.
+        Some(unsafe { self.ptr.as_ptr().add(offset) })
     }
 
     /// Host pointer to the start of the 4 KiB page at `pa`, for the TLB.
@@ -242,104 +250,30 @@ impl Ram {
         Some(())
     }
 
-    /// Reads `len` bytes from `fd` at `file_offset` directly into guest RAM via `pread(2)`.
+    /// Reads `len` bytes from `fd` at `file_offset` directly into guest RAM using
+    /// a caller-supplied [`crate::io_uring::IoRing`] (with automatic POSIX fallback).
     /// Returns `None` if `[pa, pa + len)` lies outside guest RAM.
-    pub fn read_from_fd(
+    pub fn read_from_fd_with_ring(
         &self,
+        ring: &mut crate::io_uring::IoRing,
         pa: u64,
         fd: RawFd,
         file_offset: u64,
         len: usize,
     ) -> Option<Result<()>> {
-        let offset = self.offset(pa, len)?;
-        let mut done = 0usize;
-        while done < len {
-            let Some(pos) = file_offset
-                .checked_add(done as u64)
-                .and_then(|p| libc::off_t::try_from(p).ok())
-            else {
-                if done > 0 {
-                    self.invalidate_code_range(pa, done);
-                }
-                return Some(Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    "file offset overflow",
-                )));
-            };
-            // SAFETY: `[offset + done .. offset + len)` lies within the RAM mapping.
-            let n = unsafe {
-                libc::pread(
-                    fd,
-                    self.ptr.as_ptr().add(offset + done).cast::<libc::c_void>(),
-                    len - done,
-                    pos,
-                )
-            };
-            if n < 0 {
-                let err = Error::last_os_error();
-                if err.kind() == ErrorKind::Interrupted {
-                    continue;
-                }
-                if done > 0 {
-                    self.invalidate_code_range(pa, done);
-                }
-                return Some(Err(err));
-            }
-            if n == 0 {
-                if done > 0 {
-                    self.invalidate_code_range(pa, done);
-                }
-                return Some(Err(Error::new(ErrorKind::UnexpectedEof, "short pread")));
-            }
-            done += n as usize;
+        let ptr = self.host_range(pa, len)?;
+        if len == 0 {
+            return Some(Ok(()));
         }
+        let seg = [crate::io_uring::IoSegment {
+            ptr,
+            len,
+            file_offset,
+        }];
+        // SAFETY: `ptr` came from `self.host_range(pa, len)` and `self` outlives this call.
+        let res = unsafe { ring.rw_batch(fd, &seg, false) };
         self.invalidate_code_range(pa, len);
-        Some(Ok(()))
-    }
-
-    /// Writes `len` bytes from guest RAM directly to `fd` at `file_offset` via `pwrite(2)`.
-    /// Returns `None` if `[pa, pa + len)` lies outside guest RAM.
-    pub fn write_to_fd(
-        &self,
-        pa: u64,
-        fd: RawFd,
-        file_offset: u64,
-        len: usize,
-    ) -> Option<Result<()>> {
-        let offset = self.offset(pa, len)?;
-        let mut done = 0usize;
-        while done < len {
-            let Some(pos) = file_offset
-                .checked_add(done as u64)
-                .and_then(|p| libc::off_t::try_from(p).ok())
-            else {
-                return Some(Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    "file offset overflow",
-                )));
-            };
-            // SAFETY: `[offset + done .. offset + len)` lies within the RAM mapping.
-            let n = unsafe {
-                libc::pwrite(
-                    fd,
-                    self.ptr.as_ptr().add(offset + done).cast::<libc::c_void>(),
-                    len - done,
-                    pos,
-                )
-            };
-            if n < 0 {
-                let err = Error::last_os_error();
-                if err.kind() == ErrorKind::Interrupted {
-                    continue;
-                }
-                return Some(Err(err));
-            }
-            if n == 0 {
-                return Some(Err(Error::new(ErrorKind::WriteZero, "short pwrite")));
-            }
-            done += n as usize;
-        }
-        Some(Ok(()))
+        Some(res)
     }
 }
 

@@ -12,7 +12,14 @@
 use crate::console::Console;
 use crate::cpu::Stop;
 use crate::cpu::jit::JitCache;
-use crate::dev::{gic::Gic, pl011::Pl011, pl031::Pl031, virtio::VirtioBlock};
+use crate::dev::{
+    VirtioDev,
+    gic::Gic,
+    pl011::Pl011,
+    pl031::Pl031,
+    virtio::{DeviceWorker, VirtioBlock},
+    virtio_net::VirtioNet,
+};
 use crate::ram::Ram;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -35,6 +42,8 @@ pub const RTC_SPI: usize = 2;
 pub const VIRTIO_BASE: u64 = 0x0a00_0000;
 pub const VIRTIO_SIZE: u64 = 0x200;
 pub const VIRTIO_SPI: usize = 16;
+/// Maximum VirtIO-MMIO devices attached to the virt board (`0x0a00_0000..0x0a00_1000`).
+pub const MAX_VIRTIO: usize = 8;
 
 /// The generic timer's counter, driven by the host monotonic clock.
 pub struct Clock {
@@ -155,7 +164,8 @@ pub struct Board {
     gic: Mutex<Gic>,
     uart: Mutex<UartState>,
     rtc: Mutex<Pl031>,
-    disk: Option<Mutex<VirtioBlock>>,
+    virtio: Box<[Arc<Mutex<VirtioDev>>]>,
+    device_workers: Mutex<Vec<DeviceWorker>>,
     /// Lock-free hints avoiding device mutexes on every `poll()` tick.
     uart_dirty: AtomicBool,
     console_rx_pending: AtomicBool,
@@ -171,9 +181,24 @@ pub struct Board {
 }
 
 impl Board {
+    #[cfg(test)]
     pub fn new(ram: Arc<Ram>, vcpus: usize, disk: Option<VirtioBlock>) -> Self {
+        let devices = disk.into_iter().map(VirtioDev::Block).collect();
+        Self::with_devices(ram, vcpus, devices)
+    }
+
+    pub fn with_devices(ram: Arc<Ram>, vcpus: usize, devices: Vec<VirtioDev>) -> Self {
         assert!((1..=8).contains(&vcpus), "GICv2 supports 1..=8 vCPUs");
-        let jit = JitCache::new(Arc::clone(&ram)).expect("failed to allocate W^X JIT code cache");
+        assert!(
+            devices.len() <= MAX_VIRTIO,
+            "virtio device count exceeds MAX_VIRTIO ({MAX_VIRTIO})"
+        );
+        let jit =
+            JitCache::new(Arc::clone(&ram), vcpus).expect("failed to allocate W^X JIT code cache");
+        let virtio = devices
+            .into_iter()
+            .map(|dev| Arc::new(Mutex::new(dev)))
+            .collect();
         Self {
             ram,
             clock: Clock {
@@ -187,7 +212,8 @@ impl Board {
                 output: Box::new(std::io::stdout()),
             }),
             rtc: Mutex::new(Pl031::default()),
-            disk: disk.map(Mutex::new),
+            virtio,
+            device_workers: Mutex::new(Vec::new()),
             uart_dirty: AtomicBool::new(false),
             console_rx_pending: AtomicBool::new(false),
             rtc_armed: AtomicBool::new(false),
@@ -197,6 +223,37 @@ impl Board {
             quit: OnceLock::new(),
             stopped: AtomicBool::new(false),
             stop_reason: Mutex::new(None),
+        }
+    }
+
+    /// Starts asynchronous host I/O worker threads for VirtIO devices that
+    /// benefit from off-CPU I/O (such as `io_uring`-backed `VirtioBlock` and `VirtioNet`).
+    pub fn start_io_workers(self: &Arc<Self>) {
+        let mut workers = self.device_workers.lock().unwrap();
+        for (slot_idx, dev_arc) in self.virtio.iter().enumerate() {
+            let kind = match &*dev_arc.lock().unwrap() {
+                VirtioDev::Block(_) => 1,
+                VirtioDev::Net(_) => 2,
+                VirtioDev::Rng(_) => 0,
+            };
+            if kind == 0 {
+                continue;
+            }
+            let weak_board = Arc::downgrade(self);
+            let spi = VIRTIO_SPI + slot_idx;
+            let irq_cb = Arc::new(move |level: bool| {
+                if let Some(board) = weak_board.upgrade() {
+                    board.set_shared_irq(spi, level);
+                }
+            });
+            let worker = if kind == 1 {
+                VirtioBlock::start_worker(Arc::clone(dev_arc), Arc::clone(&self.ram), irq_cb)
+            } else {
+                VirtioNet::start_worker(Arc::clone(dev_arc), Arc::clone(&self.ram), irq_cb)
+            };
+            if let Some(w) = worker {
+                workers.push(w);
+            }
         }
     }
 
@@ -220,6 +277,8 @@ impl Board {
             wake.tlb_seen.store(epoch, Ordering::Release);
             wake.sleeping.store(false, Ordering::Release);
             wake.online.store(true, Ordering::Release);
+            self.jit.ack_reclaim(vcpu, self.jit.reclaim_epoch());
+            self.jit.set_vcpu_active(vcpu, true);
         }
         epoch
     }
@@ -227,6 +286,7 @@ impl Board {
     /// Marks `vcpu` offline so active shootdowns do not wait on it.
     pub fn unregister_vcpu(&self, vcpu: usize) {
         if let Some(wake) = self.wakes.get(vcpu) {
+            self.jit.set_vcpu_active(vcpu, false);
             wake.online.store(false, Ordering::Release);
             *wake.thread.lock().unwrap() = None;
         }
@@ -291,11 +351,12 @@ impl Board {
         }
     }
 
-    /// Marks whether `vcpu` is parked in `WFI` (sleeping vCPUs sync TLB on wake).
+    /// Marks whether `vcpu` is parked in `WFI` (sleeping vCPUs sync TLB/JIT on wake).
     #[inline]
     pub fn set_sleeping(&self, vcpu: usize, sleeping: bool) {
         if let Some(wake) = self.wakes.get(vcpu) {
             wake.sleeping.store(sleeping, Ordering::SeqCst);
+            self.jit.set_vcpu_active(vcpu, !sleeping);
         }
     }
 
@@ -452,12 +513,22 @@ impl Board {
         self.uart.lock().unwrap().output = output;
     }
 
+    fn virtio_slot(&self, pa: u64) -> Option<(usize, u64)> {
+        let rel = pa.wrapping_sub(VIRTIO_BASE);
+        let span = (self.virtio.len() as u64) * VIRTIO_SIZE;
+        if rel < span {
+            Some(((rel / VIRTIO_SIZE) as usize, rel % VIRTIO_SIZE))
+        } else {
+            None
+        }
+    }
+
     /// Whether `pa` maps to a device on this board.
     pub fn decodes(&self, pa: u64) -> bool {
         pa.wrapping_sub(GIC_BASE) < GIC_SIZE
             || pa.wrapping_sub(UART_BASE) < UART_SIZE
             || pa.wrapping_sub(RTC_BASE) < RTC_SIZE
-            || (self.disk.is_some() && pa.wrapping_sub(VIRTIO_BASE) < VIRTIO_SIZE)
+            || self.virtio_slot(pa).is_some()
     }
 
     /// Reads a device register on behalf of `vcpu`. `None` means nothing decodes the address.
@@ -480,10 +551,8 @@ impl Board {
             let value = rtc.read(pa - RTC_BASE, wall_seconds());
             self.set_shared_irq(RTC_SPI, rtc.interrupt());
             Some(value)
-        } else if pa.wrapping_sub(VIRTIO_BASE) < VIRTIO_SIZE {
-            self.disk
-                .as_ref()
-                .map(|disk| disk.lock().unwrap().read(pa - VIRTIO_BASE, size))
+        } else if let Some((slot, offset)) = self.virtio_slot(pa) {
+            Some(self.virtio[slot].lock().unwrap().read(offset, size))
         } else {
             None
         }
@@ -506,11 +575,10 @@ impl Board {
             rtc.write(pa - RTC_BASE, value, wall_seconds());
             self.rtc_armed.store(rtc.is_armed(), Ordering::Release);
             self.set_shared_irq(RTC_SPI, rtc.interrupt());
-        } else if pa.wrapping_sub(VIRTIO_BASE) < VIRTIO_SIZE {
-            let disk_lock = self.disk.as_ref()?;
-            let mut disk = disk_lock.lock().unwrap();
-            disk.write(pa - VIRTIO_BASE, value, &self.ram);
-            self.set_shared_irq(VIRTIO_SPI, disk.interrupt());
+        } else if let Some((slot, offset)) = self.virtio_slot(pa) {
+            let mut dev = self.virtio[slot].lock().unwrap();
+            dev.write(offset, value, &self.ram);
+            self.set_shared_irq(VIRTIO_SPI + slot, dev.interrupt());
         } else {
             return None;
         }

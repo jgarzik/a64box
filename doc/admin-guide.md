@@ -5,11 +5,14 @@ the [user guide](user-guide.md).
 
 ## Host requirements
 
-- x86-64 Linux on a CPU with FMA and `CMPXCHG16B` support (x86-64-v3 or
-  newer). No other host builds. Ubuntu on Intel and AMD CPUs is the tested
-  configuration.
+- x86-64-v3 Linux host CPU (AVX, AVX2, BMI1, BMI2, F16C, FMA, LZCNT, MOVBE,
+  POPCNT, SSE4.2, `CMPXCHG16B`). `.cargo/config.toml` builds with
+  `-C target-cpu=x86-64-v3` and startup verifies all required features.
+  Optional `AES-NI`, `PCLMULQDQ` and `SHA-NI` extensions accelerate guest
+  ARMv8 Crypto automatically when present.
 - A stable Rust toolchain with 2024 edition support.
-- No privileges, kernel modules or `/dev/kvm` access.
+- No privileges, kernel modules or `/dev/kvm` access (only `-netdev tap`
+  requires a pre-configured TAP device).
 
 ## Build and install
 
@@ -26,13 +29,15 @@ install -m 755 target/release/armemu /usr/local/bin/
 - **Memory.** Guest RAM is one private anonymous mapping of the `-m` size,
   populated on first touch. Budget the full size plus bounded emulator
   caches: up to ~40 MiB lazily allocated for the decode cache and software
-  TLB, plus a 128 MiB dual-mapped W^X JIT code cache (`memfd_create`,
-  demand-paged as hot regions compile).
+  TLB, plus a bounded dual-mapped ping-pong W^X JIT code cache (default
+  128 MiB, configurable via `ARMEMU_CODE_CACHE_MIB=1..=512`, demand-paged
+  and automatically reclaimed across quiescent epochs).
 - **CPU.** One host thread per online vCPU (`-smp 1..=8`) consumes a core
   while busy and sleeps in `WFI` when idle. Up to 8 lazily-spawned
   background compiler threads translate hot blocks asynchronously (when
-  JIT is enabled; disable with `ARMEMU_JIT=0`). One extra thread blocks on
-  stdin.
+  JIT is enabled; disable with `ARMEMU_JIT=0`). Each attached VirtIO block
+  or network device runs one dedicated `io_uring` worker thread
+  (`armemu-blk` / `armemu-net`), and one thread reads stdin via `io_uring`.
 - **Files.** The kernel and initramfs are read once at start and closed.
   Writable `-drive` images and `ARMEMU_STATS` logs are the only files
   armemu writes.

@@ -11,9 +11,10 @@
 //! faults or SMC jump to the shared epilogue to flush live architectural state
 //! with zero spills on the TLB-hit fast path.
 
+use super::super::crypto;
 use super::super::decode::{
-    Address, AtomicOp, Binary, Bitfield, Data, Index, Insn, Logic, MoveWide, Multiply, Select,
-    Shift, Unary,
+    Address, AtomicOp, Binary, Bitfield, CryptoOp, Data, Index, Insn, Logic, MoveWide, Multiply,
+    Select, Shift, Unary,
 };
 use super::super::mmu::Access;
 use super::super::sysreg::{
@@ -48,6 +49,7 @@ pub const FLAG_FP_ENABLED: u8 = 1 << 2;
 pub const FLAG_SP_SEL: u8 = 1 << 3;
 pub const FLAG_LSE: u8 = 1 << 4;
 pub const FLAG_DZE: u8 = 1 << 5;
+pub const FLAG_CRYPTO: u8 = 1 << 6;
 
 const MAX_BLOCKS: usize = 4;
 const MAX_INSNS: usize = 64;
@@ -122,6 +124,7 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
     let sp_sel = flags & FLAG_SP_SEL != 0;
     let lse = flags & FLAG_LSE != 0;
     let dze = flags & FLAG_DZE != 0;
+    let crypto = flags & FLAG_CRYPTO != 0;
     match insn {
         Insn::AddSubImm { .. }
         | Insn::LogicImm { .. }
@@ -149,6 +152,7 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
         | Insn::StoreExclusive { .. }
         | Insn::Prefetch => true,
         Insn::Cas { .. } | Insn::Atomic { .. } => lse,
+        Insn::Crypto { .. } => fp && crypto,
         // Pure no-op hints (excluding YIELD=1 and WFE=2 which sync TLB).
         Insn::Hint(h) => h != 1 && h != 2,
         Insn::MsrImm {
@@ -654,10 +658,11 @@ enum HelperSig {
     V1 = 0,
     R1 = 1,
     V2 = 2,
-    R4 = 3,
-    R5 = 4,
-    R6 = 5,
-    R7 = 6,
+    V3 = 3,
+    R4 = 4,
+    R5 = 5,
+    R6 = 6,
+    R7 = 7,
 }
 
 impl HelperSig {
@@ -667,6 +672,7 @@ impl HelperSig {
             Self::V1 => (1, false),
             Self::R1 => (1, true),
             Self::V2 => (2, false),
+            Self::V3 => (3, false),
             Self::R4 => (4, true),
             Self::R5 => (5, true),
             Self::R6 => (6, true),
@@ -694,7 +700,7 @@ struct LiftEnv<'a, 'b> {
     user_tlb0: Option<Value>,
     exit_blk: Block,
     helper_cc: CallConv,
-    sigs: [Option<SigRef>; 7],
+    sigs: [Option<SigRef>; 8],
     _marker: std::marker::PhantomData<&'b ()>,
 }
 
@@ -3037,10 +3043,68 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     this.set_reg(rt, old);
                 });
             }
+            Insn::Crypto { op, rd, rn, rm } => {
+                let vd = self
+                    .b
+                    .ins()
+                    .iadd_imm_s(self.cpu_ptr, (OFF_V0 + (rd as i32) * 16) as i64);
+                let vn = self
+                    .b
+                    .ins()
+                    .iadd_imm_s(self.cpu_ptr, (OFF_V0 + (rn as i32) * 16) as i64);
+                let stub = crypto::jit_stub(op);
+                if crypto::is_three_reg(op) {
+                    let vm = self
+                        .b
+                        .ins()
+                        .iadd_imm_s(self.cpu_ptr, (OFF_V0 + (rm as i32) * 16) as i64);
+                    self.emit_helper_void(HelperSig::V3, stub, &[vd, vn, vm]);
+                } else {
+                    self.emit_helper_void(HelperSig::V2, stub, &[vd, vn]);
+                }
+            }
             Insn::Hint(_) | Insn::Prefetch => (),
             _ => unreachable!("non-lifted instruction reached lifter"),
         }
         false
+    }
+}
+
+/// Recognizes adjacent canonical ARMv8 AES round pairs inside the same basic
+/// block: `AESE Vd, Vn; AESMC Vd, Vd` (`Some((true, rd, rn))`) and
+/// `AESD Vd, Vn; AESIMC Vd, Vd` (`Some((false, rd, rn))`).
+#[inline]
+fn fused_aes_pair(first: Insn, second: Insn) -> Option<(bool, u8, u8)> {
+    match (first, second) {
+        (
+            Insn::Crypto {
+                op: CryptoOp::Aese,
+                rd,
+                rn,
+                ..
+            },
+            Insn::Crypto {
+                op: CryptoOp::Aesmc,
+                rd: rd2,
+                rn: rn2,
+                ..
+            },
+        ) if rd2 == rd && rn2 == rd => Some((true, rd, rn)),
+        (
+            Insn::Crypto {
+                op: CryptoOp::Aesd,
+                rd,
+                rn,
+                ..
+            },
+            Insn::Crypto {
+                op: CryptoOp::Aesimc,
+                rd: rd2,
+                rn: rn2,
+                ..
+            },
+        ) if rd2 == rd && rn2 == rd => Some((false, rd, rn)),
+        _ => None,
     }
 }
 
@@ -3167,7 +3231,7 @@ impl Compiler {
                 user_tlb0,
                 exit_blk,
                 helper_cc,
-                sigs: [None; 7],
+                sigs: [None; 8],
                 _marker: std::marker::PhantomData,
             };
 
@@ -3175,15 +3239,35 @@ impl Compiler {
                 env.b.switch_to_block(clif_blocks.entries[i].1);
                 let block_insns = (blk.end - blk.start) as i64;
                 let mut terminated = false;
-                for (offset_i, idx) in (blk.start..blk.end).enumerate() {
+                let mut idx = blk.start;
+                while idx < blk.end {
+                    // Fuse canonical ARMv8 AES round pairs (`aese; aesmc` -> single `aesenc`,
+                    // `aesd; aesimc` -> single `aesdec`) into one hand-coded x86-64 asm call.
+                    if idx + 1 < blk.end
+                        && let Some((encrypt, rd, rn)) = fused_aes_pair(insns[idx], insns[idx + 1])
+                    {
+                        let vd = env
+                            .b
+                            .ins()
+                            .iadd_imm_s(env.cpu_ptr, (OFF_V0 + (rd as i32) * 16) as i64);
+                        let vn = env
+                            .b
+                            .ins()
+                            .iadd_imm_s(env.cpu_ptr, (OFF_V0 + (rn as i32) * 16) as i64);
+                        let stub = crypto::jit_fused_aes_stub(encrypt);
+                        env.emit_helper_void(HelperSig::V2, stub, &[vd, vn]);
+                        idx += 2;
+                        continue;
+                    }
                     let pos = InsnPos {
                         idx,
-                        retired_before: offset_i as i64,
+                        retired_before: (idx - blk.start) as i64,
                     };
                     if env.lift_insn(insns[idx], pos, block_insns, &clif_blocks, insns) {
                         terminated = true;
                         break;
                     }
+                    idx += 1;
                 }
                 if !terminated {
                     env.advance_counters(block_insns);
