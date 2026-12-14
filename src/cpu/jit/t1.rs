@@ -1,12 +1,13 @@
-//! Single-pass multi-block baseline A64 → x86-64-v3 JIT emitter (T1).
+//! Single-pass zero-prologue persistent-frame A64 → x86-64-v3 JIT emitter (T1).
 //!
-//! Bridges the T0 interpreter and T2 Cranelift optimizer: compiles warm
-//! intra-page regions (up to 4 basic blocks / 64 instructions) synchronously
-//! in ~1–3 µs using the exact same [`super::JitFn`] / `WxArena` / `JitL1`
-//! tail-call ABI as T2. All T1 blocks share one permanent 4 KiB trampoline
-//! page (epilogues, slow-memory helpers, direct-link patching, and T2
-//! promotion) so T1 code stays tiny (~150–250 B/region) and never thrashes
-//! the W^X code cache.
+//! Compiles warm and pure-scalar hot intra-page regions (up to 16 basic blocks /
+//! 256 instructions / 8 direct exits) synchronously in ~1–3 µs inside one shared
+//! `enter_t1` persistent host frame (`CPU_REG=r12`, `BOARD_REG=r13`,
+//! `ENTRY_PC_REG=r14`, `COUNTDOWN_REG=ebx`, `USER_TLB_REG=r15`, `SP_REG=rbp`),
+//! bridging seamlessly to/from T2 Cranelift via `ENTRY_TIER2_BIT` in `JitL1` /
+//! `RsbEntry`. All T1 blocks share one permanent 4 KiB trampoline page
+//! (frame entry, epilogues, slow-memory helpers, direct-link patching, and
+//! selective T2 promotion) so T1 code stays compact and L1i-friendly.
 
 use super::super::TIMER_HZ;
 use super::super::decode::{

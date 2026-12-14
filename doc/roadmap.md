@@ -27,9 +27,12 @@ bare-metal architectural/SMP litmus tests (`tools/archtest`). Remaining:
 
 ### Native translation
 
-A two-tier JIT — single-pass baseline `T1` x86-64-v3 emitter with shared
-permanent trampolines and deterministic promotion feeding an async Cranelift
-`T2` backend — with an epoch-quiescent two-half ping-pong W^X shared code
+A two-tier JIT — a zero-prologue persistent-frame single-pass `T1` x86-64-v3
+emitter (up to 16 blocks / 256 instructions / 8 direct exits, pinned guest `SP`,
+fused same-base memory runs, lifted zero-side-effect EL1 sysregs, shared
+permanent trampolines, and selective promotion of `AdvSIMD`/`FP`/`Crypto`/`LSE`/
+`LL/SC`/`DC ZVA`/`CNTVCT` regions) paired with an async Cranelift `T2` backend
+— with an epoch-quiescent two-half ping-pong W^X shared code
 cache (384 MiB, or 2 MiB under `ARMEMU_DEBUG=small-cache`), 64-shard
 physical-address cache (24-byte compact entries), dynamically sized per-ASID
 fast TLB (`256..8192` entries with per-kind tables and pre-shifted byte masks),
@@ -39,22 +42,21 @@ including `LD1`/`ST1`/`LD2`/`ST2`/`LD1R` and single-lane `LD1`/`ST1`) and
 guarded bit-exact scalar/vector IEEE-754 FP lifting, cross-block lazy `NZCV`
 compare-branch lowering, `CallConv::PreserveAll` cold-helper trampolines, `SP`
 alignment check deduplication, inline single-branch software TLB with same-base
-memory-run TLB fusion, inline `LDAR`/`STLR` and x86-64 TSO barrier
-specialization, direct patchable intra-page `JMP rel32` block linking, per-vCPU
-L1d-resident Software RSB, 64K-slot XOR-hashed tail-call `JitL1` with exact
-page-scoped invalidation, deferred-fault precise recovery, per-PFN
-`page_epochs` SMC/DMA coherence, direct x86-64 crypto asm + AES round fusion,
-and opt-in `ARMEMU_DEBUG=perfmap` / `ARMEMU_STATS` `fb_top` fallback profiling
-is in place and beats QEMU 8.2.2 TCG/MTTCG across SMP 1/4/8 boot, NEON/FP
-compute, crypto, GCC C++ builds, and PostgreSQL OLTP / COPY / init workloads.
-Remaining translation work:
+memory-run TLB fusion in both `T1` and `T2`, inline `LDAR`/`STLR` and x86-64
+TSO barrier specialization, direct patchable intra-page `JMP rel32` block
+linking, per-vCPU L1d-resident Software RSB, 64K-slot XOR-hashed tail-call
+`JitL1` with exact page-scoped invalidation and `ENTRY_TIER2_BIT` T1↔T2
+dispatch, coalesced `IC IVAU` SMP `CodeSync` shootdowns, deferred-fault precise
+recovery, per-PFN `page_epochs` SMC/DMA coherence, direct x86-64 crypto asm +
+AES round fusion, and opt-in `ARMEMU_DEBUG=perfmap` / `ARMEMU_STATS` `fb_top`
+fallback profiling is in place and beats QEMU 8.2.2 TCG/MTTCG across all 19
+Ubuntu 26.04 dev and host-to-guest PostgreSQL E2E stages (reaching ~2× QEMU
+end-to-end across both suites). Remaining translation work:
 
 - Lift remaining AdvSIMD/FP edge-case forms only as `fb_top` profiling
   identifies hot workloads.
-- (Post-1.0 / v1.1) Evaluate a custom zero-prologue register-allocating
-  x86-64-v3 T2 backend to eliminate Cranelift's per-entry `CallConv::Tail`
-  prologue/epilogue overhead on cross-page call-heavy workloads (e.g.
-  `pg_analytical`).
+- Add opt-in `-accel kvm` / CAPTIVE-style hardware-assisted MMU mode alongside
+  the userspace software-TLB mode and validate A/B under churn.
 
 ### SMP
 
