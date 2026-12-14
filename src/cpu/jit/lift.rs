@@ -87,7 +87,8 @@ pub(super) const OFF_FPSR: i32 =
     (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, fpsr)) as i32;
 pub(super) const OFF_V0: i32 =
     (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, v)) as i32;
-pub(super) const OFF_TLB_TABLES: i32 = offset_of!(Cpu, tlb) as i32;
+pub(super) const OFF_TLB_MASKS: i32 = offset_of!(Cpu, tlb) as i32;
+pub(super) const OFF_TLB_TABLES: i32 = OFF_TLB_MASKS + 16;
 pub(super) const OFF_COUNTDOWN: i32 = offset_of!(Cpu, countdown) as i32;
 pub(super) const OFF_INSTRUCTIONS: i32 = offset_of!(Cpu, instructions) as i32;
 const OFF_BANKED_SP0: i32 = offset_of!(Cpu, banked_sp) as i32;
@@ -109,9 +110,6 @@ pub(super) const OFF_RSB: i32 = (offset_of!(Cpu, jit) + offset_of!(super::JitSta
 pub(super) const OFF_T1_HITS: i32 =
     (offset_of!(Cpu, jit) + offset_of!(super::JitState, t1_hits)) as i32;
 const OFF_BOARD_TLB_EPOCH: i32 = offset_of!(Board, tlb_epoch) as i32;
-
-pub(super) const TLB_SLOTS: i64 = super::super::mmu::SLOTS as i64;
-pub(super) const TLB_ENTRY_BYTES: i64 = 16;
 
 /// Shared immutable host TargetIsa (built once per process).
 static HOST_ISA: OnceLock<Arc<dyn TargetIsa>> = OnceLock::new();
@@ -923,9 +921,10 @@ pub(super) struct LiftEnv<'a, 'b> {
     retired_var: Variable,
     written: RegMask,
     out_slot: Option<StackSlot>,
-    /// Hoisted `tlb.tables[0]` pointer for EL0 (`user == true`) regions; never
-    /// changes inside a JIT block and cannot match high-half (`bit 55 == 1`) VAs.
-    user_tlb0: Option<Value>,
+    /// Hoisted low-half TLB `(mask, rd_table, wr_table)` for EL0 (`user == true`)
+    /// regions; never changes inside a JIT block (`Tlb::service_pending_grow` only
+    /// runs between JIT calls in `Cpu::run`) and cannot match high-half (`bit 55 == 1`) VAs.
+    user_tlb: Option<(Value, Value, Value)>,
     exit_blk: Block,
     sig_tail: SigRef,
     helper_cc: CallConv,
@@ -1850,27 +1849,50 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     ) {
         let mem = MemFlagsData::trusted();
 
-        // Select table: for EL0 (`user == true`) use hoisted `tlb.tables[0]`
-        // (tags in `tables[0]` always have bit 55 == 0, so high-half VAs always
-        // miss cleanly to the slow helper); for EL1 select `tlb.tables[(va >> 55) & 1]`.
-        let table = if user && let Some(t0) = self.user_tlb0 {
-            t0
+        // Select `(mask, table)`: for EL0 (`user == true`) use hoisted low-half
+        // `masks[0]` and per-kind `tables[3|4]` (tags in low-half tables always have
+        // bit 55 == 0, so high-half VAs always miss cleanly to the slow helper);
+        // for EL1 select `masks[high]` and `tables[high * 8 + kind]`.
+        let (mask, table) = if user && let Some((m, rd, wr)) = self.user_tlb {
+            let tbl = match access {
+                Access::Read => rd,
+                Access::Write => wr,
+                Access::Fetch => self
+                    .b
+                    .ins()
+                    .load(I64, mem, self.cpu_ptr, OFF_TLB_TABLES + 5 * 8),
+            };
+            (m, tbl)
+        } else if user {
+            let m = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_TLB_MASKS);
+            let kind = (access as i32) + 3;
+            let tbl = self
+                .b
+                .ins()
+                .load(I64, mem, self.cpu_ptr, OFF_TLB_TABLES + kind * 8);
+            (m, tbl)
         } else {
             let high_raw = self.b.ins().ushr_imm_u(va, 55);
             let high = self.b.ins().band_imm_u(high_raw, 1);
-            let tbl_off = self.b.ins().ishl_imm_u(high, 3);
-            let tbl_slot = self.b.ins().iadd(self.cpu_ptr, tbl_off);
-            self.b.ins().load(I64, mem, tbl_slot, OFF_TLB_TABLES)
+            let m_off = self.b.ins().ishl_imm_u(high, 3);
+            let m_ptr = self.b.ins().iadd(self.cpu_ptr, m_off);
+            let m = self.b.ins().load(I64, mem, m_ptr, OFF_TLB_MASKS);
+            let t_off = self.b.ins().ishl_imm_u(high, 6);
+            let t_ptr = self.b.ins().iadd(self.cpu_ptr, t_off);
+            let kind = access as i32;
+            let tbl = self
+                .b
+                .ins()
+                .load(I64, mem, t_ptr, OFF_TLB_TABLES + kind * 8);
+            (m, tbl)
         };
 
-        // Compute entry pointer: table + (((va >> 12) & 1023) << 4).
-        let vpn = self.b.ins().ushr_imm_u(va, 12);
-        let slot = self.b.ins().band_imm_u(vpn, TLB_SLOTS - 1);
-        let slot_bytes = self.b.ins().ishl_imm_u(slot, 4);
-        let entry_ptr = self.b.ins().iadd(table, slot_bytes);
-        let kind_offset = ((access as i64) + 3 * (user as i64)) * TLB_SLOTS * TLB_ENTRY_BYTES;
+        // Compute entry pointer: table + ((va >> 8) & mask), where mask = (slots - 1) << 4.
+        let shifted = self.b.ins().ushr_imm_u(va, 8);
+        let byte_off = self.b.ins().band(shifted, mask);
+        let entry_ptr = self.b.ins().iadd(table, byte_off);
 
-        let tag = self.b.ins().load(I64, mem, entry_ptr, kind_offset as i32);
+        let tag = self.b.ins().load(I64, mem, entry_ptr, 0);
         let end_va = if bytes > 1 {
             self.b.ins().iadd_imm_s(va, bytes - 1)
         } else {
@@ -1881,10 +1903,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
 
         // Speculatively load addend from the same cache line as `tag` and pass
         // `host = va + addend` directly into `hit_blk`, saving an entire block!
-        let addend = self
-            .b
-            .ins()
-            .load(I64, mem, entry_ptr, (kind_offset + 8) as i32);
+        let addend = self.b.ins().load(I64, mem, entry_ptr, 8);
         let host = self.b.ins().iadd(va, addend);
         self.b
             .ins()
@@ -5032,8 +5051,12 @@ impl Compiler {
             let zero64 = b.ins().iconst(I64, 0);
             b.def_var(retired_var, zero64);
 
-            let user_tlb0 =
-                (flags & FLAG_USER != 0).then(|| b.ins().load(I64, mem, cpu_ptr, OFF_TLB_TABLES));
+            let user_tlb = (flags & FLAG_USER != 0).then(|| {
+                let m = b.ins().load(I64, mem, cpu_ptr, OFF_TLB_MASKS);
+                let rd = b.ins().load(I64, mem, cpu_ptr, OFF_TLB_TABLES + 3 * 8);
+                let wr = b.ins().load(I64, mem, cpu_ptr, OFF_TLB_TABLES + 4 * 8);
+                (m, rd, wr)
+            });
 
             // Create a single shared exit epilogue block `(next_pc, extra_retired, code)`
             // so register and counter flushes are emitted once per region.
@@ -5074,7 +5097,7 @@ impl Compiler {
                 retired_var,
                 written,
                 out_slot: None,
-                user_tlb0,
+                user_tlb,
                 exit_blk,
                 sig_tail,
                 helper_cc,

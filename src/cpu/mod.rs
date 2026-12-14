@@ -1245,6 +1245,7 @@ impl Cpu {
                         };
                         match lookup {
                             JitLookup::Hit(f) => {
+                                self.tlb.service_pending_grow();
                                 if let Some(diag) = self.diag.as_deref_mut() {
                                     diag.jit_execs += 1;
                                 }

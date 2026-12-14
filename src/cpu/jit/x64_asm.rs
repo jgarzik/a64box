@@ -361,6 +361,26 @@ impl Asm {
         self.modrm_sib(dst.code(), base, index, scale, disp);
     }
 
+    pub fn and_rm(&mut self, wide: bool, dst: Reg, base: Reg, disp: i32) {
+        self.rex_rr(wide, dst, base);
+        self.u8(0x23);
+        self.modrm_mem(dst.code(), base, disp);
+    }
+
+    pub fn and_rm_sib(
+        &mut self,
+        wide: bool,
+        dst: Reg,
+        base: Reg,
+        index: Reg,
+        scale: u8,
+        disp: i32,
+    ) {
+        self.rex(wide, dst.hi(), index.hi(), base.hi(), false);
+        self.u8(0x23);
+        self.modrm_sib(dst.code(), base, index, scale, disp);
+    }
+
     pub fn mov_mr(&mut self, wide: bool, base: Reg, disp: i32, src: Reg) {
         self.rex_rr(wide, src, base);
         self.u8(0x89);

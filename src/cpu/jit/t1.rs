@@ -17,8 +17,7 @@ use super::super::sysreg::{DCZID, DCZID_EL0, NZCV, TPIDR_EL0, TPIDR_EL1, TPIDRRO
 use super::lift::{
     FLAG_FP_ENABLED, FLAG_SP_ALIGN, FLAG_USER, OFF_COUNTDOWN, OFF_INSTRUCTIONS, OFF_L1_EPOCH,
     OFF_L1_PTR, OFF_L1_RX_BASE, OFF_NZCV, OFF_PC, OFF_RSB, OFF_RSB_TOP, OFF_SP, OFF_T1_HITS,
-    OFF_TLB_TABLES, OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0, OFF_V0, OFF_X0, TLB_ENTRY_BYTES,
-    TLB_SLOTS,
+    OFF_TLB_MASKS, OFF_TLB_TABLES, OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0, OFF_V0, OFF_X0,
 };
 use super::x64_asm::{Asm, Cc, Label, Reg};
 use super::{
@@ -918,7 +917,7 @@ impl T1Env<'_> {
         self.a.mov_rm(true, ENTRY_PC_REG, CPU_REG, OFF_PC);
         self.a.mov_rm(false, COUNTDOWN_REG, CPU_REG, OFF_COUNTDOWN);
         if self.user() {
-            self.a.mov_rm(true, USER_TLB_REG, CPU_REG, OFF_TLB_TABLES);
+            self.a.mov_rm(true, USER_TLB_REG, CPU_REG, OFF_TLB_MASKS);
         }
         if self.uses_loop_acc {
             self.a.xor_rr(false, Reg::Rax, Reg::Rax);
@@ -1588,25 +1587,36 @@ impl T1Env<'_> {
         user: bool,
         miss_lbl: Label,
     ) {
+        self.a.mov_rr(true, Reg::Rcx, va_reg);
+        self.a.shr_ri(true, Reg::Rcx, 8);
         if user && self.user() {
-            self.a.mov_rr(true, Reg::Rdi, USER_TLB_REG);
+            let kind = (access as i32) + 3;
+            self.a
+                .mov_rm(true, Reg::Rdi, CPU_REG, OFF_TLB_TABLES + kind * 8);
+            self.a.and_rr(true, Reg::Rcx, USER_TLB_REG);
         } else if user {
-            self.a.mov_rm(true, Reg::Rdi, CPU_REG, OFF_TLB_TABLES);
+            let kind = (access as i32) + 3;
+            self.a
+                .mov_rm(true, Reg::Rdi, CPU_REG, OFF_TLB_TABLES + kind * 8);
+            self.a.and_rm(true, Reg::Rcx, CPU_REG, OFF_TLB_MASKS);
         } else {
+            let kind = access as i32;
             self.a.mov_rr(true, Reg::Rdi, va_reg);
             self.a.shr_ri(true, Reg::Rdi, 55);
             self.a.and_ri(false, Reg::Rdi, 1);
             self.a
-                .mov_rm_sib(true, Reg::Rdi, CPU_REG, Reg::Rdi, 8, OFF_TLB_TABLES);
+                .and_rm_sib(true, Reg::Rcx, CPU_REG, Reg::Rdi, 8, OFF_TLB_MASKS);
+            self.a.shl_ri(false, Reg::Rdi, 3);
+            self.a.mov_rm_sib(
+                true,
+                Reg::Rdi,
+                CPU_REG,
+                Reg::Rdi,
+                8,
+                OFF_TLB_TABLES + kind * 8,
+            );
         }
-
-        self.a.mov_rr(true, Reg::Rcx, va_reg);
-        self.a.shr_ri(true, Reg::Rcx, 12);
-        self.a.and_ri(false, Reg::Rcx, (TLB_SLOTS - 1) as i32);
-        self.a.shl_ri(false, Reg::Rcx, 4);
         self.a.add_rr(true, Reg::Rdi, Reg::Rcx);
-
-        let kind_off = (((access as i64) + 3 * (user as i64)) * TLB_SLOTS * TLB_ENTRY_BYTES) as i32;
 
         if bytes > 1 {
             self.a.lea(Reg::Rcx, va_reg, (bytes - 1) as i32);
@@ -1614,10 +1624,10 @@ impl T1Env<'_> {
             self.a.mov_rr(true, Reg::Rcx, va_reg);
         }
         self.a.and_ri(true, Reg::Rcx, !4095);
-        self.a.cmp_rm(true, Reg::Rcx, Reg::Rdi, kind_off);
+        self.a.cmp_rm(true, Reg::Rcx, Reg::Rdi, 0);
         self.a.jcc(Cc::Ne, miss_lbl);
 
-        self.a.mov_rm(true, host_dst, Reg::Rdi, kind_off + 8);
+        self.a.mov_rm(true, host_dst, Reg::Rdi, 8);
         self.a.add_rr(true, host_dst, va_reg);
     }
 

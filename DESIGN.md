@@ -155,11 +155,16 @@ code that re-marks a page still invalidates earlier cached decodes and JIT
 blocks.
 
 Stage-one translation walks the guest's tables on a miss and fills a
-direct-mapped software TLB (`#[repr(C)]`, 1024 entries per table) with an
-exact 1-bit-per-PFN `write_pfns` bitmap so code-page Write-TLB evictions
-suffer zero hash-collision false positives. Separate tables per access kind
-and exception level make a hit a single direct-pointer tag compare with no
-permission check or double indirection.
+dynamically sized direct-mapped software TLB (`#[repr(C)]`, lazily allocated
+per ASID at 256 entries / 24 KiB and doubling up to 8192 entries on conflict
+evictions, re-hashing live entries between JIT calls so hoisted table/mask
+pointers stay valid, and shrinking oversized inactive sets back to 256 on
+eviction or flush) with dirty-table flush skipping and an exact
+1-bit-per-PFN `write_pfns` bitmap so code-page Write-TLB evictions suffer
+zero hash-collision false positives. Separate per-kind table pointers and
+pre-shifted byte masks (`(slots - 1) << 4`, packed into a single 64-byte
+cache line for EL0) make a hit a single `(va >> 8) & mask` index and tag
+compare with no shift, permission check, or double indirection.
 
 Only RAM pages enter the TLB. Device addresses always miss, which routes
 every MMIO access through the board.

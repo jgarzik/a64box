@@ -21,10 +21,18 @@ pub enum Access {
     Fetch,
 }
 
-pub(super) const SLOTS: usize = 1024;
+const MIN_SLOTS: usize = 256;
+const MAX_SLOTS: usize = 8192;
 const SETS: usize = 32;
 const KINDS: usize = 6;
+/// Stride of `Tlb::tables` per address-space half (padded to a power of two so
+/// EL1 computes `(high << 6) + kind * 8` without a multiply).
+const HALF_TABLE_STRIDE: usize = 8;
 const EMPTY: u64 = 1;
+const EMPTY_ENTRY: Entry = Entry {
+    tag: EMPTY,
+    addend: 0,
+};
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -35,32 +43,158 @@ struct Entry {
     addend: usize,
 }
 
+/// Dynamically sized direct-mapped TLB table (power-of-two `MIN_SLOTS..=MAX_SLOTS`
+/// entries per access kind). Starts compact (`24 KiB` at `MIN_SLOTS = 256`) so
+/// short-lived ASIDs and boot flushes stay in L1 cache, and doubles on conflict
+/// pressure up to `MAX_SLOTS = 8192` (`768 KiB`) for large working sets.
+struct TlbTable {
+    entries: Box<[Entry]>,
+    slots: usize,
+    dirty: bool,
+    evictions: u32,
+}
+
+impl TlbTable {
+    fn new(slots: usize) -> Self {
+        Self {
+            entries: vec![EMPTY_ENTRY; slots * KINDS].into_boxed_slice(),
+            slots,
+            dirty: false,
+            evictions: 0,
+        }
+    }
+
+    #[inline]
+    fn byte_mask(&self) -> usize {
+        (self.slots - 1) << 4
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        if self.dirty {
+            self.entries.fill(EMPTY_ENTRY);
+            self.dirty = false;
+        }
+        self.evictions = 0;
+    }
+
+    /// Doubles capacity (up to `MAX_SLOTS`), re-hashing every live entry so
+    /// warm translations survive the resize without cold misses.
+    fn grow(&mut self) {
+        let new_slots = (self.slots * 2).min(MAX_SLOTS);
+        if new_slots == self.slots {
+            self.evictions = 0;
+            return;
+        }
+        let mut next = vec![EMPTY_ENTRY; new_slots * KINDS].into_boxed_slice();
+        let new_mask = new_slots - 1;
+        for kind in 0..KINDS {
+            let old_base = kind * self.slots;
+            let new_base = kind * new_slots;
+            for &entry in &self.entries[old_base..old_base + self.slots] {
+                if entry.tag != EMPTY {
+                    let idx = ((entry.tag >> 12) as usize) & new_mask;
+                    next[new_base + idx] = entry;
+                }
+            }
+        }
+        self.entries = next;
+        self.slots = new_slots;
+        self.evictions = 0;
+    }
+
+    fn flush_range(&mut self, va: u64, shift: u8, mask: u64) {
+        if !self.dirty {
+            return;
+        }
+        let slots = self.slots;
+        let count = match shift {
+            12 => 1,
+            21 => slots.min(512),
+            _ => slots,
+        };
+        let first = (va >> 12) as usize & !(count - 1);
+        let slot_mask = slots - 1;
+        for kind in 0..KINDS {
+            let base = kind * slots;
+            for offset in 0..count {
+                let entry = &mut self.entries[base + ((first + offset) & slot_mask)];
+                if (entry.tag ^ va) & mask == 0 {
+                    entry.tag = EMPTY;
+                }
+            }
+        }
+    }
+
+    fn clear_el1_data(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.entries[..2 * self.slots].fill(EMPTY_ENTRY);
+    }
+
+    fn evict_write_host_page(&mut self, host_page: usize) {
+        if !self.dirty {
+            return;
+        }
+        for user in [false, true] {
+            let base = (Access::Write as usize + 3 * user as usize) * self.slots;
+            for entry in &mut self.entries[base..base + self.slots] {
+                if entry.tag != EMPTY
+                    && (entry.tag as usize).wrapping_add(entry.addend) == host_page
+                {
+                    entry.tag = EMPTY;
+                }
+            }
+        }
+    }
+
+    fn write_fast_ptrs(&mut self, out: &mut [*mut Entry]) {
+        let base = self.entries.as_mut_ptr();
+        for (kind, slot) in out.iter_mut().enumerate().take(KINDS) {
+            // SAFETY: `self.entries` has `KINDS * self.slots` elements.
+            *slot = unsafe { base.add(kind * self.slots) };
+        }
+    }
+}
+
 struct Set {
     asid: Option<u16>,
     last_used: u64,
-    entries: Box<[Entry]>,
+    /// Lazily allocated per-ASID low-half (`TTBR0`) table.
+    low: Option<TlbTable>,
     /// Lazily allocated per-ASID high-half (`TTBR1`) table, used only when
     /// the guest maps non-global (`nG=1`) high-half pages (such as Linux KPTI).
-    high: Option<Box<[Entry]>>,
+    high: Option<TlbTable>,
 }
 
 impl Set {
-    fn high_mut(&mut self) -> &mut [Entry] {
-        self.high.get_or_insert_with(empty_entries)
+    fn low_mut(&mut self) -> &mut TlbTable {
+        self.low.get_or_insert_with(|| TlbTable::new(MIN_SLOTS))
+    }
+
+    fn high_mut(&mut self) -> &mut TlbTable {
+        self.high.get_or_insert_with(|| TlbTable::new(MIN_SLOTS))
     }
 }
 
 #[repr(C)]
 pub struct Tlb {
-    /// Direct pointers to the two active lookup tables:
-    /// `[0]` = current per-ASID low-half set (`TTBR0`, VA bit 55 == 0),
-    /// `[1]` = shared global table (`TTBR1`, VA bit 55 == 1) when `!kpti_mode`,
-    ///         or current per-ASID high-half table when `kpti_mode`.
-    /// Point to fixed heap allocations owned by `sets` and `global`,
-    /// eliminating double pointer chasing on every memory access.
-    tables: [*mut Entry; 2],
+    /// Pre-shifted byte-offset masks `((slots - 1) << 4)` for low half (`[0]`,
+    /// `TTBR0`) and high half (`[1]`, `TTBR1`), allowing inline JIT probes to
+    /// index `table + ((va >> 8) & mask)` without a separate multiply or shift.
+    masks: [usize; 2],
+    /// Direct pointers to each `(half, kind)` sub-table at `half * 8 + kind`:
+    /// `[0..6]` = active low-half (`TTBR0`), `[8..14]` = active high-half (`TTBR1`).
+    /// All low-half pointers (`tables[0..6]`) and `masks[0..2]` fit in a single
+    /// 64-byte cache line. Tables are never reallocated while a JIT block is on
+    /// the stack (`service_pending_grow` runs between JIT calls in `Cpu::run`).
+    tables: [*mut Entry; HALF_TABLE_STRIDE * 2],
     /// Shared table for global high-half (`TTBR1`) translations when `!kpti_mode`.
-    global: Box<[Entry]>,
+    global: TlbTable,
+    /// Bitmask of active halves (`bit 0` = low, `bit 1` = high) queued to double
+    /// in `service_pending_grow` once no JIT frame holds hoisted table pointers.
+    pending_grow: u8,
     /// True once a non-global (`nG=1`) high-half page is cached (e.g. KPTI);
     /// switches high-half lookups to per-ASID `Set::high` tables so context
     /// switches keep both kernel and user translations warm without flushing.
@@ -92,7 +226,10 @@ pub struct Tlb {
 }
 
 const _: () = {
-    assert!(std::mem::offset_of!(Tlb, tables) == 0);
+    assert!(std::mem::offset_of!(Tlb, masks) == 0);
+    assert!(std::mem::offset_of!(Tlb, tables) == 16);
+    assert!(std::mem::size_of::<Entry>() == 16);
+    assert!(MIN_SLOTS.is_power_of_two() && MAX_SLOTS.is_power_of_two() && MIN_SLOTS <= MAX_SLOTS);
     assert!(SETS <= 256);
 };
 
@@ -110,47 +247,33 @@ pub struct TlbCounts {
 /// Address bits a translation depends on: the top byte may be a tag.
 const TRANSLATED: u64 = 0x00ff_ffff_ffff_f000;
 
-fn empty_entries() -> Box<[Entry]> {
-    vec![
-        Entry {
-            tag: EMPTY,
-            addend: 0,
-        };
-        SLOTS * KINDS
-    ]
-    .into_boxed_slice()
-}
-
 impl Default for Tlb {
     fn default() -> Self {
         Self::new(64)
     }
 }
 
-#[inline]
-fn slot(va: u64, access: Access, user: bool) -> usize {
-    (access as usize + 3 * user as usize) * SLOTS + ((va >> 12) as usize & (SLOTS - 1))
-}
-
 impl Tlb {
     /// Creates a TLB sized for a guest RAM mapping of `ram_pages` 4 KiB pages.
     pub fn new(ram_pages: usize) -> Self {
-        let mut global = empty_entries();
+        let global = TlbTable::new(MIN_SLOTS);
         let mut sets: Box<[Set]> = (0..SETS)
             .map(|_| Set {
                 asid: None,
                 last_used: 0,
-                entries: empty_entries(),
+                low: None,
                 high: None,
             })
             .collect();
         sets[0].asid = Some(0);
         sets[0].last_used = 1;
-        let tables = [sets[0].entries.as_mut_ptr(), global.as_mut_ptr()];
+        sets[0].low = Some(TlbTable::new(MIN_SLOTS));
         let pfn_words = ram_pages.div_ceil(64).max(1);
-        Self {
-            tables,
+        let mut tlb = Self {
+            masks: [0; 2],
+            tables: [std::ptr::null_mut(); HALF_TABLE_STRIDE * 2],
             global,
+            pending_grow: 0,
             kpti_mode: false,
             high_has_global: false,
             low_has_global: false,
@@ -162,15 +285,82 @@ impl Tlb {
             large: 0,
             write_pfns: vec![0u64; pfn_words].into_boxed_slice(),
             counts: TlbCounts::default(),
-        }
+        };
+        tlb.refresh_low();
+        tlb.refresh_high();
+        tlb
     }
+
+    #[inline]
+    fn refresh_low(&mut self) {
+        let low = self.sets[self.current].low_mut();
+        self.masks[0] = low.byte_mask();
+        low.write_fast_ptrs(&mut self.tables[..KINDS]);
+    }
+
+    #[inline]
+    fn refresh_high(&mut self) {
+        let high = if self.kpti_mode {
+            self.sets[self.current].high_mut()
+        } else {
+            &mut self.global
+        };
+        self.masks[1] = high.byte_mask();
+        high.write_fast_ptrs(&mut self.tables[HALF_TABLE_STRIDE..HALF_TABLE_STRIDE + KINDS]);
+    }
+
     /// Host address for `va` when the page is cached for this access.
     #[inline]
     pub fn lookup(&self, va: u64, access: Access, user: bool) -> Option<*mut u8> {
-        let table = self.tables[(va >> 55 & 1) as usize];
-        // SAFETY: `table` points to `SLOTS * KINDS` valid `Entry` elements owned by `self`.
-        let entry = unsafe { &*table.add(slot(va, access, user)) };
+        let high = (va >> 55 & 1) as usize;
+        let kind = access as usize + 3 * user as usize;
+        let table = self.tables[high * HALF_TABLE_STRIDE + kind];
+        let byte_off = ((va >> 8) as usize) & self.masks[high];
+        // SAFETY: `table` points to `slots` valid `Entry` elements (`16 * slots` bytes) owned by
+        // `self`, and `byte_off` is a 16-byte-aligned offset `< 16 * slots`.
+        let entry = unsafe { &*(table as *const u8).add(byte_off).cast::<Entry>() };
         (entry.tag == va & !4095).then(|| (va as usize).wrapping_add(entry.addend) as *mut u8)
+    }
+
+    /// Services any queued 2x L1 TLB growth for the active half(s). Must only be
+    /// called when no JIT frame is executing (e.g., top of `Cpu::run`), so
+    /// hoisted table/mask pointers in JIT blocks remain valid for their entire run.
+    #[inline]
+    pub fn service_pending_grow(&mut self) {
+        if self.pending_grow == 0 {
+            return;
+        }
+        self.service_pending_grow_slow();
+    }
+
+    #[cold]
+    fn service_pending_grow_slow(&mut self) {
+        let pending = self.pending_grow;
+        self.pending_grow = 0;
+        if pending & 1 != 0 {
+            if let Some(low) = &mut self.sets[self.current].low
+                && low.slots < MAX_SLOTS
+                && low.evictions >= (low.slots as u32) >> 2
+            {
+                low.grow();
+            }
+            self.refresh_low();
+        }
+        if pending & 2 != 0 {
+            if self.kpti_mode {
+                if let Some(high) = &mut self.sets[self.current].high
+                    && high.slots < MAX_SLOTS
+                    && high.evictions >= (high.slots as u32) >> 2
+                {
+                    high.grow();
+                }
+            } else if self.global.slots < MAX_SLOTS
+                && self.global.evictions >= (self.global.slots as u32) >> 2
+            {
+                self.global.grow();
+            }
+            self.refresh_high();
+        }
     }
 
     /// Caches one 4 KiB page. `shift` is the size of the mapping it came
@@ -201,11 +391,8 @@ impl Tlb {
         if high != 0 {
             if non_global && !self.kpti_mode {
                 self.kpti_mode = true;
-                self.global.fill(Entry {
-                    tag: EMPTY,
-                    addend: 0,
-                });
-                self.tables[1] = self.sets[self.current].high_mut().as_mut_ptr();
+                self.global.clear();
+                self.refresh_high();
             } else if !non_global && self.kpti_mode {
                 self.high_has_global = true;
             }
@@ -222,11 +409,24 @@ impl Tlb {
         {
             *slot_word |= 1u64 << (pfn & 63);
         }
-        let table = self.tables[high];
-        // SAFETY: `table` points to `SLOTS * KINDS` valid `Entry` elements owned by `self`.
-        unsafe {
-            *table.add(slot(va, access, user)) = entry;
+        let kind = access as usize + 3 * user as usize;
+        let table = if high == 0 {
+            self.sets[self.current].low_mut()
+        } else if self.kpti_mode {
+            self.sets[self.current].high_mut()
+        } else {
+            &mut self.global
+        };
+        let slot_idx = kind * table.slots + (((va >> 12) as usize) & (table.slots - 1));
+        let slot = &mut table.entries[slot_idx];
+        if slot.tag != EMPTY && slot.tag != page_va {
+            table.evictions = table.evictions.saturating_add(1);
+            if table.slots < MAX_SLOTS && table.evictions >= (table.slots as u32) >> 2 {
+                self.pending_grow |= 1u8 << high;
+            }
         }
+        *slot = entry;
+        table.dirty = true;
     }
 
     /// Index (`0..SETS`) of the currently active per-ASID TLB set.
@@ -251,7 +451,7 @@ impl Tlb {
             found
         } else {
             // Recycle the least-recently-used set other than `self.current`.
-            // Freed sets from `flush_asid` have `last_used == 0` and are picked first.
+            // Freed sets from `flush_asid` / `flush` have `last_used == 0` and are picked first.
             let victim = (0..SETS)
                 .filter(|&i| i != self.current)
                 .min_by_key(|&i| self.sets[i].last_used)
@@ -259,51 +459,67 @@ impl Tlb {
             self.counts.recycled_sets += 1;
             let set = &mut self.sets[victim];
             recycled = set.asid.is_some();
-            set.entries.fill(Entry {
-                tag: EMPTY,
-                addend: 0,
-            });
-            if let Some(high) = &mut set.high {
-                high.fill(Entry {
-                    tag: EMPTY,
-                    addend: 0,
-                });
+            // Shrink oversized recycled sets back to `MIN_SLOTS` so transient
+            // short-lived ASIDs never inherit a 768 KiB table; reuse existing
+            // `MIN_SLOTS` allocations in-place to avoid allocator churn.
+            match &mut set.low {
+                Some(low) if low.slots > MIN_SLOTS => set.low = Some(TlbTable::new(MIN_SLOTS)),
+                Some(low) => low.clear(),
+                None => set.low = Some(TlbTable::new(MIN_SLOTS)),
+            }
+            if !self.kpti_mode {
+                set.high = None;
+            } else if let Some(high) = &mut set.high {
+                if high.slots > MIN_SLOTS {
+                    set.high = Some(TlbTable::new(MIN_SLOTS));
+                } else {
+                    high.clear();
+                }
             }
             set.asid = Some(asid);
             victim
         };
         self.current = target;
-        let set = &mut self.sets[target];
-        set.last_used = self.tick;
-        self.tables[0] = set.entries.as_mut_ptr();
+        self.sets[target].last_used = self.tick;
+        self.pending_grow = 0;
+        self.refresh_low();
         if self.kpti_mode {
-            self.tables[1] = set.high_mut().as_mut_ptr();
+            self.refresh_high();
         }
         recycled
     }
 
     pub fn flush(&mut self) {
-        self.global.fill(Entry {
-            tag: EMPTY,
-            addend: 0,
-        });
+        // Clear `global` and `sets[current]` in-place (never reallocating while
+        // `jit_sync_tlb` may be called from inside an active JIT frame).
+        self.global.clear();
         self.kpti_mode = false;
         self.high_has_global = false;
         self.low_has_global = false;
         self.el1_has_user_page = false;
-        for set in &mut self.sets {
-            set.entries.fill(Entry {
-                tag: EMPTY,
-                addend: 0,
-            });
-            if let Some(high) = &mut set.high {
-                high.fill(Entry {
-                    tag: EMPTY,
-                    addend: 0,
-                });
+        for (idx, set) in self.sets.iter_mut().enumerate() {
+            if idx == self.current {
+                if let Some(low) = &mut set.low {
+                    low.clear();
+                }
+                if let Some(high) = &mut set.high {
+                    high.clear();
+                }
+            } else {
+                // Non-current sets are unreachable from active JIT pointers:
+                // drop oversized tables to bound RSS, clear `MIN_SLOTS` in-place,
+                // and mark the slot free so future flushes and scans skip it.
+                match &mut set.low {
+                    Some(low) if low.slots > MIN_SLOTS => set.low = None,
+                    Some(low) => low.clear(),
+                    None => {}
+                }
+                set.high = None;
+                set.asid = None;
+                set.last_used = 0;
             }
         }
-        self.tables[1] = self.global.as_mut_ptr();
+        self.refresh_high();
         self.medium = [0; 64];
         self.large = 0;
         self.write_pfns.fill(0);
@@ -319,17 +535,24 @@ impl Tlb {
         for (idx, set) in self.sets.iter_mut().enumerate() {
             if set.asid == Some(asid) {
                 matched = true;
-                set.entries.fill(Entry {
-                    tag: EMPTY,
-                    addend: 0,
-                });
-                if let Some(high) = &mut set.high {
-                    high.fill(Entry {
-                        tag: EMPTY,
-                        addend: 0,
-                    });
-                }
-                if idx != self.current {
+                if idx == self.current {
+                    if let Some(low) = &mut set.low {
+                        low.clear();
+                    }
+                    if let Some(high) = &mut set.high {
+                        high.clear();
+                    }
+                } else {
+                    match &mut set.low {
+                        Some(low) if low.slots > MIN_SLOTS => set.low = None,
+                        Some(low) => low.clear(),
+                        None => {}
+                    }
+                    match &mut set.high {
+                        Some(high) if high.slots > MIN_SLOTS => set.high = None,
+                        Some(high) => high.clear(),
+                        None => {}
+                    }
                     set.asid = None;
                     set.last_used = 0;
                 }
@@ -351,47 +574,20 @@ impl Tlb {
 
     #[cold]
     fn flush_el1_data_slow(&mut self) {
-        let empty = Entry {
-            tag: EMPTY,
-            addend: 0,
-        };
         if !self.kpti_mode {
-            self.global[..2 * SLOTS].fill(empty);
+            self.global.clear_el1_data();
         }
         for set in &mut self.sets {
             if set.asid.is_some() {
-                set.entries[..2 * SLOTS].fill(empty);
+                if let Some(low) = &mut set.low {
+                    low.clear_el1_data();
+                }
                 if let Some(high) = &mut set.high {
-                    high[..2 * SLOTS].fill(empty);
+                    high.clear_el1_data();
                 }
             }
         }
         self.el1_has_user_page = false;
-    }
-
-    fn flush_table_range(entries: &mut [Entry], va: u64, first: usize, count: usize, mask: u64) {
-        for kind in 0..KINDS {
-            let base = kind * SLOTS;
-            for offset in 0..count {
-                let entry = &mut entries[base + ((first + offset) & (SLOTS - 1))];
-                if (entry.tag ^ va) & mask == 0 {
-                    entry.tag = EMPTY;
-                }
-            }
-        }
-    }
-
-    fn evict_write_in_table(entries: &mut [Entry], host_page: usize) {
-        for user in [false, true] {
-            let base = (Access::Write as usize + 3 * user as usize) * SLOTS;
-            for entry in &mut entries[base..base + SLOTS] {
-                if entry.tag != EMPTY
-                    && (entry.tag as usize).wrapping_add(entry.addend) == host_page
-                {
-                    entry.tag = EMPTY;
-                }
-            }
-        }
     }
 
     /// Removes any cached Write-TLB entry targeting `host_page` (for `pfn`),
@@ -411,13 +607,15 @@ impl Tlb {
     fn evict_write_host_page_slow(&mut self, host_page: *mut u8, word: usize, bit: u64) {
         let target = host_page as usize;
         if !self.kpti_mode {
-            Self::evict_write_in_table(&mut self.global, target);
+            self.global.evict_write_host_page(target);
         }
         for set in &mut self.sets {
             if set.asid.is_some() {
-                Self::evict_write_in_table(&mut set.entries, target);
+                if let Some(low) = &mut set.low {
+                    low.evict_write_host_page(target);
+                }
                 if let Some(high) = &mut set.high {
-                    Self::evict_write_in_table(high, target);
+                    high.evict_write_host_page(target);
                 }
             }
         }
@@ -438,34 +636,35 @@ impl Tlb {
     pub fn flush_page(&mut self, va: u64, asid: Option<u16>) -> bool {
         let large = self.large >> (va >> 30 & 63) & 1 != 0;
         let medium = self.medium[(va >> 27 & 63) as usize] >> (va >> 21 & 63) & 1 != 0;
-        let (shift, count) = match (medium, large) {
-            (_, true) => (30, SLOTS),
-            (true, _) => (21, 512),
-            _ => (12, 1),
+        let shift = match (medium, large) {
+            (_, true) => 30u8,
+            (true, _) => 21u8,
+            _ => 12u8,
         };
         self.counts.page_flushes += 1;
         let wide = shift > 12;
         self.counts.wide_flushes += wide as u64;
-        let first = (va >> 12) as usize & !(count - 1);
         let mask = TRANSLATED >> shift << shift;
         if va >> 55 & 1 != 0 {
             if !self.kpti_mode {
-                Self::flush_table_range(&mut self.global, va, first, count, mask);
+                self.global.flush_range(va, shift, mask);
             } else if let Some(target_asid) = asid
                 && !self.high_has_global
             {
                 for set in &mut self.sets {
                     if set.asid == Some(target_asid) {
                         if let Some(high) = &mut set.high {
-                            Self::flush_table_range(high, va, first, count, mask);
+                            high.flush_range(va, shift, mask);
                         }
                         break;
                     }
                 }
             } else {
                 for set in &mut self.sets {
-                    if let Some(high) = &mut set.high {
-                        Self::flush_table_range(high, va, first, count, mask);
+                    if set.asid.is_some()
+                        && let Some(high) = &mut set.high
+                    {
+                        high.flush_range(va, shift, mask);
                     }
                 }
             }
@@ -474,13 +673,19 @@ impl Tlb {
         {
             for set in &mut self.sets {
                 if set.asid == Some(target_asid) {
-                    Self::flush_table_range(&mut set.entries, va, first, count, mask);
+                    if let Some(low) = &mut set.low {
+                        low.flush_range(va, shift, mask);
+                    }
                     break;
                 }
             }
         } else {
             for set in &mut self.sets {
-                Self::flush_table_range(&mut set.entries, va, first, count, mask);
+                if set.asid.is_some()
+                    && let Some(low) = &mut set.low
+                {
+                    low.flush_range(va, shift, mask);
+                }
             }
         }
         wide
@@ -1967,5 +2172,48 @@ mod tests {
                 cache: false,
             })
         );
+    }
+
+    #[test]
+    fn dynamic_tlb_grows_preserves_entries_and_shrinks_on_recycle() {
+        let mut tlb = Tlb::new(16384);
+        assert_eq!(tlb.masks[0], (MIN_SLOTS - 1) << 4);
+        let mut backing = vec![0u8; 4096];
+        let base_ptr = backing.as_mut_ptr();
+
+        // Populate a non-conflicting probe entry at page 0, then trigger >= MIN_SLOTS/4
+        // conflict evictions on other slots so `pending_grow` queues a 2x resize.
+        tlb.insert(0x0000_0000, Access::Read, true, base_ptr, 0, 12, true, true);
+        for i in 1..=(MIN_SLOTS / 4 + 2) {
+            let va1 = (i as u64) << 12;
+            let va2 = ((i + MIN_SLOTS) as u64) << 12;
+            tlb.insert(va1, Access::Read, true, base_ptr, i, 12, true, true);
+            tlb.insert(va2, Access::Read, true, base_ptr, i, 12, true, true);
+        }
+        assert_ne!(
+            tlb.pending_grow & 1,
+            0,
+            "conflict evictions must queue grow"
+        );
+        tlb.service_pending_grow();
+        assert_eq!(tlb.masks[0], (MIN_SLOTS * 2 - 1) << 4);
+        // Previously inserted entries must survive the re-hashing grow.
+        assert_eq!(tlb.lookup(0x0000_0000, Access::Read, true), Some(base_ptr));
+        assert_eq!(
+            tlb.lookup(((1 + MIN_SLOTS) as u64) << 12, Access::Read, true),
+            Some(base_ptr)
+        );
+
+        // Switching across `SETS` distinct ASIDs recycles ASID 0's oversized set
+        // and shrinks it back to `MIN_SLOTS`.
+        for asid in 1..=(SETS as u16) {
+            tlb.switch(asid);
+        }
+        assert_eq!(tlb.masks[0], (MIN_SLOTS - 1) << 4);
+
+        // Wide block flush (2 MiB) works cleanly across small (`MIN_SLOTS`) tables.
+        tlb.insert(0x0020_3000, Access::Read, true, base_ptr, 3, 21, true, true);
+        assert!(tlb.flush_page(0x0020_0000, Some(SETS as u16)));
+        assert_eq!(tlb.lookup(0x0020_3000, Access::Read, true), None);
     }
 }
