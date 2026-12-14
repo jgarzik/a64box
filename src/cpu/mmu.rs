@@ -520,6 +520,7 @@ impl Tlb {
             }
         }
         self.refresh_high();
+        self.pending_grow = 0;
         self.medium = [0; 64];
         self.large = 0;
         self.write_pfns.fill(0);
@@ -542,6 +543,7 @@ impl Tlb {
                     if let Some(high) = &mut set.high {
                         high.clear();
                     }
+                    self.pending_grow &= if self.kpti_mode { 0 } else { !1 };
                 } else {
                     match &mut set.low {
                         Some(low) if low.slots > MIN_SLOTS => set.low = None,

@@ -1088,7 +1088,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     }
 
     /// Checks whether unmasking `I` in `new_daif` with a pending `cpu.irq`
-    /// requires exiting immediately with `countdown = 0` to deliver the IRQ.
+    /// requires exiting immediately with `EXIT_IRQ_YIELD` to deliver the IRQ.
     fn emit_irq_unmask_exit(&mut self, new_daif: Value, pos: InsnPos) {
         let mem = MemFlagsData::trusted();
         let irq = self.b.ins().load(I8, mem, self.cpu_ptr, OFF_CPU_IRQ);

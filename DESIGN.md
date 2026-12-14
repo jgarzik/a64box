@@ -305,7 +305,7 @@ Current T2 architecture:
   Scalar and vector loads/stores probe `Cpu.tlb` inline with a single branch checking
   page match and end-of-access page-boundary containment, falling back to cold
   helpers on TLB misses, cross-page accesses, MMIO, code-page writes, and
-  atomics. All 22 cold memory, atomic, RSB, barrier, and FP helpers route through
+  atomics. All 23 cold memory, atomic, RSB, barrier, lazy-`NZCV`, and FP helpers route through
   one process-wide 4 KiB W^X `CallConv::PreserveAll` trampoline page that saves
   and restores volatile GPRs and `xmm0..xmm15` only on the cold path (returning
   status via `Cpu.jit.helper_ret`), eliminating caller-saved register spills and
