@@ -839,6 +839,7 @@ impl Cpu {
         let sp_align = (self.regime.sctlr >> if user { 4 } else { 3 }) & 1 != 0;
         let fp_ok = matches!(((self.sys.cpacr >> 20) & 3, self.arch.el), (3, _) | (1, 1));
         let dze = self.regime.sctlr & sysreg::SCTLR_DZE != 0;
+        let el0_vct = self.sys.cntkctl & 2 != 0;
         (u8::from(user) * jit::FLAG_USER)
             | (u8::from(sp_align) * jit::FLAG_SP_ALIGN)
             | (u8::from(fp_ok) * jit::FLAG_FP_ENABLED)
@@ -846,6 +847,7 @@ impl Cpu {
             | (u8::from(self.profile.has_lse()) * jit::FLAG_LSE)
             | (u8::from(dze) * jit::FLAG_DZE)
             | (u8::from(self.profile.has_crypto()) * jit::FLAG_CRYPTO)
+            | (u8::from(el0_vct) * jit::FLAG_EL0_VCT)
     }
 
     /// Marks `pfn` as a tracked code page and evicts matching Write-TLB entries

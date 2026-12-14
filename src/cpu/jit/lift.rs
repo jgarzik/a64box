@@ -11,6 +11,7 @@
 //! faults or SMC jump to the shared epilogue to flush live architectural state
 //! with zero spills on the TLB-hit fast path.
 
+use super::super::TIMER_HZ;
 use super::super::crypto;
 use super::super::decode::{
     Address, AtomicOp, Binary, Bitfield, CryptoOp, Data, Index, Insn, Logic, MoveWide, Multiply,
@@ -18,8 +19,8 @@ use super::super::decode::{
 };
 use super::super::mmu::Access;
 use super::super::sysreg::{
-    CNTPCT_EL0, CNTVCT_EL0, CURRENT_EL, DAIF, DC_CIVAC, DC_CVAC, DC_CVAU, DC_ZVA, NZCV, SP_EL0,
-    Sys, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0,
+    CNTFRQ_EL0, CNTPCT_EL0, CNTVCT_EL0, CURRENT_EL, DAIF, DC_CIVAC, DC_CVAC, DC_CVAU, DC_ZVA, NZCV,
+    SP_EL0, Sys, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0,
 };
 use super::{
     EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_SP_ALIGN, L1_SLOTS, STATUS_EXCL_FAIL,
@@ -50,6 +51,7 @@ pub const FLAG_SP_SEL: u8 = 1 << 3;
 pub const FLAG_LSE: u8 = 1 << 4;
 pub const FLAG_DZE: u8 = 1 << 5;
 pub const FLAG_CRYPTO: u8 = 1 << 6;
+pub const FLAG_EL0_VCT: u8 = 1 << 7;
 
 const MAX_BLOCKS: usize = 4;
 const MAX_INSNS: usize = 64;
@@ -128,6 +130,7 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
     let lse = flags & FLAG_LSE != 0;
     let dze = flags & FLAG_DZE != 0;
     let crypto = flags & FLAG_CRYPTO != 0;
+    let el0_vct = flags & FLAG_EL0_VCT != 0;
     match insn {
         Insn::AddSubImm { .. }
         | Insn::LogicImm { .. }
@@ -156,8 +159,8 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
         | Insn::Prefetch => true,
         Insn::Cas { .. } | Insn::Atomic { .. } => lse,
         Insn::Crypto { .. } => fp && crypto,
-        // Pure no-op hints (excluding YIELD=1 and WFE=2 which sync TLB).
-        Insn::Hint(h) => h != 1 && h != 2,
+        // YIELD=1 never traps; WFE=2 never traps at EL1 (EL0 WFE may trap on SCTLR.nTWE).
+        Insn::Hint(h) => h != 2 || !user,
         Insn::MsrImm {
             op1: 3, op2: 6 | 7, ..
         } => !user,
@@ -169,7 +172,8 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
             read: true, key, ..
         } => match key {
             TPIDR_EL0 | TPIDRRO_EL0 | NZCV => true,
-            TPIDR_EL1 | DAIF | CURRENT_EL | CNTVCT_EL0 | CNTPCT_EL0 => !user,
+            TPIDR_EL1 | DAIF | CURRENT_EL | CNTPCT_EL0 => !user,
+            CNTVCT_EL0 | CNTFRQ_EL0 => !user || el0_vct,
             SP_EL0 => !user && sp_sel,
             _ => false,
         },
@@ -1953,6 +1957,46 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         }
     }
 
+    /// Emits an inline TLB/code-epoch staleness check (with an optional full
+    /// host memory fence for `Barrier`). On mismatch, calls `jit_sync_tlb` and
+    /// exits cleanly past the instruction so subsequent fetches re-validate.
+    fn emit_sync_epochs(&mut self, idx: usize, pos: InsnPos, fence: bool) {
+        let mem = MemFlagsData::trusted();
+        if fence {
+            self.b.ins().fence();
+        }
+        let local_tlb = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_CPU_TLB_EPOCH);
+        let global_tlb = self
+            .b
+            .ins()
+            .load(I64, mem, self.board_ptr, OFF_BOARD_TLB_EPOCH);
+        let tlb_stale = self.b.ins().icmp(IntCC::NotEqual, local_tlb, global_tlb);
+        let local_code = self
+            .b
+            .ins()
+            .load(I64, mem, self.cpu_ptr, OFF_CPU_CODE_EPOCH);
+        let code_ptr = self
+            .b
+            .ins()
+            .load(I64, mem, self.cpu_ptr, OFF_RAM_CODE_EPOCH_PTR);
+        let global_code = self.b.ins().load(I64, mem, code_ptr, 0);
+        let code_stale = self.b.ins().icmp(IntCC::NotEqual, local_code, global_code);
+        let stale = self.b.ins().bor(tlb_stale, code_stale);
+        let sync_blk = self.b.create_block();
+        let cont_blk = self.b.create_block();
+        self.b.set_cold_block(sync_blk);
+        self.b.ins().brif(stale, sync_blk, &[], cont_blk, &[]);
+        self.b.switch_to_block(sync_blk);
+        self.emit_helper_void(
+            HelperSig::V2,
+            jit_sync_tlb as *const () as usize,
+            &[self.cpu_ptr, self.board_ptr],
+        );
+        let next_pc = self.insn_pc(idx + 1);
+        self.emit_exit(next_pc, pos.retired_before + 1, EXIT_CONTINUE);
+        self.b.switch_to_block(cont_blk);
+    }
+
     /// Updates `retired_var` and `countdown_var` by `count` instructions.
     fn advance_counters(&mut self, count: i64) {
         let ret = self.b.use_var(self.retired_var);
@@ -2736,6 +2780,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         jit_clock_now as *const () as usize,
                         &[self.board_ptr],
                     ),
+                    CNTFRQ_EL0 => self.b.ins().iconst(I64, TIMER_HZ as i64),
                     _ => unreachable!("non-lifted MRS key"),
                 };
                 self.set_reg(rt, val);
@@ -2823,40 +2868,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 }
             }
             Insn::Barrier => {
-                let mem = MemFlagsData::trusted();
-                self.b.ins().fence();
-                let local_tlb = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_CPU_TLB_EPOCH);
-                let global_tlb = self
-                    .b
-                    .ins()
-                    .load(I64, mem, self.board_ptr, OFF_BOARD_TLB_EPOCH);
-                let tlb_stale = self.b.ins().icmp(IntCC::NotEqual, local_tlb, global_tlb);
-                let local_code = self
-                    .b
-                    .ins()
-                    .load(I64, mem, self.cpu_ptr, OFF_CPU_CODE_EPOCH);
-                let code_ptr = self
-                    .b
-                    .ins()
-                    .load(I64, mem, self.cpu_ptr, OFF_RAM_CODE_EPOCH_PTR);
-                let global_code = self.b.ins().load(I64, mem, code_ptr, 0);
-                let code_stale = self.b.ins().icmp(IntCC::NotEqual, local_code, global_code);
-                let stale = self.b.ins().bor(tlb_stale, code_stale);
-                let sync_blk = self.b.create_block();
-                let cont_blk = self.b.create_block();
-                self.b.set_cold_block(sync_blk);
-                self.b.ins().brif(stale, sync_blk, &[], cont_blk, &[]);
-                self.b.switch_to_block(sync_blk);
-                self.emit_helper_void(
-                    HelperSig::V2,
-                    jit_sync_tlb as *const () as usize,
-                    &[self.cpu_ptr, self.board_ptr],
-                );
-                // A remote TLBI, DMA write, or CodeSync shootdown may have invalidated
-                // this page; exit cleanly past the barrier so the next fetch re-validates.
-                let next_pc = self.insn_pc(idx + 1);
-                self.emit_exit(next_pc, pos.retired_before + 1, EXIT_CONTINUE);
-                self.b.switch_to_block(cont_blk);
+                self.emit_sync_epochs(idx, pos, true);
             }
             Insn::Clrex => {
                 self.emit_helper_void(
@@ -3075,6 +3087,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 } else {
                     self.emit_helper_void(HelperSig::V2, stub, &[vd, vn]);
                 }
+            }
+            Insn::Hint(1 | 2) => {
+                self.emit_sync_epochs(idx, pos, false);
             }
             Insn::Hint(_) | Insn::Prefetch => (),
             _ => unreachable!("non-lifted instruction reached lifter"),
