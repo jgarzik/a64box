@@ -95,6 +95,15 @@ fn rejects_bad_invocations() {
             .starts_with("armemu -kernel")
     );
 
+    for flag in ["--version", "-version"] {
+        let ver = armemu(&[flag]);
+        assert!(ver.status.success());
+        assert_eq!(
+            String::from_utf8(ver.stdout).unwrap().trim(),
+            concat!("armemu ", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
     let unknown = armemu(&["-kernel", "Image", "-cpu", "max"]);
     assert_eq!(unknown.status.code(), Some(1));
     assert!(
