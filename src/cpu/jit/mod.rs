@@ -2324,4 +2324,87 @@ mod tests {
             "FPSR.UFC must be set on before-rounding underflow"
         );
     }
+
+    #[test]
+    fn jit_lazy_nzcv_direct_cmp_and_precise_fault_flags() {
+        // Part 1: CMP/CMN/TST/SUBS/ADDS + B.cond + CSEL across signed/unsigned/overflow
+        // edge cases (including MIN/MAX boundaries and multi-block switch ladder where
+        // intermediate blocks kill NZCV) must match the interpreter bit-for-bit.
+        fn run_alu(jit: bool, x1: u64, x2: u64) -> ([u64; 10], u8) {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.enabled = jit;
+            cpu.jit.threshold = 1;
+            cpu.jit.sync = true;
+            cpu.arch.pc = 0x4000_0000;
+            cpu.x[1] = x1;
+            cpu.x[2] = x2;
+            let prog = [
+                0xeb02_003fu32, // cmp x1, x2
+                0x9a82_b023,    // csel x3, x1, x2, lt
+                0x9a82_8024,    // csel x4, x1, x2, hi
+                0x9a82_6025,    // csel x5, x1, x2, vs
+                0xf100_043f,    // cmp x1, #1
+                0x5400_0080,    // b.eq +16 (skip next cmp+b.eq+add)
+                0xf100_083f,    // cmp x1, #2 (kills NZCV on fallthrough!)
+                0x5400_0060,    // b.eq +12
+                0x9100_04c6,    // add x6, x6, #1
+                0xab02_0027,    // adds x7, x1, x2
+                0x9a81_20e8,    // csel x8, x7, x1, cs
+                0xea02_003f,    // tst x1, x2
+                0x9a81_c049,    // csel x9, x2, x1, gt
+                0xd2b0_8000,    // movz x0, #0x8400, lsl #16
+                0xf280_0100,    // movk x0, #0x0008
+                0xd400_0002,    // hvc #0
+            ];
+            write_words(&board, 0x4000_0000, &prog);
+            cpu.run(&board);
+            if jit {
+                assert!(board.jit.compiled_count() >= 1);
+            }
+            let mut xs = [0u64; 10];
+            xs.copy_from_slice(&cpu.x[0..10]);
+            (xs, cpu.nzcv)
+        }
+        for &(a, b) in &[
+            (0u64, 0u64),
+            (1, 2),
+            (2, 1),
+            (i64::MIN as u64, 1),
+            (i64::MAX as u64, u64::MAX),
+            (u64::MAX, 1),
+            (0x8000_0000_0000_0000, 0x8000_0000_0000_0000),
+        ] {
+            assert_eq!(
+                run_alu(true, a, b),
+                run_alu(false, a, b),
+                "lazy NZCV mismatch for a={a:#x} b={b:#x}"
+            );
+        }
+
+        // Part 2: CMP followed by a faulting LDR must materialize exact NZCV into
+        // SPSR_EL1 when taking the synchronous Data Abort.
+        let (mut cpu, board) = crate::cpu::tests::machine();
+        cpu.jit.enabled = true;
+        cpu.jit.threshold = 1;
+        cpu.jit.sync = true;
+        cpu.sys.vbar = 0x4000_8000;
+        cpu.x[1] = i64::MIN as u64;
+        cpu.x[2] = 1;
+        cpu.x[3] = 0x9000_0000; // unmapped -> Data Abort
+        let prog = [
+            0xeb02_003fu32, // cmp x1, x2 (MIN - 1 -> N=0, Z=0, C=1, V=1 => nzcv=0x3)
+            0xf940_0064,    // ldr x4, [x3] (faults before NZCV is read by B.cond!)
+            0x5400_0040,    // b.eq +8
+        ];
+        let vector = [0xd2b0_8000u32, 0xf280_0100, 0xd400_0002];
+        write_words(&board, 0x4000_0000, &prog);
+        write_words(&board, 0x4000_8200, &vector);
+        cpu.run(&board);
+        assert_eq!(cpu.sys.esr >> 26, 0x25);
+        assert_eq!(
+            (cpu.sys.spsr >> 28) & 0xf,
+            0x3,
+            "SPSR_EL1.NZCV must preserve exact deferred CMP flags across Data Abort"
+        );
+    }
 }

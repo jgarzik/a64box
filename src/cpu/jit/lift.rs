@@ -650,17 +650,58 @@ impl DiscoveredRegion {
 
 /// Stack-allocated map from guest block start index to Cranelift [`Block`].
 struct RegionBlocks {
-    entries: [(usize, Block); MAX_BLOCKS],
+    entries: [(usize, Block, bool); MAX_BLOCKS],
     len: usize,
 }
 
 impl RegionBlocks {
     #[inline]
-    fn get(&self, start: usize) -> Option<Block> {
+    fn get(&self, start: usize) -> Option<(Block, bool)> {
         self.entries[..self.len]
             .iter()
-            .find_map(|&(s, blk)| (s == start).then_some(blk))
+            .find_map(|&(s, blk, kills)| (s == start).then_some((blk, kills)))
     }
+}
+
+/// Returns `true` if `blk` unconditionally overwrites all 4 bits of `NZCV`
+/// before any instruction that can read `NZCV`, fault, exit, or call a helper.
+fn block_kills_nzcv_before_obs(insns: &[Insn; 1024], blk: DiscoveredBlock) -> bool {
+    for &insn in &insns[blk.start..blk.end] {
+        match insn {
+            Insn::AddSubImm { flags: true, .. }
+            | Insn::AddSubShift { flags: true, .. }
+            | Insn::AddSubExtend { flags: true, .. }
+            | Insn::LogicImm { flags: true, .. }
+            | Insn::LogicReg { flags: true, .. }
+            | Insn::System {
+                read: false,
+                key: NZCV,
+                ..
+            } => return true,
+            Insn::AddSubImm { flags: false, .. }
+            | Insn::AddSubShift { flags: false, .. }
+            | Insn::AddSubExtend { flags: false, .. }
+            | Insn::LogicImm { flags: false, .. }
+            | Insn::LogicReg { flags: false, .. }
+            | Insn::MoveWide { .. }
+            | Insn::Bitfield { .. }
+            | Insn::Extract { .. }
+            | Insn::Adr { .. }
+            | Insn::Multiply { .. }
+            | Insn::Binary { .. }
+            | Insn::Unary { .. }
+            | Insn::FpMoveGeneral { .. }
+            | Insn::FpImm { .. }
+            | Insn::FpUnary {
+                op: FpUnary::Mov | FpUnary::Abs | FpUnary::Neg,
+                ..
+            }
+            | Insn::Hint(0)
+            | Insn::Prefetch => continue,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Discovers a bounded intra-page multi-block region starting at `start_idx`
@@ -808,6 +849,36 @@ impl HelperSig {
     }
 }
 
+/// Deferred NZCV flag producer within the current basic block.
+///
+/// Lets `CMP`/`SUBS`/`CMN`/`ADDS`/`TST`/`ANDS` followed by `B.cond`/`CSEL`
+/// lower directly to a single native x86 `cmp`/`test` + `jcc`/`cmov` and skips
+/// NZCV bit-packing completely whenever a subsequent flag producer overwrites
+/// NZCV before any read, fault, or exit.
+#[derive(Clone, Copy)]
+enum PendingFlags {
+    None,
+    /// `SUBS`/`CMP` (`a - b`; operands are `I64` if `wide`, `I32` if `!wide`).
+    Sub {
+        wide: bool,
+        a: Value,
+        b: Value,
+        res: Option<Value>,
+    },
+    /// `ADDS`/`CMN` (`a + b`; operands are `I64` if `wide`, `I32` if `!wide`).
+    Add {
+        wide: bool,
+        a: Value,
+        b: Value,
+        res: Option<Value>,
+    },
+    /// `ANDS`/`TST`/`BICS` (`C=0, V=0`; `res` is `I64` if `wide`, `I32` if `!wide`).
+    Logic {
+        wide: bool,
+        res: Value,
+    },
+}
+
 pub(super) struct LiftEnv<'a, 'b> {
     pub(super) b: FunctionBuilder<'a>,
     pub(super) cpu_ptr: Value,
@@ -819,6 +890,7 @@ pub(super) struct LiftEnv<'a, 'b> {
     v_vars: [Option<Variable>; 32],
     sp_var: Option<Variable>,
     nzcv_var: Option<Variable>,
+    pending_flags: PendingFlags,
     countdown_var: Variable,
     retired_var: Variable,
     written: RegMask,
@@ -897,13 +969,25 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         let fault_pc = self.insn_pc(pos.idx);
         let extra = self.b.ins().iconst(I64, pos.retired_before + 1);
         let fault_code = self.b.ins().iconst(I64, EXIT_FAULT as i64);
-        self.b.ins().brif(
-            is_fault,
-            self.exit_blk,
-            &[fault_pc.into(), extra.into(), fault_code.into()],
-            ok_blk,
-            &[],
-        );
+        if matches!(self.pending_flags, PendingFlags::None) {
+            self.b.ins().brif(
+                is_fault,
+                self.exit_blk,
+                &[fault_pc.into(), extra.into(), fault_code.into()],
+                ok_blk,
+                &[],
+            );
+        } else {
+            let fault_blk = self.b.create_block();
+            self.b.set_cold_block(fault_blk);
+            self.b.ins().brif(is_fault, fault_blk, &[], ok_blk, &[]);
+            self.b.switch_to_block(fault_blk);
+            self.materialize_pending_into_nzcv();
+            self.b.ins().jump(
+                self.exit_blk,
+                &[fault_pc.into(), extra.into(), fault_code.into()],
+            );
+        }
     }
 
     /// Checks whether unmasking `I` in `new_daif` with a pending `cpu.irq`
@@ -992,12 +1076,79 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
 
     #[inline]
     fn get_nzcv(&mut self) -> Value {
+        self.flush_pending_flags();
         self.b.use_var(self.nzcv_var.unwrap())
     }
 
     #[inline]
     pub(super) fn set_nzcv(&mut self, val: Value) {
+        self.pending_flags = PendingFlags::None;
         self.b.def_var(self.nzcv_var.unwrap(), val);
+    }
+
+    /// Computes the packed 4-bit `NZCV` value (`I32`) from a deferred flag producer.
+    fn emit_pending_nzcv(&mut self, pf: PendingFlags) -> Value {
+        match pf {
+            PendingFlags::None => unreachable!(),
+            PendingFlags::Logic { wide, res } => self.emit_nz_typed(res, wide),
+            PendingFlags::Sub { wide, a, b, res } => {
+                let r = res.unwrap_or_else(|| self.b.ins().isub(a, b));
+                let c_bool = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, a, b);
+                let c32 = self.b.ins().uextend(I32, c_bool);
+                let c_flag = self.b.ins().ishl_imm_u(c32, 1);
+                let xab = self.b.ins().bxor(a, b);
+                let xar = self.b.ins().bxor(a, r);
+                let ov = self.b.ins().band(xab, xar);
+                let v_flag = if wide {
+                    let v64 = self.b.ins().ushr_imm_u(ov, 63);
+                    self.b.ins().ireduce(I32, v64)
+                } else {
+                    self.b.ins().ushr_imm_u(ov, 31)
+                };
+                let nz = self.emit_nz_typed(r, wide);
+                let cv = self.b.ins().bor(c_flag, v_flag);
+                self.b.ins().bor(nz, cv)
+            }
+            PendingFlags::Add { wide, a, b, res } => {
+                let r = res.unwrap_or_else(|| self.b.ins().iadd(a, b));
+                let c_bool = self.b.ins().icmp(IntCC::UnsignedLessThan, r, a);
+                let c32 = self.b.ins().uextend(I32, c_bool);
+                let c_flag = self.b.ins().ishl_imm_u(c32, 1);
+                let xa = self.b.ins().bxor(a, r);
+                let xb = self.b.ins().bxor(b, r);
+                let ov = self.b.ins().band(xa, xb);
+                let v_flag = if wide {
+                    let v64 = self.b.ins().ushr_imm_u(ov, 63);
+                    self.b.ins().ireduce(I32, v64)
+                } else {
+                    self.b.ins().ushr_imm_u(ov, 31)
+                };
+                let nz = self.emit_nz_typed(r, wide);
+                let cv = self.b.ins().bor(c_flag, v_flag);
+                self.b.ins().bor(nz, cv)
+            }
+        }
+    }
+
+    /// Writes any pending flags into `nzcv_var` in the current block without
+    /// clearing `self.pending_flags` (used on cold exit edges so sibling hot
+    /// continuations retain the deferred producer).
+    #[inline]
+    fn materialize_pending_into_nzcv(&mut self) {
+        if !matches!(self.pending_flags, PendingFlags::None) {
+            let val = self.emit_pending_nzcv(self.pending_flags);
+            self.b.def_var(self.nzcv_var.unwrap(), val);
+        }
+    }
+
+    /// Materializes any pending flags into `nzcv_var` and clears `pending_flags`.
+    #[inline]
+    fn flush_pending_flags(&mut self) {
+        let pf = std::mem::replace(&mut self.pending_flags, PendingFlags::None);
+        if !matches!(pf, PendingFlags::None) {
+            let val = self.emit_pending_nzcv(pf);
+            self.b.def_var(self.nzcv_var.unwrap(), val);
+        }
     }
 
     #[inline]
@@ -1085,6 +1236,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     }
 
     pub(super) fn emit_exit(&mut self, next_pc: Value, extra_retired: i64, code: u64) {
+        self.materialize_pending_into_nzcv();
         let extra_v = self.b.ins().iconst(I64, extra_retired);
         let code_v = self.b.ins().iconst(I64, code as i64);
         self.b.ins().jump(
@@ -1093,12 +1245,97 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         );
     }
 
-    /// Evaluates an ARMv8 condition code (`0..=15`) against the SSA `nzcv`
-    /// variable, returning an `I8` boolean (0 or 1).
+    /// Evaluates an ARMv8 condition code (`0..=15`) directly from deferred
+    /// flag operands when available, falling back to `nzcv_var`, returning an
+    /// `I8` boolean (0 or 1).
     pub(super) fn eval_cond(&mut self, cond: u8) -> Value {
         let c = cond & 15;
         if c >= 14 {
             return self.b.ins().iconst(I8, 1);
+        }
+        match self.pending_flags {
+            PendingFlags::Sub { a, b, res, .. } => match c {
+                0 => match res {
+                    Some(r) => return self.b.ins().icmp_imm_s(IntCC::Equal, r, 0),
+                    None => return self.b.ins().icmp(IntCC::Equal, a, b),
+                },
+                1 => match res {
+                    Some(r) => return self.b.ins().icmp_imm_s(IntCC::NotEqual, r, 0),
+                    None => return self.b.ins().icmp(IntCC::NotEqual, a, b),
+                },
+                2 => return self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, a, b),
+                3 => return self.b.ins().icmp(IntCC::UnsignedLessThan, a, b),
+                4 => {
+                    let r = res.unwrap_or_else(|| self.b.ins().isub(a, b));
+                    return self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
+                }
+                5 => {
+                    let r = res.unwrap_or_else(|| self.b.ins().isub(a, b));
+                    return self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, r, 0);
+                }
+                8 => return self.b.ins().icmp(IntCC::UnsignedGreaterThan, a, b),
+                9 => return self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, a, b),
+                10 => return self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, a, b),
+                11 => return self.b.ins().icmp(IntCC::SignedLessThan, a, b),
+                12 => return self.b.ins().icmp(IntCC::SignedGreaterThan, a, b),
+                13 => return self.b.ins().icmp(IntCC::SignedLessThanOrEqual, a, b),
+                _ => {} // VS/VC (6/7): fall through to materialized NZCV
+            },
+            PendingFlags::Logic { res, .. } => match c {
+                0 => return self.b.ins().icmp_imm_s(IntCC::Equal, res, 0),
+                1 => return self.b.ins().icmp_imm_s(IntCC::NotEqual, res, 0),
+                2 | 6 | 8 => return self.b.ins().iconst(I8, 0),
+                3 | 7 | 9 => return self.b.ins().iconst(I8, 1),
+                4 | 11 => return self.b.ins().icmp_imm_s(IntCC::SignedLessThan, res, 0),
+                5 | 10 => {
+                    return self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, res, 0);
+                }
+                12 => return self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, res, 0),
+                13 => {
+                    return self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::SignedLessThanOrEqual, res, 0);
+                }
+                _ => unreachable!(),
+            },
+            PendingFlags::Add { a, b, res, .. } => match c {
+                0 => {
+                    let r = res.unwrap_or_else(|| self.b.ins().iadd(a, b));
+                    return self.b.ins().icmp_imm_s(IntCC::Equal, r, 0);
+                }
+                1 => {
+                    let r = res.unwrap_or_else(|| self.b.ins().iadd(a, b));
+                    return self.b.ins().icmp_imm_s(IntCC::NotEqual, r, 0);
+                }
+                2 => {
+                    let r = res.unwrap_or_else(|| self.b.ins().iadd(a, b));
+                    return self.b.ins().icmp(IntCC::UnsignedLessThan, r, a);
+                }
+                3 => {
+                    let r = res.unwrap_or_else(|| self.b.ins().iadd(a, b));
+                    return self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, r, a);
+                }
+                4 => {
+                    let r = res.unwrap_or_else(|| self.b.ins().iadd(a, b));
+                    return self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
+                }
+                5 => {
+                    let r = res.unwrap_or_else(|| self.b.ins().iadd(a, b));
+                    return self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, r, 0);
+                }
+                _ => {} // VS/VC/HI/LS/GE/LT/GT/LE: fall through to materialized NZCV
+            },
+            PendingFlags::None => {}
         }
         let nzcv = self.get_nzcv();
         match c {
@@ -1143,22 +1380,30 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         }
     }
 
-    fn emit_nz(&mut self, value: Value, wide: bool) -> Value {
+    fn emit_nz_typed(&mut self, value: Value, wide: bool) -> Value {
         let (n_bit, is_z) = if wide {
             let n64 = self.b.ins().ushr_imm_u(value, 63);
             let n32 = self.b.ins().ireduce(I32, n64);
             let is_z = self.b.ins().icmp_imm_s(IntCC::Equal, value, 0);
             (n32, is_z)
         } else {
-            let v32 = self.b.ins().ireduce(I32, value);
-            let n32 = self.b.ins().ushr_imm_u(v32, 31);
-            let is_z = self.b.ins().icmp_imm_s(IntCC::Equal, v32, 0);
+            let n32 = self.b.ins().ushr_imm_u(value, 31);
+            let is_z = self.b.ins().icmp_imm_s(IntCC::Equal, value, 0);
             (n32, is_z)
         };
         let n = self.b.ins().ishl_imm_u(n_bit, 3);
         let z32 = self.b.ins().uextend(I32, is_z);
         let z = self.b.ins().ishl_imm_u(z32, 2);
         self.b.ins().bor(n, z)
+    }
+
+    fn emit_nz(&mut self, value: Value, wide: bool) -> Value {
+        let typed = if wide {
+            value
+        } else {
+            self.b.ins().ireduce(I32, value)
+        };
+        self.emit_nz_typed(typed, wide)
     }
 
     /// Computes `(result_u64, nzcv_i32)` matching `exec::add_with_carry(a, b, carry, wide)`.
@@ -1386,13 +1631,24 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             let pc = self.insn_pc(pos.idx);
             let extra = self.b.ins().iconst(I64, pos.retired_before + 1);
             let code = self.b.ins().iconst(I64, EXIT_SP_ALIGN as i64);
-            self.b.ins().brif(
-                bad,
-                self.exit_blk,
-                &[pc.into(), extra.into(), code.into()],
-                ok_blk,
-                &[],
-            );
+            if matches!(self.pending_flags, PendingFlags::None) {
+                self.b.ins().brif(
+                    bad,
+                    self.exit_blk,
+                    &[pc.into(), extra.into(), code.into()],
+                    ok_blk,
+                    &[],
+                );
+            } else {
+                let sp_fault_blk = self.b.create_block();
+                self.b.set_cold_block(sp_fault_blk);
+                self.b.ins().brif(bad, sp_fault_blk, &[], ok_blk, &[]);
+                self.b.switch_to_block(sp_fault_blk);
+                self.materialize_pending_into_nzcv();
+                self.b
+                    .ins()
+                    .jump(self.exit_blk, &[pc.into(), extra.into(), code.into()]);
+            }
             self.b.switch_to_block(ok_blk);
         }
         base
@@ -1657,6 +1913,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.b.ins().brif(is_ok, merge_blk, &[], non_ok_blk, &[]);
 
         self.b.switch_to_block(non_ok_blk);
+        self.materialize_pending_into_nzcv();
         let is_smc = self
             .b
             .ins()
@@ -1707,6 +1964,8 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.b.ins().brif(is_ok, ok_blk, &[], non_ok_blk, &[]);
 
         self.b.switch_to_block(non_ok_blk);
+        let saved_pf = self.pending_flags;
+        self.flush_pending_flags();
         let is_smc = self
             .b
             .ins()
@@ -1729,6 +1988,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.emit_exit(next_pc, pos.retired_before + 1, EXIT_CONTINUE);
 
         self.b.switch_to_block(ok_blk);
+        self.pending_flags = saved_pf;
         commit(self);
     }
 
@@ -2203,24 +2463,38 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         insns: &[Insn; 1024],
     ) {
         if let Some(t_idx) = target_idx
-            && let Some(dest_blk) = clif_blocks.get(t_idx)
+            && let Some((dest_blk, dest_kills)) = clif_blocks.get(t_idx)
         {
             if t_idx <= from_idx {
                 // Backward edge (loop): yield to the vCPU loop when countdown expires
                 // so timers, IRQs and cross-vCPU TLBI shootdowns stay responsive.
+                if !dest_kills {
+                    self.flush_pending_flags();
+                }
                 let cd = self.b.use_var(self.countdown_var);
                 let zero = self.b.ins().iconst(I32, 0);
                 let expired = self.b.ins().icmp(IntCC::SignedLessThanOrEqual, cd, zero);
-                let zero64 = self.b.ins().iconst(I64, 0);
-                let cont = self.b.ins().iconst(I64, EXIT_CONTINUE as i64);
-                self.b.ins().brif(
-                    expired,
-                    self.exit_blk,
-                    &[target_pc.into(), zero64.into(), cont.into()],
-                    dest_blk,
-                    &[],
-                );
+                if matches!(self.pending_flags, PendingFlags::None) {
+                    let zero64 = self.b.ins().iconst(I64, 0);
+                    let cont = self.b.ins().iconst(I64, EXIT_CONTINUE as i64);
+                    self.b.ins().brif(
+                        expired,
+                        self.exit_blk,
+                        &[target_pc.into(), zero64.into(), cont.into()],
+                        dest_blk,
+                        &[],
+                    );
+                } else {
+                    let exp_blk = self.b.create_block();
+                    self.b.set_cold_block(exp_blk);
+                    self.b.ins().brif(expired, exp_blk, &[], dest_blk, &[]);
+                    self.b.switch_to_block(exp_blk);
+                    self.emit_exit(target_pc, 0, EXIT_CONTINUE);
+                }
             } else {
+                if !dest_kills {
+                    self.flush_pending_flags();
+                }
                 self.b.ins().jump(dest_blk, &[]);
             }
             return;
@@ -2247,13 +2521,29 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         clif_blocks: &RegionBlocks,
         insns: &[Insn; 1024],
     ) {
+        let target_idx = intra_page_target(idx, offset);
+        let fall_idx = (idx + 1 < 1024).then_some(idx + 1);
+        // If neither successor kills NZCV before observing/exiting, materialize
+        // deferred flags ONCE before the branch instead of duplicating the
+        // computation in both `taken_blk` and `fall_blk` (and extending `a`/`b`
+        // live ranges across the split).
+        let taken_kills = target_idx
+            .and_then(|t| clif_blocks.get(t))
+            .is_some_and(|(_, k)| k);
+        let fall_kills = fall_idx
+            .and_then(|t| clif_blocks.get(t))
+            .is_some_and(|(_, k)| k);
+        if !taken_kills && !fall_kills {
+            self.flush_pending_flags();
+        }
+        let saved_pf = self.pending_flags;
         self.advance_counters(block_insns);
         let taken_blk = self.b.create_block();
         let fall_blk = self.b.create_block();
         self.b.ins().brif(taken, taken_blk, &[], fall_blk, &[]);
 
         self.b.switch_to_block(taken_blk);
-        let target_idx = intra_page_target(idx, offset);
+        self.pending_flags = saved_pf;
         let target_delta = ((idx as i64) - (self.start_idx as i64)) * 4 + (offset as i64);
         let target_pc = if target_delta == 0 {
             self.entry_pc
@@ -2264,9 +2554,10 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.emit_jump_or_exit(idx, target_idx, target_pc, clif_blocks, insns);
 
         self.b.switch_to_block(fall_blk);
-        let fall_idx = (idx + 1 < 1024).then_some(idx + 1);
+        self.pending_flags = saved_pf;
         let fall_pc = self.insn_pc(idx + 1);
         self.emit_jump_or_exit(idx, fall_idx, fall_pc, clif_blocks, insns);
+        self.pending_flags = PendingFlags::None;
     }
 
     /// Lifts one instruction at `pos` inside a basic block of length
@@ -2289,16 +2580,59 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 rn,
                 imm,
             } => {
-                let a = self.get_reg_sp(rn);
-                let b_val = if sub { !(imm as u64) } else { imm as u64 };
-                let b = self.b.ins().iconst(I64, b_val as i64);
-                let carry = self.b.ins().iconst(I32, sub as i64);
-                let (res, nzcv) = self.emit_add_with_carry(a, b, carry, wide, flags);
-                if let Some(f) = nzcv {
-                    self.set_nzcv(f);
-                    self.set_reg(rd, res);
+                let a_raw = self.get_reg_sp(rn);
+                let a_op = if wide {
+                    a_raw
                 } else {
+                    self.b.ins().ireduce(I32, a_raw)
+                };
+                let delta = if sub { -(imm as i64) } else { imm as i64 };
+                if !flags {
+                    let res_op = if imm == 0 {
+                        a_op
+                    } else {
+                        self.b.ins().iadd_imm_s(a_op, delta)
+                    };
+                    let res = if wide {
+                        res_op
+                    } else {
+                        self.b.ins().uextend(I64, res_op)
+                    };
                     self.set_reg_sp(rd, res);
+                } else {
+                    let ty = if wide { I64 } else { I32 };
+                    let b_op = self.b.ins().iconst(ty, imm as i64);
+                    let res_op = if rd < 31 {
+                        let r = if imm == 0 {
+                            a_op
+                        } else {
+                            self.b.ins().iadd_imm_s(a_op, delta)
+                        };
+                        let res64 = if wide {
+                            r
+                        } else {
+                            self.b.ins().uextend(I64, r)
+                        };
+                        self.set_reg(rd, res64);
+                        Some(r)
+                    } else {
+                        None
+                    };
+                    self.pending_flags = if sub {
+                        PendingFlags::Sub {
+                            wide,
+                            a: a_op,
+                            b: b_op,
+                            res: res_op,
+                        }
+                    } else {
+                        PendingFlags::Add {
+                            wide,
+                            a: a_op,
+                            b: b_op,
+                            res: res_op,
+                        }
+                    };
                 }
             }
             Insn::LogicImm {
@@ -2316,12 +2650,23 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     Logic::Orr => self.b.ins().bor(a, imm_v),
                     Logic::Eor => self.b.ins().bxor(a, imm_v),
                 };
-                let res = self.trim(raw, wide);
                 if flags {
-                    let f = self.emit_nz(res, wide);
-                    self.set_nzcv(f);
-                    self.set_reg(rd, res);
+                    let res_op = if wide {
+                        raw
+                    } else {
+                        self.b.ins().ireduce(I32, raw)
+                    };
+                    if rd < 31 {
+                        let res64 = if wide {
+                            res_op
+                        } else {
+                            self.b.ins().uextend(I64, res_op)
+                        };
+                        self.set_reg(rd, res64);
+                    }
+                    self.pending_flags = PendingFlags::Logic { wide, res: res_op };
                 } else {
+                    let res = self.trim(raw, wide);
                     self.set_reg_sp(rd, res);
                 }
             }
@@ -2441,12 +2786,25 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     Logic::Orr => self.b.ins().bor(a, b),
                     Logic::Eor => self.b.ins().bxor(a, b),
                 };
-                let res = self.trim(raw, wide);
                 if flags {
-                    let f = self.emit_nz(res, wide);
-                    self.set_nzcv(f);
+                    let res_op = if wide {
+                        raw
+                    } else {
+                        self.b.ins().ireduce(I32, raw)
+                    };
+                    if rd < 31 {
+                        let res64 = if wide {
+                            res_op
+                        } else {
+                            self.b.ins().uextend(I64, res_op)
+                        };
+                        self.set_reg(rd, res64);
+                    }
+                    self.pending_flags = PendingFlags::Logic { wide, res: res_op };
+                } else {
+                    let res = self.trim(raw, wide);
+                    self.set_reg(rd, res);
                 }
-                self.set_reg(rd, res);
             }
             Insn::AddSubShift {
                 wide,
@@ -2459,17 +2817,61 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 amount,
             } => {
                 let rm_val = self.get_reg(rm);
-                let mut b = self.emit_shift(rm_val, kind, amount as u32, wide);
-                if sub {
-                    b = self.b.ins().bnot(b);
+                let b_raw = self.emit_shift(rm_val, kind, amount as u32, wide);
+                let a_raw = self.get_reg(rn);
+                let (a_op, b_op) = if wide {
+                    (a_raw, b_raw)
+                } else {
+                    (
+                        self.b.ins().ireduce(I32, a_raw),
+                        self.b.ins().ireduce(I32, b_raw),
+                    )
+                };
+                if !flags {
+                    let res_op = if sub {
+                        self.b.ins().isub(a_op, b_op)
+                    } else {
+                        self.b.ins().iadd(a_op, b_op)
+                    };
+                    let res = if wide {
+                        res_op
+                    } else {
+                        self.b.ins().uextend(I64, res_op)
+                    };
+                    self.set_reg(rd, res);
+                } else {
+                    let res_op = if rd < 31 {
+                        let r = if sub {
+                            self.b.ins().isub(a_op, b_op)
+                        } else {
+                            self.b.ins().iadd(a_op, b_op)
+                        };
+                        let res64 = if wide {
+                            r
+                        } else {
+                            self.b.ins().uextend(I64, r)
+                        };
+                        self.set_reg(rd, res64);
+                        Some(r)
+                    } else {
+                        None
+                    };
+                    self.pending_flags = if sub {
+                        PendingFlags::Sub {
+                            wide,
+                            a: a_op,
+                            b: b_op,
+                            res: res_op,
+                        }
+                    } else {
+                        PendingFlags::Add {
+                            wide,
+                            a: a_op,
+                            b: b_op,
+                            res: res_op,
+                        }
+                    };
                 }
-                let a = self.get_reg(rn);
-                let carry = self.b.ins().iconst(I32, sub as i64);
-                let (res, nzcv) = self.emit_add_with_carry(a, b, carry, wide, flags);
-                if let Some(f) = nzcv {
-                    self.set_nzcv(f);
-                }
-                self.set_reg(rd, res);
             }
             Insn::AddSubExtend {
                 wide,
@@ -2482,18 +2884,60 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 amount,
             } => {
                 let rm_val = self.get_reg(rm);
-                let mut b = self.emit_extend(rm_val, option, amount);
-                if sub {
-                    b = self.b.ins().bnot(b);
-                }
-                let a = self.get_reg_sp(rn);
-                let carry = self.b.ins().iconst(I32, sub as i64);
-                let (res, nzcv) = self.emit_add_with_carry(a, b, carry, wide, flags);
-                if let Some(f) = nzcv {
-                    self.set_nzcv(f);
-                    self.set_reg(rd, res);
+                let b_raw = self.emit_extend(rm_val, option, amount);
+                let a_raw = self.get_reg_sp(rn);
+                let (a_op, b_op) = if wide {
+                    (a_raw, b_raw)
                 } else {
+                    (
+                        self.b.ins().ireduce(I32, a_raw),
+                        self.b.ins().ireduce(I32, b_raw),
+                    )
+                };
+                if !flags {
+                    let res_op = if sub {
+                        self.b.ins().isub(a_op, b_op)
+                    } else {
+                        self.b.ins().iadd(a_op, b_op)
+                    };
+                    let res = if wide {
+                        res_op
+                    } else {
+                        self.b.ins().uextend(I64, res_op)
+                    };
                     self.set_reg_sp(rd, res);
+                } else {
+                    let res_op = if rd < 31 {
+                        let r = if sub {
+                            self.b.ins().isub(a_op, b_op)
+                        } else {
+                            self.b.ins().iadd(a_op, b_op)
+                        };
+                        let res64 = if wide {
+                            r
+                        } else {
+                            self.b.ins().uextend(I64, r)
+                        };
+                        self.set_reg(rd, res64);
+                        Some(r)
+                    } else {
+                        None
+                    };
+                    self.pending_flags = if sub {
+                        PendingFlags::Sub {
+                            wide,
+                            a: a_op,
+                            b: b_op,
+                            res: res_op,
+                        }
+                    } else {
+                        PendingFlags::Add {
+                            wide,
+                            a: a_op,
+                            b: b_op,
+                            res: res_op,
+                        }
+                    };
                 }
             }
             Insn::AddSubCarry {
@@ -2529,19 +2973,38 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 cond,
             } => {
                 let holds = self.eval_cond(cond);
-                let a = self.get_reg(rn);
-                let mut b = if imm {
+                let a_raw = self.get_reg(rn);
+                let b_raw = if imm {
                     self.b.ins().iconst(I64, operand as i64)
                 } else {
                     self.get_reg(operand)
                 };
-                if sub {
-                    b = self.b.ins().bnot(b);
-                }
-                let carry = self.b.ins().iconst(I32, sub as i64);
-                let (_, computed) = self.emit_add_with_carry(a, b, carry, wide, true);
+                let (a_op, b_op) = if wide {
+                    (a_raw, b_raw)
+                } else {
+                    (
+                        self.b.ins().ireduce(I32, a_raw),
+                        self.b.ins().ireduce(I32, b_raw),
+                    )
+                };
+                let pf = if sub {
+                    PendingFlags::Sub {
+                        wide,
+                        a: a_op,
+                        b: b_op,
+                        res: None,
+                    }
+                } else {
+                    PendingFlags::Add {
+                        wide,
+                        a: a_op,
+                        b: b_op,
+                        res: None,
+                    }
+                };
+                let computed = self.emit_pending_nzcv(pf);
                 let fallback = self.b.ins().iconst(I32, nzcv as i64);
-                let next_flags = self.b.ins().select(holds, computed.unwrap(), fallback);
+                let next_flags = self.b.ins().select(holds, computed, fallback);
                 self.set_nzcv(next_flags);
             }
             Insn::CondSelect {
@@ -3144,6 +3607,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         .ins()
                         .brif(is_fail, ok_blk, &[one.into()], fault_or_smc, &[]);
                     self.b.switch_to_block(fault_or_smc);
+                    self.materialize_pending_into_nzcv();
                     let is_smc = self
                         .b
                         .ins()
@@ -3164,6 +3628,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         &[next_pc.into(), extra.into(), cont_code.into()],
                     );
                 } else {
+                    self.materialize_pending_into_nzcv();
                     let is_smc = self
                         .b
                         .ins()
@@ -3520,15 +3985,19 @@ impl Compiler {
             b.append_block_param(exit_blk, I64);
 
             // Create a Cranelift block for each discovered guest basic block.
-            let mut entries = [(0usize, exit_blk); MAX_BLOCKS];
+            let mut entries = [(0usize, exit_blk, false); MAX_BLOCKS];
             for (i, blk) in region.as_slice().iter().enumerate() {
-                entries[i] = (blk.start, b.create_block());
+                entries[i] = (
+                    blk.start,
+                    b.create_block(),
+                    block_kills_nzcv_before_obs(insns, *blk),
+                );
             }
             let clif_blocks = RegionBlocks {
                 entries,
                 len: region.len,
             };
-            b.ins().jump(clif_blocks.get(start_idx).unwrap(), &[]);
+            b.ins().jump(clif_blocks.get(start_idx).unwrap().0, &[]);
 
             let mut env = LiftEnv {
                 b,
@@ -3541,6 +4010,7 @@ impl Compiler {
                 v_vars,
                 sp_var,
                 nzcv_var,
+                pending_flags: PendingFlags::None,
                 countdown_var,
                 retired_var,
                 written,
@@ -3554,6 +4024,7 @@ impl Compiler {
 
             for (i, blk) in region.as_slice().iter().enumerate() {
                 env.b.switch_to_block(clif_blocks.entries[i].1);
+                env.pending_flags = PendingFlags::None;
                 let block_insns = (blk.end - blk.start) as i64;
                 let mut terminated = false;
                 let mut idx = blk.start;
