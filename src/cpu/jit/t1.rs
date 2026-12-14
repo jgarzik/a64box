@@ -26,9 +26,9 @@ use super::{
     jit_promote_t1, jit_store_slow, jit_stp_slow,
 };
 
-const T1_MAX_BLOCKS: usize = 4;
-const T1_MAX_INSNS: usize = 64;
-const T1_MAX_DIRECT_EXITS: usize = 2;
+const T1_MAX_BLOCKS: usize = 16;
+const T1_MAX_INSNS: usize = 256;
+const T1_MAX_DIRECT_EXITS: usize = 8;
 
 // Stack frame layout (`sub rsp, 24` after 6 callee-saved pushes -> 16B aligned).
 const FRAME_BYTES: i32 = 24;
@@ -778,8 +778,8 @@ pub struct T1Compiler {
 impl Default for T1Compiler {
     fn default() -> Self {
         Self {
-            asm: Asm::with_capacity(2048),
-            stubs: Vec::with_capacity(16),
+            asm: Asm::with_capacity(4096),
+            stubs: Vec::with_capacity(32),
         }
     }
 }
