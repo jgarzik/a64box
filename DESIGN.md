@@ -219,7 +219,7 @@ Invariants for every mode:
 
 Native x86-64 translation runs alongside the interpreter (`T0`), which stays
 as the semantic reference, cold-block runner and fallback for instructions
-not yet lifted (AdvSIMD/FP, rare system registers and exceptions).
+not yet lifted (rare AdvSIMD/FP forms, rare system registers and exceptions).
 
 | Tier | Implementation |
 |---|---|
@@ -256,39 +256,64 @@ Current T2 architecture:
   modulo collisions before handing an `Arc` of the decoded page to a
   lazily-spawned background worker pool (1–8 threads, bounded 512-job queue)
   without stalling the vCPU.
-- **Multi-block intra-page regions & tail-call chaining (`lift.rs`).**
+- **Multi-block intra-page regions, SSA promotion & tail-call chaining (`lift.rs`, `simd_lift.rs`).**
   Regions lift up to 4 basic blocks / 64 instructions within one 4 KiB
   page using Cranelift `opt_level = "none"` (measured faster end-to-end
   than `"speed"` due to ~2× lower compile cost and less host spilling) and
-  `CallConv::Tail` (with frame pointers enabled). Each vCPU keeps a compact
-  256 KiB `JitL1` (16,384 × 16-byte slots, 4 per cache line, keyed by VA,
-  16-bit invalidation epoch, 8-bit TLB ASID set index and 8-bit context
-  flags) so the single shared epilogue per region probes `JitL1` inline
-  and chains directly via `return_call_indirect` without returning to the
-  Rust dispatch loop. `JitL1` survives EL0/EL1 and KPTI/context switches
-  because both the active TLB ASID slot and context flags are part of the
-  slot tag, and a 2-hash 4096-bit TBI-aware page Bloom filter skips
-  `TLBI VAE1` wipes when an address has no cached blocks.
+  `CallConv::Tail` (with frame pointers enabled). Used GPRs (`X0..X30`),
+  `SP`, `NZCV`, and vector registers (`V0..V31` as `I8X16` in host XMM
+  registers) are promoted to Cranelift SSA variables with a single shared
+  prologue/epilogue; deferred `NZCV` (`PendingFlags`) lowers `CMP`/`CMN`/
+  `SUBS`/`ADDS`/`TST`/`ANDS` + `B.cond`/`CSEL`/`FCSEL` directly to native
+  compares and skips flag packing on edges whose target overwrites `NZCV`
+  before any read or fault, while `sp_aligned_known` deduplicates repeated
+  `SP` alignment checks within a block. Each vCPU keeps a 1 MiB `JitL1`
+  (65,536 × 16-byte slots, 4 per cache line, XOR-hashed by
+  `(va >> 2) ^ (va >> 18)` and keyed by VA, 16-bit invalidation epoch,
+  8-bit TLB ASID set index and 8-bit context flags) so the single shared
+  epilogue per region probes `JitL1` inline and chains directly via
+  `return_call_indirect` without returning to the Rust dispatch loop.
+  `JitL1` survives EL0/EL1 and KPTI/context switches because both the
+  active TLB ASID slot and context flags are part of the slot tag, and a
+  2-hash 4096-bit TBI-aware page Bloom filter skips `TLBI VAE1` wipes when
+  an address has no cached blocks.
+- **Native AdvSIMD (NEON) & guarded IEEE-754 FP lifting (`simd_lift.rs`).**
+  Hot integer AdvSIMD operations (bitwise/ternary select, arithmetic,
+  saturating/pairwise/across reductions, widening 3-diff, shifts, permutes,
+  extracts, 1-register `TBL`/`TBX`, indexed multiply/MLA/MLS, and
+  contiguous 1–4 register `LD1`/`ST1`/`LD1R` with single-TLB-probe fast
+  paths) and bit-exact scalar FP ops (`FMOV`, `FABS`, `FNEG`, `FCSEL`)
+  lift unconditionally into native x86-64-v3 SSE/AVX2 Cranelift IR. Scalar
+  and vector FP arithmetic, FMA, sqrt, compares, and conversions lift via
+  guarded native SSE/FMA fast paths that verify `FPCR == 0`, finite
+  operands, `FPSR.IXC == 1` (where inexactness is possible), and strict
+  `min_normal < |res| < Inf` output bounds (catching before-rounding
+  underflow), delegating any edge case to cold C-ABI `fp::*`/`simd::execute`
+  helpers without exiting the JIT block.
 - **Inline software TLB & precise fault recovery.** Scalar and vector
   loads/stores probe `Cpu.tlb` inline with a single branch checking page
   match and end-of-access page-boundary containment, falling back to C-ABI
   helpers on TLB misses, cross-page accesses, MMIO, code-page writes and
   atomics. Faulting helpers record `Cpu::pending_fault` and return a fault
-  status to the shared epilogue, which commits exact pre-instruction
-  architectural state before `handle_fault` delivers the exception — never
-  replaying completed stores, MMIO or atomics.
-- **Runtime knobs.** `ARMEMU_JIT=0` (or `ARMEMU_NO_JIT=1`) disables JIT
-  (pure T0), `ARMEMU_JIT_THRESHOLD=N` tunes the hotness trigger,
-  `ARMEMU_JIT_SYNC=1` forces synchronous compilation (default when
+  status to the shared epilogue, which materializes any deferred `NZCV`
+  flags and commits exact pre-instruction architectural state before
+  `handle_fault` delivers the exception — never replaying completed
+  stores, MMIO or atomics.
+- **Runtime knobs & profiling.** `ARMEMU_JIT=0` (or `ARMEMU_NO_JIT=1`)
+  disables JIT (pure T0), `ARMEMU_JIT_THRESHOLD=N` tunes the hotness
+  trigger, `ARMEMU_JIT_SYNC=1` forces synchronous compilation (default when
   `threshold == 1`), `ARMEMU_JIT_OPT=none|speed` selects Cranelift's
-  optimization level, and `ARMEMU_CODE_CACHE_MIB=N` (`1..=1024`) sizes the
-  two-half ping-pong W^X arena.
+  optimization level, `ARMEMU_CODE_CACHE_MIB=N` (`1..=1024`) sizes the
+  two-half ping-pong W^X arena, and `ARMEMU_PERFMAP=1` emits Linux
+  `/tmp/perf-<pid>.map` JIT symbol records on publish. `ARMEMU_STATS`
+  includes a bounded top-N fallback opcode histogram (`fb_top`) alongside
+  per-second counters and 30-second host-time profiles.
 
 Remaining translation work:
 
-- **AdvSIMD / floating-point lifting.** Host FP does not model `FPCR`,
-  `FPSR`, default NaNs or flush-to-zero; lift proven-safe vector/FP paths
-  natively and keep helpers with explicit status elsewhere.
+- **Remaining AdvSIMD / FP tail.** Lift rarer AdvSIMD/FP forms (e.g.
+  multi-register `TBL`, saturating shifts, `FMIN`/`FMAX`) only if `fb_top`
+  profiling shows material guest time spent in them.
 - **Optional direct T1 emitter / persistent cache.** Only if profiling on
   cold-heavy workloads warrants them; `experiments/` compares direct
   x86-64 emission against Cranelift on register-only blocks.
