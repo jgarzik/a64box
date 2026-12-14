@@ -3747,18 +3747,24 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     .b
                     .ins()
                     .iadd_imm_s(self.cpu_ptr, (OFF_V0 + (rn as i32) * 16) as i64);
-                let stub = crypto::jit_stub(op);
-                if crypto::is_three_reg(op) {
-                    if rm != rd && rm != rn {
-                        self.flush_vec(rm);
+                match crypto::resolve_stub(op) {
+                    crypto::CryptoStub::Ternary(f) => {
+                        if rm != rd && rm != rn {
+                            self.flush_vec(rm);
+                        }
+                        let vm = self
+                            .b
+                            .ins()
+                            .iadd_imm_s(self.cpu_ptr, (OFF_V0 + (rm as i32) * 16) as i64);
+                        self.emit_helper_void(
+                            HelperSig::V3,
+                            f as *const () as usize,
+                            &[vd, vn, vm],
+                        );
                     }
-                    let vm = self
-                        .b
-                        .ins()
-                        .iadd_imm_s(self.cpu_ptr, (OFF_V0 + (rm as i32) * 16) as i64);
-                    self.emit_helper_void(HelperSig::V3, stub, &[vd, vn, vm]);
-                } else {
-                    self.emit_helper_void(HelperSig::V2, stub, &[vd, vn]);
+                    crypto::CryptoStub::Unary(f) => {
+                        self.emit_helper_void(HelperSig::V2, f as *const () as usize, &[vd, vn]);
+                    }
                 }
                 self.reload_vec(rd);
             }
@@ -4065,7 +4071,7 @@ impl Compiler {
                             .b
                             .ins()
                             .iadd_imm_s(env.cpu_ptr, (OFF_V0 + (rn as i32) * 16) as i64);
-                        let stub = crypto::jit_fused_aes_stub(encrypt);
+                        let stub = crypto::fused_aes_stub(encrypt) as *const () as usize;
                         env.emit_helper_void(HelperSig::V2, stub, &[vd, vn]);
                         env.reload_vec(rd);
                         idx += 2;

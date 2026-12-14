@@ -109,6 +109,14 @@ cargo run --release --locked --manifest-path experiments/Cargo.toml
 ## Changes
 
 - Keep commits small and bisectable. Each one builds and passes the checks.
+- Keep `unsafe` ring-fenced to five boundaries: guest RAM raw-pointer access
+  (`ram.rs`, `cpu/mmu.rs`, `cpu/cache.rs`), W^X JIT emission/dispatch/helpers
+  (`cpu/jit/mod.rs`), host x86-64 ISA asm (`cpu/crypto.rs`, `cpu/fp.rs`,
+  `cpu/exec.rs`), Linux syscalls (`io_uring.rs`, `console.rs`, `loader.rs`,
+  `dev/net_tap.rs`, `dev/net_user.rs`, `dev/virtio.rs`), and DMA scatter-gather
+  (`dev/virtio.rs`, `dev/qcow2.rs`). Keep decoders, lifters, and pure device
+  logic 100% safe Rust, prefer typed function pointers over `transmute`, and
+  prefer `libc` over hand-coded syscall `asm!`.
 - Write a one-line summary, then a body covering what changed, why, and how
   you verified it.
 - Add a test with every semantic change. Prefer checks against an
