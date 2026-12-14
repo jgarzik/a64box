@@ -1146,7 +1146,7 @@ impl Cpu {
             | decode::Insn::StoreExclusive { .. }
             | decode::Insn::Clrex => 3,
             decode::Insn::Cas { .. } | decode::Insn::Atomic { .. } => 4,
-            decode::Insn::Barrier => 5,
+            decode::Insn::Barrier(_) => 5,
             decode::Insn::System { key, read, .. } => {
                 stats.record_fb_op(if read { "sys:mrs" } else { "sys:msr" }, key as u32);
                 6

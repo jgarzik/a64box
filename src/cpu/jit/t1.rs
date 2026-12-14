@@ -8,7 +8,8 @@
 //! code stays tiny (~150–250 B/region) and never thrashes the W^X code cache.
 
 use super::super::decode::{
-    Address, Binary, Bitfield, Data, Index, Insn, Logic, MoveWide, Multiply, Select, Shift, Unary,
+    Address, BarrierKind, Binary, Bitfield, Data, Index, Insn, Logic, MoveWide, Multiply, Select,
+    Shift, Unary,
 };
 use super::super::mmu::Access;
 use super::super::sysreg::{DCZID, DCZID_EL0, NZCV, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0};
@@ -272,6 +273,17 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
         Insn::Store { vector, .. } => !vector || fp,
         Insn::LoadPair { data, .. } => data != Data::Vector || fp,
         Insn::StorePair { vector, size, .. } => (!vector && size < 4) || (vector && fp),
+        Insn::LoadExclusive {
+            pair: false,
+            exclusive: false,
+            ..
+        }
+        | Insn::StoreExclusive {
+            pair: false,
+            exclusive: false,
+            ..
+        }
+        | Insn::Barrier(BarrierKind::DmbLd | BarrierKind::DmbSt | BarrierKind::DmbFull) => true,
         Insn::Hint(h) => h != 1 && h != 2,
         Insn::System { read, key, .. } => match key {
             TPIDR_EL0 | NZCV => true,
@@ -1944,6 +1956,60 @@ impl T1Env<'_> {
                 self.a.bind(taken_lbl);
                 self.emit_branch_edge(idx, offset, block_insns);
                 return true;
+            }
+            Insn::Barrier(kind) => match kind {
+                BarrierKind::DmbLd | BarrierKind::DmbSt => {}
+                BarrierKind::DmbFull => self.a.mfence(),
+                BarrierKind::Dsb | BarrierKind::Isb => unreachable!(),
+            },
+            Insn::LoadExclusive {
+                size,
+                pair: false,
+                exclusive: false,
+                rt,
+                rn,
+                ..
+            } => {
+                self.emit_base(rn, Reg::Rdx, idx, retired_before);
+                let bytes = 1i64 << size;
+                let miss_lbl = self.push_cold_exit(idx, retired_before, EXIT_FALLBACK);
+                if size >= 1 {
+                    self.a.test_ri(false, Reg::Rdx, (bytes - 1) as i32);
+                    self.a.jcc(Cc::Ne, miss_lbl);
+                }
+                self.emit_tlb_probe(Reg::Rdx, Reg::Rax, 1, Access::Read, self.user(), miss_lbl);
+                match size {
+                    0 => self.a.movzx_rm8(Reg::Rax, Reg::Rax, 0),
+                    1 => self.a.movzx_rm16(Reg::Rax, Reg::Rax, 0),
+                    2 => self.a.mov_rm(false, Reg::Rax, Reg::Rax, 0),
+                    _ => self.a.mov_rm(true, Reg::Rax, Reg::Rax, 0),
+                }
+                self.write_zr(rt, Reg::Rax);
+            }
+            Insn::StoreExclusive {
+                size,
+                pair: false,
+                exclusive: false,
+                rt,
+                rn,
+                ..
+            } => {
+                self.emit_base(rn, Reg::Rdx, idx, retired_before);
+                self.read_zr_into(rt, Reg::Rax, None);
+                let bytes = 1i64 << size;
+                let miss_lbl = self.push_cold_exit(idx, retired_before, EXIT_FALLBACK);
+                if size >= 1 {
+                    self.a.test_ri(false, Reg::Rdx, (bytes - 1) as i32);
+                    self.a.jcc(Cc::Ne, miss_lbl);
+                }
+                self.emit_tlb_probe(Reg::Rdx, Reg::Rsi, 1, Access::Write, self.user(), miss_lbl);
+                match size {
+                    0 => self.a.mov_mr8(Reg::Rsi, 0, Reg::Rax),
+                    1 => self.a.mov_mr16(Reg::Rsi, 0, Reg::Rax),
+                    2 => self.a.mov_mr(false, Reg::Rsi, 0, Reg::Rax),
+                    _ => self.a.mov_mr(true, Reg::Rsi, 0, Reg::Rax),
+                }
+                self.a.mfence();
             }
             Insn::System { read, key, rt } => self.emit_move_sys(key, rt, !read),
             Insn::Hint(_) | Insn::Prefetch => {}

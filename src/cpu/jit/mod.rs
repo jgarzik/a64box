@@ -2902,4 +2902,71 @@ mod tests {
         assert_eq!(kept as usize, f_t2 as usize);
         assert_eq!(board.jit.lookup_tier(&board.ram, pa, 0).unwrap().2, 2);
     }
+
+    #[test]
+    fn jit_inline_ldar_stlr_alignment_and_barrier_kinds() {
+        // 1. All 4 LDAR/STLR widths + DMB LD/ST/Full/DSB/ISB must match T0 in T1 & T2.
+        let run = |mode: JitMode| {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.x[0] = 0x4001_0000;
+            cpu.x[1] = 0x1122_3344_5566_7788;
+            let prog = [
+                0x089f_fc01u32, // stlrb w1, [x0]
+                0xd503_3abf,    // dmb ishst
+                0x08df_fc02,    // ldarb w2, [x0]
+                0xd503_39bf,    // dmb ishld
+                0x489f_fc01,    // stlrh w1, [x0]
+                0x48df_fc03,    // ldarh w3, [x0]
+                0xd503_3bbf,    // dmb ish
+                0x889f_fc01,    // stlr  w1, [x0]
+                0x88df_fc04,    // ldar  w4, [x0]
+                0xd503_3f9f,    // dsb sy
+                0xc89f_fc01,    // stlr  x1, [x0]
+                0xd503_3fdf,    // isb
+                0xc8df_fc05,    // ldar  x5, [x0]
+                0xd2b0_8000,    // movz x0, #0x8400, lsl #16
+                0xf280_0100,    // movk x0, #0x0008
+                0xd400_0002,    // hvc  #0
+            ];
+            write_words(&board, 0x4000_0000, &prog);
+            cpu.run(&board);
+            (cpu.x[2], cpu.x[3], cpu.x[4], cpu.x[5])
+        };
+        let t0 = run(JitMode::Off);
+        assert_eq!(t0, (0x88, 0x7788, 0x5566_7788, 0x1122_3344_5566_7788));
+        assert_eq!(run(JitMode::T1Sync), t0, "T1 LDAR/STLR/DMB must match T0");
+        assert_eq!(run(JitMode::Sync), t0, "T2 LDAR/STLR/DMB must match T0");
+
+        // 2. Misaligned LDAR X and STLR X must raise Alignment Fault (FSC=0x21)
+        //    even when SCTLR.A == 0, in both T1 and T2, after warming the TLB.
+        for mode in [JitMode::T1Sync, JitMode::Sync] {
+            for (insn, is_write) in [(0xc8df_fcc5u32, false), (0xc89f_fcc1u32, true)] {
+                let (mut cpu, board) = crate::cpu::tests::machine();
+                cpu.jit.mode = mode;
+                cpu.sys.vbar = 0x4000_8000;
+                cpu.x[0] = 0x4001_0000; // aligned address to warm TLB on page
+                cpu.x[6] = 0x4001_0004; // 4-byte aligned, misaligned for 8-byte LDAR/STLR
+                cpu.x[1] = 0xdead_beef_cafe_babe;
+                let prog = [
+                    0xc89f_fc01u32, // stlr x1, [x0] (warms write TLB)
+                    0xc8df_fc02,    // ldar x2, [x0] (warms read TLB)
+                    insn,           // misaligned LDAR/STLR -> Alignment Fault
+                ];
+                let vector = [0xd2b0_8000u32, 0xf280_0100, 0xd400_0002];
+                write_words(&board, 0x4000_0000, &prog);
+                write_words(&board, 0x4000_8200, &vector);
+                cpu.run(&board);
+                assert_eq!(cpu.sys.esr >> 26, 0x25, "expected data abort");
+                assert_eq!(
+                    cpu.sys.esr & 0x3f,
+                    0x21,
+                    "expected Alignment Fault FSC=0x21"
+                );
+                assert_eq!((cpu.sys.esr >> 6) & 1 != 0, is_write);
+                assert_eq!(cpu.sys.far, 0x4001_0004);
+                assert_eq!(cpu.sys.elr, 0x4000_0008);
+            }
+        }
+    }
 }

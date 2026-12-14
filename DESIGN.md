@@ -337,11 +337,17 @@ flags so steady-state polling and RAM execution take no locks. Device registers 
 acyclic lock order (`device -> gic -> wake.thread`) so device state and
 GIC SPI updates stay atomic.
 
-x86 TSO is stronger than the ARM memory model, and `DMB`/`DSB`/`ISB` emit
-host `SeqCst` fences while draining pending shootdowns. LSE atomics map
-onto locked x86 instructions (`LOCK CMPXCHG`, `LOCK CMPXCHG16B`,
-`LOCK XADD`, `XCHG`), and LL/SC exclusives validate their captured
-`(pa, value)` with `LOCK CMPXCHG`/`LOCK CMPXCHG16B` (matching QEMU MTTCG).
+x86-64 TSO is stronger than the ARM memory model: `DMB *LD` and `DMB *ST`
+require only compiler ordering (zero emitted instructions in T1/T2), full
+`DMB` (`SY`/`ISH`/`OSH`/`NSH`) emits a store-load fence without an epoch
+exit, `ISB` drains pending TLB/code epochs without a redundant store-load
+fence, and `DSB` emits both. Non-exclusive `LDAR*`/`STLR*` take inline
+alignment-checked software-TLB fast paths in T1 and T2 (with a store-load
+fence on `STLR*` to preserve ARMv8 RCsc ordering against subsequent `LDAR*`).
+LSE atomics map onto locked x86 instructions (`LOCK CMPXCHG`,
+`LOCK CMPXCHG16B`, `LOCK XADD`, `XCHG`), and LL/SC exclusives validate their
+captured `(pa, value)` with `LOCK CMPXCHG`/`LOCK CMPXCHG16B` (matching QEMU
+MTTCG).
 
 Inner-shareable `TLBI *IS` and `IC IALLUIS`/`IC IVAU` broadcasts push into
 a bounded 64-entry shootdown ring with a monotonic `tlb_epoch`; running

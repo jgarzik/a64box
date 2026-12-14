@@ -14,8 +14,8 @@
 use super::super::TIMER_HZ;
 use super::super::crypto;
 use super::super::decode::{
-    Address, AtomicOp, Binary, Bitfield, CryptoOp, Data, FpBinary, FpUnary, Index, Insn, Logic,
-    MoveWide, Multiply, Round, Select, Shift, Unary,
+    Address, AtomicOp, BarrierKind, Binary, Bitfield, CryptoOp, Data, FpBinary, FpUnary, Index,
+    Insn, Logic, MoveWide, Multiply, Round, Select, Shift, Unary,
 };
 use super::super::mmu::Access;
 use super::super::sysreg::{
@@ -162,7 +162,7 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
         | Insn::CompareBranch { .. }
         | Insn::TestBranch { .. }
         | Insn::BranchReg { .. }
-        | Insn::Barrier
+        | Insn::Barrier(_)
         | Insn::Clrex
         | Insn::LoadExclusive { .. }
         | Insn::StoreExclusive { .. }
@@ -3538,15 +3538,95 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     self.emit_irq_unmask_exit(next, pos);
                 }
             }
-            Insn::Barrier => {
-                self.emit_sync_epochs(idx, pos, true);
-            }
+            Insn::Barrier(kind) => match kind {
+                // On x86-64 TSO, Load-Load, Load-Store, and Store-Store ordering
+                // are already enforced in hardware; every surrounding guest
+                // load/store has an opaque slow-path helper call preventing IR
+                // reordering.
+                BarrierKind::DmbLd | BarrierKind::DmbSt => {}
+                BarrierKind::DmbFull => {
+                    self.b.ins().fence();
+                }
+                BarrierKind::Dsb => {
+                    self.emit_sync_epochs(idx, pos, true);
+                }
+                BarrierKind::Isb => {
+                    self.emit_sync_epochs(idx, pos, false);
+                }
+            },
             Insn::Clrex => {
                 self.emit_helper_void(
                     HelperSig::V1,
                     jit_clrex as *const () as usize,
                     &[self.cpu_ptr],
                 );
+            }
+            Insn::LoadExclusive {
+                size,
+                pair: false,
+                exclusive: false,
+                rt,
+                rn,
+                ..
+            } => {
+                let va = self.emit_base(rn, pos);
+                let bytes = 1i64 << size;
+                let user = self.user();
+                let hit_blk = self.b.create_block();
+                self.b.append_block_param(hit_blk, I64);
+                let miss_blk = self.b.create_block();
+                self.b.set_cold_block(miss_blk);
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, I64);
+
+                if size >= 1 {
+                    let probe_blk = self.b.create_block();
+                    let low = self.b.ins().band_imm_u(va, bytes - 1);
+                    let aligned = self.b.ins().icmp_imm_s(IntCC::Equal, low, 0);
+                    self.b.ins().brif(aligned, probe_blk, &[], miss_blk, &[]);
+                    self.b.switch_to_block(probe_blk);
+                }
+                // Naturally aligned 1/2/4/8-byte accesses never cross a page boundary.
+                self.emit_tlb_probe(va, 1, Access::Read, user, hit_blk, miss_blk);
+
+                self.b.switch_to_block(hit_blk);
+                let host = self.b.block_params(hit_blk)[0];
+                let mem = MemFlagsData::trusted();
+                let raw = match size {
+                    0 => {
+                        let v = self.b.ins().load(I8, mem, host, 0);
+                        self.b.ins().uextend(I64, v)
+                    }
+                    1 => {
+                        let v = self.b.ins().load(I16, mem, host, 0);
+                        self.b.ins().uextend(I64, v)
+                    }
+                    2 => {
+                        let v = self.b.ins().load(I32, mem, host, 0);
+                        self.b.ins().uextend(I64, v)
+                    }
+                    _ => self.b.ins().load(I64, mem, host, 0),
+                };
+                self.b.ins().jump(merge_blk, &[raw.into()]);
+
+                self.b.switch_to_block(miss_blk);
+                let slot = self.out_slot();
+                let out_ptr = self.b.ins().stack_addr(I64, slot, 0);
+                let packed_v = self.b.ins().iconst(I64, size as i64);
+                let status = self.emit_helper_call(
+                    HelperSig::R5,
+                    jit_ldxr as *const () as usize,
+                    &[self.cpu_ptr, self.board_ptr, va, packed_v, out_ptr],
+                );
+                let ok_slow = self.b.create_block();
+                self.emit_fault_check(status, pos, ok_slow);
+                self.b.switch_to_block(ok_slow);
+                let slow_val = self.b.ins().stack_load(I64, I64, slot, 0);
+                self.b.ins().jump(merge_blk, &[slow_val.into()]);
+
+                self.b.switch_to_block(merge_blk);
+                let val = self.b.block_params(merge_blk)[0];
+                self.set_reg(rt, val);
             }
             Insn::LoadExclusive {
                 size,
@@ -3575,6 +3655,69 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     let v2 = self.b.ins().stack_load(I64, I64, slot, 8);
                     self.set_reg(rt2, v2);
                 }
+            }
+            Insn::StoreExclusive {
+                size,
+                pair: false,
+                exclusive: false,
+                rt,
+                rn,
+                ..
+            } => {
+                let va = self.emit_base(rn, pos);
+                let v1 = self.get_reg(rt);
+                let bytes = 1i64 << size;
+                let user = self.user();
+                let hit_blk = self.b.create_block();
+                self.b.append_block_param(hit_blk, I64);
+                let miss_blk = self.b.create_block();
+                self.b.set_cold_block(miss_blk);
+                let merge_blk = self.b.create_block();
+
+                if size >= 1 {
+                    let probe_blk = self.b.create_block();
+                    let low = self.b.ins().band_imm_u(va, bytes - 1);
+                    let aligned = self.b.ins().icmp_imm_s(IntCC::Equal, low, 0);
+                    self.b.ins().brif(aligned, probe_blk, &[], miss_blk, &[]);
+                    self.b.switch_to_block(probe_blk);
+                }
+                self.emit_tlb_probe(va, 1, Access::Write, user, hit_blk, miss_blk);
+
+                self.b.switch_to_block(hit_blk);
+                let host = self.b.block_params(hit_blk)[0];
+                let mem = MemFlagsData::trusted();
+                match size {
+                    0 => {
+                        let v = self.b.ins().ireduce(I8, v1);
+                        self.b.ins().store(mem, v, host, 0);
+                    }
+                    1 => {
+                        let v = self.b.ins().ireduce(I16, v1);
+                        self.b.ins().store(mem, v, host, 0);
+                    }
+                    2 => {
+                        let v = self.b.ins().ireduce(I32, v1);
+                        self.b.ins().store(mem, v, host, 0);
+                    }
+                    _ => {
+                        self.b.ins().store(mem, v1, host, 0);
+                    }
+                }
+                // Preserve ARMv8 RCsc ordering between STLR and subsequent LDAR.
+                self.b.ins().fence();
+                self.b.ins().jump(merge_blk, &[]);
+
+                self.b.switch_to_block(miss_blk);
+                let packed_v = self.b.ins().iconst(I64, size as i64);
+                let zero = self.b.ins().iconst(I64, 0);
+                let status = self.emit_helper_call(
+                    HelperSig::R6,
+                    jit_stxr as *const () as usize,
+                    &[self.cpu_ptr, self.board_ptr, va, packed_v, v1, zero],
+                );
+                self.emit_store_slow_epilogue(status, None, pos, merge_blk);
+
+                self.b.switch_to_block(merge_blk);
             }
             Insn::StoreExclusive {
                 size,
