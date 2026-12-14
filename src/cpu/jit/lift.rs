@@ -5053,6 +5053,7 @@ impl Compiler {
         start_idx: usize,
         flags: u8,
         link_tramp: usize,
+        enter_t1_tramp: usize,
     ) -> Option<&[u8]> {
         let region = discover_region(insns, start_idx, flags)?;
 
@@ -5085,6 +5086,13 @@ impl Compiler {
         tail_sig.params.push(AbiParam::new(I64));
         tail_sig.returns.push(AbiParam::new(I64));
         let sig_tail = self.ctx.func.import_signature(tail_sig);
+
+        let mut tail3_sig = Signature::new(CallConv::Tail);
+        tail3_sig.params.push(AbiParam::new(I64));
+        tail3_sig.params.push(AbiParam::new(I64));
+        tail3_sig.params.push(AbiParam::new(I64));
+        tail3_sig.returns.push(AbiParam::new(I64));
+        let sig_tail3 = self.ctx.func.import_signature(tail3_sig);
 
         let n_direct_exits: usize;
         let n_rsb_slots: usize;
@@ -5324,6 +5332,7 @@ impl Compiler {
             let dispatch_blk = env.b.create_block();
             let probe_blk = env.b.create_block();
             let chain_blk = env.b.create_block();
+            env.b.append_block_param(chain_blk, I32);
             let is_cont = env.b.ins().icmp_imm_s(IntCC::Equal, raw_status, 0);
             let has_budget = env
                 .b
@@ -5379,13 +5388,8 @@ impl Compiler {
                 env.b.ins().brif(rsb_hit, rsb_jump_blk, &[], probe_blk, &[]);
 
                 env.b.switch_to_block(rsb_jump_blk);
-                let rx_base = env.b.ins().load(I64, mem, env.cpu_ptr, OFF_L1_RX_BASE);
                 let rx_off32 = env.b.ins().load(I32, mem, eptr, OFF_RSB + 12);
-                let rx_off = env.b.ins().uextend(I64, rx_off32);
-                let next_fn = env.b.ins().iadd(rx_base, rx_off);
-                env.b
-                    .ins()
-                    .return_call_indirect(sig_tail, next_fn, &[env.cpu_ptr, env.board_ptr]);
+                env.b.ins().jump(chain_blk, &[rx_off32.into()]);
             } else {
                 env.b.ins().jump(probe_blk, &[]);
             }
@@ -5407,16 +5411,36 @@ impl Compiler {
             let va_ok = env.b.ins().icmp(IntCC::Equal, slot_va, next_pc);
             let meta_ok = env.b.ins().icmp(IntCC::Equal, slot_meta, want_meta);
             let hit = env.b.ins().band(va_ok, meta_ok);
-            env.b.ins().brif(hit, chain_blk, &[], ret_blk, &[]);
+            let l1_hit_blk = env.b.create_block();
+            env.b.ins().brif(hit, l1_hit_blk, &[], ret_blk, &[]);
+
+            env.b.switch_to_block(l1_hit_blk);
+            let l1_off32 = env.b.ins().load(I32, mem, slot_ptr, 12);
+            env.b.ins().jump(chain_blk, &[l1_off32.into()]);
 
             env.b.switch_to_block(chain_blk);
+            let rx_off32 = env.b.block_params(chain_blk)[0];
             let rx_base = env.b.ins().load(I64, mem, env.cpu_ptr, OFF_L1_RX_BASE);
-            let rx_off32 = env.b.ins().load(I32, mem, slot_ptr, 12);
-            let rx_off = env.b.ins().uextend(I64, rx_off32);
+            let off_masked = env.b.ins().band_imm_u(rx_off32, 0x7fff_ffff);
+            let rx_off = env.b.ins().uextend(I64, off_masked);
             let next_fn = env.b.ins().iadd(rx_base, rx_off);
+            let is_t2 = env.b.ins().icmp_imm_s(IntCC::SignedLessThan, rx_off32, 0);
+            let t2_blk = env.b.create_block();
+            let t1_blk = env.b.create_block();
+            env.b.ins().brif(is_t2, t2_blk, &[], t1_blk, &[]);
+
+            env.b.switch_to_block(t2_blk);
             env.b
                 .ins()
                 .return_call_indirect(sig_tail, next_fn, &[env.cpu_ptr, env.board_ptr]);
+
+            env.b.switch_to_block(t1_blk);
+            let enter_t1 = env.b.ins().iconst(I64, enter_t1_tramp as i64);
+            env.b.ins().return_call_indirect(
+                sig_tail3,
+                enter_t1,
+                &[env.cpu_ptr, env.board_ptr, next_fn],
+            );
 
             env.b.switch_to_block(ret_blk);
             env.b.ins().return_(&[raw_status]);

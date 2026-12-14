@@ -22,8 +22,8 @@ use super::lift::{
 use super::x64_asm::{Asm, Cc, Label, Reg};
 use super::{
     EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_SP_ALIGN, L1_SLOTS, RSB_SLOTS, STATUS_SMC,
-    jit_crc, jit_ldp_slow, jit_link_direct, jit_load_slow, jit_patch_rsb_slot, jit_promote_t1,
-    jit_store_slow, jit_stp_slow,
+    jit_crc, jit_ldp_slow, jit_link_direct, jit_link_direct_t1, jit_load_slow, jit_patch_rsb_slot,
+    jit_promote_t1, jit_store_slow, jit_stp_slow,
 };
 
 const T1_MAX_BLOCKS: usize = 4;
@@ -47,10 +47,12 @@ const CACHE_REGS: [Reg; 4] = [Reg::R8, Reg::R9, Reg::R10, Reg::R11];
 /// Shared permanent T1 trampoline entry addresses (allocated once per `JitCache`).
 #[derive(Clone, Copy)]
 pub struct T1Trampolines {
+    pub enter_t1: usize,
     pub epilogue: usize,
     pub epilogue_ret: usize,
     pub promote: usize,
     pub link_direct: usize,
+    pub link_direct_t1: usize,
     pub rsb_patch: usize,
     pub load_miss: usize,
     pub store_miss: usize,
@@ -60,9 +62,11 @@ pub struct T1Trampolines {
 
 /// Offsets inside the permanent 4 KiB T1 trampoline buffer.
 pub struct T1TrampOffsets {
+    pub enter_t1_off: usize,
     pub ret_off: usize,
     pub promote_off: usize,
     pub link_direct_off: usize,
+    pub link_direct_t1_off: usize,
     pub rsb_patch_off: usize,
     pub load_miss_off: usize,
     pub store_miss_off: usize,
@@ -72,16 +76,15 @@ pub struct T1TrampOffsets {
 
 /// Generates all shared permanent T1/T2 trampolines into one compact buffer (<1.5 KiB).
 pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
-    let mut a = Asm::with_capacity(1024);
+    let mut a = Asm::with_capacity(1280);
     let l1_probe_lbl = a.label();
     let ret_lbl = a.label();
     let tail_chain_lbl = a.label();
+    let chain_t2_lbl = a.label();
 
-    // 1. `epilogue` (offset 0):
-    //    rax = next_pc, rcx = extra_retired, rdx = exit_code, rsi = flags.
+    // 1. `epilogue` (offset 0): zero-prologue T1 persistent-frame exit / chain.
+    //    In: rax = next_pc, rcx = extra_retired, rdx = exit_code, rsi = flags.
     a.sub_rr(false, COUNTDOWN_REG, Reg::Rcx);
-    a.mov_mr(true, CPU_REG, OFF_PC, Reg::Rax);
-    a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
 
     a.test_rr(true, Reg::Rdx, Reg::Rdx);
     a.jcc(Cc::Ne, ret_lbl);
@@ -102,25 +105,56 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.cmp_rm(false, Reg::Rdi, Reg::Rcx, 8);
     a.jcc(Cc::Ne, ret_lbl);
 
-    a.mov_rm(false, Reg::Rax, Reg::Rcx, 12);
+    a.mov_rm(false, Reg::Rdi, Reg::Rcx, 12);
     a.bind(tail_chain_lbl);
-    a.add_rm(true, Reg::Rax, CPU_REG, OFF_L1_RX_BASE);
+    a.test_rr(false, Reg::Rdi, Reg::Rdi);
+    a.jcc(Cc::S, chain_t2_lbl);
+    // Fast path (T1 -> T1): stay inside the persistent frame with zero push/pop!
+    a.mov_rr(true, ENTRY_PC_REG, Reg::Rax);
+    a.add_rm(true, Reg::Rdi, CPU_REG, OFF_L1_RX_BASE);
+    a.jmp_reg(Reg::Rdi);
+
+    // Bridge (T1 -> T2 Cranelift): commit PC/countdown, tear down T1 frame, tail-jump.
+    a.bind(chain_t2_lbl);
+    a.and_ri(false, Reg::Rdi, 0x7fff_ffff);
+    a.add_rm(true, Reg::Rdi, CPU_REG, OFF_L1_RX_BASE);
+    a.mov_mr(true, CPU_REG, OFF_PC, Reg::Rax);
+    a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
+    a.mov_rr(true, Reg::Rdx, Reg::Rdi);
     a.mov_rr(true, Reg::Rdi, CPU_REG);
     a.mov_rr(true, Reg::Rsi, BOARD_REG);
     emit_teardown(&mut a);
-    a.jmp_reg(Reg::Rax);
+    a.jmp_reg(Reg::Rdx);
 
     a.bind(ret_lbl);
+    a.mov_mr(true, CPU_REG, OFF_PC, Reg::Rax);
+    a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
     a.mov_rr(true, Reg::Rax, Reg::Rdx);
     emit_teardown(&mut a);
     a.ret();
+
+    // 1a. `enter_t1`: single-entry persistent T1 frame (`extern "C" fn(cpu, board, entry) -> u64`).
+    //     Saves callee-saved regs ONCE per slice and pins CPU/BOARD/PC/COUNTDOWN/USER_TLB_MASK.
+    let enter_t1_off = a.pos();
+    a.push(Reg::Rbp);
+    a.mov_rr(true, Reg::Rbp, Reg::Rsp);
+    a.push(Reg::Rbx);
+    a.push(Reg::R12);
+    a.push(Reg::R13);
+    a.push(Reg::R14);
+    a.push(Reg::R15);
+    a.sub_ri(true, Reg::Rsp, FRAME_BYTES);
+    a.mov_rr(true, CPU_REG, Reg::Rdi);
+    a.mov_rr(true, BOARD_REG, Reg::Rsi);
+    a.mov_rm(true, ENTRY_PC_REG, CPU_REG, OFF_PC);
+    a.mov_rm(false, COUNTDOWN_REG, CPU_REG, OFF_COUNTDOWN);
+    a.mov_rm(true, USER_TLB_REG, CPU_REG, OFF_TLB_MASKS);
+    a.jmp_reg(Reg::Rdx);
 
     // 1b. `epilogue_ret`: Software RSB pop for `RET`, falling straight into `l1_probe_lbl` on miss.
     //     In: rax = next_pc, rcx = extra_retired, rdx = 0 (EXIT_CONTINUE), rsi = flags.
     let ret_off = a.pos();
     a.sub_rr(false, COUNTDOWN_REG, Reg::Rcx);
-    a.mov_mr(true, CPU_REG, OFF_PC, Reg::Rax);
-    a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
     a.test_rr(false, COUNTDOWN_REG, COUNTDOWN_REG);
     a.jcc(Cc::Le, ret_lbl);
 
@@ -137,7 +171,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.or_rr(false, Reg::Rdi, Reg::Rsi);
     a.cmp_rm(false, Reg::Rdi, Reg::Rcx, 8);
     a.jcc(Cc::Ne, l1_probe_lbl);
-    a.mov_rm(false, Reg::Rax, Reg::Rcx, 12);
+    a.mov_rm(false, Reg::Rdi, Reg::Rcx, 12);
     a.jmp(tail_chain_lbl);
 
     // 2. `promote`: called at T1 prologue (`r8..r11` empty), `rcx = flags`.
@@ -153,7 +187,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.add_ri(true, Reg::Rsp, 8);
     a.ret();
 
-    // 2b. `link_direct`: shared by both T1 and T2 unpatched intra-page exit stubs.
+    // 2b. `link_direct`: T2 unpatched intra-page exit stubs (SysV frame already torn down).
     //     In: rdi = cpu, rsi = board, rdx = patch_rx_addr, rcx = meta, rsp % 16 == 8.
     let link_direct_off = a.pos();
     let link_ret_lbl = a.label();
@@ -169,6 +203,36 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.jcc(Cc::E, link_ret_lbl);
     a.jmp_reg(Reg::Rax);
     a.bind(link_ret_lbl);
+    a.ret();
+
+    // 2b'. `link_direct_t1`: T1 unpatched intra-page exit stubs (persistent T1 frame active).
+    //      In: r14 = target_va, rdx = patch_rx_addr, rcx = meta, rsp % 16 == 0.
+    let link_direct_t1_off = a.pos();
+    let link_t1_miss_lbl = a.label();
+    let link_t1_t2_lbl = a.label();
+    a.mov_mr(true, CPU_REG, OFF_PC, ENTRY_PC_REG);
+    a.mov_rr(true, Reg::Rdi, CPU_REG);
+    a.mov_rr(true, Reg::Rsi, BOARD_REG);
+    a.mov_ri64(Reg::Rax, jit_link_direct_t1 as *const () as usize as u64);
+    a.call_reg(Reg::Rax);
+    a.test_rr(true, Reg::Rax, Reg::Rax);
+    a.jcc(Cc::E, link_t1_miss_lbl);
+    a.test_ri(false, Reg::Rax, 1);
+    a.jcc(Cc::Ne, link_t1_t2_lbl);
+    // Target is T1 zero-prologue: jump straight in, preserving persistent frame and `r14`.
+    a.jmp_reg(Reg::Rax);
+    a.bind(link_t1_t2_lbl);
+    a.sub_ri(true, Reg::Rax, 1);
+    a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
+    a.mov_rr(true, Reg::Rdx, Reg::Rax);
+    a.mov_rr(true, Reg::Rdi, CPU_REG);
+    a.mov_rr(true, Reg::Rsi, BOARD_REG);
+    emit_teardown(&mut a);
+    a.jmp_reg(Reg::Rdx);
+    a.bind(link_t1_miss_lbl);
+    a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
+    a.xor_rr(false, Reg::Rax, Reg::Rax);
+    emit_teardown(&mut a);
     a.ret();
 
     // 2c. `rsb_patch`: called from T1 `BL`/`BLR` cold path (cache already flushed).
@@ -254,9 +318,11 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.ret();
 
     let offsets = T1TrampOffsets {
+        enter_t1_off,
         ret_off,
         promote_off,
         link_direct_off,
+        link_direct_t1_off,
         rsb_patch_off,
         load_miss_off,
         store_miss_off,
@@ -414,6 +480,10 @@ struct T1Block {
 struct T1Region {
     blocks: [T1Block; T1_MAX_BLOCKS],
     len: usize,
+    /// True if any edge in this region stops at an instruction that T2 Cranelift
+    /// lifts natively (`SIMD`, `FP`, `Crypto`, `LSE`, `LL/SC`, `CNTVCT`, `DC ZVA`)
+    /// so promoting this region to T2 avoids falling back or bouncing across tiers.
+    needs_t2: bool,
 }
 
 /// Discovers up to `T1_MAX_BLOCKS` reachable intra-page basic blocks without
@@ -427,13 +497,19 @@ fn discover_t1_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Opti
     let mut n_leaders = 1usize;
     let mut head = 0usize;
     let mut visited = 0usize;
+    let mut needs_t2 = false;
 
-    let push = |leaders: &mut [usize; T1_MAX_BLOCKS], n: &mut usize, t: usize| {
-        if *n < T1_MAX_BLOCKS && is_lifted(insns[t], flags) && !leaders[..*n].contains(&t) {
-            leaders[*n] = t;
-            *n += 1;
-        }
-    };
+    let push =
+        |leaders: &mut [usize; T1_MAX_BLOCKS], n: &mut usize, needs_t2: &mut bool, t: usize| {
+            if is_lifted(insns[t], flags) {
+                if *n < T1_MAX_BLOCKS && !leaders[..*n].contains(&t) {
+                    leaders[*n] = t;
+                    *n += 1;
+                }
+            } else if super::lift::is_lifted(insns[t], flags) {
+                *needs_t2 = true;
+            }
+        };
 
     while head < n_leaders {
         let mut idx = leaders[head];
@@ -441,6 +517,9 @@ fn discover_t1_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Opti
         while idx < 1024 && visited < T1_MAX_INSNS {
             let insn = insns[idx];
             if !is_lifted(insn, flags) {
+                if super::lift::is_lifted(insn, flags) {
+                    needs_t2 = true;
+                }
                 break;
             }
             visited += 1;
@@ -450,7 +529,7 @@ fn discover_t1_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Opti
                     offset,
                 } => {
                     if let Some(t) = page_target_idx(idx, offset) {
-                        push(&mut leaders, &mut n_leaders, t);
+                        push(&mut leaders, &mut n_leaders, &mut needs_t2, t);
                     }
                     break;
                 }
@@ -459,10 +538,10 @@ fn discover_t1_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Opti
                 | Insn::CompareBranch { offset, .. }
                 | Insn::TestBranch { offset, .. } => {
                     if let Some(t) = page_target_idx(idx, offset) {
-                        push(&mut leaders, &mut n_leaders, t);
+                        push(&mut leaders, &mut n_leaders, &mut needs_t2, t);
                     }
                     if idx + 1 < 1024 {
-                        push(&mut leaders, &mut n_leaders, idx + 1);
+                        push(&mut leaders, &mut n_leaders, &mut needs_t2, idx + 1);
                     }
                     break;
                 }
@@ -508,6 +587,7 @@ fn discover_t1_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Opti
     Some(T1Region {
         blocks,
         len: n_blocks,
+        needs_t2,
     })
 }
 
@@ -748,7 +828,8 @@ impl T1Compiler {
             tramp,
         };
 
-        env.emit_prologue(promote_slot);
+        let effective_promote = if region.needs_t2 { promote_slot } else { None };
+        env.emit_prologue(effective_promote);
         // Jump straight to entry block if `start_idx` is not the lowest-address block.
         if region.blocks[0].start != start_idx {
             let entry_lbl = env.find_block_label(start_idx).unwrap();
@@ -840,22 +921,9 @@ impl T1Env<'_> {
     }
 
     fn emit_prologue(&mut self, promote_slot: Option<usize>) {
-        self.a.push(Reg::Rbp);
-        self.a.mov_rr(true, Reg::Rbp, Reg::Rsp);
-        self.a.push(Reg::Rbx);
-        self.a.push(Reg::R12);
-        self.a.push(Reg::R13);
-        self.a.push(Reg::R14);
-        self.a.push(Reg::R15);
-        self.a.sub_ri(true, Reg::Rsp, FRAME_BYTES);
-
-        self.a.mov_rr(true, CPU_REG, Reg::Rdi);
-        self.a.mov_rr(true, BOARD_REG, Reg::Rsi);
-        self.a.mov_rm(true, ENTRY_PC_REG, CPU_REG, OFF_PC);
-        self.a.mov_rm(false, COUNTDOWN_REG, CPU_REG, OFF_COUNTDOWN);
-        if self.user() {
-            self.a.mov_rm(true, USER_TLB_REG, CPU_REG, OFF_TLB_MASKS);
-        }
+        // Zero-prologue persistent T1 frame: `enter_t1` already saved callee-saved
+        // registers and pinned `CPU_REG`, `BOARD_REG`, `ENTRY_PC_REG`, `COUNTDOWN_REG`,
+        // and `USER_TLB_REG` once for the entire execution slice.
         if let Some(slot) = promote_slot {
             let stub_lbl = self.a.label();
             let ret_lbl = self.a.label();
@@ -2962,29 +3030,27 @@ impl T1Env<'_> {
                     self.a.bind(lbl);
                     let cd_zero_lbl = self.a.label();
                     let patch_lbl = self.a.label();
-                    self.emit_insn_pc(Reg::Rax, target_idx);
-                    self.a.mov_ri32(Reg::Rcx, block_insns as u32);
-                    self.a.sub_rr(false, COUNTDOWN_REG, Reg::Rcx);
+                    self.a.sub_ri(false, COUNTDOWN_REG, block_insns as i32);
                     self.a.jcc(Cc::Le, cd_zero_lbl);
 
-                    // Fast path (`countdown > 0`): commit pc/countdown,
-                    // tear down frame, and execute the 8B-aligned patchable `JMP rel32`.
-                    self.a.mov_mr(true, CPU_REG, OFF_PC, Reg::Rax);
-                    self.a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
-                    self.a.mov_rr(true, Reg::Rdi, CPU_REG);
-                    self.a.mov_rr(true, Reg::Rsi, BOARD_REG);
-                    emit_teardown(self.a);
+                    // Fast path (`countdown > 0`): update `ENTRY_PC_REG` in-place and
+                    // execute the 8B-aligned patchable `JMP rel32` staying in the T1 frame!
+                    let delta = ((target_idx as i64) - (self.start_idx as i64)) * 4;
+                    if delta != 0 {
+                        self.a.add_ri(true, ENTRY_PC_REG, delta as i32);
+                    }
 
                     self.a.align(8);
                     self.a.bind(patch_lbl);
                     self.a.nop8();
                     self.a.lea_rip(Reg::Rdx, patch_lbl);
                     self.a.mov_ri32(Reg::Rcx, (1u32 << 8) | (self.flags as u32));
-                    self.a.mov_ri64(Reg::Rax, self.tramp.link_direct as u64);
+                    self.a.mov_ri64(Reg::Rax, self.tramp.link_direct_t1 as u64);
                     self.a.jmp_reg(Reg::Rax);
 
                     self.a.bind(cd_zero_lbl);
-                    self.a.add_rr(false, COUNTDOWN_REG, Reg::Rcx);
+                    self.emit_insn_pc(Reg::Rax, target_idx);
+                    self.a.xor_rr(false, Reg::Rcx, Reg::Rcx);
                     self.a.xor_rr(false, Reg::Rdx, Reg::Rdx);
                     self.a.jmp(self.exit_lbl);
                 }
