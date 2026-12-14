@@ -34,12 +34,13 @@ const T1_MAX_DIRECT_EXITS: usize = 8;
 const FRAME_BYTES: i32 = 24;
 const STACK_SCRATCH: i32 = 8; // temporary spill across cold `rsb_patch` calls on `BLR`
 
-// Fixed pinned callee-saved host registers across the entire T1 function.
+// Fixed pinned callee-saved host registers across the entire persistent T1 frame.
 const CPU_REG: Reg = Reg::R12;
 const BOARD_REG: Reg = Reg::R13;
 const ENTRY_PC_REG: Reg = Reg::R14;
 const USER_TLB_REG: Reg = Reg::R15;
 const COUNTDOWN_REG: Reg = Reg::Rbx;
+const SP_REG: Reg = Reg::Rbp;
 
 // Four-slot 1-pass dirty guest GPR cache (`X0..X30` and `SP = 31`).
 const CACHE_REGS: [Reg; 4] = [Reg::R8, Reg::R9, Reg::R10, Reg::R11];
@@ -114,12 +115,13 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.add_rm(true, Reg::Rdi, CPU_REG, OFF_L1_RX_BASE);
     a.jmp_reg(Reg::Rdi);
 
-    // Bridge (T1 -> T2 Cranelift): commit PC/countdown, tear down T1 frame, tail-jump.
+    // Bridge (T1 -> T2 Cranelift): commit PC/countdown/SP, tear down T1 frame, tail-jump.
     a.bind(chain_t2_lbl);
     a.and_ri(false, Reg::Rdi, 0x7fff_ffff);
     a.add_rm(true, Reg::Rdi, CPU_REG, OFF_L1_RX_BASE);
     a.mov_mr(true, CPU_REG, OFF_PC, Reg::Rax);
     a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
+    a.mov_mr(true, CPU_REG, OFF_SP, SP_REG);
     a.mov_rr(true, Reg::Rdx, Reg::Rdi);
     a.mov_rr(true, Reg::Rdi, CPU_REG);
     a.mov_rr(true, Reg::Rsi, BOARD_REG);
@@ -129,15 +131,15 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.bind(ret_lbl);
     a.mov_mr(true, CPU_REG, OFF_PC, Reg::Rax);
     a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
+    a.mov_mr(true, CPU_REG, OFF_SP, SP_REG);
     a.mov_rr(true, Reg::Rax, Reg::Rdx);
     emit_teardown(&mut a);
     a.ret();
 
     // 1a. `enter_t1`: single-entry persistent T1 frame (`extern "C" fn(cpu, board, entry) -> u64`).
-    //     Saves callee-saved regs ONCE per slice and pins CPU/BOARD/PC/COUNTDOWN/USER_TLB_MASK.
+    //     Saves callee-saved regs ONCE per slice and pins CPU/BOARD/PC/COUNTDOWN/USER_TLB_MASK/SP.
     let enter_t1_off = a.pos();
     a.push(Reg::Rbp);
-    a.mov_rr(true, Reg::Rbp, Reg::Rsp);
     a.push(Reg::Rbx);
     a.push(Reg::R12);
     a.push(Reg::R13);
@@ -149,6 +151,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.mov_rm(true, ENTRY_PC_REG, CPU_REG, OFF_PC);
     a.mov_rm(false, COUNTDOWN_REG, CPU_REG, OFF_COUNTDOWN);
     a.mov_rm(true, USER_TLB_REG, CPU_REG, OFF_TLB_MASKS);
+    a.mov_rm(true, SP_REG, CPU_REG, OFF_SP);
     a.jmp_reg(Reg::Rdx);
 
     // 1b. `epilogue_ret`: Software RSB pop for `RET`, falling straight into `l1_probe_lbl` on miss.
@@ -224,6 +227,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.bind(link_t1_t2_lbl);
     a.sub_ri(true, Reg::Rax, 1);
     a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
+    a.mov_mr(true, CPU_REG, OFF_SP, SP_REG);
     a.mov_rr(true, Reg::Rdx, Reg::Rax);
     a.mov_rr(true, Reg::Rdi, CPU_REG);
     a.mov_rr(true, Reg::Rsi, BOARD_REG);
@@ -231,6 +235,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.jmp_reg(Reg::Rdx);
     a.bind(link_t1_miss_lbl);
     a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
+    a.mov_mr(true, CPU_REG, OFF_SP, SP_REG);
     a.xor_rr(false, Reg::Rax, Reg::Rax);
     emit_teardown(&mut a);
     a.ret();
@@ -1040,6 +1045,10 @@ impl T1Env<'_> {
     }
 
     fn read_sp_into(&mut self, r: u8, dst: Reg, avoid: Option<usize>) {
+        if r == 31 {
+            self.a.mov_rr(true, dst, SP_REG);
+            return;
+        }
         let (_, h) = self.cache.get(self.a, r, avoid);
         self.a.mov_rr(true, dst, h);
     }
@@ -1055,6 +1064,8 @@ impl T1Env<'_> {
     fn write_sp(&mut self, rd: u8, src: Reg) {
         if rd == 31 {
             self.sp_aligned_known = false;
+            self.a.mov_rr(true, SP_REG, src);
+            return;
         }
         self.cache.set(self.a, rd, src);
     }
@@ -1626,6 +1637,17 @@ impl T1Env<'_> {
     ) -> WritebackKind {
         match address {
             Address::Immediate { offset, index } => {
+                if rn == 31
+                    && matches!(index, Index::Offset)
+                    && (!self.sp_align() || self.sp_aligned_known)
+                {
+                    if offset != 0 {
+                        self.a.lea(Reg::Rdx, SP_REG, offset);
+                    } else {
+                        self.a.mov_rr(true, Reg::Rdx, SP_REG);
+                    }
+                    return WritebackKind::None;
+                }
                 self.emit_base(rn, Reg::Rdx, idx, retired_before);
                 match index {
                     Index::Offset => {
@@ -1682,6 +1704,19 @@ impl T1Env<'_> {
                 rn,
                 imm,
             } => {
+                if !flags && wide && rd == 31 && rn == 31 {
+                    if imm != 0 {
+                        if sub {
+                            self.a.sub_ri(true, SP_REG, imm as i32);
+                        } else {
+                            self.a.add_ri(true, SP_REG, imm as i32);
+                        }
+                        if imm & 15 != 0 {
+                            self.sp_aligned_known = false;
+                        }
+                    }
+                    return false;
+                }
                 self.read_sp_into(rn, Reg::Rax, None);
                 if sub {
                     self.a.sub_ri(wide, Reg::Rax, imm as i32);
@@ -3096,13 +3131,21 @@ impl T1Env<'_> {
         match wb {
             WritebackKind::None => {}
             WritebackKind::Pre(rn) => {
-                self.a.mov_mr(true, CPU_REG, gpr_off(rn), Reg::Rdx);
+                if rn == 31 {
+                    self.a.mov_rr(true, SP_REG, Reg::Rdx);
+                } else {
+                    self.a.mov_mr(true, CPU_REG, gpr_off(rn), Reg::Rdx);
+                }
             }
             WritebackKind::Post(rn, offset) => {
                 if offset != 0 {
                     self.a.add_ri(true, Reg::Rdx, offset);
                 }
-                self.a.mov_mr(true, CPU_REG, gpr_off(rn), Reg::Rdx);
+                if rn == 31 {
+                    self.a.mov_rr(true, SP_REG, Reg::Rdx);
+                } else {
+                    self.a.mov_mr(true, CPU_REG, gpr_off(rn), Reg::Rdx);
+                }
             }
         }
         self.emit_insn_pc(Reg::Rax, idx + 1);
