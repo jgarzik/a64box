@@ -59,10 +59,10 @@ pub const FLAG_DZE: u8 = 1 << 5;
 pub const FLAG_CRYPTO: u8 = 1 << 6;
 pub const FLAG_EL0_VCT: u8 = 1 << 7;
 
-const MAX_BLOCKS: usize = 4;
-const MAX_INSNS: usize = 64;
-const MAX_DIRECT_EXITS: usize = 4;
-const MAX_RSB_SLOTS: usize = 8;
+const MAX_BLOCKS: usize = 24;
+const MAX_INSNS: usize = 384;
+const MAX_DIRECT_EXITS: usize = 8;
+const MAX_RSB_SLOTS: usize = 16;
 
 // Internal exit-hint codes passed to `exit_blk` in the `ret_code` parameter.
 // All continue/hint codes satisfy `(code & 3) == 0` so `ret_blk` masks with
@@ -148,7 +148,7 @@ impl Default for Compiler {
         Self {
             ctx: Context::new(),
             fbc: FunctionBuilderContext::new(),
-            final_buf: Vec::with_capacity(2048),
+            final_buf: Vec::with_capacity(4096),
         }
     }
 }

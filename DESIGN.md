@@ -257,8 +257,8 @@ Current T2 architecture:
   lazily-spawned background worker pool (1–8 threads, bounded 512-job queue)
   without stalling the vCPU.
 - **Multi-block intra-page regions, SSA promotion & tail-call chaining (`lift.rs`, `simd_lift.rs`).**
-  Regions lift up to 4 basic blocks / 64 instructions within one 4 KiB
-  page using Cranelift `opt_level = "none"` (measured faster end-to-end
+  T2 regions lift up to 24 basic blocks / 384 instructions within one 4 KiB
+  page (while T1 stays compact at 4 blocks / 64 instructions) using Cranelift `opt_level = "none"` (measured faster end-to-end
   than `"speed"` due to ~2× lower compile cost and less host spilling) and
   `CallConv::Tail` (with frame pointers enabled). Used GPRs (`X0..X30`),
   `SP`, `NZCV`, and vector registers (`V0..V31` as `I8X16` in host XMM
