@@ -3338,4 +3338,157 @@ mod tests {
         );
         assert_ne!(st.rsb[1].meta, 0, "RSB entry on other page preserved");
     }
+
+    #[test]
+    fn jit_memory_run_tlb_fusion_and_midrun_faults() {
+        // 1. Same-page fused prologue/epilogue (Pre + Offset + Post), vector pair run,
+        //    and load-clobbers-base boundary must match T0 bit-for-bit in T2.
+        let run = |mode: JitMode| {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.sys.cpacr = 3 << 20;
+            cpu.sp = 0x4002_0080;
+            cpu.x[0] = 0x4002_1000;
+            cpu.x[19] = 0x1111_2222_3333_4444;
+            cpu.x[20] = 0x5555_6666_7777_8888;
+            cpu.x[21] = 0x9999_aaaa_bbbb_cccc;
+            cpu.x[22] = 0xdddd_eeee_ffff_0001;
+            cpu.x[23] = 0x0123_4567_89ab_cdef;
+            cpu.x[29] = 0xaaaa_bbbb_cccc_dddd;
+            cpu.x[30] = 0x1234_5678_9abc_def0;
+            // Pointer chain for base-clobber test at 0x4002_2000 -> 0x4002_2080.
+            cpu.x[3] = 0x4002_2000;
+            board
+                .ram
+                .write_bytes(0x4002_2000, &0xdead_beef_0000_0001u64.to_le_bytes())
+                .unwrap();
+            board
+                .ram
+                .write_bytes(0x4002_2008, &0x4002_2080u64.to_le_bytes())
+                .unwrap();
+            board
+                .ram
+                .write_bytes(0x4002_2080, &0xcafe_babe_1234_5678u64.to_le_bytes())
+                .unwrap();
+            cpu.v[0] = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
+            cpu.v[1] = 0x1112_1314_1516_1718_191a_1b1c_1d1e_1f20;
+            cpu.v[2] = 0x2122_2324_2526_2728_292a_2b2c_2d2e_2f30;
+            cpu.v[3] = 0x3132_3334_3536_3738_393a_3b3c_3d3e_3f40;
+
+            let prog = [
+                // Fused 4-insn store prologue (Pre on SP + 2 Offset STPs + Offset STR)
+                0xa9bc_7bfd_u32, // stp x29, x30, [sp, #-64]!
+                0xa901_53f3,     // stp x19, x20, [sp, #16]
+                0xa902_5bf5,     // stp x21, x22, [sp, #32]
+                0xf900_1bf7,     // str x23, [sp, #48]
+                // Clobber registers so epilogue must actually reload them
+                0xd280_0013, // mov x19, #0
+                0xd280_0014, // mov x20, #0
+                0xd280_0015, // mov x21, #0
+                0xd280_0016, // mov x22, #0
+                0xd280_0017, // mov x23, #0
+                0xd280_001d, // mov x29, #0
+                0xd280_001e, // mov x30, #0
+                // Fused 4-insn load epilogue (2 Offset LDPs + Offset LDR + Post LDP on SP)
+                0xa941_53f3, // ldp x19, x20, [sp, #16]
+                0xa942_5bf5, // ldp x21, x22, [sp, #32]
+                0xf940_1bf7, // ldr x23, [sp, #48]
+                0xa8c4_7bfd, // ldp x29, x30, [sp], #64
+                // Fused vector STP + LDP run
+                0xad00_0400, // stp q0, q1, [x0]
+                0xad01_0c02, // stp q2, q3, [x0, #32]
+                0xad40_1404, // ldp q4, q5, [x0]
+                0xad41_1c06, // ldp q6, q7, [x0, #32]
+                // Base-register clobber boundary: `ldr x3, [x3, #8]` must stop the run!
+                0xf940_0062, // ldr x2, [x3, #0]
+                0xf940_0463, // ldr x3, [x3, #8]  (clobbers x3 -> 0x4002_2080)
+                0xf940_0064, // ldr x4, [x3, #0]  (must read from 0x4002_2080!)
+                // PSCI poweroff
+                0xd2b0_8000,
+                0xf280_0100,
+                0xd400_0002,
+            ];
+            write_words(&board, 0x4000_0000, &prog);
+            cpu.run(&board);
+            (
+                cpu.sp,
+                [
+                    cpu.x[2], cpu.x[3], cpu.x[4], cpu.x[19], cpu.x[20], cpu.x[21], cpu.x[22],
+                    cpu.x[23], cpu.x[29], cpu.x[30],
+                ],
+                [cpu.v[4], cpu.v[5], cpu.v[6], cpu.v[7]],
+            )
+        };
+        let t0 = run(JitMode::Off);
+        let t2 = run(JitMode::Sync);
+        assert_eq!(t2, t0, "T2 memory-run TLB fusion must match T0 bit-for-bit");
+        assert_eq!(t2.0, 0x4002_0080);
+        assert_eq!(t2.1[2], 0xcafe_babe_1234_5678);
+
+        // 2. Cross-page mid-run abort precision: 3-insn store run crossing end of 1 MiB RAM
+        //    must commit stores 0 and 1 and fault precisely on store 2.
+        {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = JitMode::Sync;
+            cpu.sys.vbar = 0x4000_8000;
+            cpu.sp = 0x400f_ffe0; // 32B before end of RAM (0x4010_0000)
+            cpu.x[1] = 0x1111;
+            cpu.x[2] = 0x2222;
+            cpu.x[3] = 0x3333;
+            cpu.x[4] = 0x4444;
+            cpu.x[5] = 0x5555;
+            cpu.x[6] = 0x6666;
+            let prog = [
+                0xa900_0be1u32, // 0x00: stp x1, x2, [sp, #0]  (valid)
+                0xa901_13e3,    // 0x04: stp x3, x4, [sp, #16] (valid)
+                0xa902_1be5,    // 0x08: stp x5, x6, [sp, #32] (unmapped -> Data Abort!)
+            ];
+            let vector = [0xd2b0_8000u32, 0xf280_0100, 0xd400_0002];
+            write_words(&board, 0x4000_0000, &prog);
+            write_words(&board, 0x4000_8200, &vector);
+            cpu.run(&board);
+            assert_eq!(cpu.sys.esr >> 26, 0x25);
+            assert_eq!(cpu.sys.elr, 0x4000_0008, "must fault on 3rd store");
+            assert_eq!(cpu.sys.far, 0x4010_0000);
+            assert_eq!(board.ram.read_u64(0x400f_ffe0), Some(0x1111));
+            assert_eq!(board.ram.read_u64(0x400f_ffe8), Some(0x2222));
+            assert_eq!(board.ram.read_u64(0x400f_fff0), Some(0x3333));
+            assert_eq!(board.ram.read_u64(0x400f_fff8), Some(0x4444));
+        }
+
+        // 3. Cross-page mid-run load abort with Post-index on the faulting 2nd insn:
+        //    1st load commits, 2nd load faults without mutating dst regs or base SP.
+        {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = JitMode::Sync;
+            cpu.sys.vbar = 0x4000_8000;
+            cpu.sp = 0x400f_fff0; // 16B before end of RAM
+            board
+                .ram
+                .write_bytes(0x400f_fff0, &0xaaaa_1111u64.to_le_bytes())
+                .unwrap();
+            board
+                .ram
+                .write_bytes(0x400f_fff8, &0xbbbb_2222u64.to_le_bytes())
+                .unwrap();
+            cpu.x[3] = 0xdead;
+            cpu.x[4] = 0xbeef;
+            let prog = [
+                0xa940_0be1u32, // 0x00: ldp x1, x2, [sp, #0]  (valid -> commits)
+                0xa941_13e3,    // 0x04: ldp x3, x4, [sp, #16] (unmapped -> faults!)
+            ];
+            let vector = [0xd2b0_8000u32, 0xf280_0100, 0xd400_0002];
+            write_words(&board, 0x4000_0000, &prog);
+            write_words(&board, 0x4000_8200, &vector);
+            cpu.run(&board);
+            assert_eq!(cpu.sys.esr >> 26, 0x25);
+            assert_eq!(cpu.sys.elr, 0x4000_0004);
+            assert_eq!(cpu.sys.far, 0x4010_0000);
+            assert_eq!(cpu.x[1], 0xaaaa_1111);
+            assert_eq!(cpu.x[2], 0xbbbb_2222);
+            assert_eq!(cpu.x[3], 0xdead);
+            assert_eq!(cpu.x[4], 0xbeef);
+            assert_eq!(cpu.sp, 0x400f_fff0);
+        }
+    }
 }

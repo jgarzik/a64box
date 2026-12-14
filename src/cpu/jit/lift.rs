@@ -1890,6 +1890,487 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             .brif(hit, hit_blk, &[host.into()], miss_blk, &[]);
     }
 
+    /// Extends a zero-extended raw loaded `I64` according to `size` and `data`.
+    fn emit_extend_loaded(&mut self, loaded: Value, size: u8, data: Data) -> Value {
+        match data {
+            Data::Zero => loaded,
+            Data::Sign64 => match size {
+                0 => {
+                    let v = self.b.ins().ireduce(I8, loaded);
+                    self.b.ins().sextend(I64, v)
+                }
+                1 => {
+                    let v = self.b.ins().ireduce(I16, loaded);
+                    self.b.ins().sextend(I64, v)
+                }
+                2 => {
+                    let v = self.b.ins().ireduce(I32, loaded);
+                    self.b.ins().sextend(I64, v)
+                }
+                _ => loaded,
+            },
+            Data::Sign32 => {
+                let s32 = match size {
+                    0 => {
+                        let v = self.b.ins().ireduce(I8, loaded);
+                        self.b.ins().sextend(I32, v)
+                    }
+                    1 => {
+                        let v = self.b.ins().ireduce(I16, loaded);
+                        self.b.ins().sextend(I32, v)
+                    }
+                    _ => self.b.ins().ireduce(I32, loaded),
+                };
+                self.b.ins().uextend(I64, s32)
+            }
+            Data::Vector => unreachable!(),
+        }
+    }
+
+    /// Emits a single-TLB-probe fast path for a fused same-base memory run,
+    /// falling back to per-instruction slow helpers on TLB miss, page crossing,
+    /// MMIO, or code-page writes so faults and writebacks remain 100% exact.
+    fn emit_mem_run(&mut self, run: &MemRun, first_pos: InsnPos) {
+        let base = self.emit_base(run.rn, first_pos);
+        let eff_base = if let Some(po) = run.pre_off {
+            self.b.ins().iadd_imm_s(base, po)
+        } else {
+            base
+        };
+        let va_min = if run.min_off == 0 {
+            eff_base
+        } else {
+            self.b.ins().iadd_imm_s(eff_base, run.min_off)
+        };
+        let final_wb = match (run.pre_off, run.post_off) {
+            (_, Some(po)) => Some(self.b.ins().iadd_imm_s(eff_base, po)),
+            (Some(_), None) => Some(eff_base),
+            (None, None) => None,
+        };
+        let user = self.user();
+        let access = if run.is_write {
+            Access::Write
+        } else {
+            Access::Read
+        };
+
+        let saved_pf = self.pending_flags;
+        let hit_blk = self.b.create_block();
+        self.b.append_block_param(hit_blk, I64);
+        let miss_blk = self.b.create_block();
+        let merge_blk = self.b.create_block();
+        self.b.set_cold_block(miss_blk);
+
+        self.emit_tlb_probe(va_min, run.span, access, user, hit_blk, miss_blk);
+
+        // Fast path: all `run.len` accesses lie on one verified host RAM page.
+        self.b.switch_to_block(hit_blk);
+        let host = self.b.block_params(hit_blk)[0];
+        let mem = MemFlagsData::trusted();
+        for item in &run.items[..run.len] {
+            let delta = (item.off - run.min_off) as i32;
+            match item.op {
+                MemRunOp::Load { size, data, rt } => {
+                    if data == Data::Vector {
+                        let v = match size {
+                            0 => {
+                                let x = self.b.ins().load(I8, mem, host, delta);
+                                let lo = self.b.ins().uextend(I64, x);
+                                let v64 = self.b.ins().scalar_to_vector(I64X2, lo);
+                                self.vcast(v64, I8X16)
+                            }
+                            1 => {
+                                let x = self.b.ins().load(I16, mem, host, delta);
+                                let lo = self.b.ins().uextend(I64, x);
+                                let v64 = self.b.ins().scalar_to_vector(I64X2, lo);
+                                self.vcast(v64, I8X16)
+                            }
+                            2 => {
+                                let x = self.b.ins().load(I32, mem, host, delta);
+                                let lo = self.b.ins().uextend(I64, x);
+                                let v64 = self.b.ins().scalar_to_vector(I64X2, lo);
+                                self.vcast(v64, I8X16)
+                            }
+                            3 => {
+                                let lo = self.b.ins().load(I64, mem, host, delta);
+                                let v64 = self.b.ins().scalar_to_vector(I64X2, lo);
+                                self.vcast(v64, I8X16)
+                            }
+                            _ => self.b.ins().load(I8X16, mem, host, delta),
+                        };
+                        self.set_vec(rt, v);
+                    } else {
+                        let raw = match size {
+                            0 => {
+                                let x = self.b.ins().load(I8, mem, host, delta);
+                                self.b.ins().uextend(I64, x)
+                            }
+                            1 => {
+                                let x = self.b.ins().load(I16, mem, host, delta);
+                                self.b.ins().uextend(I64, x)
+                            }
+                            2 => {
+                                let x = self.b.ins().load(I32, mem, host, delta);
+                                self.b.ins().uextend(I64, x)
+                            }
+                            _ => self.b.ins().load(I64, mem, host, delta),
+                        };
+                        let val = self.emit_extend_loaded(raw, size, data);
+                        self.set_reg(rt, val);
+                    }
+                }
+                MemRunOp::LoadPair {
+                    size,
+                    data,
+                    rt,
+                    rt2,
+                } => {
+                    if data == Data::Vector {
+                        let (v1, v2) = match size {
+                            2 => {
+                                let a = self.b.ins().load(I32, mem, host, delta);
+                                let b = self.b.ins().load(I32, mem, host, delta + 4);
+                                let a64 = self.b.ins().uextend(I64, a);
+                                let b64 = self.b.ins().uextend(I64, b);
+                                let av = self.b.ins().scalar_to_vector(I64X2, a64);
+                                let bv = self.b.ins().scalar_to_vector(I64X2, b64);
+                                (self.vcast(av, I8X16), self.vcast(bv, I8X16))
+                            }
+                            3 => {
+                                let a = self.b.ins().load(I64, mem, host, delta);
+                                let b = self.b.ins().load(I64, mem, host, delta + 8);
+                                let av = self.b.ins().scalar_to_vector(I64X2, a);
+                                let bv = self.b.ins().scalar_to_vector(I64X2, b);
+                                (self.vcast(av, I8X16), self.vcast(bv, I8X16))
+                            }
+                            _ => {
+                                let a = self.b.ins().load(I8X16, mem, host, delta);
+                                let b = self.b.ins().load(I8X16, mem, host, delta + 16);
+                                (a, b)
+                            }
+                        };
+                        self.set_vec(rt, v1);
+                        self.set_vec(rt2, v2);
+                    } else {
+                        let (v1, v2) = if size == 2 {
+                            let a = self.b.ins().load(I32, mem, host, delta);
+                            let b = self.b.ins().load(I32, mem, host, delta + 4);
+                            if data == Data::Sign64 {
+                                (self.b.ins().sextend(I64, a), self.b.ins().sextend(I64, b))
+                            } else {
+                                (self.b.ins().uextend(I64, a), self.b.ins().uextend(I64, b))
+                            }
+                        } else {
+                            let a = self.b.ins().load(I64, mem, host, delta);
+                            let b = self.b.ins().load(I64, mem, host, delta + 8);
+                            (a, b)
+                        };
+                        self.set_reg(rt, v1);
+                        self.set_reg(rt2, v2);
+                    }
+                }
+                MemRunOp::Store { size, vector, rt } => {
+                    if vector {
+                        let vval = self.get_vec(rt);
+                        match size {
+                            0 => {
+                                let lo = self.b.ins().extractlane(vval, 0);
+                                self.b.ins().store(mem, lo, host, delta);
+                            }
+                            1 => {
+                                let v64 = self.vcast(vval, I64X2);
+                                let lo = self.b.ins().extractlane(v64, 0);
+                                let v16 = self.b.ins().ireduce(I16, lo);
+                                self.b.ins().store(mem, v16, host, delta);
+                            }
+                            2 => {
+                                let v64 = self.vcast(vval, I64X2);
+                                let lo = self.b.ins().extractlane(v64, 0);
+                                let v32 = self.b.ins().ireduce(I32, lo);
+                                self.b.ins().store(mem, v32, host, delta);
+                            }
+                            3 => {
+                                let v64 = self.vcast(vval, I64X2);
+                                let lo = self.b.ins().extractlane(v64, 0);
+                                self.b.ins().store(mem, lo, host, delta);
+                            }
+                            _ => {
+                                self.b.ins().store(mem, vval, host, delta);
+                            }
+                        }
+                    } else {
+                        let value = self.get_reg(rt);
+                        match size {
+                            0 => {
+                                let v = self.b.ins().ireduce(I8, value);
+                                self.b.ins().store(mem, v, host, delta);
+                            }
+                            1 => {
+                                let v = self.b.ins().ireduce(I16, value);
+                                self.b.ins().store(mem, v, host, delta);
+                            }
+                            2 => {
+                                let v = self.b.ins().ireduce(I32, value);
+                                self.b.ins().store(mem, v, host, delta);
+                            }
+                            _ => {
+                                self.b.ins().store(mem, value, host, delta);
+                            }
+                        }
+                    }
+                }
+                MemRunOp::StorePair {
+                    size,
+                    vector,
+                    rt,
+                    rt2,
+                } => {
+                    if vector {
+                        let v1 = self.get_vec(rt);
+                        let v2 = self.get_vec(rt2);
+                        match size {
+                            2 => {
+                                let a64 = self.vcast(v1, I64X2);
+                                let b64 = self.vcast(v2, I64X2);
+                                let a = self.b.ins().extractlane(a64, 0);
+                                let b = self.b.ins().extractlane(b64, 0);
+                                let a32 = self.b.ins().ireduce(I32, a);
+                                let b32 = self.b.ins().ireduce(I32, b);
+                                self.b.ins().store(mem, a32, host, delta);
+                                self.b.ins().store(mem, b32, host, delta + 4);
+                            }
+                            3 => {
+                                let a64 = self.vcast(v1, I64X2);
+                                let b64 = self.vcast(v2, I64X2);
+                                let a = self.b.ins().extractlane(a64, 0);
+                                let b = self.b.ins().extractlane(b64, 0);
+                                self.b.ins().store(mem, a, host, delta);
+                                self.b.ins().store(mem, b, host, delta + 8);
+                            }
+                            _ => {
+                                self.b.ins().store(mem, v1, host, delta);
+                                self.b.ins().store(mem, v2, host, delta + 16);
+                            }
+                        }
+                    } else {
+                        let v1 = self.get_reg(rt);
+                        let v2 = self.get_reg(rt2);
+                        if size == 2 {
+                            let a = self.b.ins().ireduce(I32, v1);
+                            let b = self.b.ins().ireduce(I32, v2);
+                            self.b.ins().store(mem, a, host, delta);
+                            self.b.ins().store(mem, b, host, delta + 4);
+                        } else {
+                            self.b.ins().store(mem, v1, host, delta);
+                            self.b.ins().store(mem, v2, host, delta + 8);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(wb) = final_wb {
+            self.set_reg_sp(run.rn, wb);
+        }
+        self.b.ins().jump(merge_blk, &[]);
+
+        // Cold path: execute each instruction in exact order via slow helpers
+        // without extra TLB probes so faults, SMC, MMIO, and writebacks are exact.
+        self.b.switch_to_block(miss_blk);
+        self.pending_flags = saved_pf;
+        for (k, item) in run.items[..run.len].iter().enumerate() {
+            let pos_k = InsnPos {
+                idx: first_pos.idx + k,
+                retired_before: first_pos.retired_before + (k as i64),
+            };
+            let va_k = if item.off == 0 {
+                eff_base
+            } else {
+                self.b.ins().iadd_imm_s(eff_base, item.off)
+            };
+            let wb_k = if k == 0 && run.pre_off.is_some() {
+                Some((run.rn, eff_base))
+            } else if k + 1 == run.len && run.post_off.is_some() {
+                final_wb.map(|wb| (run.rn, wb))
+            } else {
+                None
+            };
+            let user_v = self.b.ins().iconst(I64, user as i64);
+
+            match item.op {
+                MemRunOp::Load { size, data, rt } => {
+                    let bytes = 1i64 << size;
+                    let size_v = self.b.ins().iconst(I64, bytes);
+                    let ok_blk = self.b.create_block();
+                    self.b.set_cold_block(ok_blk);
+                    if data == Data::Vector {
+                        let rt_v = self.b.ins().iconst(I64, rt as i64);
+                        let status = self.emit_helper_call(
+                            HelperSig::R6,
+                            jit_vload_slow as *const () as usize,
+                            &[self.cpu_ptr, self.board_ptr, va_k, size_v, rt_v, user_v],
+                        );
+                        self.emit_fault_check(status, pos_k, ok_blk);
+                        self.b.switch_to_block(ok_blk);
+                        self.reload_vec(rt);
+                    } else {
+                        let slot = self.out_slot();
+                        let out_ptr = self.b.ins().stack_addr(I64, slot, 0);
+                        let status = self.emit_helper_call(
+                            HelperSig::R6,
+                            jit_load_slow as *const () as usize,
+                            &[self.cpu_ptr, self.board_ptr, va_k, size_v, user_v, out_ptr],
+                        );
+                        self.emit_fault_check(status, pos_k, ok_blk);
+                        self.b.switch_to_block(ok_blk);
+                        let raw = self.b.ins().stack_load(I64, I64, slot, 0);
+                        let val = self.emit_extend_loaded(raw, size, data);
+                        self.set_reg(rt, val);
+                    }
+                    if let Some((rn, wb)) = wb_k {
+                        self.set_reg_sp(rn, wb);
+                    }
+                }
+                MemRunOp::LoadPair {
+                    size,
+                    data,
+                    rt,
+                    rt2,
+                } => {
+                    let size_v = self.b.ins().iconst(I64, size as i64);
+                    let ok_blk = self.b.create_block();
+                    self.b.set_cold_block(ok_blk);
+                    if data == Data::Vector {
+                        let rt_v = self.b.ins().iconst(I64, rt as i64);
+                        let rt2_v = self.b.ins().iconst(I64, rt2 as i64);
+                        let status = self.emit_helper_call(
+                            HelperSig::R7,
+                            jit_vldp_slow as *const () as usize,
+                            &[
+                                self.cpu_ptr,
+                                self.board_ptr,
+                                va_k,
+                                size_v,
+                                rt_v,
+                                rt2_v,
+                                user_v,
+                            ],
+                        );
+                        self.emit_fault_check(status, pos_k, ok_blk);
+                        self.b.switch_to_block(ok_blk);
+                        self.reload_vec(rt);
+                        self.reload_vec(rt2);
+                    } else {
+                        let slot = self.out_slot();
+                        let out_ptr = self.b.ins().stack_addr(I64, slot, 0);
+                        let sign_v = self.b.ins().iconst(I64, (data == Data::Sign64) as i64);
+                        let status = self.emit_helper_call(
+                            HelperSig::R7,
+                            jit_ldp_slow as *const () as usize,
+                            &[
+                                self.cpu_ptr,
+                                self.board_ptr,
+                                va_k,
+                                size_v,
+                                sign_v,
+                                user_v,
+                                out_ptr,
+                            ],
+                        );
+                        self.emit_fault_check(status, pos_k, ok_blk);
+                        self.b.switch_to_block(ok_blk);
+                        let r1 = self.b.ins().stack_load(I64, I64, slot, 0);
+                        let r2 = self.b.ins().stack_load(I64, I64, slot, 8);
+                        self.set_reg(rt, r1);
+                        self.set_reg(rt2, r2);
+                    }
+                    if let Some((rn, wb)) = wb_k {
+                        self.set_reg_sp(rn, wb);
+                    }
+                }
+                MemRunOp::Store { size, vector, rt } => {
+                    let bytes = 1i64 << size;
+                    let size_v = self.b.ins().iconst(I64, bytes);
+                    let ok_blk = self.b.create_block();
+                    self.b.set_cold_block(ok_blk);
+                    let status = if vector {
+                        self.flush_vec(rt);
+                        let rt_v = self.b.ins().iconst(I64, rt as i64);
+                        self.emit_helper_call(
+                            HelperSig::R6,
+                            jit_vstore_slow as *const () as usize,
+                            &[self.cpu_ptr, self.board_ptr, va_k, size_v, rt_v, user_v],
+                        )
+                    } else {
+                        let val = self.get_reg(rt);
+                        self.emit_helper_call(
+                            HelperSig::R6,
+                            jit_store_slow as *const () as usize,
+                            &[self.cpu_ptr, self.board_ptr, va_k, size_v, val, user_v],
+                        )
+                    };
+                    self.emit_store_slow_epilogue(status, wb_k, pos_k, ok_blk);
+                    self.b.switch_to_block(ok_blk);
+                    if let Some((rn, wb)) = wb_k {
+                        self.set_reg_sp(rn, wb);
+                    }
+                }
+                MemRunOp::StorePair {
+                    size,
+                    vector,
+                    rt,
+                    rt2,
+                } => {
+                    let size_v = self.b.ins().iconst(I64, size as i64);
+                    let ok_blk = self.b.create_block();
+                    self.b.set_cold_block(ok_blk);
+                    let status = if vector {
+                        self.flush_vec(rt);
+                        if rt2 != rt {
+                            self.flush_vec(rt2);
+                        }
+                        let rt_v = self.b.ins().iconst(I64, rt as i64);
+                        let rt2_v = self.b.ins().iconst(I64, rt2 as i64);
+                        self.emit_helper_call(
+                            HelperSig::R7,
+                            jit_vstp_slow as *const () as usize,
+                            &[
+                                self.cpu_ptr,
+                                self.board_ptr,
+                                va_k,
+                                size_v,
+                                rt_v,
+                                rt2_v,
+                                user_v,
+                            ],
+                        )
+                    } else {
+                        let v1 = self.get_reg(rt);
+                        let v2 = self.get_reg(rt2);
+                        self.emit_helper_call(
+                            HelperSig::R7,
+                            jit_stp_slow as *const () as usize,
+                            &[self.cpu_ptr, self.board_ptr, va_k, size_v, v1, v2, user_v],
+                        )
+                    };
+                    self.emit_store_slow_epilogue(status, wb_k, pos_k, ok_blk);
+                    self.b.switch_to_block(ok_blk);
+                    if let Some((rn, wb)) = wb_k {
+                        self.set_reg_sp(rn, wb);
+                    }
+                }
+            }
+        }
+        self.b.ins().jump(merge_blk, &[]);
+
+        self.b.switch_to_block(merge_blk);
+        self.pending_flags = saved_pf;
+        if run.rn == 31 && final_wb.is_some() {
+            let aligned_wb =
+                (run.pre_off.unwrap_or(0) & 15 == 0) && (run.post_off.unwrap_or(0) & 15 == 0);
+            self.sp_aligned_known = self.sp_aligned_known && aligned_wb;
+        }
+    }
+
     pub(super) fn emit_load_value(
         &mut self,
         va: Value,
@@ -4169,6 +4650,242 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     }
 }
 
+/// Maximum consecutive same-base memory instructions fused under one TLB probe.
+const MAX_MEM_RUN: usize = 8;
+
+#[derive(Clone, Copy)]
+enum MemRunOp {
+    Load {
+        size: u8,
+        data: Data,
+        rt: u8,
+    },
+    LoadPair {
+        size: u8,
+        data: Data,
+        rt: u8,
+        rt2: u8,
+    },
+    Store {
+        size: u8,
+        vector: bool,
+        rt: u8,
+    },
+    StorePair {
+        size: u8,
+        vector: bool,
+        rt: u8,
+        rt2: u8,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct MemRunItem {
+    op: MemRunOp,
+    /// Byte offset relative to `eff_base` (post-`Pre` base if `pre_off.is_some()`).
+    off: i64,
+}
+
+struct MemRun {
+    is_write: bool,
+    rn: u8,
+    pre_off: Option<i64>,
+    post_off: Option<i64>,
+    min_off: i64,
+    span: i64,
+    items: [MemRunItem; MAX_MEM_RUN],
+    len: usize,
+}
+
+/// Decodes an immediate-offset `Load`/`LoadPair`/`Store`/`StorePair` eligible
+/// for memory-run TLB fusion into `(is_write, rn, index, offset, width, op)`.
+#[inline]
+fn decode_mem_run_insn(insn: Insn) -> Option<(bool, u8, Index, i64, i64, MemRunOp)> {
+    match insn {
+        Insn::Load {
+            size,
+            data,
+            rt,
+            rn,
+            address: Address::Immediate { offset, index },
+            unprivileged: false,
+        } => Some((
+            false,
+            rn,
+            index,
+            offset as i64,
+            1i64 << size,
+            MemRunOp::Load { size, data, rt },
+        )),
+        Insn::LoadPair {
+            size,
+            data,
+            rt,
+            rt2,
+            rn,
+            offset,
+            index,
+        } => Some((
+            false,
+            rn,
+            index,
+            offset as i64,
+            2i64 << size,
+            MemRunOp::LoadPair {
+                size,
+                data,
+                rt,
+                rt2,
+            },
+        )),
+        Insn::Store {
+            size,
+            vector,
+            rt,
+            rn,
+            address: Address::Immediate { offset, index },
+            unprivileged: false,
+        } => Some((
+            true,
+            rn,
+            index,
+            offset as i64,
+            1i64 << size,
+            MemRunOp::Store { size, vector, rt },
+        )),
+        Insn::StorePair {
+            size,
+            vector,
+            rt,
+            rt2,
+            rn,
+            offset,
+            index,
+        } => Some((
+            true,
+            rn,
+            index,
+            offset as i64,
+            2i64 << size,
+            MemRunOp::StorePair {
+                size,
+                vector,
+                rt,
+                rt2,
+            },
+        )),
+        _ => None,
+    }
+}
+
+#[inline]
+fn mem_op_touches_scalar_reg(op: MemRunOp, reg: u8) -> bool {
+    if reg >= 31 {
+        return false;
+    }
+    match op {
+        MemRunOp::Load { data, rt, .. } => data != Data::Vector && rt == reg,
+        MemRunOp::LoadPair { data, rt, rt2, .. } => {
+            data != Data::Vector && (rt == reg || rt2 == reg)
+        }
+        MemRunOp::Store { vector, rt, .. } => !vector && rt == reg,
+        MemRunOp::StorePair {
+            vector, rt, rt2, ..
+        } => !vector && (rt == reg || rt2 == reg),
+    }
+}
+
+/// Detects a run of 2..=`MAX_MEM_RUN` consecutive same-base, same-direction
+/// memory accesses within `[idx .. blk_end)` whose combined byte span fits on
+/// a single 4 KiB page (`span <= 4096`), amortizing software TLB probes across
+/// stack prologues/epilogues and struct copies while preserving exact fault,
+/// writeback, SP-alignment, and MMIO semantics on the cold miss path.
+fn detect_mem_run(insns: &[Insn; 1024], idx: usize, blk_end: usize, flags: u8) -> Option<MemRun> {
+    if idx + 1 >= blk_end {
+        return None;
+    }
+    let (is_write, rn, idx0, off0, w0, op0) = decode_mem_run_insn(insns[idx])?;
+    let (pre_off, item0_off) = match idx0 {
+        Index::Offset => (None, off0),
+        Index::Pre => {
+            // Preserve SP 16-byte alignment across subsequent accesses when SP alignment is active.
+            if rn == 31 && (flags & FLAG_SP_ALIGN) != 0 && (off0 & 15) != 0 {
+                return None;
+            }
+            // Avoid aliasing a pre-indexed non-SP base register with the stored value itself.
+            if is_write && mem_op_touches_scalar_reg(op0, rn) {
+                return None;
+            }
+            (Some(off0), 0)
+        }
+        Index::Post => return None,
+    };
+    // A load overwriting the base register terminates the run immediately (len == 1).
+    if !is_write && mem_op_touches_scalar_reg(op0, rn) {
+        return None;
+    }
+
+    let mut items = [MemRunItem {
+        op: op0,
+        off: item0_off,
+    }; MAX_MEM_RUN];
+    let mut len = 1usize;
+    let mut min_off = item0_off;
+    let mut max_end = item0_off + w0 - 1;
+    let mut post_off = None;
+
+    let max_k = (blk_end - idx).min(MAX_MEM_RUN);
+    for k in 1..max_k {
+        let Some((wk, rnk, idxk, offk, widthk, opk)) = decode_mem_run_insn(insns[idx + k]) else {
+            break;
+        };
+        if wk != is_write || rnk != rn {
+            break;
+        }
+        let (item_off, is_post) = match idxk {
+            Index::Offset => (offk, false),
+            Index::Post => (0, true),
+            Index::Pre => break,
+        };
+        if is_write && pre_off.is_some() && mem_op_touches_scalar_reg(opk, rn) {
+            break;
+        }
+        let new_min = min_off.min(item_off);
+        let new_max_end = max_end.max(item_off + widthk - 1);
+        if new_max_end - new_min + 1 > 4096 {
+            break;
+        }
+        items[len] = MemRunItem {
+            op: opk,
+            off: item_off,
+        };
+        len += 1;
+        min_off = new_min;
+        max_end = new_max_end;
+        if is_post {
+            post_off = Some(offk);
+            break;
+        }
+        if !is_write && mem_op_touches_scalar_reg(opk, rn) {
+            break;
+        }
+    }
+
+    if len < 2 {
+        return None;
+    }
+    Some(MemRun {
+        is_write,
+        rn,
+        pre_off,
+        post_off,
+        min_off,
+        span: max_end - min_off + 1,
+        items,
+        len,
+    })
+}
+
 /// Recognizes adjacent canonical ARMv8 AES round pairs inside the same basic
 /// block: `AESE Vd, Vn; AESMC Vd, Vd` (`Some((true, rd, rn))`) and
 /// `AESD Vd, Vn; AESIMC Vd, Vd` (`Some((false, rd, rn))`).
@@ -4396,6 +5113,11 @@ impl Compiler {
                         idx,
                         retired_before: (idx - blk.start) as i64,
                     };
+                    if let Some(run) = detect_mem_run(insns, idx, blk.end, flags) {
+                        env.emit_mem_run(&run, pos);
+                        idx += run.len;
+                        continue;
+                    }
                     if env.lift_insn(insns[idx], pos, block_insns, &clif_blocks, insns) {
                         terminated = true;
                         break;

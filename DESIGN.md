@@ -295,15 +295,20 @@ Current T2 architecture:
   `min_normal < |res| < Inf` output bounds (catching before-rounding
   underflow), delegating any edge case to cold C-ABI `fp::*`/`simd::execute`
   helpers without exiting the JIT block.
-- **Inline software TLB & precise fault recovery.** Scalar and vector
-  loads/stores probe `Cpu.tlb` inline with a single branch checking page
-  match and end-of-access page-boundary containment, falling back to C-ABI
+- **Inline software TLB, memory-run fusion & precise fault recovery.** Scalar
+  and vector loads/stores probe `Cpu.tlb` inline with a single branch checking
+  page match and end-of-access page-boundary containment, falling back to C-ABI
   helpers on TLB misses, cross-page accesses, MMIO, code-page writes and
-  atomics. Faulting helpers record `Cpu::pending_fault` and return a fault
-  status to the shared epilogue, which materializes any deferred `NZCV`
+  atomics. Consecutive same-base, same-direction `LDR`/`STR`/`LDP`/`STP` runs
+  (up to 8 instructions, including pre-index prologues and post-index
+  epilogues) are fused in T2 under a single combined-span TLB probe, issuing
+  direct host RAM accesses on hit and delegating sequentially to per-instruction
+  slow helpers on miss so mid-run page-boundary faults, writebacks, MMIO, and
+  SMC remain exact. Faulting helpers record `Cpu::pending_fault` and return a
+  fault status to the shared epilogue, which materializes any deferred `NZCV`
   flags and commits exact pre-instruction architectural state before
-  `handle_fault` delivers the exception — never replaying completed
-  stores, MMIO or atomics.
+  `handle_fault` delivers the exception — never replaying completed stores,
+  MMIO or atomics.
 - **Runtime diagnostics & debug flags.** Only two runtime environment
   variables exist: `ARMEMU_STATS=FILE` writes per-second counters,
   30-second host-time profiles, and bounded top-N fallback opcode
