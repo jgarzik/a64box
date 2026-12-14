@@ -9,7 +9,7 @@
 use crate::dev::virtio::{BlockBackend, RawDisk, SECTOR};
 use crate::io_uring::{IoRing, IoSegment};
 use crate::ram::Ram;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Error, ErrorKind};
 use std::os::fd::AsRawFd;
@@ -70,13 +70,29 @@ pub struct Qcow2Disk {
     l2_entries: usize,
     /// Bounded cache of L2 tables keyed by cluster-aligned file offset.
     l2_cache: HashMap<u64, Vec<u64>>,
+    /// L2 table offsets modified in `l2_cache` pending batched writeback on `flush()`/`Drop`.
+    dirty_l2: HashSet<u64>,
     refcount_table_offset: u64,
     refcount_table: Vec<u64>,
+    /// Bounded cache of refcount blocks keyed by cluster-aligned file offset.
+    rb_cache: HashMap<u64, Vec<u8>>,
+    /// Refcount block offsets modified in `rb_cache` pending batched writeback.
+    dirty_rb: HashSet<u64>,
     refcount_bits: u32,
     refcounts_per_block: u64,
     /// Next free cluster index in the image file (monotonically grows on allocation).
     next_cluster: u64,
+    /// End of preallocated extent in the host file (`FALLOC_FL_KEEP_SIZE`).
+    prealloc_end: u64,
     backing: Option<BackingDisk>,
+}
+
+impl Drop for Qcow2Disk {
+    fn drop(&mut self) {
+        if !self.read_only {
+            let _ = self.flush_metadata();
+        }
+    }
 }
 
 impl Qcow2Disk {
@@ -300,11 +316,15 @@ impl Qcow2Disk {
             l1_table,
             l2_entries,
             l2_cache: HashMap::with_capacity(L2_CACHE_MAX),
+            dirty_l2: HashSet::new(),
             refcount_table_offset,
             refcount_table,
+            rb_cache: HashMap::with_capacity(16),
+            dirty_rb: HashSet::new(),
             refcount_bits,
             refcounts_per_block,
             next_cluster,
+            prealloc_end: file_len,
             backing,
         })
     }
@@ -329,13 +349,85 @@ impl Qcow2Disk {
         self.next_cluster = cluster
             .checked_add(1)
             .ok_or_else(|| Error::new(ErrorKind::OutOfMemory, "qcow2 cluster index overflow"))?;
+        let need_end = offset.saturating_add(self.cluster_size as u64);
+        if need_end > self.prealloc_end {
+            const PREALLOC_CHUNK: u64 = 2 << 20; // 2 MiB contiguous extents
+            let start = self.prealloc_end.max(offset);
+            let len = need_end.saturating_sub(start).max(PREALLOC_CHUNK);
+            if self
+                .ring
+                .fallocate(self.file.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, start, len)
+                .is_ok()
+            {
+                self.prealloc_end = start.saturating_add(len);
+            } else {
+                // Filesystem doesn't support `fallocate`; don't retry every cluster.
+                self.prealloc_end = u64::MAX;
+            }
+        }
         Ok((cluster, offset))
+    }
+
+    fn flush_metadata(&mut self) -> io::Result<()> {
+        if self.dirty_l2.is_empty() && self.dirty_rb.is_empty() {
+            return Ok(());
+        }
+        let mut l2_bufs: Vec<(u64, Vec<u8>)> = Vec::with_capacity(self.dirty_l2.len());
+        for &l2_offset in &self.dirty_l2 {
+            if let Some(entries) = self.l2_cache.get(&l2_offset) {
+                let mut raw = Vec::with_capacity(self.cluster_size);
+                for &e in entries {
+                    raw.extend_from_slice(&e.to_be_bytes());
+                }
+                l2_bufs.push((l2_offset, raw));
+            }
+        }
+        let mut segs: Vec<IoSegment> = Vec::with_capacity(l2_bufs.len() + self.dirty_rb.len());
+        for (off, raw) in &mut l2_bufs {
+            segs.push(IoSegment {
+                ptr: raw.as_mut_ptr(),
+                len: raw.len(),
+                file_offset: *off,
+            });
+        }
+        for &rb_offset in &self.dirty_rb {
+            if let Some(raw) = self.rb_cache.get(&rb_offset) {
+                segs.push(IoSegment {
+                    ptr: raw.as_ptr().cast_mut(),
+                    len: raw.len(),
+                    file_offset: rb_offset,
+                });
+            }
+        }
+        if !segs.is_empty() {
+            // SAFETY: `l2_bufs` and `self.rb_cache` are not mutated during `rw_batch`.
+            unsafe { self.ring.rw_batch(self.file.as_raw_fd(), &segs, true) }?;
+        }
+        self.dirty_l2.clear();
+        self.dirty_rb.clear();
+        Ok(())
+    }
+
+    fn load_rb(&mut self, rb_offset: u64) -> io::Result<&mut Vec<u8>> {
+        self.validate_cluster_offset(rb_offset)?;
+        if !self.rb_cache.contains_key(&rb_offset) {
+            if self.rb_cache.len() >= L2_CACHE_MAX {
+                self.flush_metadata()?;
+                self.rb_cache.clear();
+            }
+            let mut raw = vec![0u8; self.cluster_size];
+            self.ring
+                .read_exact_at(self.file.as_raw_fd(), rb_offset, &mut raw)?;
+            self.rb_cache.insert(rb_offset, raw);
+        }
+        Ok(self.rb_cache.get_mut(&rb_offset).unwrap())
     }
 
     fn load_l2(&mut self, l2_offset: u64) -> io::Result<&[u64]> {
         self.validate_cluster_offset(l2_offset)?;
         if !self.l2_cache.contains_key(&l2_offset) {
             if self.l2_cache.len() >= L2_CACHE_MAX {
+                self.flush_metadata()?;
                 self.l2_cache.clear();
             }
             let mut raw = vec![0u8; self.cluster_size];
@@ -472,44 +564,27 @@ impl Qcow2Disk {
                     1,
                 );
             }
-            let fd = self.file.as_raw_fd();
-            self.ring.write_all_at(fd, rb_offset, &zero_block)?;
+            if self.rb_cache.len() >= L2_CACHE_MAX {
+                self.flush_metadata()?;
+                self.rb_cache.clear();
+            }
+            self.rb_cache.insert(rb_offset, zero_block);
+            self.dirty_rb.insert(rb_offset);
             self.refcount_table[rt_idx] = rb_offset;
             let rt_pos = self
                 .refcount_table_offset
                 .checked_add((rt_idx as u64) * 8)
                 .ok_or_else(|| Error::new(ErrorKind::InvalidData, "refcount table overflow"))?;
             self.ring
-                .write_all_at(fd, rt_pos, &rb_offset.to_be_bytes())?;
+                .write_all_at(self.file.as_raw_fd(), rt_pos, &rb_offset.to_be_bytes())?;
             if rb_cluster / self.refcounts_per_block != rt_idx as u64 {
                 self.set_refcount(rb_cluster, 1)?;
             }
-        } else {
-            self.validate_cluster_offset(rb_offset)?;
         }
-        // Update the entry for `cluster_idx` inside the refcount block.
-        let fd = self.file.as_raw_fd();
-        if self.refcount_bits >= 8 {
-            let bytes = (self.refcount_bits / 8) as usize;
-            let pos = rb_offset
-                .checked_add(rb_idx.saturating_mul(bytes as u64))
-                .ok_or_else(|| Error::new(ErrorKind::InvalidData, "refcount offset overflow"))?;
-            let mut val = [0u8; 8];
-            val[bytes - 1] = value;
-            self.ring.write_all_at(fd, pos, &val[..bytes])?;
-        } else {
-            let per_byte = (8 / self.refcount_bits) as u64;
-            let byte_off = rb_idx / per_byte;
-            let shift = (rb_idx % per_byte) as u32 * self.refcount_bits;
-            let mask = ((1u8 << self.refcount_bits) - 1) << shift;
-            let pos = rb_offset
-                .checked_add(byte_off)
-                .ok_or_else(|| Error::new(ErrorKind::InvalidData, "refcount offset overflow"))?;
-            let mut b = [0u8; 1];
-            self.ring.read_exact_at(fd, pos, &mut b)?;
-            b[0] = (b[0] & !mask) | ((value & ((1u8 << self.refcount_bits) - 1)) << shift);
-            self.ring.write_all_at(fd, pos, &b)?;
-        }
+        let refcount_bits = self.refcount_bits;
+        let rb = self.load_rb(rb_offset)?;
+        set_refcount_in_buf(rb, rb_idx, refcount_bits, value);
+        self.dirty_rb.insert(rb_offset);
         Ok(())
     }
 
@@ -523,34 +598,32 @@ impl Qcow2Disk {
         if rb_offset == 0 {
             return Ok(());
         }
-        self.validate_cluster_offset(rb_offset)?;
-        let fd = self.file.as_raw_fd();
-        if self.refcount_bits >= 8 {
-            let bytes = (self.refcount_bits / 8) as usize;
-            let pos = rb_offset
-                .checked_add(rb_idx.saturating_mul(bytes as u64))
-                .ok_or_else(|| Error::new(ErrorKind::InvalidData, "refcount offset overflow"))?;
-            let mut raw = [0u8; 8];
-            self.ring.read_exact_at(fd, pos, &mut raw[8 - bytes..])?;
-            let cur = u64::from_be_bytes(raw);
-            if cur > 0 {
-                let next = (cur - 1).to_be_bytes();
-                self.ring.write_all_at(fd, pos, &next[8 - bytes..])?;
+        let refcount_bits = self.refcount_bits;
+        let rb = self.load_rb(rb_offset)?;
+        if refcount_bits >= 8 {
+            let bytes = (refcount_bits / 8) as usize;
+            let pos = (rb_idx as usize) * bytes;
+            if pos + bytes <= rb.len() {
+                let mut raw = [0u8; 8];
+                raw[8 - bytes..].copy_from_slice(&rb[pos..pos + bytes]);
+                let cur = u64::from_be_bytes(raw);
+                if cur > 0 {
+                    let next = (cur - 1).to_be_bytes();
+                    rb[pos..pos + bytes].copy_from_slice(&next[8 - bytes..]);
+                    self.dirty_rb.insert(rb_offset);
+                }
             }
         } else {
-            let per_byte = (8 / self.refcount_bits) as u64;
-            let byte_off = rb_idx / per_byte;
-            let shift = (rb_idx % per_byte) as u32 * self.refcount_bits;
-            let field_mask = (1u8 << self.refcount_bits) - 1;
-            let pos = rb_offset
-                .checked_add(byte_off)
-                .ok_or_else(|| Error::new(ErrorKind::InvalidData, "refcount offset overflow"))?;
-            let mut b = [0u8; 1];
-            self.ring.read_exact_at(fd, pos, &mut b)?;
-            let cur = (b[0] >> shift) & field_mask;
-            if cur > 0 {
-                b[0] = (b[0] & !(field_mask << shift)) | ((cur - 1) << shift);
-                self.ring.write_all_at(fd, pos, &b)?;
+            let per_byte = (8 / refcount_bits) as u64;
+            let byte_off = (rb_idx / per_byte) as usize;
+            let shift = (rb_idx % per_byte) as u32 * refcount_bits;
+            let field_mask = (1u8 << refcount_bits) - 1;
+            if byte_off < rb.len() {
+                let cur = (rb[byte_off] >> shift) & field_mask;
+                if cur > 0 {
+                    rb[byte_off] = (rb[byte_off] & !(field_mask << shift)) | ((cur - 1) << shift);
+                    self.dirty_rb.insert(rb_offset);
+                }
             }
         }
         Ok(())
@@ -600,6 +673,7 @@ impl Qcow2Disk {
             &new_l1.to_be_bytes(),
         )?;
         if self.l2_cache.len() >= L2_CACHE_MAX {
+            self.flush_metadata()?;
             self.l2_cache.clear();
         }
         self.l2_cache.insert(new_l2_offset, l2_entries);
@@ -647,9 +721,14 @@ impl Qcow2Disk {
             let new_l2 = new_offset | QCOW_OFLAG_COPIED;
             if let Some(entries) = self.l2_cache.get_mut(&l2_offset) {
                 entries[l2_idx] = new_l2;
+                self.dirty_l2.insert(l2_offset);
+            } else {
+                self.ring.write_all_at(
+                    fd,
+                    l2_offset + (l2_idx as u64) * 8,
+                    &new_l2.to_be_bytes(),
+                )?;
             }
-            self.ring
-                .write_all_at(fd, l2_offset + (l2_idx as u64) * 8, &new_l2.to_be_bytes())?;
             // Release refcount of the previous cluster if it was a standard or compressed
             // cluster in this image (prevents leaked-cluster reports in `qemu-img check`).
             self.release_old_l2_refcount(cur_l2);
@@ -683,37 +762,6 @@ impl Qcow2Disk {
                 let _ = self.dec_refcount(old_off >> self.cluster_bits);
             }
         }
-    }
-
-    /// Prepares a refcount update for `cluster_idx = 1`, either appending a small
-    /// write to `meta_ops` (common 8/16/32/64-bit fast path) or performing it
-    /// inline when a new refcount block must be allocated or `refcount_bits < 8`.
-    fn queue_refcount_one(
-        &mut self,
-        cluster_idx: u64,
-        meta_ops: &mut Vec<(u64, [u8; 8], usize)>,
-    ) -> io::Result<()> {
-        let rt_idx = (cluster_idx / self.refcounts_per_block) as usize;
-        let rb_idx = cluster_idx % self.refcounts_per_block;
-        if rt_idx >= self.refcount_table.len() {
-            return Err(Error::new(
-                ErrorKind::OutOfMemory,
-                "qcow2 refcount table full",
-            ));
-        }
-        let rb_offset = self.refcount_table[rt_idx] & L1_OFFSET_MASK;
-        if rb_offset != 0 && self.refcount_bits >= 8 {
-            self.validate_cluster_offset(rb_offset)?;
-            let bytes = (self.refcount_bits / 8) as usize;
-            let pos = rb_offset
-                .checked_add(rb_idx.saturating_mul(bytes as u64))
-                .ok_or_else(|| Error::new(ErrorKind::InvalidData, "refcount offset overflow"))?;
-            let mut val = [0u8; 8];
-            val[bytes - 1] = 1;
-            meta_ops.push((pos, val, bytes));
-            return Ok(());
-        }
-        self.set_refcount(cluster_idx, 1)
     }
 
     fn read_segments_direct(&mut self, ram: &Ram, segs: &[(u64, usize, u64)]) -> Option<bool> {
@@ -831,7 +879,6 @@ impl Qcow2Disk {
         };
 
         let mut data_segs: Vec<IoSegment> = Vec::with_capacity(segs.len());
-        let mut meta_ops: Vec<(u64, [u8; 8], usize)> = Vec::new();
         let mut pending_allocs: Vec<(u64, u64, u64, usize, u64, u64)> = Vec::new();
         // (guest_cluster, new_host_offset, l2_offset, l2_idx, cur_l2, new_cluster_idx)
         let mut cow_scratch: Vec<u8> = Vec::new();
@@ -913,30 +960,22 @@ impl Qcow2Disk {
             return Some(false);
         }
 
-        // 2. Commit refcount + L2 table updates for newly allocated clusters in one
-        //    batched `io_uring_enter` after data is safely written.
+        // 2. Update cached refcount blocks and L2 tables in memory (flushed in one
+        //    batched `io_uring_enter` on `flush()` / `Drop` / cache eviction).
         if !pending_allocs.is_empty() {
             for &(_, new_offset, l2_offset, l2_idx, _, cluster_idx) in &pending_allocs {
-                if self.queue_refcount_one(cluster_idx, &mut meta_ops).is_err() {
+                if self.set_refcount(cluster_idx, 1).is_err() {
                     return Some(false);
                 }
                 let new_l2 = new_offset | QCOW_OFLAG_COPIED;
                 if let Some(entries) = self.l2_cache.get_mut(&l2_offset) {
                     entries[l2_idx] = new_l2;
-                }
-                meta_ops.push((l2_offset + (l2_idx as u64) * 8, new_l2.to_be_bytes(), 8));
-            }
-            if !meta_ops.is_empty() {
-                let meta_segs: Vec<IoSegment> = meta_ops
-                    .iter()
-                    .map(|(off, bytes, len)| IoSegment {
-                        ptr: bytes.as_ptr().cast_mut(),
-                        len: *len,
-                        file_offset: *off,
-                    })
-                    .collect();
-                // SAFETY: `meta_ops` is not modified or reallocated during `rw_batch`.
-                if unsafe { self.ring.rw_batch(fd, &meta_segs, true) }.is_err() {
+                    self.dirty_l2.insert(l2_offset);
+                } else if self
+                    .ring
+                    .write_all_at(fd, l2_offset + (l2_idx as u64) * 8, &new_l2.to_be_bytes())
+                    .is_err()
+                {
                     return Some(false);
                 }
             }
@@ -962,7 +1001,7 @@ impl BlockBackend for Qcow2Disk {
     }
 
     fn flush(&mut self) -> bool {
-        self.ring.fdatasync(self.file.as_raw_fd()).is_ok()
+        self.flush_metadata().is_ok() && self.ring.fdatasync(self.file.as_raw_fd()).is_ok()
     }
 }
 

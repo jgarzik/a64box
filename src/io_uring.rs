@@ -22,6 +22,8 @@ const IORING_OFF_SQES: libc::off_t = 0x1000_0000;
 const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
 const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
 
+const IORING_OP_READV: u8 = 1;
+const IORING_OP_WRITEV: u8 = 2;
 const IORING_OP_FSYNC: u8 = 3;
 const IORING_OP_POLL_ADD: u8 = 6;
 const IORING_OP_SENDMSG: u8 = 9;
@@ -29,6 +31,7 @@ const IORING_OP_RECVMSG: u8 = 10;
 const IORING_OP_TIMEOUT: u8 = 11;
 const IORING_OP_ACCEPT: u8 = 13;
 const IORING_OP_ASYNC_CANCEL: u8 = 14;
+const IORING_OP_FALLOCATE: u8 = 17;
 const IORING_OP_READ: u8 = 22;
 const IORING_OP_WRITE: u8 = 23;
 const IORING_OP_SEND: u8 = 26;
@@ -369,6 +372,18 @@ impl KernelRing {
         .map(|_| ())
     }
 
+    fn fallocate(&mut self, fd: RawFd, mode: i32, offset: u64, len: u64) -> Result<(), RingErr> {
+        self.submit_one(IoUringSqe {
+            opcode: IORING_OP_FALLOCATE,
+            fd,
+            off: offset,
+            addr: len,
+            len: mode as u32,
+            ..Default::default()
+        })
+        .map(|_| ())
+    }
+
     fn read_stream(&mut self, fd: RawFd, buf: &mut [u8]) -> Result<usize, RingErr> {
         let len = buf.len().min(i32::MAX as usize) as u32;
         self.submit_one(IoUringSqe {
@@ -580,7 +595,8 @@ impl KernelRing {
     }
 
     /// Submits a batch of read or write segments directly via `io_uring`,
-    /// automatically retrying any short transfers until complete or error.
+    /// coalescing contiguous file-offset runs into vectored `IORING_OP_READV` /
+    /// `IORING_OP_WRITEV` SQEs and retrying any short transfers until complete.
     ///
     /// # Safety
     /// Every segment's `[ptr .. ptr + len)` must remain valid for the duration
@@ -591,33 +607,94 @@ impl KernelRing {
         segments: &[IoSegment],
         write: bool,
     ) -> io::Result<()> {
-        let opcode = if write {
+        struct Run {
+            file_offset: u64,
+            iov_start: usize,
+            iov_count: usize,
+            rem_bytes: usize,
+        }
+        let mut iovs: Vec<libc::iovec> = Vec::with_capacity(segments.len());
+        let mut runs: Vec<Run> = Vec::with_capacity(segments.len().min(32));
+        for &seg in segments {
+            if seg.len == 0 {
+                continue;
+            }
+            let iov = libc::iovec {
+                iov_base: seg.ptr.cast(),
+                iov_len: seg.len,
+            };
+            let can_merge = runs.last().is_some_and(|r| {
+                r.iov_count < 1024
+                    && r.rem_bytes.saturating_add(seg.len) <= i32::MAX as usize
+                    && r.file_offset.checked_add(r.rem_bytes as u64) == Some(seg.file_offset)
+            });
+            if can_merge {
+                let last = runs.last_mut().unwrap();
+                iovs.push(iov);
+                last.iov_count += 1;
+                last.rem_bytes += seg.len;
+            } else {
+                let iov_start = iovs.len();
+                iovs.push(iov);
+                runs.push(Run {
+                    file_offset: seg.file_offset,
+                    iov_start,
+                    iov_count: 1,
+                    rem_bytes: seg.len,
+                });
+            }
+        }
+        if runs.is_empty() {
+            return Ok(());
+        }
+
+        let op_single = if write {
             IORING_OP_WRITE
         } else {
             IORING_OP_READ
         };
+        let op_vec = if write {
+            IORING_OP_WRITEV
+        } else {
+            IORING_OP_READV
+        };
         let chunk_cap = self.sq_entries as usize;
-        let mut pending: Vec<IoSegment> = Vec::with_capacity(segments.len().min(chunk_cap));
-        for chunk in segments.chunks(chunk_cap) {
+        let mut pending: Vec<Run> = Vec::with_capacity(runs.len().min(chunk_cap));
+        let mut run_iter = runs.into_iter();
+        loop {
             pending.clear();
-            for &seg in chunk {
-                if seg.len > 0 {
-                    pending.push(seg);
-                }
+            for r in run_iter.by_ref().take(chunk_cap) {
+                pending.push(r);
+            }
+            if pending.is_empty() {
+                break;
             }
             while !pending.is_empty() {
                 let mut submitted = 0u32;
-                for (i, seg) in pending.iter().enumerate() {
-                    let req_len = seg.len.min(i32::MAX as usize) as u32;
-                    self.push_sqe(IoUringSqe {
-                        opcode,
-                        fd,
-                        off: seg.file_offset,
-                        addr: seg.ptr as u64,
-                        len: req_len,
-                        user_data: i as u64,
-                        ..Default::default()
-                    });
+                for (i, r) in pending.iter().enumerate() {
+                    if r.iov_count == 1 {
+                        let iov = &iovs[r.iov_start];
+                        let req_len = iov.iov_len.min(i32::MAX as usize) as u32;
+                        self.push_sqe(IoUringSqe {
+                            opcode: op_single,
+                            fd,
+                            off: r.file_offset,
+                            addr: iov.iov_base as u64,
+                            len: req_len,
+                            user_data: i as u64,
+                            ..Default::default()
+                        });
+                    } else {
+                        self.push_sqe(IoUringSqe {
+                            opcode: op_vec,
+                            fd,
+                            off: r.file_offset,
+                            addr: (&iovs[r.iov_start] as *const libc::iovec) as u64,
+                            len: r.iov_count as u32,
+                            user_data: i as u64,
+                            ..Default::default()
+                        });
+                    }
                     submitted += 1;
                 }
                 self.submit_and_wait(submitted, submitted)?;
@@ -652,15 +729,27 @@ impl KernelRing {
                         }
                         done_flags[idx] = true;
                     } else {
-                        let n = cqe.res as usize;
-                        let seg = &mut pending[idx];
-                        if n >= seg.len {
+                        let mut adv = cqe.res as usize;
+                        let r = &mut pending[idx];
+                        if adv >= r.rem_bytes {
                             done_flags[idx] = true;
                         } else {
-                            // SAFETY: `n < seg.len`, staying inside caller's buffer.
-                            seg.ptr = unsafe { seg.ptr.add(n) };
-                            seg.len -= n;
-                            seg.file_offset += n as u64;
+                            r.rem_bytes -= adv;
+                            r.file_offset += adv as u64;
+                            while adv > 0 && r.iov_count > 0 {
+                                let iov = &mut iovs[r.iov_start];
+                                if adv >= iov.iov_len {
+                                    adv -= iov.iov_len;
+                                    r.iov_start += 1;
+                                    r.iov_count -= 1;
+                                } else {
+                                    // SAFETY: `adv < iov.iov_len`, staying inside caller's buffer.
+                                    iov.iov_base =
+                                        unsafe { iov.iov_base.cast::<u8>().add(adv) }.cast();
+                                    iov.iov_len -= adv;
+                                    adv = 0;
+                                }
+                            }
                         }
                     }
                 }
@@ -668,9 +757,9 @@ impl KernelRing {
                     return Err(err);
                 }
                 let mut keep = 0usize;
-                for i in 0..pending.len() {
-                    if !done_flags[i] {
-                        pending[keep] = pending[i];
+                for (i, &done) in done_flags.iter().enumerate() {
+                    if !done {
+                        pending.swap(keep, i);
                         keep += 1;
                     }
                 }
@@ -742,6 +831,30 @@ impl IoRing {
         }
         // SAFETY: `fd` is a valid open file descriptor.
         if unsafe { libc::fdatasync(fd) } < 0 {
+            Err(Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Preallocates disk extents via `IORING_OP_FALLOCATE` (with `fallocate(2)` fallback).
+    pub fn fallocate(&mut self, fd: RawFd, mode: i32, offset: u64, len: u64) -> io::Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        if let Some(ring) = &mut self.kernel {
+            match ring.fallocate(fd, mode, offset, len) {
+                Ok(()) => return Ok(()),
+                Err(RingErr::Op(e)) => return Err(e),
+                Err(RingErr::Ring) => self.kernel = None,
+            }
+        }
+        let off = libc::off_t::try_from(offset)
+            .map_err(|_| Error::new(ErrorKind::InvalidInput, "fallocate offset overflow"))?;
+        let flen = libc::off_t::try_from(len)
+            .map_err(|_| Error::new(ErrorKind::InvalidInput, "fallocate len overflow"))?;
+        // SAFETY: `fd` is a valid open file descriptor.
+        if unsafe { libc::fallocate(fd, mode, off, flen) } < 0 {
             Err(Error::last_os_error())
         } else {
             Ok(())
@@ -1090,6 +1203,9 @@ mod tests {
     fn exercise_ring(mut ring: IoRing) {
         let file = temp_file();
         let fd = file.as_raw_fd();
+
+        // Preallocate extent via `IORING_OP_FALLOCATE` (`FALLOC_FL_KEEP_SIZE = 1`).
+        let _ = ring.fallocate(fd, libc::FALLOC_FL_KEEP_SIZE, 0, 4096 * 12);
 
         // Single write + fsync + read back.
         let payload = [0x5au8; 8192];

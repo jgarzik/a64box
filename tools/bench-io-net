@@ -2,6 +2,7 @@
 """Matched alternating A/B block I/O (raw + QCOW2) and VirtIO-Net benchmarks vs QEMU."""
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import select
@@ -14,9 +15,15 @@ import threading
 import time
 
 CMDLINE = "console=ttyAMA0 break=pre-multipath quiet"
-PAYLOAD_16M = b"A" * (16 * 1024 * 1024)
-HDR_16M = (
-    f"HTTP/1.0 200 OK\r\nContent-Length: {len(PAYLOAD_16M)}\r\nConnection: close\r\n\r\n"
+PATTERN_64K = bytes(((i * 131) ^ (i >> 7)) & 0xFF for i in range(65536))
+PAYLOAD_1M = PATTERN_64K * 16
+SHA512_1M = hashlib.sha512(PAYLOAD_1M).hexdigest()
+HDR_1M = (
+    f"HTTP/1.0 200 OK\r\nContent-Length: {len(PAYLOAD_1M)}\r\nConnection: close\r\n\r\n"
+).encode()
+PAYLOAD_32M = PATTERN_64K * 512
+HDR_32M = (
+    f"HTTP/1.0 200 OK\r\nContent-Length: {len(PAYLOAD_32M)}\r\nConnection: close\r\n\r\n"
 ).encode()
 RESP_OK = b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
 
@@ -30,20 +37,25 @@ def start_http_server():
     port = srv.getsockname()[1]
     stop = threading.Event()
 
+    def send_blob(conn, hdr, blob):
+        conn.sendall(hdr)
+        mv = memoryview(blob)
+        off = 0
+        while off < len(blob):
+            n = conn.send(mv[off:off + 262144])
+            if n <= 0:
+                break
+            off += n
+
     def handle(conn):
         with conn:
             conn.settimeout(30.0)
             try:
                 req = conn.recv(4096)
-                if b"GET /16m" in req:
-                    conn.sendall(HDR_16M)
-                    mv = memoryview(PAYLOAD_16M)
-                    off = 0
-                    while off < len(PAYLOAD_16M):
-                        n = conn.send(mv[off:off + 65536])
-                        if n <= 0:
-                            break
-                        off += n
+                if b"GET /32m" in req:
+                    send_blob(conn, HDR_32M, PAYLOAD_32M)
+                elif b"GET /1m" in req:
+                    send_blob(conn, HDR_1M, PAYLOAD_1M)
                 else:
                     conn.sendall(RESP_OK)
             except OSError:
@@ -155,11 +167,22 @@ def bench_once(engine, args, work, http_port):
         prompt(vm, b"dd if=/dev/vdb of=/dev/null bs=65536 count=512 2>/dev/null")
         res["qcow_rd_s"] = time.monotonic() - t0
 
+        # Verify 1 MiB patterned payload SHA-512 integrity before timing bulk RX.
+        vout = prompt(
+            vm,
+            f"SHA=$(wget -q -O - http://10.0.2.2:{http_port}/1m | sha512sum | awk '{{print $1}}'); echo SHA=$SHA".encode(),
+        )
+        if f"\nSHA={SHA512_1M}\n" not in vout:
+            raise RuntimeError(f"1 MiB SHA-512 mismatch on {engine}:\n{vout}")
+
         t0 = time.monotonic()
-        wout = prompt(vm, f"N=$(wget -q -O - http://10.0.2.2:{http_port}/16m | wc -c); echo BYTES=$N".encode())
+        wout = prompt(
+            vm,
+            f"wget -q -O /dev/null http://10.0.2.2:{http_port}/32m && echo _RXOK_".encode(),
+        )
         dt = time.monotonic() - t0
-        if "\nBYTES=16777216\n" not in wout:
-            raise RuntimeError(f"wget 16m failed on {engine}:\n{wout}")
+        if "\n_RXOK_\n" not in wout:
+            raise RuntimeError(f"wget 32m failed on {engine}:\n{wout}")
         res["tcp_rx_s"] = dt
 
         t0 = time.monotonic()
@@ -203,7 +226,7 @@ def main():
                           f"raw_4k={16/s['raw_4k_s']:5.1f}M/s "
                           f"qcow_wr={32/s['qcow_wr_s']:5.1f}M/s "
                           f"qcow_rd={32/s['qcow_rd_s']:5.1f}M/s "
-                          f"tcp_rx={16/s['tcp_rx_s']:5.1f}M/s "
+                          f"tcp_rx={32/s['tcp_rx_s']:5.1f}M/s "
                           f"tcp_req={s['tcp_req_ms']:5.2f}ms", flush=True)
                 order.reverse()
             print(f"\n=== MEDIANS ({args.runs}-run A/B, {args.cpu} smp={args.smp}) ===", flush=True)
@@ -213,7 +236,7 @@ def main():
                 ("raw_4k  16M", "raw_4k_s",   16.0, "MiB/s"),
                 ("qcow_wr 32M", "qcow_wr_s",  32.0, "MiB/s"),
                 ("qcow_rd 32M", "qcow_rd_s",  32.0, "MiB/s"),
-                ("tcp_rx  16M", "tcp_rx_s",   16.0, "MiB/s"),
+                ("tcp_rx  32M", "tcp_rx_s",   32.0, "MiB/s"),
                 ("tcp_req 40x", "tcp_req_ms", None, "ms/rq"),
             ]
             for label, key, size_mib, unit in metrics:
