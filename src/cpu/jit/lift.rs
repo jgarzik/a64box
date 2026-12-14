@@ -58,35 +58,42 @@ const MAX_BLOCKS: usize = 4;
 const MAX_INSNS: usize = 64;
 
 // Exact compile-time offsets into `#[repr(C)] Cpu` (with `ArchState` at offset 0).
-const OFF_X0: i32 = offset_of!(Cpu, arch) as i32;
-const OFF_SP: i32 = (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, sp)) as i32;
-const OFF_PC: i32 = (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, pc)) as i32;
-const OFF_NZCV: i32 = (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, nzcv)) as i32;
+pub(super) const OFF_X0: i32 = offset_of!(Cpu, arch) as i32;
+pub(super) const OFF_SP: i32 =
+    (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, sp)) as i32;
+pub(super) const OFF_PC: i32 =
+    (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, pc)) as i32;
+pub(super) const OFF_NZCV: i32 =
+    (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, nzcv)) as i32;
 const OFF_DAIF: i32 = (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, daif)) as i32;
 pub(super) const OFF_FPCR: i32 =
     (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, fpcr)) as i32;
 pub(super) const OFF_FPSR: i32 =
     (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, fpsr)) as i32;
-const OFF_V0: i32 = (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, v)) as i32;
-const OFF_TLB_TABLES: i32 = offset_of!(Cpu, tlb) as i32;
-const OFF_COUNTDOWN: i32 = offset_of!(Cpu, countdown) as i32;
-const OFF_INSTRUCTIONS: i32 = offset_of!(Cpu, instructions) as i32;
+pub(super) const OFF_V0: i32 =
+    (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, v)) as i32;
+pub(super) const OFF_TLB_TABLES: i32 = offset_of!(Cpu, tlb) as i32;
+pub(super) const OFF_COUNTDOWN: i32 = offset_of!(Cpu, countdown) as i32;
+pub(super) const OFF_INSTRUCTIONS: i32 = offset_of!(Cpu, instructions) as i32;
 const OFF_BANKED_SP0: i32 = offset_of!(Cpu, banked_sp) as i32;
 const OFF_CPU_TLB_EPOCH: i32 = offset_of!(Cpu, tlb_epoch) as i32;
 const OFF_CPU_CODE_EPOCH: i32 =
     (offset_of!(Cpu, jit) + offset_of!(super::JitState, code_epoch)) as i32;
 const OFF_RAM_CODE_EPOCH_PTR: i32 = offset_of!(Cpu, ram_code_epoch) as i32;
 const OFF_CPU_IRQ: i32 = offset_of!(Cpu, irq) as i32;
-const OFF_TPIDR_EL0: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, tpidr_el0)) as i32;
-const OFF_TPIDRRO_EL0: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, tpidrro_el0)) as i32;
-const OFF_TPIDR_EL1: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, tpidr_el1)) as i32;
-const OFF_L1_PTR: i32 = (offset_of!(Cpu, jit) + offset_of!(super::JitState, l1)) as i32;
-const OFF_L1_RX_BASE: i32 = OFF_L1_PTR + 8;
-const OFF_L1_EPOCH: i32 = OFF_L1_PTR + 16;
+pub(super) const OFF_TPIDR_EL0: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, tpidr_el0)) as i32;
+pub(super) const OFF_TPIDRRO_EL0: i32 =
+    (offset_of!(Cpu, sys) + offset_of!(Sys, tpidrro_el0)) as i32;
+pub(super) const OFF_TPIDR_EL1: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, tpidr_el1)) as i32;
+pub(super) const OFF_L1_PTR: i32 = (offset_of!(Cpu, jit) + offset_of!(super::JitState, l1)) as i32;
+pub(super) const OFF_L1_RX_BASE: i32 = OFF_L1_PTR + 8;
+pub(super) const OFF_L1_EPOCH: i32 = OFF_L1_PTR + 16;
+pub(super) const OFF_T1_HITS: i32 =
+    (offset_of!(Cpu, jit) + offset_of!(super::JitState, t1_hits)) as i32;
 const OFF_BOARD_TLB_EPOCH: i32 = offset_of!(Board, tlb_epoch) as i32;
 
-const TLB_SLOTS: i64 = 1024;
-const TLB_ENTRY_BYTES: i64 = 16;
+pub(super) const TLB_SLOTS: i64 = 1024;
+pub(super) const TLB_ENTRY_BYTES: i64 = 16;
 
 /// Shared immutable host TargetIsa (built once per process).
 static HOST_ISA: OnceLock<Arc<dyn TargetIsa>> = OnceLock::new();

@@ -97,10 +97,11 @@ cargo run --release --locked --manifest-path experiments/Cargo.toml
   `nokaslr` and resolve the addresses against the guest's `/proc/kallsyms`
   to see which kernel functions the time went to.
 - **Debug and test-harness flags.** Set `ARMEMU_DEBUG` to a comma-separated
-  subset of `nojit` (pure T0 interpreter), `jit-sync` (synchronous compile
-  on first hit), `small-cache` (2 MiB two-half W^X arena for reclamation
-  stress), and `perfmap` (emit `/tmp/perf-<pid>.map` JIT symbols). Unknown
-  or conflicting flags fail fast at startup.
+  subset of `nojit` (pure T0 interpreter), `jit-sync` (synchronous T2 compile
+  on first hit), `t1-sync` (synchronous T1 x86-64 compile on first hit),
+  `not1` (disable T1 tier in async mode), `small-cache` (2 MiB two-half W^X
+  arena for reclamation stress), and `perfmap` (emit `/tmp/perf-<pid>.map`
+  JIT symbols). Unknown or conflicting flags fail fast at startup.
 - **A shell inside a full boot.** Add `systemd.debug_shell=ttyAMA0` to the
   kernel command line for a root shell on the console while systemd is
   still starting, and ask the guest with `top` or `journalctl`.

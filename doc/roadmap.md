@@ -42,8 +42,8 @@ and server workloads. Remaining translation work:
 
 - Lift remaining AdvSIMD/FP edge-case forms only as `fb_top` profiling
   identifies hot workloads.
-- Evaluate whether cold-heavy workloads still benefit from a direct T1
-  emitter.
+- Direct patchable block linking, software RSB, inline `LDAR`/`STLR` &
+  barrier specialization, and memory-run TLB fusion.
 
 ### SMP
 

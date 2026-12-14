@@ -12,6 +12,8 @@
 
 mod lift;
 mod simd_lift;
+mod t1;
+mod x64_asm;
 
 use super::decode::{AtomicOp, FpBinary, FpUnary, Insn, Round};
 use super::mmu::Access;
@@ -31,6 +33,7 @@ pub use lift::{
     Compiler, FLAG_CRYPTO, FLAG_DZE, FLAG_EL0_VCT, FLAG_FP_ENABLED, FLAG_LSE, FLAG_SP_ALIGN,
     FLAG_SP_SEL, FLAG_USER, is_lifted,
 };
+pub use t1::{T1Compiler, T1Trampolines, is_lifted as t1_is_lifted};
 
 /// Default W^X code cache size (256 MiB, split into two 128 MiB ping-pong halves
 /// for epoch-quiescent reclamation). Demand-paged via `memfd_create` so small
@@ -43,11 +46,13 @@ const SMALL_CODE_CACHE_BYTES: usize = 2 << 20;
 /// JIT execution mode selected once at startup (default: [`JitMode::Async`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum JitMode {
-    /// Production default: async background workers with `JIT_THRESHOLD = 64`.
+    /// Production default: sync T1 on warm blocks + async T2 Cranelift on hot blocks.
     #[default]
     Async,
-    /// Compile synchronously on first hit (`ARMEMU_DEBUG=jit-sync`).
+    /// Compile synchronously on first hit with T2 Cranelift (`ARMEMU_DEBUG=jit-sync`).
     Sync,
+    /// Compile synchronously on first hit with T1 x86-64 emitter (`ARMEMU_DEBUG=t1-sync`).
+    T1Sync,
     /// Pure T0 interpreter (`ARMEMU_DEBUG=nojit`).
     Off,
 }
@@ -56,6 +61,7 @@ pub enum JitMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DebugFlags {
     pub jit_mode: JitMode,
+    pub no_t1: bool,
     pub small_cache: bool,
     pub perfmap: bool,
 }
@@ -68,6 +74,7 @@ pub fn parse_debug_flags(spec: &str) -> Result<DebugFlags, String> {
     let mut flags = DebugFlags::default();
     let mut saw_nojit = false;
     let mut saw_sync = false;
+    let mut saw_t1_sync = false;
     for raw in spec.split(',') {
         let token = raw.trim();
         if token.is_empty() {
@@ -76,22 +83,32 @@ pub fn parse_debug_flags(spec: &str) -> Result<DebugFlags, String> {
         match token {
             "nojit" => saw_nojit = true,
             "jit-sync" => saw_sync = true,
+            "t1-sync" => saw_t1_sync = true,
+            "not1" => flags.no_t1 = true,
             "small-cache" => flags.small_cache = true,
             "perfmap" => flags.perfmap = true,
             other => {
                 return Err(format!(
-                    "unknown ARMEMU_DEBUG flag {other:?} (expected: nojit, jit-sync, small-cache, perfmap)"
+                    "unknown ARMEMU_DEBUG flag {other:?} (expected: nojit, jit-sync, t1-sync, not1, small-cache, perfmap)"
                 ));
             }
         }
     }
-    if saw_nojit && saw_sync {
-        return Err("conflicting ARMEMU_DEBUG flags: nojit and jit-sync".into());
+    let modes = (saw_nojit as u8) + (saw_sync as u8) + (saw_t1_sync as u8);
+    if modes > 1 {
+        return Err(
+            "conflicting ARMEMU_DEBUG flags: choose at most one of nojit, jit-sync, t1-sync".into(),
+        );
+    }
+    if saw_t1_sync && flags.no_t1 {
+        return Err("conflicting ARMEMU_DEBUG flags: t1-sync and not1".into());
     }
     flags.jit_mode = if saw_nojit {
         JitMode::Off
     } else if saw_sync {
         JitMode::Sync
+    } else if saw_t1_sync {
+        JitMode::T1Sync
     } else {
         JitMode::Async
     };
@@ -225,12 +242,52 @@ impl Drop for WxArena {
     }
 }
 
+const ENTRY_TIER2_BIT: u32 = 1 << 31;
+
+/// Compact 24-byte `JitCache` shard entry (40% smaller than storing raw
+/// `JitFn` + `usize` + `u8` padding). `rx_off_tier` packs `(rx_off & 0x7fff_ffff)`
+/// with bit 31 set for T2 Cranelift entries.
 #[derive(Clone, Copy)]
 struct Entry {
-    pfn: usize,
+    pfn: u32,
+    rx_off_tier: u32,
     page_epoch: u64,
     ic_all_epoch: u64,
-    func: JitFn,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<Entry>() == 24);
+};
+
+impl Entry {
+    #[inline]
+    fn new(pfn: usize, rx_off: usize, tier: u8, page_epoch: u64, ic_all_epoch: u64) -> Self {
+        debug_assert!(pfn <= u32::MAX as usize);
+        debug_assert!(rx_off < (ENTRY_TIER2_BIT as usize));
+        let flag = if tier >= 2 { ENTRY_TIER2_BIT } else { 0 };
+        Self {
+            pfn: pfn as u32,
+            rx_off_tier: (rx_off as u32) | flag,
+            page_epoch,
+            ic_all_epoch,
+        }
+    }
+
+    #[inline]
+    fn tier(self) -> u8 {
+        if self.rx_off_tier & ENTRY_TIER2_BIT != 0 {
+            2
+        } else {
+            1
+        }
+    }
+
+    #[inline]
+    unsafe fn func(self, rx_base: usize) -> JitFn {
+        let off = (self.rx_off_tier & !ENTRY_TIER2_BIT) as usize;
+        // SAFETY: caller guarantees `rx_base` is the owning `WxArena::rx`.
+        unsafe { code_addr_to_fn(rx_base + off) }
+    }
 }
 
 #[inline]
@@ -317,6 +374,8 @@ struct ArenaState {
 struct JitInner {
     ram: Arc<Ram>,
     arena: WxArena,
+    _t1_tramp_arena: WxArena,
+    t1_tramp: T1Trampolines,
     half_len: usize,
     arena_state: Mutex<ArenaState>,
     shards: [RwLock<FastMap<u64, Entry>>; SHARDS],
@@ -366,6 +425,7 @@ impl JitInner {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish(
         &self,
         phys_addr: u64,
@@ -374,11 +434,27 @@ impl JitInner {
         page_epoch: u64,
         ic_all_epoch: u64,
         machine_code: &[u8],
+        tier: u8,
     ) -> Option<JitFn> {
         if machine_code.is_empty() || machine_code.len() > self.half_len {
             return None;
         }
+        let key = block_key(phys_addr, flags);
         let mut st = self.arena_state.lock().unwrap();
+        // Never allow T1 to downgrade a live, valid T2 Cranelift entry.
+        let rx_base = self.arena.rx.as_ptr() as usize;
+        if tier < 2 {
+            let shard = self.shards[shard_index(key)].read().unwrap();
+            if let Some(&existing) = shard.get(&key)
+                && existing.tier() >= 2
+                && existing.pfn as usize == pfn
+                && existing.page_epoch == page_epoch
+                && existing.ic_all_epoch == ic_all_epoch
+            {
+                // SAFETY: `existing` was published into `self.arena.rx`.
+                return Some(unsafe { existing.func(rx_base) });
+            }
+        }
         let half_end = (st.active_half + 1) * self.half_len;
         let mut aligned = (st.cursor + 15) & !15;
         let mut end = aligned.checked_add(machine_code.len())?;
@@ -422,16 +498,10 @@ impl JitInner {
         {
             write_perfmap_line(&mut *f, rx_addr, machine_code.len(), phys_addr, flags);
         }
-        let key = block_key(phys_addr, flags);
         let mut shard = self.shards[shard_index(key)].write().unwrap();
         shard.insert(
             key,
-            Entry {
-                pfn,
-                page_epoch,
-                ic_all_epoch,
-                func,
-            },
+            Entry::new(pfn, aligned, tier, page_epoch, ic_all_epoch),
         );
         self.compiled.fetch_add(1, Ordering::Relaxed);
         Some(func)
@@ -439,6 +509,8 @@ impl JitInner {
 
     fn worker_loop(self: Arc<Self>) {
         let mut compiler = Compiler::default();
+        // Reused across every T2 compile on this worker (zero per-job heap alloc).
+        let mut code_buf: Vec<u8> = Vec::with_capacity(4096);
         loop {
             let job = {
                 let mut q = self.queue.lock().unwrap();
@@ -472,13 +544,17 @@ impl JitInner {
                 && self.ram.ic_all_epoch() == job.ic_all_epoch
             {
                 let t0 = std::time::Instant::now();
+                code_buf.clear();
                 let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    compiler
-                        .compile_region(&job.insns, job.start_idx, job.flags)
-                        .map(|c| c.to_vec())
+                    if let Some(c) = compiler.compile_region(&job.insns, job.start_idx, job.flags) {
+                        code_buf.extend_from_slice(c);
+                        true
+                    } else {
+                        false
+                    }
                 }));
                 match compiled {
-                    Ok(Some(code)) => {
+                    Ok(true) => {
                         self.compile_ns
                             .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         if self.ram.is_code_page(job.pfn)
@@ -491,11 +567,12 @@ impl JitInner {
                                 job.pfn,
                                 job.page_epoch,
                                 job.ic_all_epoch,
-                                &code,
+                                &code_buf,
+                                2,
                             );
                         }
                     }
-                    Ok(None) => (),
+                    Ok(false) => (),
                     Err(_) => {
                         // Reset compiler state after an unexpected Cranelift panic so the
                         // worker stays alive and guest code falls back cleanly to T0.
@@ -543,10 +620,35 @@ impl JitCache {
     pub fn with_capacity(ram: Arc<Ram>, vcpus: usize, bytes: usize) -> std::io::Result<Self> {
         let len = bytes.max(64 * 1024) & !8191;
         let half_len = len / 2;
+        let tramp_arena = WxArena::new(4096)?;
+        let (tramp_code, offs) = t1::build_shared_trampolines();
+        debug_assert!(tramp_code.len() <= 4096);
+        // SAFETY: `tramp_arena` is a freshly mapped 4 KiB dual-mapped RW/RX page
+        // that is never written again after this copy + Release fence.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                tramp_code.as_ptr(),
+                tramp_arena.rw.as_ptr(),
+                tramp_code.len(),
+            );
+        }
+        std::sync::atomic::fence(Ordering::Release);
+        let tramp_base = tramp_arena.rx.as_ptr() as usize;
+        let t1_tramp = T1Trampolines {
+            epilogue_plain: tramp_base,
+            epilogue_loop: tramp_base + offs.loop_off,
+            promote: tramp_base + offs.promote_off,
+            load_miss: tramp_base + offs.load_miss_off,
+            store_miss: tramp_base + offs.store_miss_off,
+            ldp_miss: tramp_base + offs.ldp_miss_off,
+            stp_miss: tramp_base + offs.stp_miss_off,
+        };
         Ok(Self {
             inner: Arc::new(JitInner {
                 ram,
                 arena: WxArena::new(len)?,
+                _t1_tramp_arena: tramp_arena,
+                t1_tramp,
                 half_len,
                 arena_state: Mutex::new(ArenaState {
                     cursor: 0,
@@ -604,6 +706,11 @@ impl JitCache {
         self.inner.arena.rx.as_ptr() as usize
     }
 
+    #[inline]
+    pub fn t1_trampolines(&self) -> T1Trampolines {
+        self.inner.t1_tramp
+    }
+
     pub fn record_compile_ns(&self, ns: u64) {
         self.inner.compile_ns.fetch_add(ns, Ordering::Relaxed);
     }
@@ -624,20 +731,29 @@ impl JitCache {
     }
 
     /// Looks up a valid compiled region for `(phys_addr, flags)`, returning
-    /// `(fn_ptr, observed_code_epoch)` if present and still coherent with `ram`.
-    pub fn lookup(&self, ram: &Ram, phys_addr: u64, flags: u8) -> Option<(JitFn, u64)> {
+    /// `(fn_ptr, observed_code_epoch, tier)` if present and coherent with `ram`.
+    pub fn lookup_tier(&self, ram: &Ram, phys_addr: u64, flags: u8) -> Option<(JitFn, u64, u8)> {
         let key = block_key(phys_addr, flags);
         let cur_code = ram.code_epoch();
         let cur_ic = ram.ic_all_epoch();
         let shard = self.inner.shards[shard_index(key)].read().unwrap();
-        let entry = shard.get(&key)?;
+        let &entry = shard.get(&key)?;
+        let pfn = entry.pfn as usize;
         if entry.ic_all_epoch == cur_ic
-            && entry.page_epoch == ram.page_epoch(entry.pfn)
-            && ram.is_code_page(entry.pfn)
+            && entry.page_epoch == ram.page_epoch(pfn)
+            && ram.is_code_page(pfn)
         {
-            return Some((entry.func, cur_code));
+            // SAFETY: `entry` lives in `self.inner.arena.rx`.
+            let func = unsafe { entry.func(self.inner.arena.rx.as_ptr() as usize) };
+            return Some((func, cur_code, entry.tier()));
         }
         None
+    }
+
+    #[cfg(test)]
+    pub fn lookup(&self, ram: &Ram, phys_addr: u64, flags: u8) -> Option<(JitFn, u64)> {
+        self.lookup_tier(ram, phys_addr, flags)
+            .map(|(f, ep, _)| (f, ep))
     }
 
     /// Queues `job` for asynchronous background compilation (lazily spawning
@@ -687,7 +803,30 @@ impl JitCache {
 
     /// Allocates space in the W^X arena, copies `machine_code` into the `RW`
     /// mapping, publishes the corresponding `RX` function pointer into the
-    /// sharded table, and returns it. Returns `None` if the arena cap is full.
+    /// sharded table with compilation `tier` (`1` = T1, `2` = T2), and returns it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_tier(
+        &self,
+        phys_addr: u64,
+        flags: u8,
+        pfn: usize,
+        page_epoch: u64,
+        ic_all_epoch: u64,
+        machine_code: &[u8],
+        tier: u8,
+    ) -> Option<JitFn> {
+        self.inner.publish(
+            phys_addr,
+            flags,
+            pfn,
+            page_epoch,
+            ic_all_epoch,
+            machine_code,
+            tier,
+        )
+    }
+
+    /// Publishes a T2 region (convenience wrapper over [`Self::publish_tier`]).
     pub fn publish(
         &self,
         phys_addr: u64,
@@ -697,13 +836,14 @@ impl JitCache {
         ic_all_epoch: u64,
         machine_code: &[u8],
     ) -> Option<JitFn> {
-        self.inner.publish(
+        self.publish_tier(
             phys_addr,
             flags,
             pfn,
             page_epoch,
             ic_all_epoch,
             machine_code,
+            2,
         )
     }
 }
@@ -847,7 +987,8 @@ impl JitL1 {
         debug_assert_eq!(self.rx_base, rx_base as u64);
         let off = (func as usize) - rx_base;
         debug_assert!(off < (1024 << 20));
-        let slot = &mut self.slots[l1_slot_index(va)];
+        let idx = l1_slot_index(va);
+        let slot = &mut self.slots[idx];
         slot.va = va;
         slot.meta = self.epoch_shifted | (flags as u32);
         slot.rx_off = off as u32;
@@ -858,9 +999,12 @@ impl JitL1 {
 }
 
 const JIT_THRESHOLD: u16 = 64;
+const T1_THRESHOLD: u16 = 16;
+const T2_PROMOTE_WRAPS: u16 = 16;
 const HOT_SLOTS: usize = 16384;
+pub const T1_HITS_SLOTS: usize = 4096;
 
-/// Per-vCPU JIT dispatch state: L1 cache, hotness counters, and reusable compiler.
+/// Per-vCPU JIT dispatch state: L1 cache, hotness counters, and reusable compilers.
 #[repr(C)]
 pub struct JitState {
     pub l1: JitL1,
@@ -871,18 +1015,28 @@ pub struct JitState {
     /// `(va >> 2) & 0x3fff` to match all 62 bits of aligned `va`.
     hot: Box<[u64]>,
     compiler: Option<Box<Compiler>>,
+    t1_compiler: Option<Box<T1Compiler>>,
     pub mode: JitMode,
+    pub no_t1: bool,
+    /// Inline 4 KiB per-vCPU hit counters ticked directly from T1 prologues
+    /// (`add byte ptr [cpu + OFF_T1_HITS + slot], 4`) for deterministic 64-hit
+    /// T1 → T2 promotion with zero pointer chase and zero overhead in T2.
+    pub t1_hits: [u8; T1_HITS_SLOTS],
 }
 
 impl Default for JitState {
     fn default() -> Self {
+        let dbg = debug_flags();
         Self {
             l1: JitL1::default(),
             code_epoch: 0,
             reclaim_epoch: 0,
             hot: vec![0u64; HOT_SLOTS].into_boxed_slice(),
             compiler: None,
-            mode: debug_flags().jit_mode,
+            t1_compiler: None,
+            mode: dbg.jit_mode,
+            no_t1: dbg.no_t1,
+            t1_hits: [0u8; T1_HITS_SLOTS],
         }
     }
 }
@@ -893,6 +1047,12 @@ impl JitState {
     #[inline]
     pub fn bump_hot(&mut self, va: u64) -> bool {
         self.bump_hot_at(va, JIT_THRESHOLD)
+    }
+
+    /// Increments the warm counter for `va` and returns `true` at `T1_THRESHOLD`.
+    #[inline]
+    pub fn bump_t1_hot(&mut self, va: u64) -> bool {
+        self.bump_hot_at(va, T1_THRESHOLD)
     }
 
     #[inline]
@@ -917,6 +1077,68 @@ impl JitState {
     #[inline]
     pub fn compiler(&mut self) -> &mut Compiler {
         self.compiler.get_or_insert_with(Box::default)
+    }
+
+    #[inline]
+    pub fn t1_compiler(&mut self) -> &mut T1Compiler {
+        self.t1_compiler.get_or_insert_with(Box::default)
+    }
+}
+
+/// Cold helper called from a T1 prologue every 64 hits: either upgrades this
+/// vCPU's `JitL1` slot to an already-published T2 Cranelift region or enqueues
+/// async background T2 compilation.
+pub(super) unsafe extern "C" fn jit_promote_t1(
+    cpu: *mut Cpu,
+    board: *const Board,
+    pc: u64,
+    flags: u64,
+) {
+    // SAFETY: `cpu` and `board` are valid pointers passed from T1 prologue code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let board = &*board;
+        let flags = flags as u8;
+        let user = (flags & FLAG_USER) != 0;
+        let page_va = pc & !4095;
+        let page = if let Some(host) = cpu.tlb.lookup(page_va, Access::Fetch, user) {
+            host
+        } else {
+            match cpu.resolve(pc, Access::Fetch, user) {
+                Ok(Ok(host)) => host.wrapping_sub((pc & 4095) as usize),
+                _ => return,
+            }
+        };
+        let pfn = cpu.ram.pfn_of_host_ptr(page);
+        let pa = cpu.ram.pa_of_host_ptr(page) + (pc & 4095);
+        if let Some((func, epoch, tier)) = board.jit.lookup_tier(&cpu.ram, pa, flags) {
+            if tier >= 2 {
+                if cpu.jit.code_epoch != epoch {
+                    cpu.invalidate_fetch();
+                    cpu.jit.code_epoch = epoch;
+                }
+                cpu.jit.l1.insert(pc, flags, board.jit.rx_base(), func);
+                return;
+            }
+            // Confirm hotness with the exact-tagged table so modulo collisions
+            // in `t1_hits` never promote cold bystander blocks to T2 Cranelift.
+            if !cpu.jit.bump_hot_at(pc, T2_PROMOTE_WRAPS) {
+                return;
+            }
+            let start_idx = ((pc & 4095) >> 2) as usize;
+            let (insns_arc, _, page_epoch, ic_all) = cpu.decode_page_arc(board, page);
+            if is_lifted(insns_arc[start_idx], flags) {
+                board.jit.enqueue(CompileJob {
+                    phys_addr: pa,
+                    flags,
+                    pfn,
+                    page_epoch,
+                    ic_all_epoch: ic_all,
+                    start_idx,
+                    insns: insns_arc,
+                });
+            }
+        }
     }
 }
 
@@ -2026,6 +2248,7 @@ mod tests {
             parse_debug_flags("jit-sync,small-cache,perfmap"),
             Ok(DebugFlags {
                 jit_mode: JitMode::Sync,
+                no_t1: false,
                 small_cache: true,
                 perfmap: true,
             })
@@ -2034,12 +2257,33 @@ mod tests {
             parse_debug_flags(" nojit "),
             Ok(DebugFlags {
                 jit_mode: JitMode::Off,
+                no_t1: false,
+                small_cache: false,
+                perfmap: false,
+            })
+        );
+        assert_eq!(
+            parse_debug_flags("t1-sync"),
+            Ok(DebugFlags {
+                jit_mode: JitMode::T1Sync,
+                no_t1: false,
+                small_cache: false,
+                perfmap: false,
+            })
+        );
+        assert_eq!(
+            parse_debug_flags("not1"),
+            Ok(DebugFlags {
+                jit_mode: JitMode::Async,
+                no_t1: true,
                 small_cache: false,
                 perfmap: false,
             })
         );
         assert!(parse_debug_flags("bogus").is_err());
         assert!(parse_debug_flags("nojit,jit-sync").is_err());
+        assert!(parse_debug_flags("t1-sync,jit-sync").is_err());
+        assert!(parse_debug_flags("t1-sync,not1").is_err());
     }
 
     #[test]
@@ -2593,5 +2837,69 @@ mod tests {
                 "v1 must not partially mutate on fault"
             );
         }
+    }
+
+    #[test]
+    fn t1_multiblock_chaining_vec_ldst_and_monotonic_tierup() {
+        // 1. Compare T1 multi-block + vector LDP/STP + fused CMP/B.cond against T0.
+        let run = |mode: JitMode| {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.sys.cpacr = 3 << 20;
+            cpu.x[0] = 0x4001_0000;
+            cpu.x[1] = 20;
+            cpu.x[2] = 0;
+            cpu.v[0] = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+            cpu.v[1] = 0x1111_2222_3333_4444_5555_6666_7777_8888;
+            let page0 = [
+                0xad00_0400u32, // stp  q0, q1, [x0]
+                0xad40_0c02,    // ldp  q2, q3, [x0]
+                // loop:
+                0xf100_0421, // subs x1, x1, #1
+                0x8b01_0042, // add  x2, x2, x1
+                0x54ff_ffc1, // b.ne -8 (intra-page loop)
+                0x1400_0400, // b    +0x1000 (cross-page tail-call target at 0x4000_1014)
+            ];
+            let page1 = [
+                0x9100_1c42u32, // add  x2, x2, #7
+                0xd2b0_8000,    // movz x0, #0x8400, lsl #16
+                0xf280_0100,    // movk x0, #0x0008
+                0xd400_0002,    // hvc  #0
+            ];
+            write_words(&board, 0x4000_0000, &page0);
+            write_words(&board, 0x4000_1014, &page1);
+            cpu.run(&board);
+            (cpu.x[2], cpu.v[2], cpu.v[3], cpu.nzcv)
+        };
+        let t0 = run(JitMode::Off);
+        let t1 = run(JitMode::T1Sync);
+        assert_eq!(t1, t0, "T1 multi-block + vector LDP/STP must match T0");
+        assert_eq!(t1.0, (0..20u64).sum::<u64>() + 7);
+
+        // 2. Verify monotonic tier-up: T1 publish must never overwrite a live T2 entry.
+        let (_cpu, board) = crate::cpu::tests::machine();
+        let pa = 0x4000_0000u64;
+        let pfn = board.ram.pfn(pa).unwrap();
+        board.ram.mark_code_page(pfn);
+        let pe = board.ram.page_epoch(pfn);
+        let ic = board.ram.ic_all_epoch();
+        let f_t1 = board
+            .jit
+            .publish_tier(pa, 0, pfn, pe, ic, &[0xc3], 1)
+            .unwrap();
+        assert_eq!(board.jit.lookup_tier(&board.ram, pa, 0).unwrap().2, 1);
+        let f_t2 = board
+            .jit
+            .publish_tier(pa, 0, pfn, pe, ic, &[0x90, 0xc3], 2)
+            .unwrap();
+        assert_ne!(f_t1 as usize, f_t2 as usize);
+        assert_eq!(board.jit.lookup_tier(&board.ram, pa, 0).unwrap().2, 2);
+        // Attempting to publish T1 over live T2 returns the existing T2 function.
+        let kept = board
+            .jit
+            .publish_tier(pa, 0, pfn, pe, ic, &[0xc3], 1)
+            .unwrap();
+        assert_eq!(kept as usize, f_t2 as usize);
+        assert_eq!(board.jit.lookup_tier(&board.ram, pa, 0).unwrap().2, 2);
     }
 }

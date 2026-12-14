@@ -224,7 +224,7 @@ not yet lifted (rare AdvSIMD/FP forms, rare system registers and exceptions).
 | Tier | Implementation |
 |---|---|
 | T0 | Interpreter: cold blocks, unlifted instructions, fallback, diagnostics. Exists. |
-| T1 | Direct x86-64 emission for cold blocks if cold-start latency requires it. Optional. |
+| T1 | Single-pass multi-block x86-64-v3 emitter for warm blocks with shared trampolines and deterministic T2 promotion. Exists. |
 | T2 | Cranelift multi-block hot regions on async background workers. Exists. |
 
 Cranelift (`cranelift-codegen` / `cranelift-frontend` / `cranelift-native`,
@@ -303,8 +303,8 @@ Current T2 architecture:
   variables exist: `ARMEMU_STATS=FILE` writes per-second counters,
   30-second host-time profiles, and bounded top-N fallback opcode
   histograms (`fb_top`); `ARMEMU_DEBUG` accepts a comma-separated list of
-  debug/test-harness flags (`nojit`, `jit-sync`, `small-cache`, `perfmap`)
-  and fails fast on unknown or conflicting flags.
+  debug/test-harness flags (`nojit`, `jit-sync`, `t1-sync`, `not1`,
+  `small-cache`, `perfmap`) and fails fast on unknown or conflicting flags.
 
 Remaining translation work:
 
