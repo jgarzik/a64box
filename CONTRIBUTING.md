@@ -133,4 +133,15 @@ cargo run --release --locked --manifest-path experiments/Cargo.toml
   `cmake` and `bindgen` crates.
 - Open pull requests against `main`.
 
+## Releasing
+
+1. Bump `version` in `Cargo.toml`, refresh `Cargo.lock` (`cargo check --offline`),
+   and merge through a PR with green CI on `main`.
+2. Verify `target/release/armemu --version` matches the target version.
+3. Push an annotated tag matching `Cargo.toml` (`git tag -a vX.Y.Z -m "armemu vX.Y.Z" && git push origin vX.Y.Z`).
+4. `.github/workflows/release.yml` re-runs the full test/difftest/risu/archtest
+   gate, builds the stripped x86-64-v3 release tarball + `SHA256SUMS`, signs
+   GitHub build provenance, and publishes the GitHub Release with notes
+   generated from git history.
+
 Contributions use the project license, [GPL-3.0-only](LICENSE).

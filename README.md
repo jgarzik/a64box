@@ -37,7 +37,9 @@ under mixed load for months.
 
 armemu runs unmodified AArch64 Linux servers with a Cranelift x86-64 JIT
 (`T2`, epoch-quiescent ping-pong dual-mapped W^X code cache, inline software
-TLB, tail-call block chaining and async background compilation) backed by a
+TLB, native AdvSIMD/NEON and guarded bit-exact scalar/vector IEEE-754 FP
+lifting, deferred `NZCV` compare-branch lowering, 64K XOR-hashed `JitL1`
+tail-call block chaining and async background compilation) backed by a
 Rust reference interpreter (`T0`) across 1–8 vCPUs (SMP) at EL0 and EL1.
 
 Supported machine and CPU features:
@@ -67,13 +69,14 @@ work (UEFI, GICv3, KVM shadow tables).
 
 ## Quick start
 
-Install a stable Rust toolchain, then build and boot an uncompressed arm64
-`Image`, usually with an initramfs.
+Install Rust 1.96 or newer, then build and boot an uncompressed arm64
+`Image`, usually with an initramfs (or download a verified release tarball
+from GitHub Releases).
 
 ```bash
-cargo build --release
+cargo build --release --locked
 target/release/armemu -kernel Image -initrd initrd \
-    -append "console=ttyAMA0" -m 2048
+    -cpu neoverse-n1 -smp 4 -append "console=ttyAMA0" -m 2048
 ```
 
 The serial console uses stdin and stdout. The

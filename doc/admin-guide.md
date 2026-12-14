@@ -10,14 +10,17 @@ the [user guide](user-guide.md).
   `-C target-cpu=x86-64-v3` and startup verifies all required features.
   Optional `AES-NI`, `PCLMULQDQ` and `SHA-NI` extensions accelerate guest
   ARMv8 Crypto automatically when present.
-- A stable Rust toolchain with 2024 edition support.
+- Rust 1.96 or newer (2024 edition).
 - No privileges, kernel modules or `/dev/kvm` access (only `-netdev tap`
   requires a pre-configured TAP device).
 
 ## Build and install
 
 armemu is a single binary that links only the system C libraries and needs no
-runtime files.
+runtime files. Pre-built x86-64-v3 Linux tarballs on GitHub Releases ship with
+`SHA256SUMS` and GitHub build provenance attestations (`gh attestation verify`).
+
+To build from source:
 
 ```bash
 cargo build --release --locked
@@ -65,6 +68,9 @@ contain. Until a security review exists:
   that hold secrets.
 
 [DESIGN.md](../DESIGN.md) states the security model armemu is built toward.
+Security fixes target the latest `0.5.x` release; report suspected
+vulnerabilities privately via GitHub Security Advisories rather than opening a
+public issue.
 
 ## Performance comparison
 
