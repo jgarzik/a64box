@@ -211,6 +211,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
     let mut netdevs: Vec<NetdevSpec> = Vec::new();
     let mut net_devices: Vec<NetDeviceSpec> = Vec::new();
     let mut rng_count = 0usize;
+    let mut show_help = false;
+    let mut show_version = false;
     let usage = || USAGE.to_owned();
     while let Some(option) = args.next() {
         let mut value = || args.next().ok_or_else(usage);
@@ -290,10 +292,16 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
                     .ok_or_else(|| format!("expected -smp 1..={MAX_SMP}"))?
             }
             Some("-nographic") => (),
-            Some("--help") => return Ok(Action::Help),
-            Some("--version" | "-version") => return Ok(Action::Version),
+            Some("--help") => show_help = true,
+            Some("--version" | "-version") => show_version = true,
             _ => return Err(format!("unsupported argument {option:?}\n{USAGE}")),
         }
+    }
+    if show_help {
+        return Ok(Action::Help);
+    }
+    if show_version {
+        return Ok(Action::Version);
     }
     if !(128..=MAX_MIB).contains(&mib) || cmdline.len() >= 2048 {
         return Err(format!(
@@ -630,6 +638,9 @@ mod tests {
         assert!(args(&["-kernel", "Image", "-m", "lots"]).is_err());
         assert!(args(&["-kernel", "Image", "-cpu", "max"]).is_err());
         assert!(args(&["-kernel", "Image", "-append", &"x".repeat(2048)]).is_err());
+        assert!(args(&["--version", "--bogus"]).is_err());
+        assert!(args(&["-version", "--bogus"]).is_err());
+        assert!(args(&["--help", "--bogus"]).is_err());
         // Strict MAC, TAP fd, and drive option validation.
         assert!(parse_mac("+1:02:03:04:05:06").is_err());
         assert!(parse_mac("1:02:03:04:05:06").is_err());
