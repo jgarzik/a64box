@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo.toml version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          pkg_ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "v${pkg_ver}" != "${TAG}" ]; then
+            echo "Tag ${TAG} does not match Cargo.toml version v${pkg_ver}" >&2
+            exit 1
+          fi
+
+      - name: Check runtime sources
+        run: |
+          if git ls-files | grep -Ei '\.(c|cc|cpp|cxx|h|hpp)$'; then exit 1; fi
+          cargo tree --locked --prefix none > "$RUNNER_TEMP/deps"
+          if grep -E '^(cc|cmake|bindgen) ' "$RUNNER_TEMP/deps"; then exit 1; fi
+
+      - run: cargo fmt --check
+      - run: cargo clippy --release --locked --all-targets -- -D warnings
+      - run: cargo test --release --locked
+      - run: cargo test --locked
+
+      - name: Install the reference emulator and cross binutils
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils-aarch64-linux-gnu qemu-system-arm
+
+      - run: cargo build --release --locked
+
+      - name: Verify release binary version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          got="$(target/release/armemu --version)"
+          want="armemu ${TAG#v}"
+          if [ "${got}" != "${want}" ]; then
+            echo "Expected '${want}', got '${got}'" >&2
+            exit 1
+          fi
+
+      - run: tools/check-entry
+      - run: tools/difftest
+      - name: JIT differential tests (Cranelift T2)
+        env:
+          ARMEMU_DEBUG: "jit-sync"
+        run: tools/difftest --count 50
+      - run: tools/risu --count 40
+      - run: tools/archtest
+
+      - name: Package release tarball and SHA256SUMS
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          dir="armemu-${TAG}-x86_64-unknown-linux-gnu"
+          mkdir -p "dist/${dir}"
+          install -m 755 target/release/armemu "dist/${dir}/armemu"
+          cp -p LICENSE README.md "dist/${dir}/"
+          tar -C dist -czf "dist/${dir}.tar.gz" "${dir}"
+          (cd dist && sha256sum "${dir}.tar.gz" > SHA256SUMS)
+          ls -lh dist/
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/armemu-*.tar.gz
+            dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          prerelease=()
+          if [[ "${TAG}" == *-* ]]; then
+            prerelease=(--prerelease)
+          fi
+          gh release create "${TAG}" \
+            "dist/armemu-${TAG}-x86_64-unknown-linux-gnu.tar.gz" \
+            "dist/SHA256SUMS" \
+            --verify-tag \
+            --generate-notes \
+            "${prerelease[@]}"
