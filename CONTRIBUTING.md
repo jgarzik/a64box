@@ -58,7 +58,9 @@ to steer it. Add a class there with every new instruction group.
 
 Prepare Ubuntu boot files as the [user guide](doc/user-guide.md) shows for
 an end-to-end boot. [doc/benchmark.md](doc/benchmark.md) describes the timed
-comparison with QEMU.
+comparisons with QEMU, including `tools/bench`, `tools/bench-io-net`, and the
+host-to-guest PostgreSQL E2E harness `tools/bench-pg` (requires host
+`postgresql-client` and `qemu-utils`).
 
 `tools/boot-live` is the full-system acceptance test. It boots the Ubuntu
 live ISO as a VirtIO disk through systemd and passes when the installer's
