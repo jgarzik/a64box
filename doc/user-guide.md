@@ -106,8 +106,7 @@ armemu -m 4096 -kernel target/ubuntu/Image -initrd target/ubuntu/initrd \
 ```
 
 systemd starts, and the installer's first screen appears on the console.
-The `systemd.` timeout argument provides extra headroom when running
-without JIT (`ARMEMU_JIT=0`) or on slower hosts.
+The `systemd.` timeout argument provides extra headroom on slower hosts.
 
 ## Console
 
@@ -128,8 +127,6 @@ unchanged. A guest `poweroff -f` also ends the process.
 
 ## Limitations
 
-- AdvSIMD and scalar floating-point instructions currently fall back to the
-  reference interpreter rather than native JIT code.
 - Up to 8 vCPUs (GICv2), up to 8 VirtIO-MMIO devices, direct-kernel boot only
   (no UEFI/PCI yet).
 
@@ -144,5 +141,5 @@ The [roadmap](roadmap.md) tracks each of these.
 | `unimplemented instruction XXXXXXXX at ...` | The guest ran an instruction armemu lacks. Report the encoding. |
 | `this host lacks x86-64-v3 CPU features` | The host CPU predates x86-64-v3 (AVX2/BMI1/BMI2/FMA/LZCNT/POPCNT/SSE4.2/CX16), which armemu requires. |
 
-Set `ARMEMU_TRACE=1` to log every executed instruction to stderr when
-preparing a report.
+Set `ARMEMU_STATS=FILE` to record per-second counters, PC profiles and fallback
+opcode histograms when preparing a bug report.

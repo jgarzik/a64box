@@ -235,9 +235,9 @@ as a compiler library, not as a JIT runtime.
 
 Current T2 architecture:
 
-- **Epoch-quiescent ping-pong W^X code cache (`WxArena`).** A configurable
-  anonymous `memfd_create` arena (default 256 MiB, tunable via
-  `ARMEMU_CODE_CACHE_MIB=1..=1024`) is split into two equal halves, each
+- **Epoch-quiescent ping-pong W^X code cache (`WxArena`).** A bounded
+  256 MiB anonymous `memfd_create` arena (or 2 MiB under
+  `ARMEMU_DEBUG=small-cache`) is split into two equal halves, each
   mapped twice (`PROT_READ|PROT_WRITE` for publication and
   `PROT_READ|PROT_EXEC` for execution, strictly enforcing W^X with no
   `mprotect` churn). When the active half fills, the arena flips to the
@@ -251,8 +251,8 @@ Current T2 architecture:
   `SCTLR_EL1.DZE` (`DZE`), CPU profile (`LSE`, `CRYPTO`), and
   `CNTKCTL_EL1.EL0VCTEN` (`EL0_VCT`). Entries carry `(page_epoch, ic_all_epoch)`
   and check `Ram::is_code_page` so SMC, DMA writes and `IC IALLU*` invalidate
-  stale code immediately. Exact-tagged per-vCPU hotness counters (default
-  threshold 64, configurable via `ARMEMU_JIT_THRESHOLD`) prevent cold-block
+  stale code immediately. Exact-tagged per-vCPU hotness counters (fixed
+  threshold 64 in production `JitMode::Async`) prevent cold-block
   modulo collisions before handing an `Arc` of the decoded page to a
   lazily-spawned background worker pool (1–8 threads, bounded 512-job queue)
   without stalling the vCPU.
@@ -299,15 +299,12 @@ Current T2 architecture:
   flags and commits exact pre-instruction architectural state before
   `handle_fault` delivers the exception — never replaying completed
   stores, MMIO or atomics.
-- **Runtime knobs & profiling.** `ARMEMU_JIT=0` (or `ARMEMU_NO_JIT=1`)
-  disables JIT (pure T0), `ARMEMU_JIT_THRESHOLD=N` tunes the hotness
-  trigger, `ARMEMU_JIT_SYNC=1` forces synchronous compilation (default when
-  `threshold == 1`), `ARMEMU_JIT_OPT=none|speed` selects Cranelift's
-  optimization level, `ARMEMU_CODE_CACHE_MIB=N` (`1..=1024`) sizes the
-  two-half ping-pong W^X arena, and `ARMEMU_PERFMAP=1` emits Linux
-  `/tmp/perf-<pid>.map` JIT symbol records on publish. `ARMEMU_STATS`
-  includes a bounded top-N fallback opcode histogram (`fb_top`) alongside
-  per-second counters and 30-second host-time profiles.
+- **Runtime diagnostics & debug flags.** Only two runtime environment
+  variables exist: `ARMEMU_STATS=FILE` writes per-second counters,
+  30-second host-time profiles, and bounded top-N fallback opcode
+  histograms (`fb_top`); `ARMEMU_DEBUG` accepts a comma-separated list of
+  debug/test-harness flags (`nojit`, `jit-sync`, `small-cache`, `perfmap`)
+  and fails fast on unknown or conflicting flags.
 
 Remaining translation work:
 

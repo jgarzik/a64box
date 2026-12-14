@@ -31,7 +31,7 @@ cargo test --locked
 cargo build --release --locked
 tools/check-entry
 tools/difftest
-ARMEMU_JIT_THRESHOLD=1 tools/difftest --count 50
+ARMEMU_DEBUG=jit-sync tools/difftest --count 50
 tools/risu --count 40
 tools/archtest
 ```
@@ -83,26 +83,23 @@ cargo run --release --locked --manifest-path experiments/Cargo.toml
 
 ## Debugging
 
-- **Unimplemented instructions.** armemu exits with the encoding, PC and
-  instruction count. Decode the encoding with `aarch64-linux-gnu-objdump`,
-  then add the semantics with a unit test and a `tools/difftest` class.
-  Pass `--lenient` to raise an undefined-instruction exception in the
-  guest instead, which lets one run collect every gap.
-- **Instruction trace.** Set `ARMEMU_TRACE=1` to print the PC, encoding,
-  exception level, flags and general registers for every instruction on
-  stderr. The trace is large; bound it with a small guest or `head`.
+- **Unimplemented instructions.** armemu always exits with the encoding,
+  PC and instruction count. Decode the encoding with
+  `aarch64-linux-gnu-objdump`, then add the semantics with a unit test and
+  a `tools/difftest` class.
 - **Statistics and profile.** Set `ARMEMU_STATS=FILE` to write one line of
   counters a second: instructions, JIT compilations/executions/fallbacks,
   idle waits, interrupts, TLB misses and flushes, and exceptions by ESR
   class. Every 30 lines a `profile` line gives the share of host time
-  spent at EL0, at EL1 and at each EL1 address, to 64 bytes. Boot with
+  spent at EL0, at EL1 and at each EL1 address (to 64 bytes), followed by
+  `fb_top` (bounded top-N unlifted fallback opcode histogram). Boot with
   `nokaslr` and resolve the addresses against the guest's `/proc/kallsyms`
   to see which kernel functions the time went to.
-- **JIT tuning and debugging.** Set `ARMEMU_JIT=0` to run purely in the T0
-  reference interpreter, `ARMEMU_JIT_THRESHOLD=N` (default `64`; `1`
-  enables synchronous compilation) to control hotness promotion,
-  `ARMEMU_JIT_SYNC=1` to force synchronous compilation, or
-  `ARMEMU_JIT_OPT=none|speed` to switch Cranelift's optimization level.
+- **Debug and test-harness flags.** Set `ARMEMU_DEBUG` to a comma-separated
+  subset of `nojit` (pure T0 interpreter), `jit-sync` (synchronous compile
+  on first hit), `small-cache` (2 MiB two-half W^X arena for reclamation
+  stress), and `perfmap` (emit `/tmp/perf-<pid>.map` JIT symbols). Unknown
+  or conflicting flags fail fast at startup.
 - **A shell inside a full boot.** Add `systemd.debug_shell=ttyAMA0` to the
   kernel command line for a root shell on the console while systemd is
   still starting, and ask the guest with `top` or `journalctl`.
