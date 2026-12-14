@@ -266,6 +266,19 @@ impl Gic {
                     self.spi_config.get(index - 2).copied().unwrap_or(0) as u64
                 }
             }
+            0xf10..=0xf2f => {
+                let base = if offset < 0xf20 { 0xf10 } else { 0xf20 };
+                let first = (offset - base) as usize;
+                (0..size).fold(0, |v, i| {
+                    let sgi = first + i;
+                    let byte = if sgi < 16 && (iface.latched & (1u32 << sgi)) != 0 {
+                        1u64
+                    } else {
+                        0u64
+                    };
+                    v | (byte << (8 * i))
+                })
+            }
             0xfe8 => 0x2b,
             _ => 0,
         }
@@ -405,8 +418,24 @@ impl Gic {
                     }
                 }
             }
-            0xf10..=0xf1f => self.cpus[cpu].latched &= !(v & 0xffff),
-            0xf20..=0xf2f => self.cpus[cpu].latched |= v & 0xffff,
+            0xf10..=0xf1f => {
+                let first = (offset - 0xf10) as usize;
+                for i in 0..size {
+                    let sgi = first + i;
+                    if sgi < 16 && ((value >> (8 * i)) as u8) != 0 {
+                        assign_u32(&mut self.cpus[cpu].latched, sgi, false);
+                    }
+                }
+            }
+            0xf20..=0xf2f => {
+                let first = (offset - 0xf20) as usize;
+                for i in 0..size {
+                    let sgi = first + i;
+                    if sgi < 16 && ((value >> (8 * i)) as u8) != 0 {
+                        assign_u32(&mut self.cpus[cpu].latched, sgi, true);
+                    }
+                }
+            }
             _ => (),
         }
     }
@@ -572,5 +601,21 @@ mod tests {
         gic.write(0, 0xc40, 4, 0x5555_5555);
         assert_eq!(gic.read(0, 0xc40, 4), 0);
         assert_eq!(gic.read(0, 0xc00, 4), 0);
+    }
+
+    #[test]
+    fn cpendsgir_and_spendsgir_address_individual_sgis() {
+        let mut gic = enabled();
+        // Set SGI 0 and SGI 4 via GICD_SPENDSGIR0 and GICD_SPENDSGIR1.
+        gic.write(0, 0xf20, 1, 1);
+        gic.write(0, 0xf24, 1, 1);
+        assert_eq!(gic.read(0, 0xf20, 1), 1);
+        assert_eq!(gic.read(0, 0xf24, 1), 1);
+        assert_eq!(gic.read(0, 0xf21, 1), 0);
+        // Clear only SGI 4 via GICD_CPENDSGIR1; SGI 0 must stay pending.
+        gic.write(0, 0xf14, 1, 1);
+        assert_eq!(gic.read(0, 0xf14, 1), 0);
+        assert_eq!(gic.read(0, 0xf10, 1), 1);
+        assert_eq!(gic.read(0, CPU + 0x0c, 4), 0);
     }
 }

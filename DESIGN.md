@@ -236,8 +236,8 @@ as a compiler library, not as a JIT runtime.
 Current T2 architecture:
 
 - **Epoch-quiescent ping-pong W^X code cache (`WxArena`).** A configurable
-  anonymous `memfd_create` arena (default 128 MiB, tunable via
-  `ARMEMU_CODE_CACHE_MIB=1..=512`) is split into two equal halves, each
+  anonymous `memfd_create` arena (default 256 MiB, tunable via
+  `ARMEMU_CODE_CACHE_MIB=1..=1024`) is split into two equal halves, each
   mapped twice (`PROT_READ|PROT_WRITE` for publication and
   `PROT_READ|PROT_EXEC` for execution, strictly enforcing W^X with no
   `mprotect` churn). When the active half fills, the arena flips to the
@@ -245,15 +245,17 @@ Current T2 architecture:
   quiescent point (`Cpu::poll`), the retired half is zero-cost reset and
   reused so multi-month runs stay strictly bounded in memory.
 - **Shared sharded cache & async compiler pool (`JitCache`).** A 64-shard
-  `RwLock` map keys compiled regions by `(phys_addr, context_flags)` where
-  `context_flags` captures EL (`USER`), `SCTLR.SA`/`SA0` (`SP_ALIGN`),
-  `CPACR_EL1.FPEN` (`FP_ENABLED`), `SP_SEL`, `SCTLR_EL1.DZE` (`DZE`) and
-  CPU profile (`LSE`, `CRYPTO`). Entries carry `(page_epoch, ic_all_epoch)` and check
-  `Ram::is_code_page` so SMC, DMA writes and `IC IALLU*` invalidate stale
-  code immediately. When a block crosses the hotness threshold (default 64,
-  configurable via `ARMEMU_JIT_THRESHOLD`), the vCPU hands an `Arc` to the
-  decoded page to a lazily-spawned background worker pool (1–8 threads,
-  bounded 512-job queue) and keeps executing without stalling.
+  `RwLock` map (with per-process OS-seeded hashing) keys compiled regions by
+  `(phys_addr, context_flags)` where `context_flags` captures EL (`USER`),
+  `SCTLR.SA`/`SA0` (`SP_ALIGN`), `CPACR_EL1.FPEN` (`FP_ENABLED`), `SP_SEL`,
+  `SCTLR_EL1.DZE` (`DZE`), CPU profile (`LSE`, `CRYPTO`), and
+  `CNTKCTL_EL1.EL0VCTEN` (`EL0_VCT`). Entries carry `(page_epoch, ic_all_epoch)`
+  and check `Ram::is_code_page` so SMC, DMA writes and `IC IALLU*` invalidate
+  stale code immediately. Exact-tagged per-vCPU hotness counters (default
+  threshold 64, configurable via `ARMEMU_JIT_THRESHOLD`) prevent cold-block
+  modulo collisions before handing an `Arc` of the decoded page to a
+  lazily-spawned background worker pool (1–8 threads, bounded 512-job queue)
+  without stalling the vCPU.
 - **Multi-block intra-page regions & tail-call chaining (`lift.rs`).**
   Regions lift up to 4 basic blocks / 64 instructions within one 4 KiB
   page using Cranelift `opt_level = "none"` (measured faster end-to-end
@@ -279,7 +281,7 @@ Current T2 architecture:
   (pure T0), `ARMEMU_JIT_THRESHOLD=N` tunes the hotness trigger,
   `ARMEMU_JIT_SYNC=1` forces synchronous compilation (default when
   `threshold == 1`), `ARMEMU_JIT_OPT=none|speed` selects Cranelift's
-  optimization level, and `ARMEMU_CODE_CACHE_MIB=N` (`1..=512`) sizes the
+  optimization level, and `ARMEMU_CODE_CACHE_MIB=N` (`1..=1024`) sizes the
   two-half ping-pong W^X arena.
 
 Remaining translation work:
@@ -380,8 +382,12 @@ armemu is a security boundary. Guest instructions, memory, addresses,
 firmware, device inputs and disk images are untrusted. The loader
 validates every range. Guest addresses resolve only to guest RAM or device
 dispatch. Generated code obeys W^X with validated entry targets. KVM
-isolation is an extra layer, not proof of safety. No security review has
-taken place.
+isolation is an extra layer, not proof of safety. All guest-to-host boundaries
+(CPU/MMU/JIT, VirtIO-MMIO, QCOW2 backing chains, `io_uring`, and `UserNet`/TAP)
+enforce explicit allocation/request caps, directory confinement on QCOW2 backing
+files (requiring explicit `EXT_BACKING_FORMAT` header extensions), and
+`O_NOFOLLOW`/`O_NONBLOCK` file opening. No formal external security audit has
+taken place yet.
 
 ## Prior art
 

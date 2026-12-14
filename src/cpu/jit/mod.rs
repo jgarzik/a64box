@@ -26,19 +26,20 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 
 pub use lift::{
-    Compiler, FLAG_CRYPTO, FLAG_DZE, FLAG_FP_ENABLED, FLAG_LSE, FLAG_SP_ALIGN, FLAG_SP_SEL,
-    FLAG_USER, is_lifted,
+    Compiler, FLAG_CRYPTO, FLAG_DZE, FLAG_EL0_VCT, FLAG_FP_ENABLED, FLAG_LSE, FLAG_SP_ALIGN,
+    FLAG_SP_SEL, FLAG_USER, is_lifted,
 };
 
-/// Default W^X code cache size (128 MiB, split into two 64 MiB ping-pong halves
-/// for epoch-quiescent reclamation). Configurable via `ARMEMU_CODE_CACHE_MIB`.
-const CODE_CACHE_BYTES: usize = 128 << 20;
+/// Default W^X code cache size (256 MiB, split into two 128 MiB ping-pong halves
+/// for epoch-quiescent reclamation). Demand-paged via `memfd_create` so small
+/// guests only allocate what they emit. Configurable via `ARMEMU_CODE_CACHE_MIB`.
+const CODE_CACHE_BYTES: usize = 256 << 20;
 
 fn configured_code_cache_bytes() -> usize {
     let mib = std::env::var("ARMEMU_CODE_CACHE_MIB")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .map(|m| m.clamp(1, 512))
+        .map(|m| m.clamp(1, 1024))
         .unwrap_or(CODE_CACHE_BYTES >> 20);
     mib << 20
 }
@@ -182,10 +183,28 @@ pub struct CompileJob {
     pub insns: Arc<[Insn; 1024]>,
 }
 
-/// Fast non-cryptographic `u64` hasher for internal `JitCache` shards
-/// (avoids SipHash overhead on millions of `JitL1`-miss lookups).
-#[derive(Default)]
+/// Fast non-cryptographic `u64` hasher for internal `JitCache` shards, seeded
+/// once per process from OS entropy so guests cannot craft hash collisions.
+fn fast_hash_seed() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    *SEED.get_or_init(|| {
+        let mut bytes = [0u8; 8];
+        if crate::loader::fill_random(&mut bytes).is_ok() {
+            u64::from_ne_bytes(bytes) | 1
+        } else {
+            0x9e37_79b9_7f4a_7c15
+        }
+    })
+}
+
 struct FastHasher(u64);
+
+impl Default for FastHasher {
+    #[inline]
+    fn default() -> Self {
+        Self(fast_hash_seed())
+    }
+}
 
 impl Hasher for FastHasher {
     #[inline]
@@ -197,7 +216,7 @@ impl Hasher for FastHasher {
 
     #[inline]
     fn write_u64(&mut self, i: u64) {
-        self.0 = i.wrapping_mul(0x517c_c1b7_2722_0a95);
+        self.0 = (i ^ self.0).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
 
     #[inline]
@@ -331,31 +350,56 @@ impl JitInner {
                 }
             };
             let key = block_key(job.phys_addr, job.flags);
+            struct InFlightGuard<'a> {
+                queue: &'a Mutex<CompileQueue>,
+                key: u64,
+            }
+            impl Drop for InFlightGuard<'_> {
+                fn drop(&mut self) {
+                    let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    q.in_flight.remove(&self.key);
+                }
+            }
+            let _guard = InFlightGuard {
+                queue: &self.queue,
+                key,
+            };
             if self.ram.is_code_page(job.pfn)
                 && self.ram.page_epoch(job.pfn) == job.page_epoch
                 && self.ram.ic_all_epoch() == job.ic_all_epoch
             {
                 let t0 = std::time::Instant::now();
-                if let Some(code) = compiler.compile_region(&job.insns, job.start_idx, job.flags) {
-                    self.compile_ns
-                        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    if self.ram.is_code_page(job.pfn)
-                        && self.ram.page_epoch(job.pfn) == job.page_epoch
-                        && self.ram.ic_all_epoch() == job.ic_all_epoch
-                    {
-                        let _ = self.publish(
-                            job.phys_addr,
-                            job.flags,
-                            job.pfn,
-                            job.page_epoch,
-                            job.ic_all_epoch,
-                            code,
-                        );
+                let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    compiler
+                        .compile_region(&job.insns, job.start_idx, job.flags)
+                        .map(|c| c.to_vec())
+                }));
+                match compiled {
+                    Ok(Some(code)) => {
+                        self.compile_ns
+                            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        if self.ram.is_code_page(job.pfn)
+                            && self.ram.page_epoch(job.pfn) == job.page_epoch
+                            && self.ram.ic_all_epoch() == job.ic_all_epoch
+                        {
+                            let _ = self.publish(
+                                job.phys_addr,
+                                job.flags,
+                                job.pfn,
+                                job.page_epoch,
+                                job.ic_all_epoch,
+                                &code,
+                            );
+                        }
+                    }
+                    Ok(None) => (),
+                    Err(_) => {
+                        // Reset compiler state after an unexpected Cranelift panic so the
+                        // worker stays alive and guest code falls back cleanly to T0.
+                        compiler = Compiler::default();
                     }
                 }
             }
-            let mut q = self.queue.lock().unwrap();
-            q.in_flight.remove(&key);
         }
     }
 }
@@ -693,7 +737,7 @@ impl JitL1 {
         }
         debug_assert_eq!(self.rx_base, rx_base as u64);
         let off = (func as usize) - rx_base;
-        debug_assert!(off < (512 << 20));
+        debug_assert!(off < (1024 << 20));
         let slot = &mut self.slots[l1_slot_index(va)];
         slot.va = va;
         slot.meta = self.epoch_shifted | (flags as u32);
@@ -746,7 +790,10 @@ pub struct JitState {
     pub l1: JitL1,
     pub code_epoch: u64,
     pub reclaim_epoch: u64,
-    hot: Box<[u16]>,
+    /// Direct-mapped exact-tagged hotness counters: each `u64` packs
+    /// `(va & !0xffff) | (count as u64)`, pairing with the 14-bit index
+    /// `(va >> 2) & 0x3fff` to match all 62 bits of aligned `va`.
+    hot: Box<[u64]>,
     compiler: Option<Box<Compiler>>,
     pub enabled: bool,
     pub threshold: u16,
@@ -760,7 +807,7 @@ impl Default for JitState {
             l1: JitL1::default(),
             code_epoch: 0,
             reclaim_epoch: 0,
-            hot: vec![0u16; HOT_SLOTS].into_boxed_slice(),
+            hot: vec![0u64; HOT_SLOTS].into_boxed_slice(),
             compiler: None,
             enabled: cfg.enabled,
             threshold: cfg.threshold,
@@ -775,12 +822,18 @@ impl JitState {
     #[inline]
     pub fn bump_hot(&mut self, va: u64) -> bool {
         let idx = ((va >> 2) as usize) & (HOT_SLOTS - 1);
-        let c = self.hot[idx].saturating_add(1);
+        let tag = va & !0xffff;
+        let slot = self.hot[idx];
+        let c = if (slot & !0xffff) == tag {
+            ((slot & 0xffff) as u16).saturating_add(1)
+        } else {
+            1
+        };
         if c >= self.threshold {
             self.hot[idx] = 0;
             true
         } else {
-            self.hot[idx] = c;
+            self.hot[idx] = tag | (c as u64);
             false
         }
     }
@@ -869,6 +922,10 @@ pub(super) unsafe extern "C" fn jit_ldp_slow(
         let board = &*board;
         let bytes = 1u64 << size;
         let u = user != 0;
+        if let Err(fault) = cpu.probe_read_range(board, va, (2 * bytes) as usize, u) {
+            cpu.pending_fault = Some(fault);
+            return STATUS_FAULT;
+        }
         let first = match cpu.load(board, va, bytes as usize, u) {
             Ok(v) => v,
             Err(fault) => {
@@ -1007,6 +1064,10 @@ pub(super) unsafe extern "C" fn jit_vldp_slow(
         let board = &*board;
         let bytes = 1u64 << size;
         let u = user != 0;
+        if let Err(fault) = cpu.probe_read_range(board, va, (2 * bytes) as usize, u) {
+            cpu.pending_fault = Some(fault);
+            return STATUS_FAULT;
+        }
         let first = match cpu.load(board, va, bytes as usize, u) {
             Ok(v) => v,
             Err(fault) => {
@@ -1072,11 +1133,13 @@ pub(super) unsafe extern "C" fn jit_vstp_slow(
     }
 }
 
-/// Cold helper: applies pending cross-vCPU TLB/IC shootdowns on a barrier.
+/// Cold helper: applies pending cross-vCPU TLB/IC shootdowns and code-epoch
+/// invalidations on a barrier.
 pub(super) unsafe extern "C" fn jit_sync_tlb(cpu: *mut Cpu, board: *const Board) {
     // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
     unsafe {
         (*cpu).sync_tlb(&*board);
+        (*cpu).sync_code_epoch();
     }
 }
 
@@ -1118,10 +1181,7 @@ pub(super) unsafe extern "C" fn jit_dc_zva_slow(
         };
         let before_code = cpu.ram.code_epoch();
         let before_l1 = cpu.jit.l1.epoch();
-        if let Err(fault) = cpu
-            .probe_write_address(board, aligned, u)
-            .map_err(map_abort)
-        {
+        if let Err(fault) = cpu.probe_write_ram_block(aligned, u).map_err(map_abort) {
             cpu.pending_fault = Some(fault);
             return STATUS_FAULT;
         }
@@ -1737,5 +1797,131 @@ mod tests {
         );
         assert_eq!(cache.reclaim_count(), 2);
         assert_eq!(cache.reclaim_epoch(), 2);
+    }
+
+    #[test]
+    fn bump_hot_is_exact_tagged_against_modulo_collisions() {
+        let mut st = JitState {
+            threshold: 4,
+            ..Default::default()
+        };
+        // Two VAs separated by HOT_SLOTS * 4 (64 KiB) map to the same slot index.
+        let va_a = 0xffff_8000_0000_0100u64;
+        let va_b = va_a + (HOT_SLOTS as u64) * 4;
+        for _ in 0..32 {
+            assert!(!st.bump_hot(va_a));
+            assert!(!st.bump_hot(va_b));
+        }
+        // Repeated hits on one VA must trigger cleanly on the 4th hit.
+        assert!(!st.bump_hot(va_a)); // 1
+        assert!(!st.bump_hot(va_a)); // 2
+        assert!(!st.bump_hot(va_a)); // 3
+        assert!(st.bump_hot(va_a)); // 4 -> hot
+        assert!(!st.bump_hot(va_a)); // reset -> 1
+    }
+
+    #[test]
+    fn jit_lifts_yield_el1_wfe_and_el0_vct_with_exact_traps() {
+        // YIELD is lifted in both EL1 and EL0; WFE only in EL1 (EL0 may trap on nTWE).
+        assert!(is_lifted(Insn::Hint(1), 0));
+        assert!(is_lifted(Insn::Hint(1), FLAG_USER));
+        assert!(is_lifted(Insn::Hint(2), 0));
+        assert!(!is_lifted(Insn::Hint(2), FLAG_USER));
+
+        // CNTVCT_EL0 and CNTFRQ_EL0 lift at EL1 and at EL0 only when FLAG_EL0_VCT is set.
+        let mrs_cntvct = Insn::System {
+            read: true,
+            key: crate::cpu::sysreg::CNTVCT_EL0,
+            rt: 0,
+        };
+        let mrs_cntfrq = Insn::System {
+            read: true,
+            key: crate::cpu::sysreg::CNTFRQ_EL0,
+            rt: 1,
+        };
+        assert!(is_lifted(mrs_cntvct, 0));
+        assert!(is_lifted(mrs_cntfrq, 0));
+        assert!(!is_lifted(mrs_cntvct, FLAG_USER));
+        assert!(!is_lifted(mrs_cntfrq, FLAG_USER));
+        assert!(is_lifted(mrs_cntvct, FLAG_USER | FLAG_EL0_VCT));
+        assert!(is_lifted(mrs_cntfrq, FLAG_USER | FLAG_EL0_VCT));
+
+        // Execute YIELD, WFE, MRS CNTVCT_EL0, MRS CNTFRQ_EL0 in sync JIT mode at EL1.
+        let (mut cpu, board) = crate::cpu::tests::machine();
+        cpu.jit.enabled = true;
+        cpu.jit.threshold = 1;
+        cpu.jit.sync = true;
+        cpu.arch.pc = 0x4000_0000;
+        let prog = [
+            0xd503_203fu32, // yield
+            0xd503_205f,    // wfe
+            0xd53b_e001,    // mrs x1, cntfrq_el0
+            0xd53b_e042,    // mrs x2, cntvct_el0
+            0xd53b_e043,    // mrs x3, cntvct_el0
+            0xd2b0_8000,    // movz x0, #0x8400, lsl #16
+            0xf280_0100,    // movk x0, #0x0008
+            0xd400_0002,    // hvc  #0
+        ];
+        write_words(&board, 0x4000_0000, &prog);
+        cpu.run(&board);
+        assert_eq!(cpu.x[1], crate::cpu::TIMER_HZ);
+        assert!(cpu.x[3] >= cpu.x[2]);
+        assert!(board.jit.compiled_count() >= 1);
+
+        // At EL0 with CNTKCTL_EL1.EL0VCTEN=1, JIT executes CNTVCT_EL0 & CNTFRQ_EL0 natively
+        // and hits SVC #0. The EL1 handler then clears CNTKCTL_EL1=0 and ERETs back to the
+        // exact same PC (0x4000_0000): JIT L1/shared cache must NOT reuse the EL0_VCT=1 block,
+        // and MRS CNTFRQ_EL0 must trap with EC=0x18.
+        let (mut cpu, board) = crate::cpu::tests::machine();
+        cpu.jit.enabled = true;
+        cpu.jit.threshold = 1;
+        cpu.jit.sync = true;
+        cpu.sys.vbar = 0x4001_0000;
+        // Vector at EL0 Sync (0x4001_0400):
+        //   mrs x10, esr_el1
+        //   lsr x10, x10, #26
+        //   cmp x10, #0x15
+        //   b.ne +4 insns (poweroff)
+        //   msr cntkctl_el1, xzr
+        //   mov x11, #0x4000_0000
+        //   msr elr_el1, x11
+        //   eret
+        //   movz x0, #0x8400, lsl #16
+        //   movk x0, #0x0008
+        //   hvc #0
+        write_words(
+            &board,
+            0x4001_0400,
+            &[
+                0xd538_520a, // mrs x10, esr_el1
+                0xd35a_fd4a, // lsr x10, x10, #26
+                0xf100_555f, // cmp x10, #0x15
+                0x5400_00a1, // b.ne +20 (to movz x0)
+                0xd518_e11f, // msr cntkctl_el1, xzr
+                0xd2a8_000b, // movz x11, #0x4000, lsl #16
+                0xd518_402b, // msr elr_el1, x11
+                0xd69f_03e0, // eret
+                0xd2b0_8000, // movz x0, #0x8400, lsl #16
+                0xf280_0100, // movk x0, #0x0008
+                0xd400_0002, // hvc #0
+            ],
+        );
+        // EL0 code at 0x4000_0000: yield; mrs x1, cntfrq_el0; mrs x2, cntvct_el0; svc #0
+        write_words(
+            &board,
+            0x4000_0000,
+            &[0xd503_203f, 0xd53b_e001, 0xd53b_e042, 0xd400_0001],
+        );
+        cpu.arch.el = 0;
+        cpu.arch.sp_sel = false;
+        cpu.sys.cntkctl = 2; // EL0VCTEN=1
+        cpu.arch.pc = 0x4000_0000;
+        cpu.run(&board);
+        assert_eq!(cpu.x[1], crate::cpu::TIMER_HZ);
+        assert_eq!(
+            cpu.sys.esr >> 26,
+            0x18,
+            "EL0 CNTFRQ_EL0 must trap after CNTKCTL_EL1 is cleared to 0"
+        );
     }
 }

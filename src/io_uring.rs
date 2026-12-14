@@ -142,8 +142,38 @@ pub struct IoSegment {
     pub file_offset: u64,
 }
 
+/// Heap-owned scratch descriptors referenced by in-flight `io_uring` SQEs so
+/// kernel pointers never alias method stack frames.
+struct RingScratch {
+    ts: KernelTimespec,
+    addr: libc::sockaddr_in,
+    iov: libc::iovec,
+    msg: libc::msghdr,
+    iovs: Vec<libc::iovec>,
+}
+
+impl RingScratch {
+    fn new() -> Self {
+        // SAFETY: zero-initialized C POD structs (`KernelTimespec`, `sockaddr_in`,
+        // `iovec`, `msghdr`) are valid.
+        unsafe {
+            Self {
+                ts: KernelTimespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                },
+                addr: std::mem::zeroed(),
+                iov: std::mem::zeroed(),
+                msg: std::mem::zeroed(),
+                iovs: Vec::new(),
+            }
+        }
+    }
+}
+
 struct KernelRing {
     fd: RawFd,
+    mapped: bool,
     sq_ring: NonNull<u8>,
     sq_ring_len: usize,
     cq_ring: NonNull<u8>,
@@ -161,25 +191,17 @@ struct KernelRing {
     cqes: *const IoUringCqe,
     /// Pending unsubmitted SQEs queued in this batch.
     local_tail: u32,
+    /// Heap-owned scratch storage for SQEs referencing timespecs, msghdrs, or iovecs.
+    scratch: Box<RingScratch>,
 }
 
-// SAFETY: `KernelRing` has exclusive ownership of its `io_uring` fd and mmaps
-// and is never shared concurrently without `&mut self`.
+// SAFETY: `KernelRing` has exclusive ownership of its `io_uring` fd, mmaps,
+// and `RingScratch` and is never shared concurrently without `&mut self`.
 unsafe impl Send for KernelRing {}
 
 impl Drop for KernelRing {
     fn drop(&mut self) {
-        // SAFETY: All pointers and lengths came from successful `libc::mmap` calls.
-        unsafe {
-            libc::munmap(self.sqes.as_ptr().cast(), self.sqes_len);
-            if !self.single_mmap {
-                libc::munmap(self.cq_ring.as_ptr().cast(), self.cq_ring_len);
-            }
-            libc::munmap(self.sq_ring.as_ptr().cast(), self.sq_ring_len);
-            if self.fd >= 0 {
-                libc::close(self.fd);
-            }
-        }
+        self.unmap_and_close();
     }
 }
 
@@ -264,6 +286,7 @@ impl KernelRing {
             let local_tail = (*sq_tail).load(Ordering::Relaxed);
             Ok(Self {
                 fd,
+                mapped: true,
                 sq_ring,
                 sq_ring_len: map_sq_len,
                 cq_ring,
@@ -280,6 +303,7 @@ impl KernelRing {
                 cq_tail,
                 cqes,
                 local_tail,
+                scratch: Box::new(RingScratch::new()),
             })
         }
     }
@@ -295,13 +319,34 @@ impl KernelRing {
         self.local_tail = self.local_tail.wrapping_add(1);
     }
 
-    fn close_fd_immediately(&mut self) {
+    fn unmap_and_close(&mut self) {
+        if self.mapped {
+            // SAFETY: All pointers and lengths came from successful `libc::mmap` calls.
+            unsafe {
+                libc::munmap(self.sqes.as_ptr().cast(), self.sqes_len);
+                if !self.single_mmap {
+                    libc::munmap(self.cq_ring.as_ptr().cast(), self.cq_ring_len);
+                }
+                libc::munmap(self.sq_ring.as_ptr().cast(), self.sq_ring_len);
+            }
+            self.mapped = false;
+        }
         if self.fd >= 0 {
-            // SAFETY: Closing `self.fd` cancels any in-flight kernel references to
-            // caller stack/heap buffers before returning from `KernelRing::*`.
+            // SAFETY: `self.fd` is an open `io_uring` descriptor owned by `self`.
             unsafe { libc::close(self.fd) };
             self.fd = -1;
         }
+    }
+
+    fn close_fd_immediately(&mut self) {
+        // Release all ring VMAs alongside `self.fd` so the kernel's `struct file`
+        // refcount drops to zero immediately (triggering `io_uring_release`).
+        self.unmap_and_close();
+        // Because `io_ring_exit_work` can finish canceling in-flight ops asynchronously,
+        // intentionally leak the scratch struct on this fatal ring-error teardown path
+        // (happens at most once before permanent fallback to POSIX) to guarantee zero UAF.
+        let leaked = std::mem::replace(&mut self.scratch, Box::new(RingScratch::new()));
+        std::mem::forget(leaked);
     }
 
     fn submit_and_wait(&mut self, to_submit: u32, min_complete: u32) -> io::Result<()> {
@@ -458,53 +503,61 @@ impl KernelRing {
         fd: RawFd,
         buf: &mut [u8],
     ) -> Result<(usize, SocketAddrV4), RingErr> {
-        let mut iov = libc::iovec {
-            iov_base: buf.as_mut_ptr().cast(),
-            iov_len: buf.len(),
+        let msg_ptr = {
+            let s = &mut *self.scratch;
+            s.iov = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast(),
+                iov_len: buf.len(),
+            };
+            // SAFETY: zero-initialized `sockaddr_in` and `msghdr` are valid C structs.
+            s.addr = unsafe { std::mem::zeroed() };
+            s.msg = unsafe { std::mem::zeroed() };
+            s.msg.msg_name = (&mut s.addr as *mut libc::sockaddr_in).cast();
+            s.msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            s.msg.msg_iov = &mut s.iov;
+            s.msg.msg_iovlen = 1;
+            (&mut s.msg as *mut libc::msghdr) as u64
         };
-        // SAFETY: zero-initialized `sockaddr_in` and `msghdr` are valid C structs.
-        let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_name = (&mut addr as *mut libc::sockaddr_in).cast();
-        msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
         let n = self.submit_one(IoUringSqe {
             opcode: IORING_OP_RECVMSG,
             fd,
-            addr: (&mut msg as *mut libc::msghdr) as u64,
+            addr: msg_ptr,
             len: 1,
             op_flags: libc::MSG_DONTWAIT as u32,
             ..Default::default()
         })? as usize;
-        let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
-        let port = u16::from_be(addr.sin_port);
+        let ip = Ipv4Addr::from(u32::from_be(self.scratch.addr.sin_addr.s_addr));
+        let port = u16::from_be(self.scratch.addr.sin_port);
         Ok((n, SocketAddrV4::new(ip, port)))
     }
 
     fn send_to_v4(&mut self, fd: RawFd, buf: &[u8], dst: SocketAddrV4) -> Result<usize, RingErr> {
-        let mut iov = libc::iovec {
-            iov_base: buf.as_ptr().cast_mut().cast(),
-            iov_len: buf.len(),
+        let msg_ptr = {
+            let s = &mut *self.scratch;
+            s.iov = libc::iovec {
+                iov_base: buf.as_ptr().cast_mut().cast(),
+                iov_len: buf.len(),
+            };
+            s.addr = libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: dst.port().to_be(),
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(dst.ip().octets()),
+                },
+                sin_zero: [0; 8],
+            };
+            // SAFETY: zero-initialized `msghdr` with valid pointers to `s.addr` and `s.iov`.
+            s.msg = unsafe { std::mem::zeroed() };
+            s.msg.msg_name = (&mut s.addr as *mut libc::sockaddr_in).cast();
+            s.msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            s.msg.msg_iov = &mut s.iov;
+            s.msg.msg_iovlen = 1;
+            (&s.msg as *const libc::msghdr) as u64
         };
-        let mut addr = libc::sockaddr_in {
-            sin_family: libc::AF_INET as libc::sa_family_t,
-            sin_port: dst.port().to_be(),
-            sin_addr: libc::in_addr {
-                s_addr: u32::from_ne_bytes(dst.ip().octets()),
-            },
-            sin_zero: [0; 8],
-        };
-        // SAFETY: zero-initialized `msghdr` with valid pointers to `addr` and `iov`.
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_name = (&mut addr as *mut libc::sockaddr_in).cast();
-        msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
         self.submit_one(IoUringSqe {
             opcode: IORING_OP_SENDMSG,
             fd,
-            addr: (&msg as *const libc::msghdr) as u64,
+            addr: msg_ptr,
             len: 1,
             op_flags: (libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) as u32,
             ..Default::default()
@@ -516,10 +569,11 @@ impl KernelRing {
     /// `IORING_OP_LINK_TIMEOUT`, guaranteeing bounded return (`WouldBlock`)
     /// with zero TOCTOU hang even if a queued connection drops before accept.
     fn accept_nonblock(&mut self, fd: RawFd) -> Result<RawFd, RingErr> {
-        let zero_ts = KernelTimespec {
+        self.scratch.ts = KernelTimespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
+        let ts_ptr = (&self.scratch.ts as *const KernelTimespec) as u64;
         self.push_sqe(IoUringSqe {
             opcode: IORING_OP_ACCEPT,
             flags: IOSQE_IO_LINK,
@@ -531,7 +585,7 @@ impl KernelRing {
         self.push_sqe(IoUringSqe {
             opcode: IORING_OP_LINK_TIMEOUT,
             fd: -1,
-            addr: (&zero_ts as *const KernelTimespec) as u64,
+            addr: ts_ptr,
             len: 1,
             user_data: 2,
             ..Default::default()
@@ -568,10 +622,11 @@ impl KernelRing {
         let max_fds = (self.sq_entries as usize).saturating_sub(1);
         let k = fds.len().min(max_fds);
         let mut revents = vec![0i16; fds.len()];
-        let ts = KernelTimespec {
+        self.scratch.ts = KernelTimespec {
             tv_sec: timeout.as_secs().min(i64::MAX as u64) as i64,
             tv_nsec: timeout.subsec_nanos() as i64,
         };
+        let ts_ptr = (&self.scratch.ts as *const KernelTimespec) as u64;
         // Submit poll SQEs (user_data = 1..=k) and timeout SQE (user_data = 0).
         for (i, &(fd, events)) in fds[..k].iter().enumerate() {
             self.push_sqe(IoUringSqe {
@@ -586,7 +641,7 @@ impl KernelRing {
             opcode: IORING_OP_TIMEOUT,
             fd: -1,
             off: 0,
-            addr: (&ts as *const KernelTimespec) as u64,
+            addr: ts_ptr,
             len: 1,
             user_data: 0,
             ..Default::default()
@@ -602,8 +657,12 @@ impl KernelRing {
             if ud < total_ops && !done[ud] {
                 done[ud] = true;
                 in_flight -= 1;
-                if ud >= 1 && cqe.res > 0 {
-                    revents[ud - 1] = cqe.res as i16;
+                if ud >= 1 {
+                    if cqe.res > 0 {
+                        revents[ud - 1] = cqe.res as i16;
+                    } else if cqe.res == -libc::EBADF {
+                        revents[ud - 1] = libc::POLLNVAL;
+                    }
                 }
             }
         }
@@ -640,8 +699,12 @@ impl KernelRing {
                     if ud < total_ops && !done[ud] {
                         done[ud] = true;
                         in_flight = in_flight.saturating_sub(1);
-                        if ud >= 1 && cqe.res > 0 {
-                            revents[ud - 1] = cqe.res as i16;
+                        if ud >= 1 {
+                            if cqe.res > 0 {
+                                revents[ud - 1] = cqe.res as i16;
+                            } else if cqe.res == -libc::EBADF {
+                                revents[ud - 1] = libc::POLLNVAL;
+                            }
                         }
                     }
                 }
@@ -669,7 +732,8 @@ impl KernelRing {
             iov_count: usize,
             rem_bytes: usize,
         }
-        let mut iovs: Vec<libc::iovec> = Vec::with_capacity(segments.len());
+        self.scratch.iovs.clear();
+        self.scratch.iovs.reserve(segments.len());
         let mut runs: Vec<Run> = Vec::with_capacity(segments.len().min(32));
         for &seg in segments {
             if seg.len == 0 {
@@ -686,12 +750,12 @@ impl KernelRing {
             });
             if can_merge {
                 let last = runs.last_mut().unwrap();
-                iovs.push(iov);
+                self.scratch.iovs.push(iov);
                 last.iov_count += 1;
                 last.rem_bytes += seg.len;
             } else {
-                let iov_start = iovs.len();
-                iovs.push(iov);
+                let iov_start = self.scratch.iovs.len();
+                self.scratch.iovs.push(iov);
                 runs.push(Run {
                     file_offset: seg.file_offset,
                     iov_start,
@@ -729,9 +793,9 @@ impl KernelRing {
                 let mut submitted = 0u32;
                 for (i, r) in pending.iter().enumerate() {
                     if r.iov_count == 1 {
-                        let iov = &iovs[r.iov_start];
+                        let iov = &self.scratch.iovs[r.iov_start];
                         let req_len = iov.iov_len.min(i32::MAX as usize) as u32;
-                        self.push_sqe(IoUringSqe {
+                        let sqe = IoUringSqe {
                             opcode: op_single,
                             fd,
                             off: r.file_offset,
@@ -739,17 +803,21 @@ impl KernelRing {
                             len: req_len,
                             user_data: i as u64,
                             ..Default::default()
-                        });
+                        };
+                        self.push_sqe(sqe);
                     } else {
-                        self.push_sqe(IoUringSqe {
+                        let iov_ptr =
+                            (&self.scratch.iovs[r.iov_start] as *const libc::iovec) as u64;
+                        let sqe = IoUringSqe {
                             opcode: op_vec,
                             fd,
                             off: r.file_offset,
-                            addr: (&iovs[r.iov_start] as *const libc::iovec) as u64,
+                            addr: iov_ptr,
                             len: r.iov_count as u32,
                             user_data: i as u64,
                             ..Default::default()
-                        });
+                        };
+                        self.push_sqe(sqe);
                     }
                     submitted += 1;
                 }
@@ -796,7 +864,7 @@ impl KernelRing {
                             r.rem_bytes -= adv;
                             r.file_offset += adv as u64;
                             while adv > 0 && r.iov_count > 0 {
-                                let iov = &mut iovs[r.iov_start];
+                                let iov = &mut self.scratch.iovs[r.iov_start];
                                 if adv >= iov.iov_len {
                                     adv -= iov.iov_len;
                                     r.iov_start += 1;
@@ -1216,6 +1284,21 @@ impl IoRing {
         segments: &[IoSegment],
         write: bool,
     ) -> io::Result<()> {
+        // Validate every file offset range upfront so `u64::MAX` (`IORING_OFFSET_STREAM`)
+        // or wrapping offsets fail consistently on both `io_uring` and POSIX fallback.
+        for &seg in segments {
+            if seg.len == 0 {
+                continue;
+            }
+            if seg
+                .file_offset
+                .checked_add(seg.len as u64)
+                .and_then(|end| libc::off_t::try_from(end).ok())
+                .is_none()
+            {
+                return Err(Error::new(ErrorKind::InvalidInput, "file offset overflow"));
+            }
+        }
         if let Some(ring) = &mut self.kernel {
             // SAFETY: forwarded from caller.
             match unsafe { ring.rw_batch(fd, segments, write) } {
@@ -1449,5 +1532,35 @@ mod tests {
         let ring = IoRing::new(32);
         exercise_net_and_stream(ring);
         exercise_net_and_stream(IoRing::fallback_only());
+    }
+
+    #[test]
+    fn io_uring_and_fallback_reject_overflow_offset_and_report_pollnval() {
+        let path = std::env::temp_dir().join(format!("armemu-uring-parity-{}", std::process::id()));
+        let file = std::fs::File::options()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        // Use a high non-negative invalid fd (`poll(2)` ignores negative fds, while a
+        // high unallocated fd cannot be raced/reused by parallel test threads and
+        // produces POLLNVAL on POSIX poll and -EBADF -> POLLNVAL on io_uring).
+        let bad_fd: RawFd = 999_999;
+        let mut buf = [0u8; 16];
+        for mut ring in [IoRing::new(8), IoRing::fallback_only()] {
+            assert_eq!(
+                ring.read_exact_at(file.as_raw_fd(), u64::MAX, &mut buf)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput
+            );
+            let rev = ring
+                .wait_ready(&[(bad_fd, libc::POLLIN)], Duration::from_millis(5))
+                .unwrap();
+            assert_ne!(rev[0] & libc::POLLNVAL, 0);
+        }
     }
 }

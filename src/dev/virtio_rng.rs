@@ -11,6 +11,8 @@ const DEVICE_RNG: u32 = 4;
 const RNG_QUEUE_MAX: u32 = 64;
 /// Cap one descriptor chunk to bound temporary stack/heap allocation.
 const CHUNK_LEN: usize = 4096;
+/// Cap entropy returned per VirtIO-RNG request (VirtIO-RNG permits short fills).
+const MAX_RNG_REQUEST: usize = 65536;
 
 pub struct VirtioRng {
     mmio: VirtioMmio<1>,
@@ -53,25 +55,34 @@ impl VirtioRng {
 
     fn drain(&mut self, ram: &Ram) -> Option<()> {
         let mut buf = [0u8; CHUNK_LEN];
-        while let Some(head) = self.mmio.queues[0].pop_avail(ram).ok()? {
+        let limit = self.mmio.queues[0].size as usize;
+        let mut count = 0usize;
+        while count < limit {
+            let Some(head) = self.mmio.queues[0].pop_avail(ram).ok()? else {
+                break;
+            };
             self.mmio.queues[0].collect_chain(ram, head, &mut self.segments)?;
-            let mut written = 0u64;
-            for &(mut pa, mut remaining, writable) in &self.segments {
-                if !writable {
+            // Pre-validate every descriptor before filling any entropy.
+            for &(pa, len, writable) in &self.segments {
+                if !writable || ram.host_range(pa, len).is_none() {
                     return None;
                 }
-                while remaining > 0 {
-                    let take = remaining.min(CHUNK_LEN);
+            }
+            let mut written = 0usize;
+            for &(mut pa, mut remaining, _) in &self.segments {
+                while remaining > 0 && written < MAX_RNG_REQUEST {
+                    let take = remaining.min(CHUNK_LEN).min(MAX_RNG_REQUEST - written);
                     crate::loader::fill_random(&mut buf[..take]).ok()?;
                     ram.write_bytes(pa, &buf[..take])?;
                     pa = pa.checked_add(take as u64)?;
                     remaining -= take;
-                    written = written.checked_add(take as u64)?;
+                    written += take;
                 }
             }
             let total = u32::try_from(written).ok()?;
             self.mmio.queues[0].push_used(ram, head, total)?;
             self.mmio.interrupts |= 1;
+            count += 1;
         }
         Some(())
     }
@@ -144,6 +155,32 @@ mod tests {
         entry[8..12].copy_from_slice(&32u32.to_le_bytes());
         ram.write_bytes(DESC, &entry).unwrap();
         ram.write_bytes(AVAIL + 2, &1u16.to_le_bytes()).unwrap();
+        dev.write(0x50, 0, &ram);
+        assert_ne!(dev.read(0x70, 4) & STATUS_NEEDS_RESET as u64, 0);
+    }
+
+    #[test]
+    fn caps_large_request_and_rejects_inflated_avail_idx() {
+        let ram = Ram::new(BASE, 1 << 17).unwrap(); // 128 KiB
+        let mut dev = VirtioRng::default();
+        setup(&mut dev, &ram);
+
+        // Single request larger than MAX_RNG_REQUEST is cleanly capped to MAX_RNG_REQUEST.
+        let mut entry = [0u8; 16];
+        entry[..8].copy_from_slice(&DATA.to_le_bytes());
+        entry[8..12].copy_from_slice(&(98304u32).to_le_bytes());
+        entry[12..14].copy_from_slice(&DESC_WRITE.to_le_bytes());
+        ram.write_bytes(DESC, &entry).unwrap();
+        ram.write_bytes(AVAIL + 2, &1u16.to_le_bytes()).unwrap();
+        dev.write(0x50, 0, &ram);
+        assert_eq!(u16_at(&ram, USED + 2), Some(1));
+        let mut used_len_bytes = [0u8; 4];
+        ram.read_bytes(USED + 8, &mut used_len_bytes).unwrap();
+        assert_eq!(u32::from_le_bytes(used_len_bytes), MAX_RNG_REQUEST as u32);
+
+        // Inflated avail_idx (> queue size 8) fails cleanly with NEEDS_RESET.
+        ram.write_bytes(AVAIL + 2, &0xffffu16.to_le_bytes())
+            .unwrap();
         dev.write(0x50, 0, &ram);
         assert_ne!(dev.read(0x70, 4) & STATUS_NEEDS_RESET as u64, 0);
     }

@@ -681,7 +681,15 @@ impl Cpu {
                 self.exception_return();
                 return Ok(());
             }
-            Insn::Hint(1 | 2) => {
+            Insn::Hint(2) => {
+                // SCTLR_EL1.nTWE (bit 18) == 0 traps EL0 WFE to EL1.
+                if self.el == 0 && self.regime.sctlr & (1 << 18) == 0 {
+                    return Err(Fault::WfiTrap { wfe: true });
+                }
+                std::hint::spin_loop();
+                self.sync_tlb(board);
+            }
+            Insn::Hint(1) => {
                 std::hint::spin_loop();
                 self.sync_tlb(board);
             }
@@ -689,8 +697,13 @@ impl Cpu {
             Insn::Barrier => {
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                 self.sync_tlb(board);
+                self.sync_code_epoch();
             }
             Insn::Wfi => {
+                // SCTLR_EL1.nTWI (bit 16) == 0 traps EL0 WFI to EL1.
+                if self.el == 0 && self.regime.sctlr & (1 << 16) == 0 {
+                    return Err(Fault::WfiTrap { wfe: false });
+                }
                 self.pc = next;
                 self.wait(board);
                 return Ok(());
@@ -765,6 +778,7 @@ impl Cpu {
                 }
                 let (va, writeback) = self.address(rn, Address::Immediate { offset, index })?;
                 let (bytes, user) = (1u64 << size, self.el == 0);
+                self.probe_read_range(board, va, 2 * bytes as usize, user)?;
                 let first = self.load(board, va, bytes as usize, user)?;
                 let second = self.load(board, va.wrapping_add(bytes), bytes as usize, user)?;
                 self.write_loaded(rt, first, size, data);

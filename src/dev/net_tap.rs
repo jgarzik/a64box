@@ -8,6 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::time::Duration;
 
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+const TUNGETIFF: libc::c_ulong = 0x8004_54d2;
 const IFF_TAP: libc::c_short = 0x0002;
 const IFF_NO_PI: libc::c_short = 0x1000;
 
@@ -64,8 +65,11 @@ impl TapBackend {
 
     /// Wraps a pre-opened TAP file descriptor (duplicates it and enables `O_NONBLOCK`).
     pub fn from_existing_fd(fd: RawFd) -> io::Result<Self> {
-        if fd < 0 {
-            return Err(Error::new(ErrorKind::InvalidInput, "invalid TAP fd"));
+        if fd <= 2 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "invalid TAP fd (must be > 2)",
+            ));
         }
         // SAFETY: `F_DUPFD_CLOEXEC` duplicates an existing caller-supplied fd safely.
         let dup_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
@@ -74,6 +78,28 @@ impl TapBackend {
         }
         // SAFETY: `dup_fd` is owned exclusively by `File`.
         let file = unsafe { File::from_raw_fd(dup_fd) };
+        // Verify that the inherited descriptor is actually a TAP device with `IFF_NO_PI`.
+        let mut req = IfReq {
+            name: [0; libc::IFNAMSIZ],
+            flags: 0,
+            pad: [0; 22],
+        };
+        // SAFETY: `TUNGETIFF` writes into a valid `struct ifreq` pointer.
+        if unsafe { libc::ioctl(file.as_raw_fd(), TUNGETIFF as _, &mut req) } < 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "fd {fd} is not a valid TAP device: {}",
+                    Error::last_os_error()
+                ),
+            ));
+        }
+        if req.flags & (IFF_TAP | IFF_NO_PI) != (IFF_TAP | IFF_NO_PI) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("TAP fd {fd} must have IFF_TAP | IFF_NO_PI enabled"),
+            ));
+        }
         // SAFETY: Setting `O_NONBLOCK` on our duplicated fd.
         let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
         if flags < 0
@@ -117,6 +143,40 @@ impl TapBackend {
             (self.file.as_raw_fd(), libc::POLLIN),
         ];
         let slice = if rx_has_space { &fds[..] } else { &fds[..1] };
-        let _ = self.ring.wait_ready(slice, Duration::from_millis(250));
+        if let Ok(rev) = self.ring.wait_ready(slice, Duration::from_millis(250)) {
+            let wake_ready = rev.first().copied().unwrap_or(0) & libc::POLLIN != 0;
+            let tap_rev = rev.get(1).copied().unwrap_or(0);
+            // If the TAP fd reports HUP/ERR/NVAL without POLLIN, avoid spinning at 100% CPU.
+            if !wake_ready
+                && tap_rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+                && tap_rev & libc::POLLIN == 0
+            {
+                let _ = self.ring.wait_ready(&fds[..1], Duration::from_millis(250));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_existing_fd_rejects_stdio_and_non_tap_fds() {
+        assert!(TapBackend::from_existing_fd(-1).is_err());
+        assert!(TapBackend::from_existing_fd(0).is_err());
+        assert!(TapBackend::from_existing_fd(1).is_err());
+        assert!(TapBackend::from_existing_fd(2).is_err());
+
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe2`.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let res = TapBackend::from_existing_fd(fds[0]);
+        // SAFETY: closing both freshly created pipe fds.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        assert!(res.is_err(), "pipe fd must not be accepted as a TAP device");
     }
 }

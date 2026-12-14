@@ -566,7 +566,16 @@ impl Regime {
             };
         }
         let high = (va >> 55 & 1) as u32;
-        let tsz = (self.tcr >> (16 * high) & 63).clamp(16, 39) as u32;
+        let raw_tsz = (self.tcr >> (16 * high)) & 63;
+        if !(16..=39).contains(&raw_tsz) {
+            return Err(TRANSLATION);
+        }
+        let tsz = raw_tsz as u32;
+        let ips_bits = match (self.tcr >> 32) & 7 {
+            0 => 32u32,
+            1 => 36u32,
+            _ => PA_BITS,
+        };
         let bits = 64 - tsz;
         let tbi = self.tcr >> (37 + high) & 1 != 0;
         // Bits above the region size must copy bit 55, top byte excepted.
@@ -584,7 +593,7 @@ impl Regime {
             let shift = 12 + 9 * (3 - level);
             let index = va >> shift & ((1 << index_bits) - 1);
             let fault = |code: u8| Err(code | level as u8);
-            if table >> PA_BITS != 0 {
+            if table >> ips_bits != 0 {
                 return fault(ADDRESS_SIZE);
             }
             let Some(descriptor) = read_table(table + index * 8) else {
@@ -603,7 +612,7 @@ impl Regime {
             }
             let offset = (1u64 << shift) - 1;
             let pa = descriptor & OUTPUT & !offset | va & offset;
-            if pa >> PA_BITS != 0 {
+            if pa >> ips_bits != 0 {
                 return fault(ADDRESS_SIZE);
             }
             if descriptor & 1 << 10 == 0 {
@@ -615,11 +624,9 @@ impl Regime {
             let allowed = match (user, access) {
                 (true, Access::Read) => user_access,
                 (true, Access::Write) => user_access && writable,
+                // Arm ARM Table D8-40: AP[1]=0 with UXN=0 permits EL0 execute-only.
                 (true, Access::Fetch) => {
-                    user_access
-                        && descriptor & 1 << 54 == 0
-                        && limits & 2 == 0
-                        && !(wxn && writable)
+                    descriptor & 1 << 54 == 0 && limits & 2 == 0 && !(wxn && writable)
                 }
                 (false, Access::Read) => !(self.pan && user_access),
                 (false, Access::Write) => writable && !(self.pan && user_access),
@@ -684,16 +691,17 @@ pub unsafe fn cas128(ptr: *mut u128, expected: u128, new: u128) -> Result<u128, 
     }
 }
 
-/// Atomic acquire load from an aligned guest RAM pointer (`bytes` in 1,2,4,8,16).
+/// Atomic RCsc load (`LDAR`/`LDAXR`) from an aligned guest RAM pointer (`bytes` in 1,2,4,8,16).
+/// Uses `SeqCst` so `STLR` followed by `LDAR` preserves ARMv8 RCsc ordering on x86-64 TSO.
 #[inline]
 unsafe fn atomic_load_ram(host: *mut u8, bytes: usize) -> u128 {
     // SAFETY: caller ensures `host` is aligned to `bytes` and points into guest RAM.
     unsafe {
         match bytes {
-            1 => AtomicU8::from_ptr(host).load(Ordering::Acquire) as u128,
-            2 => AtomicU16::from_ptr(host.cast()).load(Ordering::Acquire) as u128,
-            4 => AtomicU32::from_ptr(host.cast()).load(Ordering::Acquire) as u128,
-            8 => AtomicU64::from_ptr(host.cast()).load(Ordering::Acquire) as u128,
+            1 => AtomicU8::from_ptr(host).load(Ordering::SeqCst) as u128,
+            2 => AtomicU16::from_ptr(host.cast()).load(Ordering::SeqCst) as u128,
+            4 => AtomicU32::from_ptr(host.cast()).load(Ordering::SeqCst) as u128,
+            8 => AtomicU64::from_ptr(host.cast()).load(Ordering::SeqCst) as u128,
             16 => match cas128(host.cast(), 0, 0) {
                 Ok(v) | Err(v) => v,
             },
@@ -702,16 +710,17 @@ unsafe fn atomic_load_ram(host: *mut u8, bytes: usize) -> u128 {
     }
 }
 
-/// Atomic release store to an aligned guest RAM pointer (`bytes` in 1,2,4,8).
+/// Atomic RCsc release store (`STLR`) to an aligned guest RAM pointer (`bytes` in 1,2,4,8).
+/// Uses `SeqCst` (`XCHG` on x86-64) so `STLR; LDAR` cannot reorder through the store buffer.
 #[inline]
 unsafe fn atomic_store_ram(host: *mut u8, bytes: usize, value: u128) {
     // SAFETY: caller ensures `host` is aligned to `bytes` and points into guest RAM.
     unsafe {
         match bytes {
-            1 => AtomicU8::from_ptr(host).store(value as u8, Ordering::Release),
-            2 => AtomicU16::from_ptr(host.cast()).store(value as u16, Ordering::Release),
-            4 => AtomicU32::from_ptr(host.cast()).store(value as u32, Ordering::Release),
-            8 => AtomicU64::from_ptr(host.cast()).store(value as u64, Ordering::Release),
+            1 => AtomicU8::from_ptr(host).store(value as u8, Ordering::SeqCst),
+            2 => AtomicU16::from_ptr(host.cast()).store(value as u16, Ordering::SeqCst),
+            4 => AtomicU32::from_ptr(host.cast()).store(value as u32, Ordering::SeqCst),
+            8 => AtomicU64::from_ptr(host.cast()).store(value as u64, Ordering::SeqCst),
             _ => unreachable!(),
         }
     }
@@ -867,28 +876,36 @@ impl Cpu {
         Ok(match self.ram.page_ptr(mapping.pa) {
             Some(page) => {
                 let pfn = self.ram.pfn_of_host_ptr(page);
-                // Writing to a physical page with cached decoded instructions
-                // clears its code-page bit, bumps code_epoch, and invalidates
-                // the cached decoded page before inserting a Write-TLB entry.
-                if access == Access::Write && self.ram.is_code_page(pfn) {
-                    self.ram.clear_code_page(pfn);
-                    self.decode_cache.invalidate_pfn(pfn);
-                    self.invalidate_fetch();
+                // Never clear `code_pages[pfn]` or insert into the Write-TLB BEFORE the
+                // write lands in RAM (which would race with a concurrent vCPU decoding
+                // stale bytes). Callers invoke `post_ram_write_invalidate` after writing.
+                if access != Access::Write || !self.ram.is_code_page(pfn) {
+                    self.tlb.insert(
+                        va,
+                        access,
+                        user,
+                        page,
+                        pfn,
+                        mapping.shift,
+                        mapping.non_global,
+                        mapping.user_access,
+                    );
                 }
-                self.tlb.insert(
-                    va,
-                    access,
-                    user,
-                    page,
-                    pfn,
-                    mapping.shift,
-                    mapping.non_global,
-                    mapping.user_access,
-                );
                 Ok(page.wrapping_add((va & 4095) as usize))
             }
             None => Err(mapping.pa),
         })
+    }
+
+    /// Invalidates cached decode/JIT state for the page containing `host` AFTER a
+    /// guest RAM write completes, eliminating the pre-write invalidation race on SMP.
+    #[inline]
+    fn post_ram_write_invalidate(&mut self, host: *mut u8) {
+        let pfn = self.ram.pfn_of_host_ptr(host);
+        if self.ram.clear_code_page(pfn) {
+            self.decode_cache.invalidate_pfn(pfn);
+            self.invalidate_fetch();
+        }
     }
 
     #[cold]
@@ -901,6 +918,7 @@ impl Cpu {
     ) -> Result<u128, Fault> {
         let room = 4096 - (va & 4095) as usize;
         if size > room {
+            self.probe_read_range(board, va, size, user)?;
             let low = self.load_slow(board, va, room, user)?;
             let high = self.load_slow(board, va.wrapping_add(room as u64), size - room, user)?;
             return Ok(low | high << (8 * room));
@@ -912,9 +930,15 @@ impl Cpu {
                 unsafe { std::ptr::copy_nonoverlapping(host, bytes.as_mut_ptr(), size) };
                 Ok(u128::from_le_bytes(bytes))
             }
-            // Device registers are 32 bits wide: a wider access is a run
-            // of register accesses, and a narrower one sees only its bytes.
+            // Device registers are 32 bits wide: verify every chunk decodes before
+            // issuing any read so destructive MMIO reads (GICC_IAR, PL011 DR) stay precise.
             Err(pa) => {
+                if !(0..size)
+                    .step_by(4)
+                    .all(|done| board.decodes(pa + done as u64))
+                {
+                    return Err(Self::abort(va, EXTERNAL, Access::Read));
+                }
                 let vcpu = self.vcpu_index();
                 (0..size)
                     .step_by(4)
@@ -942,19 +966,30 @@ impl Cpu {
         if size > room {
             // Fault on either page (translation or unmapped external address)
             // before writing to either.
-            let next = va.wrapping_add(room as u64);
-            self.probe_write_address(board, va, user)?;
-            self.probe_write_address(board, next, user)?;
+            self.probe_write_range(board, va, size, user)?;
             self.store_slow(board, va, room, value, user)?;
-            return self.store_slow(board, next, size - room, value >> (8 * room), user);
+            return self.store_slow(
+                board,
+                va.wrapping_add(room as u64),
+                size - room,
+                value >> (8 * room),
+                user,
+            );
         }
         match self.resolve(va, Access::Write, user)? {
             Ok(host) => {
                 // SAFETY: `host` points into a RAM page with `size` bytes left.
                 unsafe { std::ptr::copy_nonoverlapping(value.to_le_bytes().as_ptr(), host, size) };
+                self.post_ram_write_invalidate(host);
                 Ok(())
             }
             Err(pa) => {
+                if !(0..size)
+                    .step_by(4)
+                    .all(|done| board.decodes(pa + done as u64))
+                {
+                    return Err(Self::abort(va, EXTERNAL, Access::Write));
+                }
                 let vcpu = self.vcpu_index();
                 let res = (0..size)
                     .step_by(4)
@@ -971,12 +1006,59 @@ impl Cpu {
         }
     }
 
-    /// Checks that a single address is writable (RAM or decoded device),
-    /// raising the exact abort it would take without modifying state.
-    pub(super) fn probe_write_address(
+    /// Checks that an intra-page range `[va, va + size)` is readable (RAM or
+    /// fully decoded MMIO) without triggering any device side effects.
+    fn probe_read_page(
         &mut self,
         board: &Board,
         va: u64,
+        size: usize,
+        user: bool,
+    ) -> Result<(), Fault> {
+        if self.tlb.lookup(va, Access::Read, user).is_some() {
+            return Ok(());
+        }
+        match self.resolve(va, Access::Read, user)? {
+            Ok(_) => Ok(()),
+            Err(pa)
+                if (0..size)
+                    .step_by(4)
+                    .all(|done| board.decodes(pa + done as u64))
+                    && board.decodes(pa + (size - 1) as u64) =>
+            {
+                Ok(())
+            }
+            Err(_) => Err(Self::abort(va, EXTERNAL, Access::Read)),
+        }
+    }
+
+    /// Checks every page touched by a contiguous read of `size` bytes (1..=4096)
+    /// in ascending address order without triggering any MMIO read side effects.
+    pub(super) fn probe_read_range(
+        &mut self,
+        board: &Board,
+        va: u64,
+        size: usize,
+        user: bool,
+    ) -> Result<(), Fault> {
+        debug_assert!(size > 0 && size <= 4096);
+        let room = 4096 - (va & 4095) as usize;
+        let first = size.min(room);
+        self.probe_read_page(board, va, first, user)?;
+        if size > room {
+            self.probe_read_page(board, va.wrapping_add(room as u64), size - room, user)?;
+        }
+        Ok(())
+    }
+
+    /// Checks that an intra-page range `[va, va + size)` is writable (RAM or
+    /// fully decoded MMIO), raising the exact abort it would take without
+    /// modifying state.
+    fn probe_write_page(
+        &mut self,
+        board: &Board,
+        va: u64,
+        size: usize,
         user: bool,
     ) -> Result<(), Fault> {
         if self.tlb.lookup(va, Access::Write, user).is_some() {
@@ -984,8 +1066,27 @@ impl Cpu {
         }
         match self.resolve(va, Access::Write, user)? {
             Ok(_) => Ok(()),
-            Err(pa) if board.decodes(pa) => Ok(()),
+            Err(pa)
+                if (0..size)
+                    .step_by(4)
+                    .all(|done| board.decodes(pa + done as u64))
+                    && board.decodes(pa + (size - 1) as u64) =>
+            {
+                Ok(())
+            }
             Err(_) => Err(Self::abort(va, EXTERNAL, Access::Write)),
+        }
+    }
+
+    /// Checks that a single aligned block `[va, va + size)` targets writable RAM
+    /// (for `DC ZVA`, which raises an Alignment Fault on Device memory).
+    pub(super) fn probe_write_ram_block(&mut self, va: u64, user: bool) -> Result<(), Fault> {
+        if self.tlb.lookup(va, Access::Write, user).is_some() {
+            return Ok(());
+        }
+        match self.resolve(va, Access::Write, user)? {
+            Ok(_) => Ok(()),
+            Err(_) => Err(Self::abort(va, 0x21, Access::Write)),
         }
     }
 
@@ -1000,10 +1101,11 @@ impl Cpu {
         user: bool,
     ) -> Result<(), Fault> {
         debug_assert!(size > 0 && size <= 4096);
-        self.probe_write_address(board, va, user)?;
         let room = 4096 - (va & 4095) as usize;
+        let first = size.min(room);
+        self.probe_write_page(board, va, first, user)?;
         if size > room {
-            self.probe_write_address(board, va.wrapping_add(room as u64), user)?;
+            self.probe_write_page(board, va.wrapping_add(room as u64), size - room, user)?;
         }
         Ok(())
     }
@@ -1106,6 +1208,7 @@ impl Cpu {
             Ok(host) => {
                 // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
                 unsafe { atomic_store_ram(host, bytes, value) };
+                self.post_ram_write_invalidate(host);
                 Ok(())
             }
             Err(_) => self.store_slow(board, va, bytes, value, user),
@@ -1138,7 +1241,11 @@ impl Cpu {
                     return Ok((false, expected));
                 }
                 // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
-                Ok(unsafe { atomic_cas_ram(host, bytes, expected, new) })
+                let res = unsafe { atomic_cas_ram(host, bytes, expected, new) };
+                if res.0 {
+                    self.post_ram_write_invalidate(host);
+                }
+                Ok(res)
             }
             Err(pa) => {
                 if expected_pa.is_some_and(|want| want != pa) {
@@ -1179,8 +1286,12 @@ impl Cpu {
             self.resolve(va, Access::Write, user)?
         };
         match host {
-            // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
-            Ok(host) => Ok(unsafe { atomic_rmw_ram(host, bytes, op, operand) }),
+            Ok(host) => {
+                // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
+                let old = unsafe { atomic_rmw_ram(host, bytes, op, operand) };
+                self.post_ram_write_invalidate(host);
+                Ok(old)
+            }
             Err(_) => {
                 let old = self.load_slow(board, va, bytes, user)? as u64;
                 let new = apply_rmw_value(bytes, op, old, operand);
@@ -1227,10 +1338,7 @@ impl Cpu {
         match host_page {
             Ok(page) => {
                 // SAFETY: `page` is a 4 KiB page pointer inside `self.ram`.
-                let (insns, code_epoch, _) = unsafe {
-                    self.decode_cache
-                        .get_or_decode(&self.ram, &mut self.tlb, page)
-                };
+                let (insns, code_epoch, _) = unsafe { self.decode_page(board, page) };
                 self.fetch_page = super::FetchPage {
                     va: page_va,
                     user,
@@ -1752,5 +1860,106 @@ mod tests {
         assert!(tlb.lookup(0x2000, Access::Read, false).is_none());
         assert!(tlb.lookup(0x3000, Access::Fetch, false).is_some());
         assert!(tlb.lookup(0x1000, Access::Read, true).is_some());
+    }
+
+    #[test]
+    fn tcr_out_of_range_tsz_ips_and_el0_execute_only() {
+        let mut tables = HashMap::new();
+        map(&mut tables, 0x8000_0000 | VALID);
+
+        // Out-of-range T0SZ (< 16 or > 39) must raise a level-0 translation fault.
+        for bad_tsz in [0u64, 15, 40, 63] {
+            let r = Regime {
+                sctlr: 1,
+                tcr: bad_tsz | (25 << 16) | (2 << 32),
+                ttbr: [0x1000, 0x9000],
+                pan: false,
+            };
+            assert_eq!(
+                walk(&tables, &r, 0x1000, Access::Read, false),
+                Err(TRANSLATION)
+            );
+        }
+
+        // TCR.IPS = 0 (32-bit) must raise an Address Size fault on PA >= 4 GiB.
+        map(&mut tables, 0x1_0000_0000 | VALID);
+        let r32 = Regime {
+            sctlr: 1,
+            tcr: 25 | (25 << 16), // IPS = 0 (32-bit)
+            ttbr: [0x1000, 0x9000],
+            pan: false,
+        };
+        assert_eq!(
+            walk(&tables, &r32, 0x1000, Access::Read, false),
+            Err(ADDRESS_SIZE | 3)
+        );
+
+        // AP[2:1] = 0b00 with UXN = 0 permits EL0 execute-only (Arm ARM Table D8-40).
+        map(&mut tables, 0x8000_0000 | VALID);
+        let r40 = Regime {
+            sctlr: 1,
+            tcr: 25 | (25 << 16) | (2 << 32),
+            ttbr: [0x1000, 0x9000],
+            pan: false,
+        };
+        assert!(walk(&tables, &r40, 0x1000, Access::Fetch, true).is_ok());
+        assert_eq!(
+            walk(&tables, &r40, 0x1000, Access::Read, true),
+            Err(PERMISSION | 3)
+        );
+    }
+
+    #[test]
+    fn multi_chunk_mmio_and_dc_zva_abort_precisely() {
+        let ram = std::sync::Arc::new(crate::ram::Ram::new(0x4000_0000, 1 << 16).unwrap());
+        let board = Board::with_devices(
+            std::sync::Arc::clone(&ram),
+            1,
+            vec![crate::dev::VirtioDev::Rng(
+                crate::dev::virtio_rng::VirtioRng::default(),
+            )],
+        );
+        let mut cpu = Cpu::new(ram, 0x4000_0000, 0);
+        // 8-byte store straddling the end of VirtIO slot 0 (0x0a00_0000..0x0a00_0200)
+        // must abort with EXTERNAL without mutating any device register.
+        assert_eq!(
+            cpu.store(&board, 0x0a00_01fc, 8, 0x1234_5678_9abc_def0, false),
+            Err(Fault::Abort {
+                va: 0x0a00_01fc,
+                code: EXTERNAL,
+                access: Access::Write,
+                cache: false,
+            })
+        );
+        // Unaligned multi-byte SIMD probes straddling the end of VirtIO slot 0
+        // (0x0a00_01ff..0x0a00_0201) must also abort upfront with EXTERNAL.
+        assert_eq!(
+            cpu.probe_read_range(&board, 0x0a00_01ff, 2, false),
+            Err(Fault::Abort {
+                va: 0x0a00_01ff,
+                code: EXTERNAL,
+                access: Access::Read,
+                cache: false,
+            })
+        );
+        assert_eq!(
+            cpu.probe_write_range(&board, 0x0a00_01ff, 2, false),
+            Err(Fault::Abort {
+                va: 0x0a00_01ff,
+                code: EXTERNAL,
+                access: Access::Write,
+                cache: false,
+            })
+        );
+        // DC ZVA targeting Device MMIO must raise Alignment Fault (0x21).
+        assert_eq!(
+            cpu.probe_write_ram_block(0x0a00_0000, false),
+            Err(Fault::Abort {
+                va: 0x0a00_0000,
+                code: 0x21,
+                access: Access::Write,
+                cache: false,
+            })
+        );
     }
 }

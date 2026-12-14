@@ -42,6 +42,12 @@ impl NetBackend {
         }
     }
 
+    fn reset_rx(&mut self) {
+        if let Self::User(u) = self {
+            u.clear_rx();
+        }
+    }
+
     fn send_frame(&mut self, frame: &[u8]) {
         match self {
             Self::User(u) => u.send_frame(frame),
@@ -109,6 +115,15 @@ pub struct VirtioNet {
     backend: Option<NetBackend>,
     segments: Vec<(u64, usize, bool)>,
     worker_signal: Option<Arc<WorkerSignal>>,
+}
+
+const MAX_TX_BATCH: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RxOutcome {
+    Delivered,
+    NoBuffer,
+    Undersized,
 }
 
 impl VirtioNet {
@@ -259,21 +274,32 @@ impl VirtioNet {
 
     fn drain_tx(&mut self, ram: &Ram, backend: &mut NetBackend) -> Option<()> {
         let mut buf = Vec::with_capacity(2048);
-        while let Some(head) = self.pop_tx_frame(ram, &mut buf)? {
+        let limit = (self.mmio.queues[1].size as usize).min(MAX_TX_BATCH);
+        let mut count = 0usize;
+        while count < limit {
+            let Some(head) = self.pop_tx_frame(ram, &mut buf)? else {
+                break;
+            };
             backend.send_frame(&buf[NET_HDR_LEN..]);
             self.mmio.queues[1].push_used(ram, head, 0)?;
             self.mmio.interrupts |= 1;
+            count += 1;
         }
         Some(())
     }
 
-    fn deliver_rx_frame(&mut self, ram: &Ram, hdr_prefix: &[u8; 10], frame: &[u8]) -> Option<bool> {
+    fn deliver_rx_frame(
+        &mut self,
+        ram: &Ram,
+        hdr_prefix: &[u8; 10],
+        frame: &[u8],
+    ) -> Option<RxOutcome> {
         if !self.mmio.queues[0].ready || !self.mmio.driver_ok() {
-            return Some(false);
+            return Some(RxOutcome::NoBuffer);
         }
         let head = match self.mmio.queues[0].peek_avail(ram) {
             Ok(Some(h)) => h,
-            Ok(None) => return Some(false),
+            Ok(None) => return Some(RxOutcome::NoBuffer),
             Err(()) => return None,
         };
         self.mmio.queues[0].collect_chain(ram, head, &mut self.segments)?;
@@ -287,8 +313,9 @@ impl VirtioNet {
         }
         if capacity < total {
             // Never deliver a corrupted truncated frame into an undersized guest RX buffer;
-            // leave the descriptor untouched and drop the oversized frame cleanly.
-            return Some(true);
+            // leave the descriptor untouched and signal the worker to stop spinning until
+            // the guest provides valid RX buffers.
+            return Some(RxOutcome::Undersized);
         }
         self.mmio.queues[0].next = self.mmio.queues[0].next.wrapping_add(1);
         let mut hdr = [0u8; NET_HDR_LEN];
@@ -319,7 +346,7 @@ impl VirtioNet {
         let used_len = u32::try_from(written).ok()?;
         self.mmio.queues[0].push_used(ram, head, used_len)?;
         self.mmio.interrupts |= 1;
-        Some(true)
+        Some(RxOutcome::Delivered)
     }
 
     fn drain_rx(&mut self, ram: &Ram, backend: &mut NetBackend) -> Option<()> {
@@ -331,7 +358,10 @@ impl VirtioNet {
         let mut tap_scratch = [0u8; 2048];
         backend.poll_rx_batch(avail, &mut batch, &mut tap_scratch);
         for frame in &batch {
-            self.deliver_rx_frame(ram, &frame.hdr, &frame.data)?;
+            match self.deliver_rx_frame(ram, &frame.hdr, &frame.data)? {
+                RxOutcome::Delivered => {}
+                RxOutcome::NoBuffer | RxOutcome::Undersized => break,
+            }
         }
         Some(())
     }
@@ -351,6 +381,7 @@ fn net_worker_loop(
 
     let mut busy = false;
     let mut rx_had_space = true;
+    let mut last_gen = 0u64;
     loop {
         if !busy {
             if let Some(wake_fd) = signal.event_fd() {
@@ -370,16 +401,16 @@ fn net_worker_loop(
         } else if signal.is_shutdown() {
             return;
         }
-        // 1. Acquire `slot.lock()` ONCE to pop all available TX frames, read negotiated
-        //    offloads, and check available guest RX buffers.
+        // 1. Acquire `slot.lock()` ONCE to pop a bounded batch of TX frames, read
+        //    negotiated offloads + device generation, and check available guest RX buffers.
         tx_frames.clear();
-        let (rx_budget, offloads) = {
+        let (rx_budget, offloads, generation) = {
             let mut guard = slot.lock().unwrap();
             let crate::dev::VirtioDev::Net(net) = &mut *guard else {
                 return;
             };
             let mut tx_raised = false;
-            loop {
+            while tx_frames.len() < MAX_TX_BATCH {
                 match net.pop_tx_frame(&ram, &mut tx_scratch) {
                     Some(Some(head)) => {
                         tx_frames.push(tx_scratch[NET_HDR_LEN..].to_vec());
@@ -405,8 +436,16 @@ fn net_worker_loop(
             if tx_raised {
                 irq_cb(net.mmio.interrupt());
             }
-            (net.rx_avail_count(&ram).min(64), net.negotiated_offloads())
+            (
+                net.rx_avail_count(&ram).min(64),
+                net.negotiated_offloads(),
+                net.mmio.generation,
+            )
         };
+        if generation != last_gen {
+            backend.reset_rx();
+            last_gen = generation;
+        }
         backend.set_offloads(offloads.0, offloads.1);
 
         // 2. Outside the lock: transmit TX frames and poll host sockets via `io_uring`.
@@ -422,24 +461,34 @@ fn net_worker_loop(
             let crate::dev::VirtioDev::Net(net) = &mut *guard else {
                 return;
             };
-            let mut batch_raised = false;
-            for frame in &rx_batch {
-                match net.deliver_rx_frame(&ram, &frame.hdr, &frame.data) {
-                    Some(true) => {
-                        delivered += 1;
-                        batch_raised = true;
-                    }
-                    Some(false) => break,
-                    None => {
-                        net.mmio.fail();
-                        batch_raised = true;
-                        break;
+            if net.mmio.generation != generation {
+                // Device reset occurred while polling outside the lock; discard stale RX batch.
+                rx_had_space = false;
+            } else {
+                let mut batch_raised = false;
+                let mut undersized = false;
+                for frame in &rx_batch {
+                    match net.deliver_rx_frame(&ram, &frame.hdr, &frame.data) {
+                        Some(RxOutcome::Delivered) => {
+                            delivered += 1;
+                            batch_raised = true;
+                        }
+                        Some(RxOutcome::NoBuffer) => break,
+                        Some(RxOutcome::Undersized) => {
+                            undersized = true;
+                            break;
+                        }
+                        None => {
+                            net.mmio.fail();
+                            batch_raised = true;
+                            break;
+                        }
                     }
                 }
-            }
-            rx_had_space = net.rx_avail_count(&ram) > 0;
-            if batch_raised {
-                irq_cb(net.mmio.interrupt());
+                rx_had_space = !undersized && net.rx_avail_count(&ram) > 0;
+                if batch_raised {
+                    irq_cb(net.mmio.interrupt());
+                }
             }
         } else {
             rx_had_space = rx_budget > 0;
@@ -533,5 +582,36 @@ mod tests {
         assert_eq!(u16::from_le_bytes([got[10], got[11]]), 1); // num_buffers
         assert_eq!(&got[NET_HDR_LEN..NET_HDR_LEN + 6], &MAC);
         assert_eq!(&got[NET_HDR_LEN + 6..NET_HDR_LEN + 12], &GATEWAY_MAC);
+    }
+
+    #[test]
+    fn rejects_inflated_tx_avail_idx_and_undersized_rx_without_spin() {
+        let ram = Ram::new(BASE, 1 << 16).unwrap();
+        let backend = NetBackend::User(Box::new(UserNet::new(MAC, &[]).unwrap()));
+        let mut dev = VirtioNet::new(MAC, backend);
+        dev.write(0x70, 1 | 2 | 8, &ram);
+        setup_queue(&mut dev, &ram, 0, RX_DESC, RX_AVAIL, RX_USED);
+        setup_queue(&mut dev, &ram, 1, TX_DESC, TX_AVAIL, TX_USED);
+        dev.write(0x70, 15, &ram);
+
+        // 1. Undersized RX descriptor (12 bytes < 12 + frame) returns Undersized without
+        //    advancing queue.next or raising an interrupt.
+        let mut rx_d = [0u8; 16];
+        rx_d[..8].copy_from_slice(&RX_BUF.to_le_bytes());
+        rx_d[8..12].copy_from_slice(&12u32.to_le_bytes());
+        rx_d[12..14].copy_from_slice(&DESC_WRITE.to_le_bytes());
+        ram.write_bytes(RX_DESC, &rx_d).unwrap();
+        ram.write_bytes(RX_AVAIL + 2, &1u16.to_le_bytes()).unwrap();
+        let outcome = dev.deliver_rx_frame(&ram, &[0u8; 10], &[0xaa; 60]);
+        assert_eq!(outcome, Some(RxOutcome::Undersized));
+        assert!(!dev.interrupt());
+        assert_eq!(u16_at(&ram, RX_USED + 2), Some(0));
+
+        // 2. Inflated avail_idx (> queue size 8) fails the device with NEEDS_RESET
+        //    instead of draining 65,535 frames and OOMing the host.
+        ram.write_bytes(TX_AVAIL + 2, &0xffffu16.to_le_bytes())
+            .unwrap();
+        dev.write(0x50, 1, &ram);
+        assert_ne!(dev.read(0x70, 4) & 0x40, 0, "expected STATUS_NEEDS_RESET");
     }
 }
