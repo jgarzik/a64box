@@ -71,8 +71,6 @@ struct Config {
     netdevs: Vec<NetdevSpec>,
     net_devices: Vec<NetDeviceSpec>,
     rng_count: usize,
-    /// Report unimplemented instructions to the guest as undefined.
-    lenient: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,7 +198,6 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, Str
     let mut smp = 1;
     let mut cpu = Profile::CortexA57;
     let mut cmdline = "console=ttyAMA0".to_owned();
-    let mut lenient = false;
     let mut drives: Vec<Drive> = Vec::new();
     let mut blk_devices: Vec<String> = Vec::new();
     let mut netdevs: Vec<NetdevSpec> = Vec::new();
@@ -285,7 +282,6 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, Str
                     .ok_or_else(|| format!("expected -smp 1..={MAX_SMP}"))?
             }
             Some("-nographic") => (),
-            Some("--lenient") => lenient = true,
             Some("--help") => return Ok(None),
             _ => return Err(format!("unsupported argument {option:?}\n{USAGE}")),
         }
@@ -361,7 +357,6 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, Str
         netdevs,
         net_devices,
         rng_count,
-        lenient,
     }))
 }
 
@@ -431,7 +426,6 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
             board.notify_console();
         }
     }));
-    let trace = std::env::var_os("ARMEMU_TRACE").is_some_and(|value| value == "1");
     let stats = if let Some(path) = std::env::var_os("ARMEMU_STATS") {
         let log = std::fs::File::create(&path)
             .map_err(|error| format!("{}: {error}", std::path::Path::new(&path).display()))?;
@@ -439,15 +433,7 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
-    let (stop, instructions) = cpu::run_machine(
-        &board,
-        entry,
-        tree,
-        config.cpu,
-        config.lenient,
-        trace,
-        stats,
-    );
+    let (stop, instructions) = cpu::run_machine(&board, entry, tree, config.cpu, stats);
     board.poll();
     match stop {
         Stop::PowerOff | Stop::Reset | Stop::CpuOff => Ok(()),
@@ -518,7 +504,6 @@ mod tests {
                 netdevs: Vec::new(),
                 net_devices: Vec::new(),
                 rng_count: 0,
-                lenient: false,
             }
         );
         let minimal = args(&["-kernel", "Image"]).unwrap().unwrap();

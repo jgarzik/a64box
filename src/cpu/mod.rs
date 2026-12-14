@@ -247,11 +247,6 @@ pub struct Cpu {
     timer_state: [bool; 2],
     /// Virtual CPU feature profile (`-cpu`).
     pub profile: Profile,
-    /// Report armemu gaps to the guest as undefined instructions. Tests
-    /// use this to collect every gap in one run.
-    pub lenient: bool,
-    /// Log every instruction and the state it starts from to stderr.
-    pub trace: bool,
     diag: Box<Diagnostics>,
 }
 
@@ -317,8 +312,6 @@ impl Cpu {
             timer_state: [false; 2],
             countdown: 0,
             profile: Profile::default(),
-            lenient: false,
-            trace: false,
             instructions: 0,
             diag: Box::default(),
         }
@@ -492,7 +485,7 @@ impl Cpu {
         let lower = self.el == 0;
         let mut return_pc = self.pc;
         let (class, iss) = match fault {
-            Fault::Undefined | Fault::Unimplemented => (0x00, 0),
+            Fault::Undefined => (0x00, 0),
             Fault::Svc(imm) => {
                 return_pc = return_pc.wrapping_add(4);
                 (0x15, imm as u64)
@@ -527,7 +520,7 @@ impl Cpu {
             }
             Fault::SpAlignment => (0x26, 0),
             Fault::IllegalState => (0x0e, 0),
-            Fault::CpuOff | Fault::PowerOff | Fault::Reset => unreachable!(),
+            Fault::CpuOff | Fault::PowerOff | Fault::Reset | Fault::Unimplemented => unreachable!(),
         };
         self.sys.esr = class << 26 | 1 << 25 | iss;
         self.diag.taken[class as usize] += 1;
@@ -764,36 +757,17 @@ impl Cpu {
         }
     }
 
-    /// One trace record: PC, encoding, level, flags, SP and X0 to X30.
-    #[cold]
-    fn trace_line(&self, word: u32) -> String {
-        let mut line = String::with_capacity(512);
-        let _ = write!(
-            line,
-            "{:016x} {word:08x} el{} nzcv={:x} sp={:x}",
-            self.pc, self.el, self.nzcv, self.sp
-        );
-        for (i, value) in self.x.iter().enumerate() {
-            let _ = write!(line, " x{i}={value:x}");
-        }
-        line
-    }
-
     #[cold]
     fn handle_fault(&mut self, board: &Board, fault: Fault) -> Result<(), Stop> {
         match fault {
             Fault::CpuOff => Err(Stop::CpuOff),
             Fault::PowerOff => Err(Stop::PowerOff),
             Fault::Reset => Err(Stop::Reset),
-            Fault::Unimplemented if !self.lenient => {
+            Fault::Unimplemented => {
                 let word = self.fetch_word(board).unwrap_or(0);
                 Err(Stop::Unimplemented { word, pc: self.pc })
             }
             fault => {
-                if fault == Fault::Unimplemented {
-                    let word = self.fetch_word(board).unwrap_or(0);
-                    eprintln!("armemu: unimplemented {word:08x} at {:x}", self.pc);
-                }
                 self.exception(fault);
                 Ok(())
             }
@@ -801,6 +775,7 @@ impl Cpu {
     }
 
     /// Executes one instruction, taking any exception it raises.
+    #[cfg(test)]
     #[inline]
     fn step(&mut self, board: &Board) -> Result<(), Stop> {
         let result = if self.illegal {
@@ -808,12 +783,6 @@ impl Cpu {
         } else if self.pc & 3 != 0 {
             Err(Fault::PcAlignment)
         } else {
-            if self.trace {
-                match self.fetch_word(board) {
-                    Ok(word) => eprintln!("{}", self.trace_line(word)),
-                    Err(fault) => return self.handle_fault(board, fault),
-                }
-            }
             let pc = self.arch.pc;
             let user = self.arch.el == 0;
             let insn = if (pc & !4095) == self.fetch_page.va
@@ -1184,16 +1153,6 @@ impl Cpu {
                 }
                 self.irq = false;
             }
-            if self.trace {
-                while self.countdown > 0 {
-                    self.countdown -= 1;
-                    self.instructions += 1;
-                    if let Err(stop) = self.step(board) {
-                        return Self::finish_stop(board, stop);
-                    }
-                }
-                continue;
-            }
             if self.jit.enabled {
                 while self.countdown > 0 {
                     let pc = self.arch.pc;
@@ -1289,8 +1248,6 @@ pub fn run_machine(
     entry: u64,
     tree: u64,
     profile: Profile,
-    lenient: bool,
-    trace: bool,
     stats: Option<Stats>,
 ) -> (Stop, u64) {
     let vcpus = board.vcpus();
@@ -1304,8 +1261,6 @@ pub fn run_machine(
                     let mut cpu = Cpu::new(Arc::clone(&b.ram), start.entry, start.context);
                     cpu.arch.vcpu_id = id as u64;
                     cpu.profile = profile;
-                    cpu.lenient = lenient;
-                    cpu.trace = trace;
                     let stop = cpu.run(&b);
                     total_ref.fetch_add(cpu.instructions, std::sync::atomic::Ordering::Relaxed);
                     if stop != Stop::CpuOff || b.is_stopped() {
@@ -1317,8 +1272,6 @@ pub fn run_machine(
 
         let mut cpu0 = Cpu::new(Arc::clone(&board.ram), entry, tree);
         cpu0.profile = profile;
-        cpu0.lenient = lenient;
-        cpu0.trace = trace;
         if let Some(s) = stats {
             cpu0.set_stats(s);
         }
@@ -1334,8 +1287,6 @@ pub fn run_machine(
             let stats = cpu0.diag.stats.take();
             cpu0 = Cpu::new(Arc::clone(&board.ram), start.entry, start.context);
             cpu0.profile = profile;
-            cpu0.lenient = lenient;
-            cpu0.trace = trace;
             if let Some(s) = stats {
                 cpu0.set_stats(s);
             }
@@ -1427,16 +1378,6 @@ pub mod tests {
     }
 
     #[test]
-    fn trace_record() {
-        let (mut cpu, _) = machine();
-        cpu.x[30] = 0xabc;
-        cpu.nzcv = 6;
-        let line = cpu.trace_line(0xd503201f);
-        assert!(line.starts_with("0000000040000000 d503201f el1 nzcv=6 sp=0 x0=0 "));
-        assert!(line.ends_with(" x30=abc"));
-    }
-
-    #[test]
     fn stack_pointer_banking() {
         let (mut cpu, _) = machine();
         cpu.sp = 0x1000;
@@ -1499,7 +1440,7 @@ pub mod tests {
     }
 
     #[test]
-    fn unimplemented_stops_unless_lenient() {
+    fn unimplemented_always_stops_the_machine() {
         let (mut cpu, board) = machine();
         cpu.sys.vbar = 0x4000_8000;
         // mrs x0, s3_0_c15_c0_0: a register armemu does not model.
@@ -1512,12 +1453,6 @@ pub mod tests {
                 pc: 0x4000_0000
             })
         );
-        // Lenient runs report the gap to the guest as undefined.
-        cpu.lenient = true;
-        cpu.step(&board).unwrap();
-        assert_eq!(cpu.pc, 0x4000_8200);
-        assert_eq!(cpu.sys.esr >> 26, 0);
-        assert_eq!(cpu.sys.elr, 0x4000_0000);
     }
 
     #[test]
@@ -1702,15 +1637,7 @@ pub mod tests {
             ram.write_bytes(0x4000_0100 + 4 * i as u64, &w.to_le_bytes())
                 .unwrap();
         }
-        let (stop, insns) = run_machine(
-            &board,
-            0x4000_0000,
-            0,
-            Profile::CortexA57,
-            false,
-            false,
-            None,
-        );
+        let (stop, insns) = run_machine(&board, 0x4000_0000, 0, Profile::CortexA57, None);
         assert_eq!(stop, Stop::PowerOff);
         assert!(insns > 13);
         assert_eq!(ram.read_u64(0x4000_2000), Some(0x551));
@@ -1729,15 +1656,7 @@ pub mod tests {
             ram.write_bytes(0x4000_0000 + 4 * i as u64, &w.to_le_bytes())
                 .unwrap();
         }
-        let (stop, _) = run_machine(
-            &board,
-            0x4000_0000,
-            0,
-            Profile::CortexA57,
-            false,
-            false,
-            None,
-        );
+        let (stop, _) = run_machine(&board, 0x4000_0000, 0, Profile::CortexA57, None);
         assert_eq!(stop, Stop::PowerOff);
     }
 
