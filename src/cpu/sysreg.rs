@@ -36,7 +36,7 @@ const ID_AA64MMFR1_N1: u64 = 0x0010_0000;
 /// 64-byte cache lines, 16-byte exclusive reservation granule.
 const CTR: u64 = 0x8444_c004;
 /// DC ZVA clears 64 bytes.
-const DCZID: u64 = 4;
+pub(super) const DCZID: u64 = 4;
 const ZERO_BLOCK: u64 = 64;
 
 const FPCR_MASK: u64 = 0x07c0_0000;
@@ -131,7 +131,7 @@ const CLIDR_EL1: u16 = key(3, 1, 0, 0, 1);
 const AIDR_EL1: u16 = key(3, 1, 0, 0, 7);
 const CSSELR_EL1: u16 = key(3, 2, 0, 0, 0);
 const CTR_EL0: u16 = el0(0, 0, 1);
-const DCZID_EL0: u16 = el0(0, 0, 7);
+pub(super) const DCZID_EL0: u16 = el0(0, 0, 7);
 const SCTLR_EL1: u16 = el1(1, 0, 0);
 const ACTLR_EL1: u16 = el1(1, 0, 1);
 const CPACR_EL1: u16 = el1(1, 0, 2);

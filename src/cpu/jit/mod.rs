@@ -11,6 +11,7 @@
 //! maintenance reuses [`Ram`]'s atomic code-page bitmap and epoch counters.
 
 mod lift;
+mod simd_lift;
 
 use super::decode::{AtomicOp, Insn};
 use super::mmu::Access;
@@ -1967,5 +1968,68 @@ mod tests {
             String::from_utf8(buf).unwrap(),
             "7f1234001000 1a0 armemu_jit_000040080120_f75\n"
         );
+    }
+
+    #[test]
+    fn jit_lifts_hot_neon_and_bitexact_fp_with_ssa_vectors() {
+        let (mut cpu, board) = crate::cpu::tests::machine();
+        cpu.jit.enabled = true;
+        cpu.jit.threshold = 1;
+        cpu.jit.sync = true;
+        cpu.sys.cpacr = 3 << 20; // FP/SIMD enabled
+        cpu.arch.pc = 0x4000_0000;
+        let data_va = 0x4000_2000u64;
+        // Write 64 bytes of test pattern for 4-reg LD1 + LD1R.
+        for i in 0..16u32 {
+            board
+                .ram
+                .write_bytes(data_va + (i as u64) * 4, &(i + 1).to_le_bytes())
+                .unwrap();
+        }
+        cpu.x[1] = data_va;
+        cpu.x[2] = 0x42; // byte for DUP
+        cpu.x[3] = 0x1122_3344_5566_7788;
+
+        let prog = [
+            0x4cdf_2020u32, // ld1 {v0.16b-v3.16b}, [x1], #64 (4-reg LD1 post-index)
+            0x4e01_0c44,    // dup v4.16b, w2
+            0x6e24_8c85,    // cmeq v5.16b, v4.16b, v4.16b (all 0xff)
+            0x0f0c_84a6,    // shrn v6.8b, v5.8h, #4 (low 8 bits of 0xffff>>4 = 0xff, high64 = 0)
+            0x4ea1_8407,    // add v7.4s, v0.4s, v1.4s
+            0x6e20_0808,    // rev32 v8.16b, v0.16b
+            0x6e01_2009,    // ext v9.16b, v0.16b, v1.16b, #4
+            0x9e67_006a,    // fmov d10, x3
+            0x9e66_0144,    // fmov x4, d10
+            0xd53b_00e5,    // mrs x5, dczid_el0
+            0x4e04_000b,    // tbl v11.16b, {v0.16b}, v4.16b (all indices 0x42 >= 16 -> must zero!)
+            0x4d40_c82c,    // ld1r {v12.4s}, [x1] (reads 0 from data_va+64)
+            0xd2b0_8000,    // movz x0, #0x8400, lsl #16
+            0xf280_0100,    // movk x0, #0x0008
+            0xd400_0002,    // hvc #0
+        ];
+        write_words(&board, 0x4000_0000, &prog);
+        cpu.run(&board);
+
+        assert_eq!(cpu.x[1], data_va + 64);
+        assert_eq!(cpu.v[4], u128::from_le_bytes([0x42; 16]));
+        assert_eq!(cpu.v[5], u128::MAX);
+        assert_eq!(cpu.v[6], u64::MAX as u128);
+        assert_eq!(
+            cpu.v[7],
+            u128::from_le_bytes([6, 0, 0, 0, 8, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0, 0])
+        );
+        assert_eq!(
+            cpu.v[8],
+            u128::from_le_bytes([0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4])
+        );
+        assert_eq!(
+            cpu.v[9],
+            u128::from_le_bytes([2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0])
+        );
+        assert_eq!(cpu.x[4], 0x1122_3344_5566_7788);
+        assert_eq!(cpu.x[5], 4);
+        assert_eq!(cpu.v[11], 0);
+        assert_eq!(cpu.v[12], 0);
+        assert!(board.jit.compiled_count() >= 1);
     }
 }

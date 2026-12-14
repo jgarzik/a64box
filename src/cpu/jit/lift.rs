@@ -14,14 +14,15 @@
 use super::super::TIMER_HZ;
 use super::super::crypto;
 use super::super::decode::{
-    Address, AtomicOp, Binary, Bitfield, CryptoOp, Data, Index, Insn, Logic, MoveWide, Multiply,
-    Select, Shift, Unary,
+    Address, AtomicOp, Binary, Bitfield, CryptoOp, Data, FpUnary, Index, Insn, Logic, MoveWide,
+    Multiply, Select, Shift, Unary,
 };
 use super::super::mmu::Access;
 use super::super::sysreg::{
-    CNTFRQ_EL0, CNTPCT_EL0, CNTVCT_EL0, CURRENT_EL, DAIF, DC_ZVA, NZCV, SP_EL0, Sys, TPIDR_EL0,
-    TPIDR_EL1, TPIDRRO_EL0,
+    CNTFRQ_EL0, CNTPCT_EL0, CNTVCT_EL0, CURRENT_EL, DAIF, DC_ZVA, DCZID, DCZID_EL0, NZCV, SP_EL0,
+    Sys, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0,
 };
+use super::simd_lift;
 use super::{
     EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_SP_ALIGN, L1_SLOTS, STATUS_EXCL_FAIL,
     STATUS_SMC, jit_atomic_rmw, jit_cas, jit_clock_now, jit_clrex, jit_crc, jit_dc_zva_slow,
@@ -34,7 +35,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     AbiParam, Block, InstBuilder, MemFlagsData, SigRef, Signature, StackSlot, StackSlotData,
     StackSlotKind, Value,
-    types::{I8, I16, I32, I64},
+    types::{I8, I8X16, I16, I32, I64, I64X2},
 };
 use cranelift_codegen::isa::{CallConv, TargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
@@ -159,6 +160,14 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
         | Insn::Prefetch => true,
         Insn::Cas { .. } | Insn::Atomic { .. } => lse,
         Insn::Crypto { .. } => fp && crypto,
+        Insn::FpMoveGeneral { .. }
+        | Insn::FpImm { .. }
+        | Insn::FpCondSelect { .. }
+        | Insn::FpUnary {
+            op: FpUnary::Mov | FpUnary::Abs | FpUnary::Neg,
+            ..
+        } => fp,
+        Insn::Simd(word) => fp && simd_lift::decode_lifted(word).is_some(),
         // YIELD=1 never traps; WFE=2 never traps at EL1 (EL0 WFE may trap on SCTLR.nTWE).
         Insn::Hint(h) => h != 2 || !user,
         Insn::MsrImm {
@@ -171,7 +180,7 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
         Insn::System {
             read: true, key, ..
         } => match key {
-            TPIDR_EL0 | TPIDRRO_EL0 | NZCV => true,
+            TPIDR_EL0 | TPIDRRO_EL0 | NZCV | DCZID_EL0 => true,
             TPIDR_EL1 | DAIF | CURRENT_EL | CNTPCT_EL0 => !user,
             CNTVCT_EL0 | CNTFRQ_EL0 => !user || el0_vct,
             SP_EL0 => !user && sp_sel,
@@ -202,34 +211,42 @@ fn intra_page_target(idx: usize, byte_offset: i32) -> Option<usize> {
 }
 
 #[derive(Clone, Copy)]
-struct RegMask {
+pub(super) struct RegMask {
     /// Bit `r` (0..31) set if `x[r]` is read or written.
-    gpr: u32,
-    sp: bool,
-    nzcv: bool,
+    pub(super) gpr: u32,
+    /// Bit `v` (0..32) set if `v[v]` is read or written.
+    pub(super) vec: u32,
+    pub(super) sp: bool,
+    pub(super) nzcv: bool,
 }
 
 impl RegMask {
     const EMPTY: Self = Self {
         gpr: 0,
+        vec: 0,
         sp: false,
         nzcv: false,
     };
 
     #[inline]
-    fn add_gpr(&mut self, r: u8) {
+    pub(super) fn add_gpr(&mut self, r: u8) {
         if r < 31 {
             self.gpr |= 1u32 << r;
         }
     }
 
     #[inline]
-    fn add_gpr_sp(&mut self, r: u8) {
+    pub(super) fn add_gpr_sp(&mut self, r: u8) {
         if r < 31 {
             self.gpr |= 1u32 << r;
         } else {
             self.sp = true;
         }
+    }
+
+    #[inline]
+    pub(super) fn add_vec(&mut self, v: u8) {
+        self.vec |= 1u32 << (v & 31);
     }
 }
 
@@ -384,6 +401,8 @@ fn scan_regs(insn: Insn, read: &mut RegMask, write: &mut RegMask) {
             }
             if data != Data::Vector {
                 write.add_gpr(rt);
+            } else {
+                write.add_vec(rt);
             }
         }
         Insn::Store {
@@ -395,6 +414,8 @@ fn scan_regs(insn: Insn, read: &mut RegMask, write: &mut RegMask) {
         } => {
             if !vector {
                 read.add_gpr(rt);
+            } else {
+                read.add_vec(rt);
             }
             match address {
                 Address::Immediate { index, .. } => {
@@ -425,6 +446,9 @@ fn scan_regs(insn: Insn, read: &mut RegMask, write: &mut RegMask) {
             if data != Data::Vector {
                 write.add_gpr(rt);
                 write.add_gpr(rt2);
+            } else {
+                write.add_vec(rt);
+                write.add_vec(rt2);
             }
         }
         Insn::StorePair {
@@ -438,6 +462,9 @@ fn scan_regs(insn: Insn, read: &mut RegMask, write: &mut RegMask) {
             if !vector {
                 read.add_gpr(rt);
                 read.add_gpr(rt2);
+            } else {
+                read.add_vec(rt);
+                read.add_vec(rt2);
             }
             read.add_gpr_sp(rn);
             if index != Index::Offset {
@@ -505,6 +532,50 @@ fn scan_regs(insn: Insn, read: &mut RegMask, write: &mut RegMask) {
             read.add_gpr_sp(rn);
             read.add_gpr(rs);
             write.add_gpr(rt);
+        }
+        Insn::Crypto { op, rd, rn, rm } => {
+            read.add_vec(rd);
+            read.add_vec(rn);
+            if crypto::is_three_reg(op) {
+                read.add_vec(rm);
+            }
+            write.add_vec(rd);
+        }
+        Insn::FpMoveGeneral {
+            to_general,
+            high,
+            rd,
+            rn,
+            ..
+        } => {
+            if to_general {
+                read.add_vec(rn);
+                write.add_gpr(rd);
+            } else {
+                read.add_gpr(rn);
+                if high {
+                    read.add_vec(rd);
+                }
+                write.add_vec(rd);
+            }
+        }
+        Insn::FpImm { rd, .. } => {
+            write.add_vec(rd);
+        }
+        Insn::FpUnary { rd, rn, .. } => {
+            read.add_vec(rn);
+            write.add_vec(rd);
+        }
+        Insn::FpCondSelect { rd, rn, rm, .. } => {
+            read.add_vec(rn);
+            read.add_vec(rm);
+            read.nzcv = true;
+            write.add_vec(rd);
+        }
+        Insn::Simd(word) => {
+            if let Some(op) = simd_lift::decode_lifted(word) {
+                simd_lift::scan_simd_regs(op, read, write);
+            }
         }
         _ => (),
     }
@@ -654,9 +725,9 @@ fn discover_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Option<
 /// Instruction position inside a compiled region (eliminates passing
 /// `(idx, retired_before)` separately to every memory/atomic emitter).
 #[derive(Clone, Copy)]
-struct InsnPos {
-    idx: usize,
-    retired_before: i64,
+pub(super) struct InsnPos {
+    pub(super) idx: usize,
+    pub(super) retired_before: i64,
 }
 
 /// Indirect helper call signatures imported lazily into each region.
@@ -688,14 +759,15 @@ impl HelperSig {
     }
 }
 
-struct LiftEnv<'a, 'b> {
-    b: FunctionBuilder<'a>,
+pub(super) struct LiftEnv<'a, 'b> {
+    pub(super) b: FunctionBuilder<'a>,
     cpu_ptr: Value,
     board_ptr: Value,
     entry_pc: Value,
     start_idx: usize,
     flags: u8,
     gpr_vars: [Option<Variable>; 31],
+    v_vars: [Option<Variable>; 32],
     sp_var: Option<Variable>,
     nzcv_var: Option<Variable>,
     countdown_var: Variable,
@@ -730,7 +802,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         sig_ref
     }
     #[inline]
-    fn user(&self) -> bool {
+    pub(super) fn user(&self) -> bool {
         self.flags & FLAG_USER != 0
     }
 
@@ -740,7 +812,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     }
 
     #[inline]
-    fn insn_pc(&mut self, idx: usize) -> Value {
+    pub(super) fn insn_pc(&mut self, idx: usize) -> Value {
         let delta = ((idx as i64) - (self.start_idx as i64)) * 4;
         if delta == 0 {
             self.entry_pc
@@ -802,7 +874,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     }
 
     #[inline]
-    fn get_reg(&mut self, r: u8) -> Value {
+    pub(super) fn get_reg(&mut self, r: u8) -> Value {
         if r == 31 {
             self.b.ins().iconst(I64, 0)
         } else {
@@ -811,7 +883,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     }
 
     #[inline]
-    fn set_reg(&mut self, r: u8, val: Value) {
+    pub(super) fn set_reg(&mut self, r: u8, val: Value) {
         if r < 31 {
             self.b.def_var(self.gpr_vars[r as usize].unwrap(), val);
         }
@@ -827,12 +899,41 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     }
 
     #[inline]
-    fn set_reg_sp(&mut self, r: u8, val: Value) {
+    pub(super) fn set_reg_sp(&mut self, r: u8, val: Value) {
         if r == 31 {
             self.b.def_var(self.sp_var.unwrap(), val);
         } else {
             self.b.def_var(self.gpr_vars[r as usize].unwrap(), val);
         }
+    }
+
+    #[inline]
+    pub(super) fn get_vec(&mut self, r: u8) -> Value {
+        self.b.use_var(self.v_vars[(r & 31) as usize].unwrap())
+    }
+
+    #[inline]
+    pub(super) fn set_vec(&mut self, r: u8, val: Value) {
+        self.b.def_var(self.v_vars[(r & 31) as usize].unwrap(), val);
+    }
+
+    #[inline]
+    fn flush_vec(&mut self, r: u8) {
+        let mem = MemFlagsData::trusted();
+        let val = self.get_vec(r);
+        self.b
+            .ins()
+            .store(mem, val, self.cpu_ptr, OFF_V0 + ((r & 31) as i32) * 16);
+    }
+
+    #[inline]
+    fn reload_vec(&mut self, r: u8) {
+        let mem = MemFlagsData::trusted();
+        let val = self
+            .b
+            .ins()
+            .load(I8X16, mem, self.cpu_ptr, OFF_V0 + ((r & 31) as i32) * 16);
+        self.set_vec(r, val);
     }
 
     #[inline]
@@ -884,6 +985,15 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 .store(mem, val, self.cpu_ptr, OFF_X0 + (r as i32) * 8);
             mask &= mask - 1;
         }
+        let mut vmask = self.written.vec;
+        while vmask != 0 {
+            let r = vmask.trailing_zeros() as usize;
+            let val = self.b.use_var(self.v_vars[r].unwrap());
+            self.b
+                .ins()
+                .store(mem, val, self.cpu_ptr, OFF_V0 + (r as i32) * 16);
+            vmask &= vmask - 1;
+        }
         if self.written.sp {
             let val = self.b.use_var(self.sp_var.unwrap());
             self.b.ins().store(mem, val, self.cpu_ptr, OFF_SP);
@@ -920,7 +1030,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         cd_clamped
     }
 
-    fn emit_exit(&mut self, next_pc: Value, extra_retired: i64, code: u64) {
+    pub(super) fn emit_exit(&mut self, next_pc: Value, extra_retired: i64, code: u64) {
         let extra_v = self.b.ins().iconst(I64, extra_retired);
         let code_v = self.b.ins().iconst(I64, code as i64);
         self.b.ins().jump(
@@ -931,7 +1041,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
 
     /// Evaluates an ARMv8 condition code (`0..=15`) against the SSA `nzcv`
     /// variable, returning an `I8` boolean (0 or 1).
-    fn eval_cond(&mut self, cond: u8) -> Value {
+    pub(super) fn eval_cond(&mut self, cond: u8) -> Value {
         let c = cond & 15;
         if c >= 14 {
             return self.b.ins().iconst(I8, 1);
@@ -1213,7 +1323,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
 
     /// Computes base register value, emitting an SP-alignment check when
     /// `rn == 31` and `SCTLR.SA`/`SA0` is set in the block context.
-    fn emit_base(&mut self, rn: u8, pos: InsnPos) -> Value {
+    pub(super) fn emit_base(&mut self, rn: u8, pos: InsnPos) -> Value {
         let base = self.get_reg_sp(rn);
         if rn == 31 && self.sp_align() {
             let rem = self.b.ins().band_imm_u(base, 15);
@@ -1276,7 +1386,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     /// When `va` crosses a 4 KiB page boundary, `end_page = (va + bytes - 1) & !4095`
     /// lies on the next page whose low 10 VPN bits are `(slot + 1) & 1023 != slot`,
     /// making `tag == end_page` impossible on any crossing access.
-    fn emit_tlb_probe(
+    pub(super) fn emit_tlb_probe(
         &mut self,
         va: Value,
         bytes: i64,
@@ -1328,7 +1438,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             .brif(hit, hit_blk, &[host.into()], miss_blk, &[]);
     }
 
-    fn emit_load_value(
+    pub(super) fn emit_load_value(
         &mut self,
         va: Value,
         size: u8,
@@ -1682,53 +1792,49 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         }
     }
 
-    fn emit_vload(&mut self, va: Value, size: u8, rt: u8, user: bool, pos: InsnPos) {
+    pub(super) fn emit_vload(&mut self, va: Value, size: u8, rt: u8, user: bool, pos: InsnPos) {
         let bytes = 1i64 << size;
         let hit_blk = self.b.create_block();
         self.b.append_block_param(hit_blk, I64);
         let miss_blk = self.b.create_block();
+        let miss_ok_blk = self.b.create_block();
         let merge_blk = self.b.create_block();
+        self.b.append_block_param(merge_blk, I8X16);
         self.b.set_cold_block(miss_blk);
+        self.b.set_cold_block(miss_ok_blk);
 
         self.emit_tlb_probe(va, bytes, Access::Read, user, hit_blk, miss_blk);
 
         self.b.switch_to_block(hit_blk);
         let host = self.b.block_params(hit_blk)[0];
         let mem = MemFlagsData::trusted();
-        let v_off = OFF_V0 + (rt as i32) * 16;
-        let zero64 = self.b.ins().iconst(I64, 0);
-        match size {
+        let hit_val = match size {
             0 => {
                 let v = self.b.ins().load(I8, mem, host, 0);
                 let lo = self.b.ins().uextend(I64, v);
-                self.b.ins().store(mem, lo, self.cpu_ptr, v_off);
-                self.b.ins().store(mem, zero64, self.cpu_ptr, v_off + 8);
+                let v64 = self.b.ins().scalar_to_vector(I64X2, lo);
+                self.vcast(v64, I8X16)
             }
             1 => {
                 let v = self.b.ins().load(I16, mem, host, 0);
                 let lo = self.b.ins().uextend(I64, v);
-                self.b.ins().store(mem, lo, self.cpu_ptr, v_off);
-                self.b.ins().store(mem, zero64, self.cpu_ptr, v_off + 8);
+                let v64 = self.b.ins().scalar_to_vector(I64X2, lo);
+                self.vcast(v64, I8X16)
             }
             2 => {
                 let v = self.b.ins().load(I32, mem, host, 0);
                 let lo = self.b.ins().uextend(I64, v);
-                self.b.ins().store(mem, lo, self.cpu_ptr, v_off);
-                self.b.ins().store(mem, zero64, self.cpu_ptr, v_off + 8);
+                let v64 = self.b.ins().scalar_to_vector(I64X2, lo);
+                self.vcast(v64, I8X16)
             }
             3 => {
                 let lo = self.b.ins().load(I64, mem, host, 0);
-                self.b.ins().store(mem, lo, self.cpu_ptr, v_off);
-                self.b.ins().store(mem, zero64, self.cpu_ptr, v_off + 8);
+                let v64 = self.b.ins().scalar_to_vector(I64X2, lo);
+                self.vcast(v64, I8X16)
             }
-            _ => {
-                let lo = self.b.ins().load(I64, mem, host, 0);
-                let hi = self.b.ins().load(I64, mem, host, 8);
-                self.b.ins().store(mem, lo, self.cpu_ptr, v_off);
-                self.b.ins().store(mem, hi, self.cpu_ptr, v_off + 8);
-            }
-        }
-        self.b.ins().jump(merge_blk, &[]);
+            _ => self.b.ins().load(I8X16, mem, host, 0),
+        };
+        self.b.ins().jump(merge_blk, &[hit_val.into()]);
 
         self.b.switch_to_block(miss_blk);
         let size_v = self.b.ins().iconst(I64, bytes);
@@ -1739,12 +1845,19 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             jit_vload_slow as *const () as usize,
             &[self.cpu_ptr, self.board_ptr, va, size_v, rt_v, user_v],
         );
-        self.emit_fault_check(status, pos, merge_blk);
+        self.emit_fault_check(status, pos, miss_ok_blk);
+
+        self.b.switch_to_block(miss_ok_blk);
+        let v_off = OFF_V0 + (rt as i32) * 16;
+        let miss_val = self.b.ins().load(I8X16, mem, self.cpu_ptr, v_off);
+        self.b.ins().jump(merge_blk, &[miss_val.into()]);
 
         self.b.switch_to_block(merge_blk);
+        let loaded = self.b.block_params(merge_blk)[0];
+        self.set_vec(rt, loaded);
     }
 
-    fn emit_vstore(
+    pub(super) fn emit_vstore(
         &mut self,
         va: Value,
         size: u8,
@@ -1765,34 +1878,37 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.b.switch_to_block(hit_blk);
         let host = self.b.block_params(hit_blk)[0];
         let mem = MemFlagsData::trusted();
-        let v_off = OFF_V0 + (rt as i32) * 16;
+        let vval = self.get_vec(rt);
         match size {
             0 => {
-                let v = self.b.ins().load(I8, mem, self.cpu_ptr, v_off);
-                self.b.ins().store(mem, v, host, 0);
+                let lo = self.b.ins().extractlane(vval, 0);
+                self.b.ins().store(mem, lo, host, 0);
             }
             1 => {
-                let v = self.b.ins().load(I16, mem, self.cpu_ptr, v_off);
-                self.b.ins().store(mem, v, host, 0);
+                let v64 = self.vcast(vval, I64X2);
+                let lo = self.b.ins().extractlane(v64, 0);
+                let v16 = self.b.ins().ireduce(I16, lo);
+                self.b.ins().store(mem, v16, host, 0);
             }
             2 => {
-                let v = self.b.ins().load(I32, mem, self.cpu_ptr, v_off);
-                self.b.ins().store(mem, v, host, 0);
+                let v64 = self.vcast(vval, I64X2);
+                let lo = self.b.ins().extractlane(v64, 0);
+                let v32 = self.b.ins().ireduce(I32, lo);
+                self.b.ins().store(mem, v32, host, 0);
             }
             3 => {
-                let v = self.b.ins().load(I64, mem, self.cpu_ptr, v_off);
-                self.b.ins().store(mem, v, host, 0);
+                let v64 = self.vcast(vval, I64X2);
+                let lo = self.b.ins().extractlane(v64, 0);
+                self.b.ins().store(mem, lo, host, 0);
             }
             _ => {
-                let lo = self.b.ins().load(I64, mem, self.cpu_ptr, v_off);
-                let hi = self.b.ins().load(I64, mem, self.cpu_ptr, v_off + 8);
-                self.b.ins().store(mem, lo, host, 0);
-                self.b.ins().store(mem, hi, host, 8);
+                self.b.ins().store(mem, vval, host, 0);
             }
         }
         self.b.ins().jump(merge_blk, &[]);
 
         self.b.switch_to_block(miss_blk);
+        self.flush_vec(rt);
         let size_v = self.b.ins().iconst(I64, bytes);
         let rt_v = self.b.ins().iconst(I64, rt as i64);
         let user_v = self.b.ins().iconst(I64, user as i64);
@@ -1809,54 +1925,48 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         }
     }
 
-    fn emit_vload_pair(&mut self, va: Value, size: u8, rt: u8, rt2: u8, pos: InsnPos) {
+    pub(super) fn emit_vload_pair(&mut self, va: Value, size: u8, rt: u8, rt2: u8, pos: InsnPos) {
         let total = 2i64 << size;
         let user = self.user();
         let hit_blk = self.b.create_block();
         self.b.append_block_param(hit_blk, I64);
         let miss_blk = self.b.create_block();
+        let miss_ok_blk = self.b.create_block();
         let merge_blk = self.b.create_block();
+        self.b.append_block_param(merge_blk, I8X16);
+        self.b.append_block_param(merge_blk, I8X16);
         self.b.set_cold_block(miss_blk);
+        self.b.set_cold_block(miss_ok_blk);
 
         self.emit_tlb_probe(va, total, Access::Read, user, hit_blk, miss_blk);
 
         self.b.switch_to_block(hit_blk);
         let host = self.b.block_params(hit_blk)[0];
         let mem = MemFlagsData::trusted();
-        let v1_off = OFF_V0 + (rt as i32) * 16;
-        let v2_off = OFF_V0 + (rt2 as i32) * 16;
-        let zero64 = self.b.ins().iconst(I64, 0);
-        match size {
+        let (h1, h2) = match size {
             2 => {
                 let a = self.b.ins().load(I32, mem, host, 0);
                 let b = self.b.ins().load(I32, mem, host, 4);
                 let a64 = self.b.ins().uextend(I64, a);
                 let b64 = self.b.ins().uextend(I64, b);
-                self.b.ins().store(mem, a64, self.cpu_ptr, v1_off);
-                self.b.ins().store(mem, zero64, self.cpu_ptr, v1_off + 8);
-                self.b.ins().store(mem, b64, self.cpu_ptr, v2_off);
-                self.b.ins().store(mem, zero64, self.cpu_ptr, v2_off + 8);
+                let av = self.b.ins().scalar_to_vector(I64X2, a64);
+                let bv = self.b.ins().scalar_to_vector(I64X2, b64);
+                (self.vcast(av, I8X16), self.vcast(bv, I8X16))
             }
             3 => {
                 let a = self.b.ins().load(I64, mem, host, 0);
                 let b = self.b.ins().load(I64, mem, host, 8);
-                self.b.ins().store(mem, a, self.cpu_ptr, v1_off);
-                self.b.ins().store(mem, zero64, self.cpu_ptr, v1_off + 8);
-                self.b.ins().store(mem, b, self.cpu_ptr, v2_off);
-                self.b.ins().store(mem, zero64, self.cpu_ptr, v2_off + 8);
+                let av = self.b.ins().scalar_to_vector(I64X2, a);
+                let bv = self.b.ins().scalar_to_vector(I64X2, b);
+                (self.vcast(av, I8X16), self.vcast(bv, I8X16))
             }
             _ => {
-                let a0 = self.b.ins().load(I64, mem, host, 0);
-                let a1 = self.b.ins().load(I64, mem, host, 8);
-                let b0 = self.b.ins().load(I64, mem, host, 16);
-                let b1 = self.b.ins().load(I64, mem, host, 24);
-                self.b.ins().store(mem, a0, self.cpu_ptr, v1_off);
-                self.b.ins().store(mem, a1, self.cpu_ptr, v1_off + 8);
-                self.b.ins().store(mem, b0, self.cpu_ptr, v2_off);
-                self.b.ins().store(mem, b1, self.cpu_ptr, v2_off + 8);
+                let a = self.b.ins().load(I8X16, mem, host, 0);
+                let b = self.b.ins().load(I8X16, mem, host, 16);
+                (a, b)
             }
-        }
-        self.b.ins().jump(merge_blk, &[]);
+        };
+        self.b.ins().jump(merge_blk, &[h1.into(), h2.into()]);
 
         self.b.switch_to_block(miss_blk);
         let size_v = self.b.ins().iconst(I64, size as i64);
@@ -1876,12 +1986,27 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 user_v,
             ],
         );
-        self.emit_fault_check(status, pos, merge_blk);
+        self.emit_fault_check(status, pos, miss_ok_blk);
+
+        self.b.switch_to_block(miss_ok_blk);
+        let m1 = self
+            .b
+            .ins()
+            .load(I8X16, mem, self.cpu_ptr, OFF_V0 + (rt as i32) * 16);
+        let m2 = self
+            .b
+            .ins()
+            .load(I8X16, mem, self.cpu_ptr, OFF_V0 + (rt2 as i32) * 16);
+        self.b.ins().jump(merge_blk, &[m1.into(), m2.into()]);
 
         self.b.switch_to_block(merge_blk);
+        let v1 = self.b.block_params(merge_blk)[0];
+        let v2 = self.b.block_params(merge_blk)[1];
+        self.set_vec(rt, v1);
+        self.set_vec(rt2, v2);
     }
 
-    fn emit_vstore_pair(
+    pub(super) fn emit_vstore_pair(
         &mut self,
         va: Value,
         size: u8,
@@ -1903,35 +2028,39 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.b.switch_to_block(hit_blk);
         let host = self.b.block_params(hit_blk)[0];
         let mem = MemFlagsData::trusted();
-        let v1_off = OFF_V0 + (rt as i32) * 16;
-        let v2_off = OFF_V0 + (rt2 as i32) * 16;
+        let v1 = self.get_vec(rt);
+        let v2 = self.get_vec(rt2);
         match size {
             2 => {
-                let a = self.b.ins().load(I32, mem, self.cpu_ptr, v1_off);
-                let b = self.b.ins().load(I32, mem, self.cpu_ptr, v2_off);
-                self.b.ins().store(mem, a, host, 0);
-                self.b.ins().store(mem, b, host, 4);
+                let a64 = self.vcast(v1, I64X2);
+                let b64 = self.vcast(v2, I64X2);
+                let a = self.b.ins().extractlane(a64, 0);
+                let b = self.b.ins().extractlane(b64, 0);
+                let a32 = self.b.ins().ireduce(I32, a);
+                let b32 = self.b.ins().ireduce(I32, b);
+                self.b.ins().store(mem, a32, host, 0);
+                self.b.ins().store(mem, b32, host, 4);
             }
             3 => {
-                let a = self.b.ins().load(I64, mem, self.cpu_ptr, v1_off);
-                let b = self.b.ins().load(I64, mem, self.cpu_ptr, v2_off);
+                let a64 = self.vcast(v1, I64X2);
+                let b64 = self.vcast(v2, I64X2);
+                let a = self.b.ins().extractlane(a64, 0);
+                let b = self.b.ins().extractlane(b64, 0);
                 self.b.ins().store(mem, a, host, 0);
                 self.b.ins().store(mem, b, host, 8);
             }
             _ => {
-                let a0 = self.b.ins().load(I64, mem, self.cpu_ptr, v1_off);
-                let a1 = self.b.ins().load(I64, mem, self.cpu_ptr, v1_off + 8);
-                let b0 = self.b.ins().load(I64, mem, self.cpu_ptr, v2_off);
-                let b1 = self.b.ins().load(I64, mem, self.cpu_ptr, v2_off + 8);
-                self.b.ins().store(mem, a0, host, 0);
-                self.b.ins().store(mem, a1, host, 8);
-                self.b.ins().store(mem, b0, host, 16);
-                self.b.ins().store(mem, b1, host, 24);
+                self.b.ins().store(mem, v1, host, 0);
+                self.b.ins().store(mem, v2, host, 16);
             }
         }
         self.b.ins().jump(merge_blk, &[]);
 
         self.b.switch_to_block(miss_blk);
+        self.flush_vec(rt);
+        if rt2 != rt {
+            self.flush_vec(rt2);
+        }
         let size_v = self.b.ins().iconst(I64, size as i64);
         let rt_v = self.b.ins().iconst(I64, rt as i64);
         let rt2_v = self.b.ins().iconst(I64, rt2 as i64);
@@ -2781,6 +2910,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         &[self.board_ptr],
                     ),
                     CNTFRQ_EL0 => self.b.ins().iconst(I64, TIMER_HZ as i64),
+                    DCZID_EL0 => self.b.ins().iconst(I64, DCZID as i64),
                     _ => unreachable!("non-lifted MRS key"),
                 };
                 self.set_reg(rt, val);
@@ -3069,6 +3199,10 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 });
             }
             Insn::Crypto { op, rd, rn, rm } => {
+                self.flush_vec(rd);
+                if rn != rd {
+                    self.flush_vec(rn);
+                }
                 let vd = self
                     .b
                     .ins()
@@ -3079,6 +3213,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     .iadd_imm_s(self.cpu_ptr, (OFF_V0 + (rn as i32) * 16) as i64);
                 let stub = crypto::jit_stub(op);
                 if crypto::is_three_reg(op) {
+                    if rm != rd && rm != rn {
+                        self.flush_vec(rm);
+                    }
                     let vm = self
                         .b
                         .ins()
@@ -3087,6 +3224,36 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 } else {
                     self.emit_helper_void(HelperSig::V2, stub, &[vd, vn]);
                 }
+                self.reload_vec(rd);
+            }
+            Insn::FpMoveGeneral {
+                to_general,
+                size,
+                high,
+                rd,
+                rn,
+            } => {
+                self.lift_fp_move_general(to_general, size, high, rd, rn);
+            }
+            Insn::FpImm { double, rd, imm8 } => {
+                self.lift_fp_imm(double, rd, imm8);
+            }
+            Insn::FpUnary { double, op, rd, rn } => {
+                self.lift_fp_unary_bitexact(double, op, rd, rn);
+            }
+            Insn::FpCondSelect {
+                double,
+                rd,
+                rn,
+                rm,
+                cond,
+            } => {
+                self.lift_fp_csel(double, rd, rn, rm, cond);
+            }
+            Insn::Simd(word) => {
+                let op = simd_lift::decode_lifted(word)
+                    .expect("non-lifted SIMD instruction reached lifter");
+                self.lift_simd(op, pos);
             }
             Insn::Hint(1 | 2) => {
                 self.emit_sync_epochs(idx, pos, false);
@@ -3158,6 +3325,7 @@ impl Compiler {
             }
         }
         let used_gpr = read.gpr | written.gpr;
+        let used_vec = read.vec | written.vec;
         let used_sp = read.sp || written.sp;
         let used_nzcv = read.nzcv || written.nzcv;
 
@@ -3198,6 +3366,16 @@ impl Compiler {
                 b.def_var(var, val);
                 gpr_vars[r] = Some(var);
                 mask &= mask - 1;
+            }
+            let mut v_vars = [None; 32];
+            let mut vmask = used_vec;
+            while vmask != 0 {
+                let r = vmask.trailing_zeros() as usize;
+                let var = b.declare_var(I8X16);
+                let val = b.ins().load(I8X16, mem, cpu_ptr, OFF_V0 + (r as i32) * 16);
+                b.def_var(var, val);
+                v_vars[r] = Some(var);
+                vmask &= vmask - 1;
             }
             let sp_var = used_sp.then(|| {
                 let var = b.declare_var(I64);
@@ -3250,6 +3428,7 @@ impl Compiler {
                 start_idx,
                 flags,
                 gpr_vars,
+                v_vars,
                 sp_var,
                 nzcv_var,
                 countdown_var,
@@ -3274,6 +3453,10 @@ impl Compiler {
                     if idx + 1 < blk.end
                         && let Some((encrypt, rd, rn)) = fused_aes_pair(insns[idx], insns[idx + 1])
                     {
+                        env.flush_vec(rd);
+                        if rn != rd {
+                            env.flush_vec(rn);
+                        }
                         let vd = env
                             .b
                             .ins()
@@ -3284,6 +3467,7 @@ impl Compiler {
                             .iadd_imm_s(env.cpu_ptr, (OFF_V0 + (rn as i32) * 16) as i64);
                         let stub = crypto::jit_fused_aes_stub(encrypt);
                         env.emit_helper_void(HelperSig::V2, stub, &[vd, vn]);
+                        env.reload_vec(rd);
                         idx += 2;
                         continue;
                     }
