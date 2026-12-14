@@ -237,6 +237,7 @@ def check_guest_health(ssh_port: int, key: Path, smp: int) -> None:
         """
 set -e
 systemctl is-system-running --wait || true
+sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service 2>/dev/null || true
 echo "NPROC=$(nproc)"
 echo "FAILED_BEGIN"
 systemctl --failed --no-legend --plain || true
@@ -657,6 +658,13 @@ def prepare_base_image(
             ver = psql_query(pg_port, "SELECT version();")
             print(f"  pg_ready            ok ({pg_s:.2f}s) {ver.split(',')[0]}",
                   file=sys.stderr)
+            ssh_run(
+                ssh_port,
+                key,
+                "sudo systemctl mask --now apt-daily.timer apt-daily-upgrade.timer "
+                "unattended-upgrades.service >/dev/null 2>&1 || true",
+                timeout=30,
+            )
             psql_query(pg_port, "CHECKPOINT;")
             off_s, _ = shutdown_and_check(vm, ssh_port, key, tmp_overlay)
             print(f"  poweroff+check      ok ({off_s:.2f}s)", file=sys.stderr)

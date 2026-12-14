@@ -62,6 +62,7 @@ pub const FLAG_EL0_VCT: u8 = 1 << 7;
 const MAX_BLOCKS: usize = 4;
 const MAX_INSNS: usize = 64;
 const MAX_DIRECT_EXITS: usize = 4;
+const MAX_RSB_SLOTS: usize = 8;
 
 // Internal exit-hint codes passed to `exit_blk` in the `ret_code` parameter.
 // All continue/hint codes satisfy `(code & 3) == 0` so `ret_blk` masks with
@@ -1314,7 +1315,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     /// `ret_rx_off` slot via RIP-relative `lea`, calling `jit_patch_rsb_slot`
     /// only on the cold unpatched path (`u32::MAX`).
     fn emit_rsb_push(&mut self, ret_va: Value) {
-        if !self.enable_linking {
+        if !self.enable_linking || self.n_rsb_slots >= MAX_RSB_SLOTS {
             return;
         }
         let id = self.n_rsb_slots;
@@ -1967,7 +1968,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         self.b.switch_to_block(hit_blk);
         let host = self.b.block_params(hit_blk)[0];
         let mem = MemFlagsData::trusted();
-        for item in &run.items[..run.len] {
+        for (k, item) in run.items[..run.len].iter().enumerate() {
             let delta = (item.off - run.min_off) as i32;
             match item.op {
                 MemRunOp::Load { size, data, rt } => {
@@ -2167,8 +2168,16 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     }
                 }
             }
+            // Commit item-0 Pre-index writeback immediately after item 0 so a
+            // subsequent load into `rn` (e.g. `ldr x0, [x1, #8]!; ldr x1, [x1, #16]`)
+            // is never clobbered by the earlier Pre-index update.
+            if k == 0 && run.pre_off.is_some() {
+                self.set_reg_sp(run.rn, eff_base);
+            }
         }
-        if let Some(wb) = final_wb {
+        if run.post_off.is_some()
+            && let Some(wb) = final_wb
+        {
             self.set_reg_sp(run.rn, wb);
         }
         self.b.ins().jump(merge_blk, &[]);
@@ -5263,7 +5272,7 @@ impl Compiler {
         self.final_buf.clear();
         self.final_buf.extend_from_slice(compiled.code_buffer());
 
-        let mut rsb_offs = [0usize; 8];
+        let mut rsb_offs = [0usize; MAX_RSB_SLOTS];
         if n_rsb_slots > 0 {
             debug_assert!(n_rsb_slots <= rsb_offs.len());
             while (self.final_buf.len() & 3) != 0 {

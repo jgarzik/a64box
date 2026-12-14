@@ -177,9 +177,12 @@ struct WxArena {
     len: usize,
 }
 
-// SAFETY: `rw` writes are serialized by `JitCache::alloc` and only target
-// freshly allocated unshared ranges; `rx` is read/executed concurrently after
-// a Release/Acquire publication fence.
+// SAFETY: `rw` bulk writes are serialized by `JitCache::arena_state` and only
+// target freshly allocated unshared ranges; live direct-link and RSB slot
+// patching (`try_patch_direct_jump`, `try_patch_u32_slot`) uses aligned
+// `AtomicU64`/`AtomicU32` CAS on disjoint already-published slots in the
+// caller's active half. `rx` is read/executed concurrently after Release/Acquire
+// publication.
 unsafe impl Send for WxArena {}
 unsafe impl Sync for WxArena {}
 
@@ -839,7 +842,6 @@ impl JitCache {
         )
     }
 
-    /// Publishes a T2 region (convenience wrapper over [`Self::publish_tier`]).
     /// Atomically patches an 8-byte-aligned `PATCH_NOP8` slot inside `WxArena`
     /// into a direct `JMP rel32` (`e9 disp32 90 90 90`) targeting `target_rx_addr`.
     /// Enforces the same-half invariant (`src_half == dst_half`) so ping-pong
@@ -905,6 +907,8 @@ impl JitCache {
         }
     }
 
+    /// Publishes a T2 region (convenience wrapper over [`Self::publish_tier`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn publish(
         &self,
         phys_addr: u64,
@@ -1239,6 +1243,9 @@ pub(super) unsafe extern "C" fn jit_link_direct(
     unsafe {
         let cpu = &mut *cpu;
         let board = &*board;
+        if cpu.jit.reclaim_epoch != board.jit.reclaim_epoch() {
+            return 0;
+        }
         let flags = (meta & 0xff) as u8;
         let src_tier = ((meta >> 8) & 0xff) as u8;
         let user = (flags & FLAG_USER) != 0;
@@ -1283,6 +1290,9 @@ pub(super) unsafe extern "C" fn jit_patch_rsb_slot(
     unsafe {
         let cpu = &mut *cpu;
         let board = &*board;
+        if cpu.jit.reclaim_epoch != board.jit.reclaim_epoch() {
+            return u32::MAX as u64;
+        }
         let flags = (meta & 0xff) as u8;
         let src_tier = ((meta >> 8) & 0xff) as u8;
         let user = (flags & FLAG_USER) != 0;
@@ -3489,6 +3499,42 @@ mod tests {
             assert_eq!(cpu.x[3], 0xdead);
             assert_eq!(cpu.x[4], 0xbeef);
             assert_eq!(cpu.sp, 0x400f_fff0);
+        }
+
+        // 4. Pre-index load run whose second load overwrites `rn` (`ldr x0, [x1, #8]!;
+        //    ldr x1, [x1, #8]`): item 0's Pre-index writeback must NOT overwrite item 1's X1!
+        {
+            let run_pre_clobber = |mode: JitMode| {
+                let (mut cpu, board) = crate::cpu::tests::machine();
+                cpu.jit.mode = mode;
+                cpu.x[1] = 0x4002_3000;
+                board
+                    .ram
+                    .write_bytes(0x4002_3008, &0x1111_2222_3333_4444u64.to_le_bytes())
+                    .unwrap();
+                board
+                    .ram
+                    .write_bytes(0x4002_3010, &0x5555_6666_7777_8888u64.to_le_bytes())
+                    .unwrap();
+                let prog = [
+                    0xf940_0023u32, // ldr x3, [x1]       (warms Read TLB so fused run hits fast path!)
+                    0xf840_8c22,    // ldr x2, [x1, #8]!  -> x2=[0x3008], x1=0x3008
+                    0xf940_0421,    // ldr x1, [x1, #8]   -> x1=[0x3010] (must NOT stay 0x3008!)
+                    0xd2b0_8000,
+                    0xf280_0100,
+                    0xd400_0002,
+                ];
+                write_words(&board, 0x4000_0000, &prog);
+                cpu.run(&board);
+                (cpu.x[2], cpu.x[1])
+            };
+            let t0 = run_pre_clobber(JitMode::Off);
+            let t2 = run_pre_clobber(JitMode::Sync);
+            assert_eq!(t0, (0x1111_2222_3333_4444, 0x5555_6666_7777_8888));
+            assert_eq!(
+                t2, t0,
+                "Pre-index writeback must not clobber subsequent load into Rn"
+            );
         }
     }
 }

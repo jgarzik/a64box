@@ -3,9 +3,10 @@
 //! Bridges the T0 interpreter and T2 Cranelift optimizer: compiles warm
 //! intra-page regions (up to 4 basic blocks / 64 instructions) synchronously
 //! in ~1–3 µs using the exact same [`super::JitFn`] / `WxArena` / `JitL1`
-//! tail-call ABI as T2. All T1 blocks share one permanent epilogue trampoline
-//! and emit compact `EXIT_FALLBACK` stubs on cold TLB misses (<0.2%) so T1
-//! code stays tiny (~150–250 B/region) and never thrashes the W^X code cache.
+//! tail-call ABI as T2. All T1 blocks share one permanent 4 KiB trampoline
+//! page (epilogues, slow-memory helpers, direct-link patching, and T2
+//! promotion) so T1 code stays tiny (~150–250 B/region) and never thrashes
+//! the W^X code cache.
 
 use super::super::decode::{
     Address, BarrierKind, Binary, Bitfield, Data, Index, Insn, Logic, MoveWide, Multiply, Select,
@@ -927,7 +928,7 @@ impl T1Env<'_> {
             let stub_lbl = self.a.label();
             let ret_lbl = self.a.label();
             // Wraps mod 256 every 16 hits (16 * 16 == 256); `jit_promote_t1`
-            // confirms 4 wraps (64 exact hits) via the exact-tagged hot table.
+            // confirms 16 wraps (256 exact hits) via the exact-tagged hot table.
             self.a.add_mi8(CPU_REG, OFF_T1_HITS + (slot as i32), 16);
             self.a.jcc(Cc::E, stub_lbl);
             self.a.bind(ret_lbl);
