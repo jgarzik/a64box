@@ -14,8 +14,8 @@
 use super::super::TIMER_HZ;
 use super::super::crypto;
 use super::super::decode::{
-    Address, AtomicOp, Binary, Bitfield, CryptoOp, Data, FpUnary, Index, Insn, Logic, MoveWide,
-    Multiply, Select, Shift, Unary,
+    Address, AtomicOp, Binary, Bitfield, CryptoOp, Data, FpBinary, FpUnary, Index, Insn, Logic,
+    MoveWide, Multiply, Round, Select, Shift, Unary,
 };
 use super::super::mmu::Access;
 use super::super::sysreg::{
@@ -63,6 +63,10 @@ const OFF_SP: i32 = (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, s
 const OFF_PC: i32 = (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, pc)) as i32;
 const OFF_NZCV: i32 = (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, nzcv)) as i32;
 const OFF_DAIF: i32 = (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, daif)) as i32;
+pub(super) const OFF_FPCR: i32 =
+    (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, fpcr)) as i32;
+pub(super) const OFF_FPSR: i32 =
+    (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, fpsr)) as i32;
 const OFF_V0: i32 = (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, v)) as i32;
 const OFF_TLB_TABLES: i32 = offset_of!(Cpu, tlb) as i32;
 const OFF_COUNTDOWN: i32 = offset_of!(Cpu, countdown) as i32;
@@ -164,7 +168,24 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
         | Insn::FpImm { .. }
         | Insn::FpCondSelect { .. }
         | Insn::FpUnary {
-            op: FpUnary::Mov | FpUnary::Abs | FpUnary::Neg,
+            op: FpUnary::Mov | FpUnary::Abs | FpUnary::Neg | FpUnary::Sqrt,
+            ..
+        }
+        | Insn::FpBinary {
+            op: FpBinary::Add | FpBinary::Sub | FpBinary::Mul | FpBinary::NegMul | FpBinary::Div,
+            ..
+        }
+        | Insn::FpMulAdd { .. }
+        | Insn::FpCompare { .. }
+        | Insn::FpConvert {
+            from: 2 | 3,
+            to: 2 | 3,
+            ..
+        }
+        | Insn::IntToFp { fbits: 0, .. }
+        | Insn::FpToInt {
+            round: Round::Zero,
+            fbits: 0,
             ..
         } => fp,
         Insn::Simd(word) => fp && simd_lift::decode_lifted(word).is_some(),
@@ -562,9 +583,35 @@ fn scan_regs(insn: Insn, read: &mut RegMask, write: &mut RegMask) {
         Insn::FpImm { rd, .. } => {
             write.add_vec(rd);
         }
-        Insn::FpUnary { rd, rn, .. } => {
+        Insn::FpUnary { rd, rn, .. } | Insn::FpConvert { rd, rn, .. } => {
             read.add_vec(rn);
             write.add_vec(rd);
+        }
+        Insn::FpBinary { rd, rn, rm, .. } => {
+            read.add_vec(rn);
+            read.add_vec(rm);
+            write.add_vec(rd);
+        }
+        Insn::FpMulAdd { rd, rn, rm, ra, .. } => {
+            read.add_vec(rn);
+            read.add_vec(rm);
+            read.add_vec(ra);
+            write.add_vec(rd);
+        }
+        Insn::FpCompare { zero, rn, rm, .. } => {
+            read.add_vec(rn);
+            if !zero {
+                read.add_vec(rm);
+            }
+            write.nzcv = true;
+        }
+        Insn::IntToFp { rd, rn, .. } => {
+            read.add_gpr(rn);
+            write.add_vec(rd);
+        }
+        Insn::FpToInt { rd, rn, .. } => {
+            read.add_vec(rn);
+            write.add_gpr(rd);
         }
         Insn::FpCondSelect { rd, rn, rm, .. } => {
             read.add_vec(rn);
@@ -732,7 +779,7 @@ pub(super) struct InsnPos {
 
 /// Indirect helper call signatures imported lazily into each region.
 #[derive(Clone, Copy)]
-enum HelperSig {
+pub(super) enum HelperSig {
     V1 = 0,
     R1 = 1,
     V2 = 2,
@@ -741,6 +788,7 @@ enum HelperSig {
     R5 = 5,
     R6 = 6,
     R7 = 7,
+    R3 = 8,
 }
 
 impl HelperSig {
@@ -755,14 +803,15 @@ impl HelperSig {
             Self::R5 => (5, true),
             Self::R6 => (6, true),
             Self::R7 => (7, true),
+            Self::R3 => (3, true),
         }
     }
 }
 
 pub(super) struct LiftEnv<'a, 'b> {
     pub(super) b: FunctionBuilder<'a>,
-    cpu_ptr: Value,
-    board_ptr: Value,
+    pub(super) cpu_ptr: Value,
+    pub(super) board_ptr: Value,
     entry_pc: Value,
     start_idx: usize,
     flags: u8,
@@ -779,7 +828,7 @@ pub(super) struct LiftEnv<'a, 'b> {
     user_tlb0: Option<Value>,
     exit_blk: Block,
     helper_cc: CallConv,
-    sigs: [Option<SigRef>; 8],
+    sigs: [Option<SigRef>; 9],
     _marker: std::marker::PhantomData<&'b ()>,
 }
 
@@ -822,7 +871,12 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     }
 
     #[inline]
-    fn emit_helper_call(&mut self, sig_kind: HelperSig, ptr: usize, args: &[Value]) -> Value {
+    pub(super) fn emit_helper_call(
+        &mut self,
+        sig_kind: HelperSig,
+        ptr: usize,
+        args: &[Value],
+    ) -> Value {
         let sig = self.sig(sig_kind);
         let f = self.b.ins().iconst(I64, ptr as i64);
         let call = self.b.ins().call_indirect(sig, f, args);
@@ -830,7 +884,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     }
 
     #[inline]
-    fn emit_helper_void(&mut self, sig_kind: HelperSig, ptr: usize, args: &[Value]) {
+    pub(super) fn emit_helper_void(&mut self, sig_kind: HelperSig, ptr: usize, args: &[Value]) {
         let sig = self.sig(sig_kind);
         let f = self.b.ins().iconst(I64, ptr as i64);
         self.b.ins().call_indirect(sig, f, args);
@@ -918,7 +972,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     }
 
     #[inline]
-    fn flush_vec(&mut self, r: u8) {
+    pub(super) fn flush_vec(&mut self, r: u8) {
         let mem = MemFlagsData::trusted();
         let val = self.get_vec(r);
         self.b
@@ -927,7 +981,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     }
 
     #[inline]
-    fn reload_vec(&mut self, r: u8) {
+    pub(super) fn reload_vec(&mut self, r: u8) {
         let mem = MemFlagsData::trusted();
         let val = self
             .b
@@ -942,7 +996,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     }
 
     #[inline]
-    fn set_nzcv(&mut self, val: Value) {
+    pub(super) fn set_nzcv(&mut self, val: Value) {
         self.b.def_var(self.nzcv_var.unwrap(), val);
     }
 
@@ -3239,7 +3293,63 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 self.lift_fp_imm(double, rd, imm8);
             }
             Insn::FpUnary { double, op, rd, rn } => {
-                self.lift_fp_unary_bitexact(double, op, rd, rn);
+                if op == FpUnary::Sqrt {
+                    self.lift_fp_sqrt(double, rd, rn);
+                } else {
+                    self.lift_fp_unary_bitexact(double, op, rd, rn);
+                }
+            }
+            Insn::FpBinary {
+                double,
+                op,
+                rd,
+                rn,
+                rm,
+            } => {
+                self.lift_fp_binary(double, op, rd, rn, rm);
+            }
+            Insn::FpMulAdd {
+                double,
+                neg_product,
+                neg_addend,
+                rd,
+                rn,
+                rm,
+                ra,
+            } => {
+                self.lift_fp_fma(double, neg_product, neg_addend, rd, rn, rm, ra);
+            }
+            Insn::FpCompare {
+                double,
+                signaling,
+                zero,
+                rn,
+                rm,
+            } => {
+                self.lift_fp_cmp(double, signaling, zero, rn, rm);
+            }
+            Insn::FpConvert { from, to, rd, rn } => {
+                self.lift_fp_convert(from, to, rd, rn);
+            }
+            Insn::IntToFp {
+                wide,
+                double,
+                signed,
+                rd,
+                rn,
+                ..
+            } => {
+                self.lift_int_to_fp(wide, double, signed, rd, rn);
+            }
+            Insn::FpToInt {
+                wide,
+                double,
+                signed,
+                rd,
+                rn,
+                ..
+            } => {
+                self.lift_fp_to_int(wide, double, signed, rd, rn);
             }
             Insn::FpCondSelect {
                 double,
@@ -3438,7 +3548,7 @@ impl Compiler {
                 user_tlb0,
                 exit_blk,
                 helper_cc,
-                sigs: [None; 8],
+                sigs: [None; 9],
                 _marker: std::marker::PhantomData,
             };
 

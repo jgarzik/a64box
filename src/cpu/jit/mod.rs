@@ -13,9 +13,9 @@
 mod lift;
 mod simd_lift;
 
-use super::decode::{AtomicOp, Insn};
+use super::decode::{AtomicOp, FpBinary, FpUnary, Insn, Round};
 use super::mmu::Access;
-use super::{Cpu, Exclusive, Fault, exec};
+use super::{Cpu, Exclusive, Fault, exec, fp, simd};
 use crate::board::Board;
 use crate::ram::Ram;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1504,6 +1504,141 @@ pub(super) unsafe extern "C" fn jit_atomic_rmw(
     }
 }
 
+/// Cold FP helper: scalar `FSQRT` fallback on NaN/negative/subnormal/non-default FPCR/unflagged FPSR.
+#[cold]
+pub(super) unsafe extern "C" fn jit_fp_sqrt_slow(cpu: *mut Cpu, double: u64, a: u64) -> u64 {
+    // SAFETY: `cpu` is a valid vCPU pointer passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let mut fpsr = cpu.fpsr;
+        let res = fp::unary(FpUnary::Sqrt, a, double != 0, cpu.fpcr, &mut fpsr);
+        cpu.fpsr = fpsr;
+        res
+    }
+}
+
+/// Cold FP helper: scalar `FADD`/`FSUB`/`FMUL`/`FNMUL`/`FDIV` fallback.
+/// `packed = op_code | (double << 8)` where `op_code`: 0=Add, 1=Sub, 2=Mul, 3=NegMul, 4=Div.
+#[cold]
+pub(super) unsafe extern "C" fn jit_fp_binary_slow(
+    cpu: *mut Cpu,
+    packed: u64,
+    a: u64,
+    b: u64,
+) -> u64 {
+    // SAFETY: `cpu` is a valid vCPU pointer passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let op = match packed & 0xff {
+            0 => FpBinary::Add,
+            1 => FpBinary::Sub,
+            2 => FpBinary::Mul,
+            3 => FpBinary::NegMul,
+            _ => FpBinary::Div,
+        };
+        let double = (packed >> 8) != 0;
+        let mut fpsr = cpu.fpsr;
+        let res = fp::binary(op, a, b, double, cpu.fpcr, &mut fpsr);
+        cpu.fpsr = fpsr;
+        res
+    }
+}
+
+/// Cold FP helper: scalar `FMADD`/`FMSUB`/`FNMADD`/`FNMSUB` fallback.
+/// `packed = double | (neg_product << 1) | (neg_addend << 2)`.
+#[cold]
+pub(super) unsafe extern "C" fn jit_fp_fma_slow(
+    cpu: *mut Cpu,
+    packed: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> u64 {
+    // SAFETY: `cpu` is a valid vCPU pointer passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let double = (packed & 1) != 0;
+        let neg_product = (packed & 2) != 0;
+        let neg_addend = (packed & 4) != 0;
+        let sign = if double { 1u64 << 63 } else { 1u64 << 31 };
+        let n = a ^ if neg_product { sign } else { 0 };
+        let addend = c ^ if neg_addend { sign } else { 0 };
+        let mut fpsr = cpu.fpsr;
+        let res = fp::mul_add(addend, n, b, double, cpu.fpcr, &mut fpsr);
+        cpu.fpsr = fpsr;
+        res
+    }
+}
+
+/// Cold FP helper: scalar `FCMP`/`FCMPE` fallback on NaN or non-default FPCR.
+/// `packed = double | (signaling << 1)`. Returns `nzcv as u64`.
+#[cold]
+pub(super) unsafe extern "C" fn jit_fp_cmp_slow(cpu: *mut Cpu, packed: u64, a: u64, b: u64) -> u64 {
+    // SAFETY: `cpu` is a valid vCPU pointer passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let double = (packed & 1) != 0;
+        let signaling = (packed & 2) != 0;
+        let mut fpsr = cpu.fpsr;
+        let nzcv = fp::compare(a, b, double, signaling, cpu.fpcr, &mut fpsr);
+        cpu.fpsr = fpsr;
+        nzcv as u64
+    }
+}
+
+/// Cold FP helper: scalar `FCVT`, `SCVTF`/`UCVTF` (fbits=0), and `FCVTZS`/`FCVTZU` (fbits=0).
+/// `packed = kind | (arg1 << 8) | (arg2 << 16) | (arg3 << 24)`:
+/// - kind=0 (`FpConvert`): arg1=from, arg2=to
+/// - kind=1 (`IntToFp`): arg1=wide, arg2=double, arg3=signed
+/// - kind=2 (`FpToInt` Round::Zero): arg1=wide, arg2=double, arg3=signed
+#[cold]
+pub(super) unsafe extern "C" fn jit_fp_cvt_slow(cpu: *mut Cpu, packed: u64, val: u64) -> u64 {
+    // SAFETY: `cpu` is a valid vCPU pointer passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let kind = packed & 0xff;
+        let arg1 = ((packed >> 8) & 0xff) as u8;
+        let arg2 = ((packed >> 16) & 0xff) as u8;
+        let arg3 = ((packed >> 24) & 0xff) as u8;
+        let mut fpsr = cpu.fpsr;
+        let res = match kind {
+            0 => fp::convert(val, arg1, arg2, cpu.fpcr, &mut fpsr),
+            1 => {
+                let bits = if arg1 != 0 { 64 } else { 32 };
+                fp::from_fixed(val, bits, arg3 != 0, 0, arg2 != 0, cpu.fpcr, &mut fpsr)
+            }
+            _ => {
+                let bits = if arg1 != 0 { 64 } else { 32 };
+                fp::to_fixed(
+                    val,
+                    arg2 != 0,
+                    arg3 != 0,
+                    Some(Round::Zero),
+                    0,
+                    bits,
+                    cpu.fpcr,
+                    &mut fpsr,
+                )
+            }
+        };
+        cpu.fpsr = fpsr;
+        res
+    }
+}
+
+/// Cold FP helper: vector AdvSIMD FP fallback calling `simd::execute` on edge cases.
+/// Caller guarantees `word` is a valid non-memory AdvSIMD FP op with FP enabled,
+/// and all input/dest vector registers have been flushed to `cpu.v`.
+#[cold]
+pub(super) unsafe extern "C" fn jit_simd_fp_slow(cpu: *mut Cpu, board: *const Board, word: u64) {
+    // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let board = &*board;
+        let _ = simd::execute(cpu, board, word as u32);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2031,5 +2166,162 @@ mod tests {
         assert_eq!(cpu.v[11], 0);
         assert_eq!(cpu.v[12], 0);
         assert!(board.jit.compiled_count() >= 1);
+    }
+
+    #[test]
+    fn jit_lifts_guarded_scalar_and_vector_fp_with_exact_edge_cases() {
+        // Run the same scalar + vector FP program under both the exact interpreter
+        // and sync JIT across:
+        //   (a) Fast-path normal numbers with FPSR.IXC already set (native SSE/FMA),
+        //   (b) FPSR.IXC == 0 (first inexact op must transition IXC=1 via slow path),
+        //   (c) Non-default FPCR (RZ + DN), NaN, subnormal/underflow, div-by-zero,
+        //       sqrt(-1), and overflowing FCVTZS.
+        struct FpInputs {
+            fpcr: u32,
+            fpsr: u32,
+            d0: f64,
+            d1: f64,
+            x1: i64,
+            v12: [f32; 4],
+            v13: [f32; 4],
+            v16: [f64; 2],
+        }
+        fn run_case(jit: bool, inp: &FpInputs) -> ([u128; 18], [u64; 5], u8, u32) {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.enabled = jit;
+            cpu.jit.threshold = 1;
+            cpu.jit.sync = true;
+            cpu.sys.cpacr = 3 << 20;
+            cpu.fpcr = inp.fpcr;
+            cpu.fpsr = inp.fpsr;
+            cpu.arch.pc = 0x4000_0000;
+            cpu.v[0] = inp.d0.to_bits() as u128;
+            cpu.v[1] = inp.d1.to_bits() as u128;
+            cpu.x[1] = inp.x1 as u64;
+            let mut b12 = [0u8; 16];
+            let mut b13 = [0u8; 16];
+            for i in 0..4 {
+                b12[i * 4..(i + 1) * 4].copy_from_slice(&inp.v12[i].to_le_bytes());
+                b13[i * 4..(i + 1) * 4].copy_from_slice(&inp.v13[i].to_le_bytes());
+            }
+            cpu.v[12] = u128::from_le_bytes(b12);
+            cpu.v[13] = u128::from_le_bytes(b13);
+            let mut b16 = [0u8; 16];
+            b16[0..8].copy_from_slice(&inp.v16[0].to_le_bytes());
+            b16[8..16].copy_from_slice(&inp.v16[1].to_le_bytes());
+            cpu.v[16] = u128::from_le_bytes(b16);
+
+            let prog = [
+                0x1e61_2802u32, // fadd d2, d0, d1
+                0x1e61_3803,    // fsub d3, d0, d1
+                0x1e61_0804,    // fmul d4, d0, d1
+                0x1e61_8805,    // fnmul d5, d0, d1
+                0x1e61_1806,    // fdiv d6, d0, d1
+                0x1e61_c007,    // fsqrt d7, d0
+                0x1f41_0808,    // fmadd d8, d0, d1, d2
+                0x1e61_2000,    // fcmp d0, d1
+                0x9e62_0029,    // scvtf d9, x1
+                0x9e78_0002,    // fcvtzs x2, d0
+                0x9e79_0023,    // fcvtzu x3, d1
+                0x1e62_400a,    // fcvt s10, d0
+                0x1e22_c14b,    // fcvt d11, s10
+                0x4e2d_d58e,    // fadd v14.4s, v12.4s, v13.4s
+                0x4e2d_cd8e,    // fmla v14.4s, v12.4s, v13.4s
+                0x4fad_918f,    // fmul v15.4s, v12.4s, v13.s[1]
+                0x6ee1_fa11,    // fsqrt v17.2d, v16.2d
+                0xd2b0_8000,    // movz x0, #0x8400, lsl #16
+                0xf280_0100,    // movk x0, #0x0008
+                0xd400_0002,    // hvc #0
+            ];
+            write_words(&board, 0x4000_0000, &prog);
+            cpu.run(&board);
+            if jit {
+                assert!(board.jit.compiled_count() >= 1);
+            }
+            let mut vs = [0u128; 18];
+            vs.copy_from_slice(&cpu.v[0..18]);
+            let mut xs = [0u64; 5];
+            xs.copy_from_slice(&cpu.x[0..5]);
+            (vs, xs, cpu.nzcv, cpu.fpsr)
+        }
+
+        // Case A: normal fast path (FPSR.IXC already set).
+        let case_a = FpInputs {
+            fpcr: 0,
+            fpsr: 1 << 4,
+            d0: 9.25,
+            d1: 3.5,
+            x1: -12345,
+            v12: [1.25, -2.5, 3.75, 4.125],
+            v13: [0.5, 2.0, -1.5, 0.25],
+            v16: [16.0, 2.25],
+        };
+        assert_eq!(
+            run_case(true, &case_a),
+            run_case(false, &case_a),
+            "fast-path scalar+vector FP mismatch"
+        );
+
+        // Case B: FPSR.IXC == 0 (inexact 1.0/3.0 must set IXC=1 identically).
+        let case_b = FpInputs {
+            fpcr: 0,
+            fpsr: 0,
+            d0: 1.0,
+            d1: 3.0,
+            x1: 77,
+            v12: [1.0, 2.0, 3.0, 4.0],
+            v13: [3.0, 7.0, 11.0, 13.0],
+            v16: [2.0, 3.0],
+        };
+        let b_jit = run_case(true, &case_b);
+        assert_eq!(b_jit, run_case(false, &case_b), "IXC=0 transition mismatch");
+        assert_ne!(b_jit.3 & (1 << 4), 0, "FPSR.IXC must be set");
+
+        // Case C: edge cases — negative sqrt (IOC), div-by-zero (DZC), subnormal/underflow,
+        // NaN, FCVTZS overflow, and non-default FPCR (RZ | DN).
+        let case_c = FpInputs {
+            fpcr: (3 << 22) | (1 << 25),
+            fpsr: 0,
+            d0: -1e30,
+            d1: 0.0,
+            x1: i64::MIN,
+            v12: [f32::NAN, -0.0, 1e-40, f32::INFINITY],
+            v13: [1.0, 2.0, 1e-10, 0.0],
+            v16: [-4.0, f64::from_bits(1)],
+        };
+        assert_eq!(
+            run_case(true, &case_c),
+            run_case(false, &case_c),
+            "FP edge-case slow-path mismatch"
+        );
+
+        // Case D: tininess-before-rounding boundary — `min_normal * (1 - 2^-53)` rounds
+        // UP to `min_normal`, yet ARMv8 MUST still set `FPSR.UFC` even when `IXC` is
+        // already set! Verifies our `res_abs > min_normal` guard catches this exact ULP.
+        let min_norm_d = f64::from_bits(0x0010_0000_0000_0000);
+        let just_below_one_d = f64::from_bits(0x3fef_ffff_ffff_ffff);
+        let min_norm_s = f32::from_bits(0x0080_0000);
+        let just_below_one_s = f32::from_bits(0x3f7f_ffff);
+        let case_d = FpInputs {
+            fpcr: 0,
+            fpsr: 1 << 4,
+            d0: min_norm_d,
+            d1: just_below_one_d,
+            x1: 0,
+            v12: [min_norm_s, 1.0, 2.0, 3.0],
+            v13: [just_below_one_s, 1.0, 2.0, 3.0],
+            v16: [min_norm_d, 4.0],
+        };
+        let d_jit = run_case(true, &case_d);
+        assert_eq!(
+            d_jit,
+            run_case(false, &case_d),
+            "before-rounding underflow mismatch"
+        );
+        assert_ne!(
+            d_jit.3 & (1 << 3),
+            0,
+            "FPSR.UFC must be set on before-rounding underflow"
+        );
     }
 }
