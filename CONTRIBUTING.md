@@ -10,9 +10,8 @@ other documents only when a task needs them.
 
 ## Setup
 
-armemu builds on x86-64-v3 Linux with a stable Rust toolchain that supports
-the 2024 edition. The guest checks and benchmark also need Python 3 and these
-Ubuntu packages.
+armemu builds on x86-64-v3 Linux with Rust 1.96 or newer. The guest checks
+and benchmark also need Python 3 and these Ubuntu packages.
 
 ```bash
 sudo apt install binutils-aarch64-linux-gnu qemu-system-arm xorriso zstd
