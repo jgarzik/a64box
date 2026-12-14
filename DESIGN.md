@@ -328,14 +328,22 @@ for acknowledgements so concurrent shootdowns never deadlock.
 ## Board
 
 The board exposes a GICv2, the generic timers, a PL011 console, a PL031
-real-time clock that follows host time, an optional VirtIO block device on
-the MMIO transport and PSCI over `HVC` for power-off and reset. The device tree describes exactly the devices present.
+real-time clock that follows host time, an 8-slot VirtIO-MMIO v2 bus
+(`virtio-blk-device`, `virtio-net-device`, `virtio-rng-device`), and PSCI
+over `HVC` for SMP bring-up, power-off, and reset. The device tree describes
+exactly the devices present.
 
-The block device completes each request inside the guest's notify write.
-That keeps device state on the CPU thread and the run deterministic, at
-the cost of stalling the guest during host I/O. Every address the guest
-puts in a ring is bounds-checked against RAM before use; a ring the device
-cannot follow marks the device as needing reset and touches nothing else.
+Block and network devices run off-CPU background worker threads (`armemu-blk`
+and `armemu-net`) driven by a pure-Rust Linux `io_uring` ring (`src/io_uring.rs`,
+with automatic POSIX fallback only when `io_uring_setup` is denied by seccomp).
+Boot image loading (`src/loader.rs`), host console stdin (`src/console.rs`),
+raw and QCOW2 v2/v3 storage (batched `READV`/`WRITEV`, `FALLOCATE`, and
+strict refcount-then-L2 metadata writeback), and user/TAP networking
+(`RECV`/`SEND`/`RECVMSG`/`SENDMSG`/`ACCEPT`/`POLL_ADD` + `eventfd` wakeup,
+RFC-7323 TCP Window Scale, and `CSUM`/`TSO4` offloads on `user`) all run
+through `io_uring`. Every address the guest puts in a virtqueue ring is
+bounds-checked against RAM before use; a ring the device cannot follow marks
+the device as needing reset and touches nothing else.
 
 Timers derive from the host monotonic clock rather than an instruction
 count, so guest time tracks wall time. The CPU loop polls for interrupts at

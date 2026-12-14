@@ -368,29 +368,14 @@ impl Qcow2Disk {
         Ok((cluster, offset))
     }
 
-    fn flush_metadata(&mut self) -> io::Result<()> {
-        if self.dirty_l2.is_empty() && self.dirty_rb.is_empty() {
+    fn flush_dirty_rb(&mut self) -> io::Result<()> {
+        if self.dirty_rb.is_empty() {
             return Ok(());
         }
-        let mut l2_bufs: Vec<(u64, Vec<u8>)> = Vec::with_capacity(self.dirty_l2.len());
-        for &l2_offset in &self.dirty_l2 {
-            if let Some(entries) = self.l2_cache.get(&l2_offset) {
-                let mut raw = Vec::with_capacity(self.cluster_size);
-                for &e in entries {
-                    raw.extend_from_slice(&e.to_be_bytes());
-                }
-                l2_bufs.push((l2_offset, raw));
-            }
-        }
-        let mut segs: Vec<IoSegment> = Vec::with_capacity(l2_bufs.len() + self.dirty_rb.len());
-        for (off, raw) in &mut l2_bufs {
-            segs.push(IoSegment {
-                ptr: raw.as_mut_ptr(),
-                len: raw.len(),
-                file_offset: *off,
-            });
-        }
-        for &rb_offset in &self.dirty_rb {
+        let mut offsets: Vec<u64> = self.dirty_rb.iter().copied().collect();
+        offsets.sort_unstable();
+        let mut segs: Vec<IoSegment> = Vec::with_capacity(offsets.len());
+        for rb_offset in offsets {
             if let Some(raw) = self.rb_cache.get(&rb_offset) {
                 segs.push(IoSegment {
                     ptr: raw.as_ptr().cast_mut(),
@@ -400,11 +385,50 @@ impl Qcow2Disk {
             }
         }
         if !segs.is_empty() {
-            // SAFETY: `l2_bufs` and `self.rb_cache` are not mutated during `rw_batch`.
+            // SAFETY: `self.rb_cache` is not mutated during `rw_batch`.
+            unsafe { self.ring.rw_batch(self.file.as_raw_fd(), &segs, true) }?;
+        }
+        self.dirty_rb.clear();
+        Ok(())
+    }
+
+    fn flush_dirty_l2(&mut self) -> io::Result<()> {
+        if self.dirty_l2.is_empty() {
+            return Ok(());
+        }
+        let mut offsets: Vec<u64> = self.dirty_l2.iter().copied().collect();
+        offsets.sort_unstable();
+        let mut l2_bufs: Vec<(u64, Vec<u8>)> = Vec::with_capacity(offsets.len());
+        for l2_offset in offsets {
+            if let Some(entries) = self.l2_cache.get(&l2_offset) {
+                let mut raw = Vec::with_capacity(self.cluster_size);
+                for &e in entries {
+                    raw.extend_from_slice(&e.to_be_bytes());
+                }
+                l2_bufs.push((l2_offset, raw));
+            }
+        }
+        let mut segs: Vec<IoSegment> = Vec::with_capacity(l2_bufs.len());
+        for (off, raw) in &mut l2_bufs {
+            segs.push(IoSegment {
+                ptr: raw.as_mut_ptr(),
+                len: raw.len(),
+                file_offset: *off,
+            });
+        }
+        if !segs.is_empty() {
+            // SAFETY: `l2_bufs` is not mutated during `rw_batch`.
             unsafe { self.ring.rw_batch(self.file.as_raw_fd(), &segs, true) }?;
         }
         self.dirty_l2.clear();
-        self.dirty_rb.clear();
+        Ok(())
+    }
+
+    /// Flushes dirty metadata in strict QCOW2 crash-consistency order:
+    /// Phase 1: sorted refcount blocks, Phase 2: sorted L2 tables.
+    fn flush_metadata(&mut self) -> io::Result<()> {
+        self.flush_dirty_rb()?;
+        self.flush_dirty_l2()?;
         Ok(())
     }
 
@@ -568,15 +592,18 @@ impl Qcow2Disk {
                 self.flush_metadata()?;
                 self.rb_cache.clear();
             }
-            self.rb_cache.insert(rb_offset, zero_block);
-            self.dirty_rb.insert(rb_offset);
-            self.refcount_table[rt_idx] = rb_offset;
+            // Write the zeroed refcount block to disk BEFORE pointing the on-disk
+            // refcount table at it so an abnormal exit never leaves a dangling entry.
+            let fd = self.file.as_raw_fd();
+            self.ring.write_all_at(fd, rb_offset, &zero_block)?;
             let rt_pos = self
                 .refcount_table_offset
                 .checked_add((rt_idx as u64) * 8)
                 .ok_or_else(|| Error::new(ErrorKind::InvalidData, "refcount table overflow"))?;
             self.ring
-                .write_all_at(self.file.as_raw_fd(), rt_pos, &rb_offset.to_be_bytes())?;
+                .write_all_at(fd, rt_pos, &rb_offset.to_be_bytes())?;
+            self.refcount_table[rt_idx] = rb_offset;
+            self.rb_cache.insert(rb_offset, zero_block);
             if rb_cluster / self.refcounts_per_block != rt_idx as u64 {
                 self.set_refcount(rb_cluster, 1)?;
             }
@@ -665,13 +692,15 @@ impl Qcow2Disk {
             self.ring
                 .write_all_at(self.file.as_raw_fd(), new_l2_offset, &raw)?;
         }
+        // Persist refcount for the new L2 cluster BEFORE updating the on-disk L1 table.
+        self.flush_dirty_rb()?;
         let new_l1 = new_l2_offset | QCOW_OFLAG_COPIED;
-        self.l1_table[l1_idx] = new_l1;
         self.ring.write_all_at(
             self.file.as_raw_fd(),
             self.l1_table_offset + (l1_idx as u64) * 8,
             &new_l1.to_be_bytes(),
         )?;
+        self.l1_table[l1_idx] = new_l1;
         if self.l2_cache.len() >= L2_CACHE_MAX {
             self.flush_metadata()?;
             self.l2_cache.clear();
@@ -723,6 +752,7 @@ impl Qcow2Disk {
                 entries[l2_idx] = new_l2;
                 self.dirty_l2.insert(l2_offset);
             } else {
+                self.flush_dirty_rb()?;
                 self.ring.write_all_at(
                     fd,
                     l2_offset + (l2_idx as u64) * 8,
@@ -960,10 +990,10 @@ impl Qcow2Disk {
             return Some(false);
         }
 
-        // 2. Update cached refcount blocks and L2 tables in memory (flushed in one
-        //    batched `io_uring_enter` on `flush()` / `Drop` / cache eviction).
+        // 2. Update cached refcount blocks and L2 tables in memory (flushed in strict
+        //    refcount-then-L2 order on `flush()` / `Drop` / cache eviction).
         if !pending_allocs.is_empty() {
-            for &(_, new_offset, l2_offset, l2_idx, _, cluster_idx) in &pending_allocs {
+            for &(_, new_offset, l2_offset, l2_idx, cur_l2, cluster_idx) in &pending_allocs {
                 if self.set_refcount(cluster_idx, 1).is_err() {
                     return Some(false);
                 }
@@ -971,15 +1001,20 @@ impl Qcow2Disk {
                 if let Some(entries) = self.l2_cache.get_mut(&l2_offset) {
                     entries[l2_idx] = new_l2;
                     self.dirty_l2.insert(l2_offset);
-                } else if self
-                    .ring
-                    .write_all_at(fd, l2_offset + (l2_idx as u64) * 8, &new_l2.to_be_bytes())
-                    .is_err()
-                {
-                    return Some(false);
+                } else {
+                    if self.flush_dirty_rb().is_err() {
+                        return Some(false);
+                    }
+                    if self
+                        .ring
+                        .write_all_at(fd, l2_offset + (l2_idx as u64) * 8, &new_l2.to_be_bytes())
+                        .is_err()
+                    {
+                        return Some(false);
+                    }
                 }
-            }
-            for &(_, _, _, _, cur_l2, _) in &pending_allocs {
+                // Release old cluster refcount immediately per committed entry so a
+                // subsequent failure in this batch never leaks already-replaced clusters.
                 self.release_old_l2_refcount(cur_l2);
             }
         }
@@ -1010,6 +1045,7 @@ fn set_refcount_in_buf(buf: &mut [u8], idx: u64, refcount_bits: u32, val: u8) {
         let bytes = (refcount_bits / 8) as usize;
         let pos = (idx as usize) * bytes;
         if pos + bytes <= buf.len() {
+            buf[pos..pos + bytes - 1].fill(0);
             buf[pos + bytes - 1] = val;
         }
     } else {

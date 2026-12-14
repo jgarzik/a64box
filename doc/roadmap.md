@@ -53,9 +53,11 @@ place and validated by `tools/archtest` and `tools/soak`. Remaining SMP work:
 
 ### Usable virtual machine
 
-Multi-drive `virtio-blk` (async off-CPU worker with Linux `io_uring` + R/W
-QCOW2 v2/v3 with zlib compression and backing CoW overlays), `virtio-net`
-(rootless `-netdev user` + Linux `-netdev tap`), and `virtio-rng` are in
+Multi-drive `virtio-blk` (async off-CPU `io_uring` worker with coalesced
+`READV`/`WRITEV`, `FALLOCATE`, and R/W QCOW2 v2/v3 with zlib compression,
+backing CoW overlays, and cached metadata writeback), `virtio-net`
+(`io_uring` worker with rootless `-netdev user` WScale/`CSUM`/`TSO4` +
+Linux `-netdev tap`), `virtio-rng`, and `io_uring` boot/console I/O are in
 place. Remaining:
 
 - Add UEFI firmware boot and VirtIO-PCI transport if cloud images require it.

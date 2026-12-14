@@ -40,8 +40,8 @@ error; armemu never ignores an argument.
 | Timers | ARM generic timers on host wall-clock time |
 | Console | PL011 at `ttyAMA0` |
 | Clock | PL031 real-time clock that follows host time |
-| Storage | Multi-drive VirtIO block devices over MMIO (`raw` via `io_uring`, R/W `qcow2` v2/v3 with zlib compression and backing CoW) |
-| Network | VirtIO-net over MMIO with rootless `-netdev user` (ARP/IPv4/ICMP/DHCP/DNS/TCP+UDP NAT + `hostfwd`) or Linux `-netdev tap` |
+| Storage | Multi-drive VirtIO block devices over MMIO (`raw` and R/W `qcow2` v2/v3 with zlib compression and backing CoW, via `io_uring`) |
+| Network | VirtIO-net over MMIO via `io_uring`, with rootless `-netdev user` (ARP/IPv4/ICMP/DHCP/DNS/TCP+UDP NAT, WScale, `CSUM`/`TSO4`, `hostfwd`) or Linux `-netdev tap` |
 | Entropy | VirtIO-RNG (`/dev/hwrng`) via `-device virtio-rng-device` |
 | Power | PSCI `CPU_ON`/`CPU_OFF`/`AFFINITY_INFO` for SMP, plus power-off and reset |
 
@@ -74,10 +74,11 @@ armemu -kernel Image -initrd initrd \
 ```
 
 - `user`: rootless virtual LAN (`10.0.2.0/24`, guest DHCP `10.0.2.15`,
-  gateway/host alias `10.0.2.2`, DNS proxy `10.0.2.3`), supporting outbound
-  non-blocking TCP/UDP NAT and `hostfwd=tcp|udp:[hostaddr]:hostport-[guestaddr]:guestport`.
+  gateway/host alias `10.0.2.2`, DNS proxy `10.0.2.3`), driven by `io_uring`
+  with outbound non-blocking TCP/UDP NAT, RFC-7323 Window Scale, `CSUM`/`TSO4`
+  offloads, and `hostfwd=tcp|udp:[hostaddr]:hostport-[guestaddr]:guestport`.
 - `tap,id=ID,ifname=tap0` (or `fd=N`): attaches to a pre-configured Linux
-  TAP interface (`IFF_TAP | IFF_NO_PI`).
+  TAP interface (`IFF_TAP | IFF_NO_PI`) driven by `io_uring`.
 
 ## Boot files
 

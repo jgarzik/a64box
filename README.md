@@ -48,11 +48,15 @@ Supported machine and CPU features:
 - **Platform:** GICv2, generic timers, PL011 console, PL031 RTC, PSCI, and an
   8-slot VirtIO-MMIO v2 bus.
 - **Storage:** Multi-drive `virtio-blk-device` with off-CPU async worker using
-  Linux `io_uring` (with automatic POSIX fallback), supporting both `raw` and
-  pure-Rust R/W `qcow2` v2/v3 (zlib-compressed clusters and backing CoW overlays).
-- **Networking & entropy:** `virtio-net-device` with rootless `-netdev user`
-  (ARP/IPv4/ICMP/DHCP/DNS/non-blocking TCP+UDP NAT + `hostfwd`) and Linux
-  `-netdev tap`, plus `virtio-rng-device`.
+  Linux `io_uring` (coalesced `READV`/`WRITEV`, `FALLOCATE`, and automatic POSIX
+  fallback), supporting both `raw` and pure-Rust R/W `qcow2` v2/v3 (zlib
+  compressed clusters, backing CoW overlays, and cached L2/refcount writeback).
+- **Networking & entropy:** `virtio-net-device` backed by `io_uring` (`eventfd`
+  wakeup, `POLL_ADD`/`RECV`/`SEND`/`ACCEPT`) with rootless `-netdev user`
+  (ARP/IPv4/ICMP/DHCP/DNS/TCP+UDP NAT, RFC-7323 Window Scale, `CSUM`/`TSO4`
+  offloads, and `hostfwd`) and Linux `-netdev tap`, plus `virtio-rng-device`.
+- **Unified `io_uring` I/O:** Boot image loading, block storage, networking, and
+  console stdin all use `src/io_uring.rs` by default.
 
 Verification covers single-instruction differential testing (`tools/difftest`
 on T0 and Cranelift T2), RISU multi-block/fault/SMC testing (`tools/risu`),

@@ -65,16 +65,24 @@ pub struct Virtqueue {
 }
 
 impl Virtqueue {
-    /// Pops the next available descriptor-chain head from guest RAM, or returns
-    /// `Ok(None)` when the ring is caught up. Returns `Err(())` on an invalid
-    /// guest ring address.
-    pub fn pop_avail(&mut self, ram: &Ram) -> Result<Option<u16>, ()> {
+    /// Peeks the next available descriptor-chain head without advancing `self.next`.
+    pub fn peek_avail(&self, ram: &Ram) -> Result<Option<u16>, ()> {
         let avail_idx = u16_at(ram, self.available.checked_add(2).ok_or(())?).ok_or(())?;
         if self.next == avail_idx {
             return Ok(None);
         }
         let slot = self.next as u64 % self.size as u64;
         let head = u16_at(ram, self.available.checked_add(4 + 2 * slot).ok_or(())?).ok_or(())?;
+        Ok(Some(head))
+    }
+
+    /// Pops the next available descriptor-chain head from guest RAM, or returns
+    /// `Ok(None)` when the ring is caught up. Returns `Err(())` on an invalid
+    /// guest ring address.
+    pub fn pop_avail(&mut self, ram: &Ram) -> Result<Option<u16>, ()> {
+        let Some(head) = self.peek_avail(ram)? else {
+            return Ok(None);
+        };
         self.next = self.next.wrapping_add(1);
         Ok(Some(head))
     }

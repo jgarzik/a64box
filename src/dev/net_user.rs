@@ -51,7 +51,6 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// VirtIO-Net v1 header flags/GSO constants matching `linux/virtio_net.h`.
 pub const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
-pub const VIRTIO_NET_HDR_F_DATA_VALID: u8 = 2;
 pub const VIRTIO_NET_HDR_GSO_TCPV4: u8 = 1;
 
 /// One Ethernet frame queued for the guest along with its 10-byte
@@ -161,6 +160,8 @@ struct TcpConn {
     guest_window: usize,
     /// Negotiated RFC-7323 window scale shift for the guest's receive window (`0..=14`).
     guest_wscale: u8,
+    /// Whether the guest offered RFC-7323 Window Scale in its SYN.
+    guest_wscale_offered: bool,
     state: TcpState,
     stream: TcpStream,
     /// Pending guest -> host bytes if host socket returned `WouldBlock`.
@@ -173,6 +174,14 @@ struct TcpConn {
     write_shut: bool,
     last_tx: Instant,
     last_active: Instant,
+}
+
+impl TcpConn {
+    fn rx_window(&self) -> u16 {
+        MAX_TO_HOST_BUF
+            .saturating_sub(self.to_host.len())
+            .min(TCP_WINDOW as usize) as u16
+    }
 }
 
 struct UdpFlow {
@@ -698,6 +707,7 @@ impl UserNet {
         seq: u32,
         ack: u32,
         flags: u8,
+        rx_window: u16,
         send_wscale: bool,
         payload: &[u8],
     ) {
@@ -714,15 +724,18 @@ impl UserNet {
         }
         let is_gso = self.guest_tso4 && !has_syn && payload.len() > TCP_MSS;
         let mut hdr = [0u8; 10];
-        if is_gso {
+        if self.guest_csum {
+            // VirtIO 1.2 §5.1.6.2: `NEEDS_CSUM` with uncomplemented pseudo-header sum
+            // skips guest RX verification (CHECKSUM_PARTIAL) while staying valid for
+            // guest bridging, containers, and forwarding (`skb_checksum_help`).
             hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
-            hdr[1] = VIRTIO_NET_HDR_GSO_TCPV4;
-            hdr[2..4].copy_from_slice(&((ETH_HLEN + 20 + hdr_len) as u16).to_le_bytes());
-            hdr[4..6].copy_from_slice(&(TCP_MSS as u16).to_le_bytes());
             hdr[6..8].copy_from_slice(&((ETH_HLEN + 20) as u16).to_le_bytes());
             hdr[8..10].copy_from_slice(&16u16.to_le_bytes());
-        } else if self.guest_csum {
-            hdr[0] = VIRTIO_NET_HDR_F_DATA_VALID;
+            if is_gso {
+                hdr[1] = VIRTIO_NET_HDR_GSO_TCPV4;
+                hdr[2..4].copy_from_slice(&((ETH_HLEN + 20 + hdr_len) as u16).to_le_bytes());
+                hdr[4..6].copy_from_slice(&(TCP_MSS as u16).to_le_bytes());
+            }
         }
 
         // Build Ethernet + IPv4 + TCP + payload in a single allocation (no intermediate copy).
@@ -757,7 +770,7 @@ impl UserNet {
         frame.extend_from_slice(&ack.to_be_bytes());
         frame.push(((hdr_len / 4) as u8) << 4);
         frame.push(flags);
-        frame.extend_from_slice(&TCP_WINDOW.to_be_bytes());
+        frame.extend_from_slice(&rx_window.to_be_bytes());
         frame.extend_from_slice(&[0, 0]); // TCP checksum placeholder
         frame.extend_from_slice(&[0, 0]); // urgent
         if has_syn {
@@ -769,10 +782,8 @@ impl UserNet {
             }
         }
         frame.extend_from_slice(payload);
-        let tcp_csum = if is_gso {
+        let tcp_csum = if self.guest_csum {
             pseudo_header_sum(src, dst, IP_PROTO_TCP, tcp_len as u16)
-        } else if self.guest_csum {
-            0
         } else {
             transport_checksum(src, dst, IP_PROTO_TCP, &frame[tcp_start..])
         };
@@ -828,9 +839,11 @@ impl UserNet {
             {
                 conn.guest_seq = seq.wrapping_add(1);
                 conn.guest_ack = conn.host_seq;
-                conn.guest_wscale = parse_tcp_wscale(&tcp[20..data_off]).unwrap_or(0);
+                let offered = parse_tcp_wscale(&tcp[20..data_off]);
+                conn.guest_wscale = offered.unwrap_or(0);
+                conn.guest_wscale_offered = offered.is_some();
                 conn.state = TcpState::Established;
-                let (h_seq, g_seq) = (conn.host_seq, conn.guest_seq);
+                let (h_seq, g_seq, rx_win) = (conn.host_seq, conn.guest_seq, conn.rx_window());
                 self.emit_tcp(
                     dst,
                     dst_port,
@@ -839,6 +852,7 @@ impl UserNet {
                     h_seq,
                     g_seq,
                     TCP_ACK,
+                    rx_win,
                     false,
                     &[],
                 );
@@ -891,8 +905,13 @@ impl UserNet {
             // Flush queued bytes to host socket; half-close write direction once drained.
             flush_to_host(&mut self.ring, conn);
 
-            let (h_seq, g_seq, state, guest_fin) =
-                (conn.host_seq, conn.guest_seq, conn.state, conn.guest_fin);
+            let (h_seq, g_seq, state, guest_fin, rx_win) = (
+                conn.host_seq,
+                conn.guest_seq,
+                conn.state,
+                conn.guest_fin,
+                conn.rx_window(),
+            );
             if let Some((rtx_seq, seg)) = fast_rtx {
                 self.emit_tcp(
                     dst,
@@ -902,6 +921,7 @@ impl UserNet {
                     rtx_seq,
                     g_seq,
                     TCP_PSH | TCP_ACK,
+                    rx_win,
                     false,
                     &seg,
                 );
@@ -915,6 +935,7 @@ impl UserNet {
                     h_seq,
                     g_seq,
                     TCP_ACK,
+                    rx_win,
                     false,
                     &[],
                 );
@@ -928,6 +949,7 @@ impl UserNet {
                     h_seq,
                     g_seq,
                     TCP_ACK,
+                    rx_win,
                     false,
                     &[],
                 );
@@ -946,6 +968,7 @@ impl UserNet {
                     0,
                     seq.wrapping_add(1),
                     TCP_RST | TCP_ACK,
+                    0,
                     false,
                     &[],
                 );
@@ -978,6 +1001,7 @@ impl UserNet {
                             guest_seq,
                             guest_window: window as usize,
                             guest_wscale,
+                            guest_wscale_offered: send_wscale,
                             state: TcpState::Established,
                             stream,
                             to_host: VecDeque::new(),
@@ -995,6 +1019,7 @@ impl UserNet {
                             host_seq,
                             guest_seq,
                             TCP_SYN | TCP_ACK,
+                            TCP_WINDOW,
                             send_wscale,
                             &[],
                         );
@@ -1011,6 +1036,7 @@ impl UserNet {
                             guest_seq,
                             guest_window: window as usize,
                             guest_wscale,
+                            guest_wscale_offered: send_wscale,
                             state: TcpState::Connecting,
                             stream,
                             to_host: VecDeque::new(),
@@ -1031,13 +1057,14 @@ impl UserNet {
                         0,
                         seq.wrapping_add(1),
                         TCP_RST | TCP_ACK,
+                        0,
                         false,
                         &[],
                     );
                 }
             }
         } else if flags & TCP_ACK != 0 {
-            self.emit_tcp(dst, dst_port, src, src_port, ack, 0, TCP_RST, false, &[]);
+            self.emit_tcp(dst, dst_port, src, src_port, ack, 0, TCP_RST, 0, false, &[]);
         }
     }
 
@@ -1077,6 +1104,7 @@ impl UserNet {
                 guest_seq: 0,
                 guest_window: TCP_WINDOW as usize,
                 guest_wscale: 0,
+                guest_wscale_offered: false,
                 state: TcpState::SynSent,
                 stream,
                 to_host: VecDeque::new(),
@@ -1094,6 +1122,7 @@ impl UserNet {
                 host_seq,
                 0,
                 TCP_SYN,
+                TCP_WINDOW,
                 true,
                 &[],
             );
@@ -1108,6 +1137,7 @@ impl UserNet {
             seq: u32,
             ack: u32,
             flags: u8,
+            rx_window: u16,
             send_wscale: bool,
             payload: Vec<u8>,
         }
@@ -1140,7 +1170,8 @@ impl UserNet {
                             seq: syn_seq,
                             ack: conn.guest_seq,
                             flags: TCP_SYN | TCP_ACK,
-                            send_wscale: conn.guest_wscale > 0,
+                            rx_window: conn.rx_window(),
+                            send_wscale: conn.guest_wscale_offered,
                             payload: Vec::new(),
                         });
                         i += 1;
@@ -1153,6 +1184,7 @@ impl UserNet {
                             seq: 0,
                             ack: conn.guest_seq,
                             flags: TCP_RST | TCP_ACK,
+                            rx_window: 0,
                             send_wscale: false,
                             payload: Vec::new(),
                         });
@@ -1169,6 +1201,7 @@ impl UserNet {
                         seq: 0,
                         ack: conn.guest_seq,
                         flags: TCP_RST | TCP_ACK,
+                        rx_window: 0,
                         send_wscale: false,
                         payload: Vec::new(),
                     });
@@ -1184,6 +1217,7 @@ impl UserNet {
             }
             flush_to_host(&mut self.ring, conn);
             if conn.state == TcpState::Established {
+                let rx_window = conn.rx_window();
                 // RTO retransmission if guest missed a segment.
                 if !conn.unacked.is_empty()
                     && now.duration_since(conn.last_tx) >= TCP_RTO
@@ -1203,6 +1237,7 @@ impl UserNet {
                         seq: conn.guest_ack,
                         ack: conn.guest_seq,
                         flags: TCP_PSH | TCP_ACK,
+                        rx_window,
                         send_wscale: false,
                         payload: seg,
                     });
@@ -1261,6 +1296,7 @@ impl UserNet {
                                     seq: base_seq,
                                     ack: conn.guest_seq,
                                     flags: TCP_PSH | TCP_ACK,
+                                    rx_window,
                                     send_wscale: false,
                                     payload: self.recv_buf[..n].to_vec(),
                                 });
@@ -1277,6 +1313,7 @@ impl UserNet {
                                         seq: base_seq.wrapping_add(off as u32),
                                         ack: conn.guest_seq,
                                         flags: TCP_PSH | TCP_ACK,
+                                        rx_window,
                                         send_wscale: false,
                                         payload: self.recv_buf[off..end].to_vec(),
                                     });
@@ -1294,6 +1331,7 @@ impl UserNet {
                                 seq: conn.host_seq,
                                 ack: conn.guest_seq,
                                 flags: TCP_RST | TCP_ACK,
+                                rx_window: 0,
                                 send_wscale: false,
                                 payload: Vec::new(),
                             });
@@ -1326,6 +1364,7 @@ impl UserNet {
                         seq,
                         ack: conn.guest_seq,
                         flags: TCP_FIN | TCP_ACK,
+                        rx_window,
                         send_wscale: false,
                         payload: Vec::new(),
                     });
@@ -1346,6 +1385,7 @@ impl UserNet {
                 p.seq,
                 p.ack,
                 p.flags,
+                p.rx_window,
                 p.send_wscale,
                 &p.payload,
             );

@@ -23,7 +23,7 @@ const FEATURE_HOST_TSO4: u64 = 1 << 11;
 const FEATURE_STATUS: u64 = 1 << 16;
 const LINK_UP: u16 = 1;
 const NET_HDR_LEN: usize = 12;
-const MAX_FRAME_LEN: usize = 65536;
+const MAX_FRAME_LEN: usize = 65600;
 
 /// Pluggable host network backend (`-netdev user` or `-netdev tap`).
 pub enum NetBackend {
@@ -271,21 +271,31 @@ impl VirtioNet {
         if !self.mmio.queues[0].ready || !self.mmio.driver_ok() {
             return Some(false);
         }
-        let head = match self.mmio.queues[0].pop_avail(ram) {
+        let head = match self.mmio.queues[0].peek_avail(ram) {
             Ok(Some(h)) => h,
             Ok(None) => return Some(false),
             Err(()) => return None,
         };
         self.mmio.queues[0].collect_chain(ram, head, &mut self.segments)?;
-        let mut hdr = [0u8; NET_HDR_LEN];
-        hdr[..10].copy_from_slice(hdr_prefix);
-        hdr[10..12].copy_from_slice(&1u16.to_le_bytes()); // num_buffers = 1
         let total = NET_HDR_LEN + frame.len();
-        let mut written = 0usize;
-        for &(pa, len, writable) in &self.segments {
+        let mut capacity = 0usize;
+        for &(_, len, writable) in &self.segments {
             if !writable {
                 return None;
             }
+            capacity = capacity.saturating_add(len);
+        }
+        if capacity < total {
+            // Never deliver a corrupted truncated frame into an undersized guest RX buffer;
+            // leave the descriptor untouched and drop the oversized frame cleanly.
+            return Some(true);
+        }
+        self.mmio.queues[0].next = self.mmio.queues[0].next.wrapping_add(1);
+        let mut hdr = [0u8; NET_HDR_LEN];
+        hdr[..10].copy_from_slice(hdr_prefix);
+        hdr[10..12].copy_from_slice(&1u16.to_le_bytes()); // num_buffers = 1
+        let mut written = 0usize;
+        for &(pa, len, _) in &self.segments {
             if written >= total {
                 break;
             }

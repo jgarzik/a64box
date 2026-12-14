@@ -35,8 +35,9 @@ install -m 755 target/release/armemu /usr/local/bin/
 - **CPU.** One host thread per online vCPU (`-smp 1..=8`) consumes a core
   while busy and sleeps in `WFI` when idle. Up to 8 lazily-spawned
   background compiler threads translate hot blocks asynchronously (when
-  JIT is enabled; disable with `ARMEMU_JIT=0`). One extra thread blocks on
-  stdin.
+  JIT is enabled; disable with `ARMEMU_JIT=0`). Each attached VirtIO block
+  or network device runs one dedicated `io_uring` worker thread
+  (`armemu-blk` / `armemu-net`), and one thread reads stdin via `io_uring`.
 - **Files.** The kernel and initramfs are read once at start and closed.
   Writable `-drive` images and `ARMEMU_STATS` logs are the only files
   armemu writes.
