@@ -11,15 +11,17 @@
 //! maintenance reuses [`Ram`]'s atomic code-page bitmap and epoch counters.
 
 mod lift;
+mod simd_lift;
 
-use super::decode::{AtomicOp, Insn};
+use super::decode::{AtomicOp, FpBinary, FpUnary, Insn, Round};
 use super::mmu::Access;
-use super::{Cpu, Exclusive, Fault, exec};
+use super::{Cpu, Exclusive, Fault, exec, fp, simd};
 use crate::board::Board;
 use crate::ram::Ram;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::io::Error;
+use std::io::{Error, Write};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
@@ -254,6 +256,32 @@ struct JitInner {
     compiled: AtomicUsize,
     compile_ns: AtomicU64,
     used_bytes: AtomicUsize,
+    /// Optional `/tmp/perf-<pid>.map` handle when `ARMEMU_PERFMAP=1` is set.
+    perfmap: Option<Mutex<File>>,
+}
+
+fn open_perfmap() -> Option<Mutex<File>> {
+    let enabled = std::env::var("ARMEMU_PERFMAP")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if !enabled {
+        return None;
+    }
+    let path = format!("/tmp/perf-{}.map", std::process::id());
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+        .map(Mutex::new)
+}
+
+#[inline]
+fn write_perfmap_line(w: &mut impl Write, rx_addr: usize, len: usize, phys_addr: u64, flags: u8) {
+    let _ = writeln!(
+        w,
+        "{rx_addr:x} {len:x} armemu_jit_{phys_addr:012x}_f{flags:02x}"
+    );
 }
 
 impl JitInner {
@@ -318,7 +346,13 @@ impl JitInner {
         // Hold `arena_state` across `shard.insert` (preserving `arena_state -> shards`
         // lock order) so a concurrent arena flip cannot clear `shards` before we insert
         // a pointer from the retired half.
-        let func = unsafe { code_addr_to_fn(self.arena.rx.as_ptr().add(aligned) as usize) };
+        let rx_addr = unsafe { self.arena.rx.as_ptr().add(aligned) as usize };
+        let func = unsafe { code_addr_to_fn(rx_addr) };
+        if let Some(perfmap) = &self.perfmap
+            && let Ok(mut f) = perfmap.lock()
+        {
+            write_perfmap_line(&mut *f, rx_addr, machine_code.len(), phys_addr, flags);
+        }
         let key = block_key(phys_addr, flags);
         let mut shard = self.shards[shard_index(key)].write().unwrap();
         shard.insert(
@@ -460,6 +494,7 @@ impl JitCache {
                 compiled: AtomicUsize::new(0),
                 compile_ns: AtomicU64::new(0),
                 used_bytes: AtomicUsize::new(0),
+                perfmap: open_perfmap(),
             }),
             workers_started: AtomicBool::new(false),
             workers: Mutex::new(Vec::new()),
@@ -603,7 +638,7 @@ impl JitCache {
 /// Laid out `#[repr(C)]` so JIT epilogues probe it inline for tail-call chaining.
 /// Each 16-byte slot packs `(va: u64, meta: u32, rx_off: u32)` where `rx_off` is
 /// the byte offset from `WxArena::rx`, fitting 4 slots per 64-byte cache line.
-pub const L1_SLOTS: usize = 16384;
+pub const L1_SLOTS: usize = 65536;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -627,7 +662,7 @@ const _: () = {
 
 #[inline]
 fn l1_slot_index(va: u64) -> usize {
-    ((va >> 2) as usize) & (L1_SLOTS - 1)
+    (((va >> 2) ^ (va >> 18)) as usize) & (L1_SLOTS - 1)
 }
 
 #[inline]
@@ -1469,6 +1504,141 @@ pub(super) unsafe extern "C" fn jit_atomic_rmw(
     }
 }
 
+/// Cold FP helper: scalar `FSQRT` fallback on NaN/negative/subnormal/non-default FPCR/unflagged FPSR.
+#[cold]
+pub(super) unsafe extern "C" fn jit_fp_sqrt_slow(cpu: *mut Cpu, double: u64, a: u64) -> u64 {
+    // SAFETY: `cpu` is a valid vCPU pointer passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let mut fpsr = cpu.fpsr;
+        let res = fp::unary(FpUnary::Sqrt, a, double != 0, cpu.fpcr, &mut fpsr);
+        cpu.fpsr = fpsr;
+        res
+    }
+}
+
+/// Cold FP helper: scalar `FADD`/`FSUB`/`FMUL`/`FNMUL`/`FDIV` fallback.
+/// `packed = op_code | (double << 8)` where `op_code`: 0=Add, 1=Sub, 2=Mul, 3=NegMul, 4=Div.
+#[cold]
+pub(super) unsafe extern "C" fn jit_fp_binary_slow(
+    cpu: *mut Cpu,
+    packed: u64,
+    a: u64,
+    b: u64,
+) -> u64 {
+    // SAFETY: `cpu` is a valid vCPU pointer passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let op = match packed & 0xff {
+            0 => FpBinary::Add,
+            1 => FpBinary::Sub,
+            2 => FpBinary::Mul,
+            3 => FpBinary::NegMul,
+            _ => FpBinary::Div,
+        };
+        let double = (packed >> 8) != 0;
+        let mut fpsr = cpu.fpsr;
+        let res = fp::binary(op, a, b, double, cpu.fpcr, &mut fpsr);
+        cpu.fpsr = fpsr;
+        res
+    }
+}
+
+/// Cold FP helper: scalar `FMADD`/`FMSUB`/`FNMADD`/`FNMSUB` fallback.
+/// `packed = double | (neg_product << 1) | (neg_addend << 2)`.
+#[cold]
+pub(super) unsafe extern "C" fn jit_fp_fma_slow(
+    cpu: *mut Cpu,
+    packed: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> u64 {
+    // SAFETY: `cpu` is a valid vCPU pointer passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let double = (packed & 1) != 0;
+        let neg_product = (packed & 2) != 0;
+        let neg_addend = (packed & 4) != 0;
+        let sign = if double { 1u64 << 63 } else { 1u64 << 31 };
+        let n = a ^ if neg_product { sign } else { 0 };
+        let addend = c ^ if neg_addend { sign } else { 0 };
+        let mut fpsr = cpu.fpsr;
+        let res = fp::mul_add(addend, n, b, double, cpu.fpcr, &mut fpsr);
+        cpu.fpsr = fpsr;
+        res
+    }
+}
+
+/// Cold FP helper: scalar `FCMP`/`FCMPE` fallback on NaN or non-default FPCR.
+/// `packed = double | (signaling << 1)`. Returns `nzcv as u64`.
+#[cold]
+pub(super) unsafe extern "C" fn jit_fp_cmp_slow(cpu: *mut Cpu, packed: u64, a: u64, b: u64) -> u64 {
+    // SAFETY: `cpu` is a valid vCPU pointer passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let double = (packed & 1) != 0;
+        let signaling = (packed & 2) != 0;
+        let mut fpsr = cpu.fpsr;
+        let nzcv = fp::compare(a, b, double, signaling, cpu.fpcr, &mut fpsr);
+        cpu.fpsr = fpsr;
+        nzcv as u64
+    }
+}
+
+/// Cold FP helper: scalar `FCVT`, `SCVTF`/`UCVTF` (fbits=0), and `FCVTZS`/`FCVTZU` (fbits=0).
+/// `packed = kind | (arg1 << 8) | (arg2 << 16) | (arg3 << 24)`:
+/// - kind=0 (`FpConvert`): arg1=from, arg2=to
+/// - kind=1 (`IntToFp`): arg1=wide, arg2=double, arg3=signed
+/// - kind=2 (`FpToInt` Round::Zero): arg1=wide, arg2=double, arg3=signed
+#[cold]
+pub(super) unsafe extern "C" fn jit_fp_cvt_slow(cpu: *mut Cpu, packed: u64, val: u64) -> u64 {
+    // SAFETY: `cpu` is a valid vCPU pointer passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let kind = packed & 0xff;
+        let arg1 = ((packed >> 8) & 0xff) as u8;
+        let arg2 = ((packed >> 16) & 0xff) as u8;
+        let arg3 = ((packed >> 24) & 0xff) as u8;
+        let mut fpsr = cpu.fpsr;
+        let res = match kind {
+            0 => fp::convert(val, arg1, arg2, cpu.fpcr, &mut fpsr),
+            1 => {
+                let bits = if arg1 != 0 { 64 } else { 32 };
+                fp::from_fixed(val, bits, arg3 != 0, 0, arg2 != 0, cpu.fpcr, &mut fpsr)
+            }
+            _ => {
+                let bits = if arg1 != 0 { 64 } else { 32 };
+                fp::to_fixed(
+                    val,
+                    arg2 != 0,
+                    arg3 != 0,
+                    Some(Round::Zero),
+                    0,
+                    bits,
+                    cpu.fpcr,
+                    &mut fpsr,
+                )
+            }
+        };
+        cpu.fpsr = fpsr;
+        res
+    }
+}
+
+/// Cold FP helper: vector AdvSIMD FP fallback calling `simd::execute` on edge cases.
+/// Caller guarantees `word` is a valid non-memory AdvSIMD FP op with FP enabled,
+/// and all input/dest vector registers have been flushed to `cpu.v`.
+#[cold]
+pub(super) unsafe extern "C" fn jit_simd_fp_slow(cpu: *mut Cpu, board: *const Board, word: u64) {
+    // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let board = &*board;
+        let _ = simd::execute(cpu, board, word as u32);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1923,5 +2093,471 @@ mod tests {
             0x18,
             "EL0 CNTFRQ_EL0 must trap after CNTKCTL_EL1 is cleared to 0"
         );
+    }
+
+    #[test]
+    fn perfmap_line_format_matches_linux_perf() {
+        let mut buf = Vec::new();
+        write_perfmap_line(&mut buf, 0x7f12_3400_1000, 0x1a0, 0x4008_0120, 0x75);
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "7f1234001000 1a0 armemu_jit_000040080120_f75\n"
+        );
+    }
+
+    #[test]
+    fn jit_lifts_hot_neon_and_bitexact_fp_with_ssa_vectors() {
+        let (mut cpu, board) = crate::cpu::tests::machine();
+        cpu.jit.enabled = true;
+        cpu.jit.threshold = 1;
+        cpu.jit.sync = true;
+        cpu.sys.cpacr = 3 << 20; // FP/SIMD enabled
+        cpu.arch.pc = 0x4000_0000;
+        let data_va = 0x4000_2000u64;
+        // Write 64 bytes of test pattern for 4-reg LD1 + LD1R.
+        for i in 0..16u32 {
+            board
+                .ram
+                .write_bytes(data_va + (i as u64) * 4, &(i + 1).to_le_bytes())
+                .unwrap();
+        }
+        cpu.x[1] = data_va;
+        cpu.x[2] = 0x42; // byte for DUP
+        cpu.x[3] = 0x1122_3344_5566_7788;
+
+        let prog = [
+            0x4cdf_2020u32, // ld1 {v0.16b-v3.16b}, [x1], #64 (4-reg LD1 post-index)
+            0x4e01_0c44,    // dup v4.16b, w2
+            0x6e24_8c85,    // cmeq v5.16b, v4.16b, v4.16b (all 0xff)
+            0x0f0c_84a6,    // shrn v6.8b, v5.8h, #4 (low 8 bits of 0xffff>>4 = 0xff, high64 = 0)
+            0x4ea1_8407,    // add v7.4s, v0.4s, v1.4s
+            0x6e20_0808,    // rev32 v8.16b, v0.16b
+            0x6e01_2009,    // ext v9.16b, v0.16b, v1.16b, #4
+            0x9e67_006a,    // fmov d10, x3
+            0x9e66_0144,    // fmov x4, d10
+            0xd53b_00e5,    // mrs x5, dczid_el0
+            0x4e04_000b,    // tbl v11.16b, {v0.16b}, v4.16b (all indices 0x42 >= 16 -> must zero!)
+            0x4d40_c82c,    // ld1r {v12.4s}, [x1] (reads 0 from data_va+64)
+            0xd2b0_8000,    // movz x0, #0x8400, lsl #16
+            0xf280_0100,    // movk x0, #0x0008
+            0xd400_0002,    // hvc #0
+        ];
+        write_words(&board, 0x4000_0000, &prog);
+        cpu.run(&board);
+
+        assert_eq!(cpu.x[1], data_va + 64);
+        assert_eq!(cpu.v[4], u128::from_le_bytes([0x42; 16]));
+        assert_eq!(cpu.v[5], u128::MAX);
+        assert_eq!(cpu.v[6], u64::MAX as u128);
+        assert_eq!(
+            cpu.v[7],
+            u128::from_le_bytes([6, 0, 0, 0, 8, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0, 0])
+        );
+        assert_eq!(
+            cpu.v[8],
+            u128::from_le_bytes([0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4])
+        );
+        assert_eq!(
+            cpu.v[9],
+            u128::from_le_bytes([2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0])
+        );
+        assert_eq!(cpu.x[4], 0x1122_3344_5566_7788);
+        assert_eq!(cpu.x[5], 4);
+        assert_eq!(cpu.v[11], 0);
+        assert_eq!(cpu.v[12], 0);
+        assert!(board.jit.compiled_count() >= 1);
+    }
+
+    #[test]
+    fn jit_lifts_guarded_scalar_and_vector_fp_with_exact_edge_cases() {
+        // Run the same scalar + vector FP program under both the exact interpreter
+        // and sync JIT across:
+        //   (a) Fast-path normal numbers with FPSR.IXC already set (native SSE/FMA),
+        //   (b) FPSR.IXC == 0 (first inexact op must transition IXC=1 via slow path),
+        //   (c) Non-default FPCR (RZ + DN), NaN, subnormal/underflow, div-by-zero,
+        //       sqrt(-1), and overflowing FCVTZS.
+        struct FpInputs {
+            fpcr: u32,
+            fpsr: u32,
+            d0: f64,
+            d1: f64,
+            x1: i64,
+            v12: [f32; 4],
+            v13: [f32; 4],
+            v16: [f64; 2],
+        }
+        fn run_case(jit: bool, inp: &FpInputs) -> ([u128; 18], [u64; 5], u8, u32) {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.enabled = jit;
+            cpu.jit.threshold = 1;
+            cpu.jit.sync = true;
+            cpu.sys.cpacr = 3 << 20;
+            cpu.fpcr = inp.fpcr;
+            cpu.fpsr = inp.fpsr;
+            cpu.arch.pc = 0x4000_0000;
+            cpu.v[0] = inp.d0.to_bits() as u128;
+            cpu.v[1] = inp.d1.to_bits() as u128;
+            cpu.x[1] = inp.x1 as u64;
+            let mut b12 = [0u8; 16];
+            let mut b13 = [0u8; 16];
+            for i in 0..4 {
+                b12[i * 4..(i + 1) * 4].copy_from_slice(&inp.v12[i].to_le_bytes());
+                b13[i * 4..(i + 1) * 4].copy_from_slice(&inp.v13[i].to_le_bytes());
+            }
+            cpu.v[12] = u128::from_le_bytes(b12);
+            cpu.v[13] = u128::from_le_bytes(b13);
+            let mut b16 = [0u8; 16];
+            b16[0..8].copy_from_slice(&inp.v16[0].to_le_bytes());
+            b16[8..16].copy_from_slice(&inp.v16[1].to_le_bytes());
+            cpu.v[16] = u128::from_le_bytes(b16);
+
+            let prog = [
+                0x1e61_2802u32, // fadd d2, d0, d1
+                0x1e61_3803,    // fsub d3, d0, d1
+                0x1e61_0804,    // fmul d4, d0, d1
+                0x1e61_8805,    // fnmul d5, d0, d1
+                0x1e61_1806,    // fdiv d6, d0, d1
+                0x1e61_c007,    // fsqrt d7, d0
+                0x1f41_0808,    // fmadd d8, d0, d1, d2
+                0x1e61_2000,    // fcmp d0, d1
+                0x9e62_0029,    // scvtf d9, x1
+                0x9e78_0002,    // fcvtzs x2, d0
+                0x9e79_0023,    // fcvtzu x3, d1
+                0x1e62_400a,    // fcvt s10, d0
+                0x1e22_c14b,    // fcvt d11, s10
+                0x4e2d_d58e,    // fadd v14.4s, v12.4s, v13.4s
+                0x4e2d_cd8e,    // fmla v14.4s, v12.4s, v13.4s
+                0x4fad_918f,    // fmul v15.4s, v12.4s, v13.s[1]
+                0x6ee1_fa11,    // fsqrt v17.2d, v16.2d
+                0xd2b0_8000,    // movz x0, #0x8400, lsl #16
+                0xf280_0100,    // movk x0, #0x0008
+                0xd400_0002,    // hvc #0
+            ];
+            write_words(&board, 0x4000_0000, &prog);
+            cpu.run(&board);
+            if jit {
+                assert!(board.jit.compiled_count() >= 1);
+            }
+            let mut vs = [0u128; 18];
+            vs.copy_from_slice(&cpu.v[0..18]);
+            let mut xs = [0u64; 5];
+            xs.copy_from_slice(&cpu.x[0..5]);
+            (vs, xs, cpu.nzcv, cpu.fpsr)
+        }
+
+        // Case A: normal fast path (FPSR.IXC already set).
+        let case_a = FpInputs {
+            fpcr: 0,
+            fpsr: 1 << 4,
+            d0: 9.25,
+            d1: 3.5,
+            x1: -12345,
+            v12: [1.25, -2.5, 3.75, 4.125],
+            v13: [0.5, 2.0, -1.5, 0.25],
+            v16: [16.0, 2.25],
+        };
+        assert_eq!(
+            run_case(true, &case_a),
+            run_case(false, &case_a),
+            "fast-path scalar+vector FP mismatch"
+        );
+
+        // Case B: FPSR.IXC == 0 (inexact 1.0/3.0 must set IXC=1 identically).
+        let case_b = FpInputs {
+            fpcr: 0,
+            fpsr: 0,
+            d0: 1.0,
+            d1: 3.0,
+            x1: 77,
+            v12: [1.0, 2.0, 3.0, 4.0],
+            v13: [3.0, 7.0, 11.0, 13.0],
+            v16: [2.0, 3.0],
+        };
+        let b_jit = run_case(true, &case_b);
+        assert_eq!(b_jit, run_case(false, &case_b), "IXC=0 transition mismatch");
+        assert_ne!(b_jit.3 & (1 << 4), 0, "FPSR.IXC must be set");
+
+        // Case C: edge cases — negative sqrt (IOC), div-by-zero (DZC), subnormal/underflow,
+        // NaN, FCVTZS overflow, and non-default FPCR (RZ | DN).
+        let case_c = FpInputs {
+            fpcr: (3 << 22) | (1 << 25),
+            fpsr: 0,
+            d0: -1e30,
+            d1: 0.0,
+            x1: i64::MIN,
+            v12: [f32::NAN, -0.0, 1e-40, f32::INFINITY],
+            v13: [1.0, 2.0, 1e-10, 0.0],
+            v16: [-4.0, f64::from_bits(1)],
+        };
+        assert_eq!(
+            run_case(true, &case_c),
+            run_case(false, &case_c),
+            "FP edge-case slow-path mismatch"
+        );
+
+        // Case D: tininess-before-rounding boundary — `min_normal * (1 - 2^-53)` rounds
+        // UP to `min_normal`, yet ARMv8 MUST still set `FPSR.UFC` even when `IXC` is
+        // already set! Verifies our `res_abs > min_normal` guard catches this exact ULP.
+        let min_norm_d = f64::from_bits(0x0010_0000_0000_0000);
+        let just_below_one_d = f64::from_bits(0x3fef_ffff_ffff_ffff);
+        let min_norm_s = f32::from_bits(0x0080_0000);
+        let just_below_one_s = f32::from_bits(0x3f7f_ffff);
+        let case_d = FpInputs {
+            fpcr: 0,
+            fpsr: 1 << 4,
+            d0: min_norm_d,
+            d1: just_below_one_d,
+            x1: 0,
+            v12: [min_norm_s, 1.0, 2.0, 3.0],
+            v13: [just_below_one_s, 1.0, 2.0, 3.0],
+            v16: [min_norm_d, 4.0],
+        };
+        let d_jit = run_case(true, &case_d);
+        assert_eq!(
+            d_jit,
+            run_case(false, &case_d),
+            "before-rounding underflow mismatch"
+        );
+        assert_ne!(
+            d_jit.3 & (1 << 3),
+            0,
+            "FPSR.UFC must be set on before-rounding underflow"
+        );
+    }
+
+    #[test]
+    fn jit_lazy_nzcv_direct_cmp_and_precise_fault_flags() {
+        // Part 1: CMP/CMN/TST/SUBS/ADDS + B.cond + CSEL across signed/unsigned/overflow
+        // edge cases (including MIN/MAX boundaries and multi-block switch ladder where
+        // intermediate blocks kill NZCV) must match the interpreter bit-for-bit.
+        fn run_alu(jit: bool, x1: u64, x2: u64) -> ([u64; 10], u8) {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.enabled = jit;
+            cpu.jit.threshold = 1;
+            cpu.jit.sync = true;
+            cpu.arch.pc = 0x4000_0000;
+            cpu.x[1] = x1;
+            cpu.x[2] = x2;
+            let prog = [
+                0xeb02_003fu32, // cmp x1, x2
+                0x9a82_b023,    // csel x3, x1, x2, lt
+                0x9a82_8024,    // csel x4, x1, x2, hi
+                0x9a82_6025,    // csel x5, x1, x2, vs
+                0xf100_043f,    // cmp x1, #1
+                0x5400_0080,    // b.eq +16 (skip next cmp+b.eq+add)
+                0xf100_083f,    // cmp x1, #2 (kills NZCV on fallthrough!)
+                0x5400_0060,    // b.eq +12
+                0x9100_04c6,    // add x6, x6, #1
+                0xab02_0027,    // adds x7, x1, x2
+                0x9a81_20e8,    // csel x8, x7, x1, cs
+                0xea02_003f,    // tst x1, x2
+                0x9a81_c049,    // csel x9, x2, x1, gt
+                0xd2b0_8000,    // movz x0, #0x8400, lsl #16
+                0xf280_0100,    // movk x0, #0x0008
+                0xd400_0002,    // hvc #0
+            ];
+            write_words(&board, 0x4000_0000, &prog);
+            cpu.run(&board);
+            if jit {
+                assert!(board.jit.compiled_count() >= 1);
+            }
+            let mut xs = [0u64; 10];
+            xs.copy_from_slice(&cpu.x[0..10]);
+            (xs, cpu.nzcv)
+        }
+        for &(a, b) in &[
+            (0u64, 0u64),
+            (1, 2),
+            (2, 1),
+            (i64::MIN as u64, 1),
+            (i64::MAX as u64, u64::MAX),
+            (u64::MAX, 1),
+            (0x8000_0000_0000_0000, 0x8000_0000_0000_0000),
+        ] {
+            assert_eq!(
+                run_alu(true, a, b),
+                run_alu(false, a, b),
+                "lazy NZCV mismatch for a={a:#x} b={b:#x}"
+            );
+        }
+
+        // Part 2: CMP followed by a faulting LDR must materialize exact NZCV into
+        // SPSR_EL1 when taking the synchronous Data Abort.
+        let (mut cpu, board) = crate::cpu::tests::machine();
+        cpu.jit.enabled = true;
+        cpu.jit.threshold = 1;
+        cpu.jit.sync = true;
+        cpu.sys.vbar = 0x4000_8000;
+        cpu.x[1] = i64::MIN as u64;
+        cpu.x[2] = 1;
+        cpu.x[3] = 0x9000_0000; // unmapped -> Data Abort
+        let prog = [
+            0xeb02_003fu32, // cmp x1, x2 (MIN - 1 -> N=0, Z=0, C=1, V=1 => nzcv=0x3)
+            0xf940_0064,    // ldr x4, [x3] (faults before NZCV is read by B.cond!)
+            0x5400_0040,    // b.eq +8
+        ];
+        let vector = [0xd2b0_8000u32, 0xf280_0100, 0xd400_0002];
+        write_words(&board, 0x4000_0000, &prog);
+        write_words(&board, 0x4000_8200, &vector);
+        cpu.run(&board);
+        assert_eq!(cpu.sys.esr >> 26, 0x25);
+        assert_eq!(
+            (cpu.sys.spsr >> 28) & 0xf,
+            0x3,
+            "SPSR_EL1.NZCV must preserve exact deferred CMP flags across Data Abort"
+        );
+    }
+
+    #[test]
+    fn jit_l1_xor_hash_avoids_64k_and_256k_aliasing_and_matches_inline_probe() {
+        let mut l1 = JitL1::default();
+        let rx_base = 0x7f00_0000_0000usize;
+        // Two VAs separated by 64 KiB and 256 KiB must land in distinct slots.
+        let va0 = 0x0000_aaaa_b000_0100u64;
+        let va_64k = va0 + (64 << 10);
+        let va_256k = va0 + (256 << 10);
+        assert_ne!(l1_slot_index(va0), l1_slot_index(va_64k));
+        assert_ne!(l1_slot_index(va0), l1_slot_index(va_256k));
+        // Verify algebraic equivalence with the inline JIT epilogue formula:
+        // `((va ^ (va >> 16)) << 2) & ((L1_SLOTS - 1) << 4) == l1_slot_index(va) * 16`.
+        for va in [va0, va_64k, va_256k, 0xffff_c0cc_a831_a280] {
+            let inline_off = ((va ^ (va >> 16)) << 2) & (((L1_SLOTS - 1) as u64) << 4);
+            assert_eq!(inline_off as usize, l1_slot_index(va) * 16);
+        }
+        // SAFETY: dummy non-null code addresses for L1 table lookup verification only.
+        let f0 = unsafe { code_addr_to_fn(rx_base + 0x100) };
+        let f1 = unsafe { code_addr_to_fn(rx_base + 0x200) };
+        l1.insert(va0, 0, rx_base, f0);
+        l1.insert(va_256k, 0, rx_base, f1);
+        assert_eq!(l1.lookup(va0, 0).map(|f| f as usize), Some(rx_base + 0x100));
+        assert_eq!(
+            l1.lookup(va_256k, 0).map(|f| f as usize),
+            Some(rx_base + 0x200)
+        );
+    }
+
+    #[test]
+    fn jit_i8_vec_mul_sp_align_invalidation_and_ld1_cross_page_fault() {
+        // Part 1: MUL/MLA/MLS across 8B/16B/4H/8H/2S/4S + Int3Diff + IndexedInt +
+        // ShiftImm + Permute + Across + TBX must match interpreter bit-for-bit
+        // (and never panic in Cranelift on byte-lane MUL/MLA/MLS).
+        fn run_neon_mix(jit: bool) -> [u128; 14] {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.enabled = jit;
+            cpu.jit.threshold = 1;
+            cpu.jit.sync = true;
+            cpu.sys.cpacr = 3 << 20;
+            cpu.arch.pc = 0x4000_0000;
+            cpu.v[0] =
+                u128::from_le_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 250]);
+            cpu.v[1] =
+                u128::from_le_bytes([3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 200]);
+            cpu.v[2] = u128::from_le_bytes([
+                10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160,
+            ]);
+            cpu.v[3] = cpu.v[2];
+            cpu.v[4] = cpu.v[2];
+            let prog = [
+                0x4e21_9c05u32, // mul v5.16b, v0.16b, v1.16b
+                0x0e21_9c06,    // mul v6.8b, v0.8b, v1.8b
+                0x4e21_9402,    // mla v2.16b, v0.16b, v1.16b
+                0x6e21_9403,    // mls v3.16b, v0.16b, v1.16b
+                0x4e61_9c07,    // mul v7.8h, v0.8h, v1.8h
+                0x4ea1_9c08,    // mul v8.4s, v0.4s, v1.4s
+                0x2e21_c009,    // umull v9.8h, v0.8b, v1.8b
+                0x6f41_0004,    // mla v4.8h, v0.8h, v1.h[0]
+                0x6f0b_440a,    // sri v10.16b, v0.16b, #5
+                0x4e01_380b,    // zip1 v11.16b, v0.16b, v1.16b
+                0x4e31_b80c,    // addv b12, v0.16b
+                0x4e00_102d,    // tbx v13.16b, {v1.16b}, v0.16b
+                0xd2b0_8000,    // movz x0, #0x8400, lsl #16
+                0xf280_0100,    // movk x0, #0x0008
+                0xd400_0002,    // hvc #0
+            ];
+            write_words(&board, 0x4000_0000, &prog);
+            cpu.run(&board);
+            if jit {
+                assert!(board.jit.compiled_count() >= 1);
+            }
+            let mut out = [0u128; 14];
+            out.copy_from_slice(&cpu.v[0..14]);
+            out
+        }
+        assert_eq!(
+            run_neon_mix(true),
+            run_neon_mix(false),
+            "byte-lane MUL/MLA/MLS and extended NEON JIT mismatch"
+        );
+
+        // Part 2: `sp_aligned_known` stays true across `ADD SP, SP, #16`, resets on
+        // `ADD SP, SP, #8`, and triggers `EXIT_SP_ALIGN` with live deferred CMP flags.
+        {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.enabled = true;
+            cpu.jit.threshold = 1;
+            cpu.jit.sync = true;
+            cpu.sys.vbar = 0x4000_8000;
+            cpu.regime.sctlr |= 1 << 3; // SA
+            cpu.sp = 0x4001_0000; // aligned
+            cpu.x[1] = i64::MIN as u64;
+            cpu.x[2] = 1;
+            let prog = [
+                0xf940_03e3u32, // ldr x3, [sp] (sets sp_aligned_known = true)
+                0x9100_43ff,    // add sp, sp, #16 (still aligned)
+                0xf940_03e4,    // ldr x4, [sp] (deduplicated check, succeeds)
+                0x9100_23ff,    // add sp, sp, #8 (misaligns SP -> MUST clear sp_aligned_known!)
+                0xeb02_003f,    // cmp x1, x2 (deferred Sub flags: N=0,Z=0,C=1,V=1 => 0x3)
+                0xf940_03e5,    // ldr x5, [sp] (MUST trap with EC=0x26 & SPSR.NZCV=0x3!)
+            ];
+            let vector = [0xd2b0_8000u32, 0xf280_0100, 0xd400_0002];
+            write_words(&board, 0x4000_0000, &prog);
+            write_words(&board, 0x4000_8200, &vector);
+            cpu.run(&board);
+            assert_eq!(cpu.sys.esr >> 26, 0x26);
+            assert_eq!(cpu.sys.elr, 0x4000_0014);
+            assert_eq!(
+                (cpu.sys.spsr >> 28) & 0xf,
+                0x3,
+                "SP alignment fault must preserve deferred CMP NZCV"
+            );
+        }
+
+        // Part 3: 4-register post-index LD1 crossing from valid RAM onto an unmapped
+        // next page must fault via EXIT_FALLBACK without mutating Rn or V0..V3.
+        {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.enabled = true;
+            cpu.jit.threshold = 1;
+            cpu.jit.sync = true;
+            cpu.sys.cpacr = 3 << 20;
+            cpu.sys.vbar = 0x4000_8000;
+            // Machine RAM is 1 MiB (`0x4000_0000..0x4010_0000`); place X1 16 bytes
+            // before the end of RAM so reg 0 is in valid RAM while regs 1..3 cross
+            // into unmapped space.
+            let boundary_va = 0x400f_fff0u64;
+            cpu.x[1] = boundary_va;
+            cpu.v[0] = 0xdead_beef;
+            cpu.v[1] = 0xcafe_babe;
+            let prog = [
+                0x4cdf_2020u32, // ld1 {v0.16b-v3.16b}, [x1], #64 (crosses end of RAM -> fault)
+            ];
+            let vector = [0xd2b0_8000u32, 0xf280_0100, 0xd400_0002];
+            write_words(&board, 0x4000_0000, &prog);
+            write_words(&board, 0x4000_8200, &vector);
+            cpu.run(&board);
+            assert_eq!(cpu.sys.esr >> 26, 0x25);
+            assert_eq!(
+                cpu.x[1], boundary_va,
+                "post-index Rn must not mutate on fault"
+            );
+            assert_eq!(
+                cpu.v[0], 0xdead_beef,
+                "v0 must not partially mutate on fault"
+            );
+            assert_eq!(
+                cpu.v[1], 0xcafe_babe,
+                "v1 must not partially mutate on fault"
+            );
+        }
     }
 }

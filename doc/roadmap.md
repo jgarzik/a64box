@@ -29,15 +29,19 @@ bare-metal architectural/SMP litmus tests (`tools/archtest`). Remaining:
 
 A Cranelift JIT (`T2`) with an epoch-quiescent two-half ping-pong W^X shared
 code cache (`ARMEMU_CODE_CACHE_MIB`), 64-shard physical-address cache,
-multi-block intra-page region lifting, inline single-branch software TLB,
+multi-block intra-page region lifting with `V0..V31` `I8X16` SSA promotion,
+hot integer AdvSIMD (NEON) and guarded bit-exact scalar/vector IEEE-754 FP
+lifting, deferred `NZCV` compare-branch lowering, `SP` alignment check
+deduplication, inline single-branch software TLB, 64K-slot XOR-hashed
 tail-call `JitL1` block chaining, deferred-fault precise recovery, per-PFN
 `page_epochs` SMC/DMA coherence, direct x86-64 crypto asm + AES round fusion,
-and an async background compiler pool is in place and beats QEMU 8.2.2
-TCG/MTTCG across SMP 1/4/8 boot and compute workloads. Remaining translation
-work:
+opt-in `ARMEMU_PERFMAP=1` / `fb_top` fallback profiling, and an async
+background compiler pool is in place and beats QEMU 8.2.2 TCG/MTTCG across
+SMP 1/4/8 boot, NEON/FP compute, crypto, and server workloads. Remaining
+translation work:
 
-- Lift hot AdvSIMD and floating-point sequences (with exact `FPCR`/`FPSR`
-  and NaN semantics).
+- Lift remaining AdvSIMD/FP edge-case forms only as `fb_top` profiling
+  identifies hot workloads.
 - Evaluate whether cold-heavy workloads still benefit from a direct T1
   emitter.
 

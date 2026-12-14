@@ -1244,6 +1244,49 @@ fn structure(cpu: &mut Cpu, board: &Board, word: u32) -> Result<(), Fault> {
     Ok(())
 }
 
+/// Classifies an AdvSIMD encoding into `(class_tag, register_masked_word)`
+/// for bounded fallback opcode profiling when `ARMEMU_STATS` is enabled.
+pub fn classify(word: u32) -> (&'static str, u32) {
+    if word & 0xbe00_0000 == 0x0c00_0000 {
+        // Structure load/store: mask Rt (0..5), Rn (5..10), and Rm (16..21) when post-index.
+        let mask = if bit(word, 23) {
+            !0x001f_03ff
+        } else {
+            !0x0000_03ff
+        };
+        return ("simd:ldst", word & mask);
+    }
+    let scalar = bit(word, 28);
+    if bit(word, 24) {
+        if !bit(word, 10) {
+            ("simd:idx", word & !0x000f_03ff)
+        } else if bits(word, 19, 5) == 0 {
+            // Modified immediate: keep Q, op, cmode, o2; mask imm8 (5..10, 16..19) & Rd (0..5).
+            ("simd:imm", word & 0x6000_fc00)
+        } else {
+            // Shift by immediate: keep Q, U, immh (19..23), opcode (11..16); mask immb/Rn/Rd.
+            ("simd:shimm", word & 0x7f78_fc00)
+        }
+    } else if bit(word, 21) {
+        match (bits(word, 10, 2), bits(word, 17, 5)) {
+            (0b00, _) => ("simd:3diff", word & !0x001f_03ff),
+            (0b10, 0b10000) => ("simd:2reg", word & !0x0000_03ff),
+            (0b10, 0b11000) if scalar => ("simd:pair", word & !0x0000_03ff),
+            (0b10, 0b11000) => ("simd:across", word & !0x0000_03ff),
+            _ => ("simd:3same", word & !0x001f_03ff),
+        }
+    } else if bits(word, 22, 2) == 0 && !bit(word, 15) && bit(word, 10) {
+        ("simd:copy", word & !0x0000_03ff)
+    } else {
+        match (bit(word, 29), bits(word, 10, 2)) {
+            (false, 0b00) => ("simd:tbl", word & !0x001f_03ff),
+            (false, 0b10) => ("simd:perm", word & !0x001f_03ff),
+            (true, 0b00 | 0b10) => ("simd:ext", word & !0x001f_7fff),
+            _ => ("simd:other", word & !0x001f_03ff),
+        }
+    }
+}
+
 pub fn execute(cpu: &mut Cpu, board: &Board, word: u32) -> Result<(), Fault> {
     if word & 0xbe00_0000 == 0x0c00_0000 {
         return structure(cpu, board, word);
