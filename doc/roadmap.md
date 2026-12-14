@@ -42,7 +42,7 @@ and server workloads. Remaining translation work:
 
 - Lift remaining AdvSIMD/FP edge-case forms only as `fb_top` profiling
   identifies hot workloads.
-- Direct patchable block linking, software RSB, and memory-run TLB fusion.
+- Memory-run TLB fusion.
 
 ### SMP
 

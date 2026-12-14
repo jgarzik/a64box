@@ -353,9 +353,7 @@ impl Cpu {
         if (self.fetch_page.va & 0x00ff_ffff_ffff_f000) == masked {
             self.fetch_page.va = EMPTY_FETCH;
         }
-        if self.jit.l1.may_contain_page(va) {
-            self.jit.l1.invalidate();
-        }
+        self.jit.invalidate_page(va);
     }
 
     pub fn set_stats(&mut self, stats: Stats) {
@@ -563,8 +561,9 @@ impl Cpu {
                             flush_all = true;
                         }
                         TlbOp::Asid(asid) => {
-                            self.tlb.flush_asid(asid);
-                            flush_all = true;
+                            if self.tlb.flush_asid(asid) {
+                                flush_all = true;
+                            }
                         }
                         TlbOp::Page { va, asid } => {
                             let wide = self.tlb.flush_page(va, asid);
@@ -985,10 +984,11 @@ impl Cpu {
             return JitLookup::Cold;
         }
         let t0 = std::time::Instant::now();
+        let link_tramp = board.jit.t1_trampolines().link_direct;
         let Some(code) = self
             .jit
             .compiler()
-            .compile_region(&insns_arc, start_idx, flags)
+            .compile_region(&insns_arc, start_idx, flags, link_tramp)
         else {
             return JitLookup::Unlifted;
         };
@@ -1419,7 +1419,7 @@ pub mod tests {
         let mut insns = [decode::decode(0xd503_201f); 1024];
         insns[0] = decode::decode(0x9100_0400); // add x0, x0, #1
         insns[1] = decode::decode(0xd65f_03c0); // ret
-        let code = compiler.compile_region(&insns, 0, 0).unwrap();
+        let code = compiler.compile_region(&insns, 0, 0, 0).unwrap();
         let pfn = board.ram.pfn(pa).unwrap();
         let f = board
             .jit

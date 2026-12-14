@@ -727,11 +727,78 @@ impl Asm {
         self.modrm_rr(src.code(), dst);
         self.u8(amt);
     }
+
+    /// Canonical x86-64 8-byte NOP (`nop dword ptr [rax + rax*1 + 0]`), used as
+    /// the initial unpatched bytes of an 8-byte-aligned direct-link jump slot.
+    pub fn nop8(&mut self) {
+        self.buf
+            .extend_from_slice(&[0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    }
+
+    /// Pads with single-byte `nop` until the buffer length is a multiple of `align`.
+    pub fn align(&mut self, align: usize) {
+        debug_assert!(align.is_power_of_two());
+        while self.buf.len() & (align - 1) != 0 {
+            self.u8(0x90);
+        }
+    }
+
+    /// Appends a raw 32-bit little-endian data word (e.g. a patchable RSB offset).
+    pub fn emit_u32(&mut self, value: u32) {
+        self.buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    /// `lea dst, [rip + rel32]` targeting `label`.
+    pub fn lea_rip(&mut self, dst: Reg, label: Label) {
+        self.rex(true, dst.hi(), 0, 0, false);
+        self.u8(0x8d);
+        self.u8((dst.lo() << 3) | 5);
+        self.fixups.push((self.buf.len(), label));
+        self.i32(0);
+    }
+
+    /// `mov dst32, dword ptr [rip + rel32]` (zero-extended to 64 bits) targeting `label`.
+    pub fn mov_rm_rip32(&mut self, dst: Reg, label: Label) {
+        self.rex(false, dst.hi(), 0, 0, false);
+        self.u8(0x8b);
+        self.u8((dst.lo() << 3) | 5);
+        self.fixups.push((self.buf.len(), label));
+        self.i32(0);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encodes_rip_relative_and_patch_slot() {
+        let mut a = Asm::default();
+        let slot = a.label();
+        let data = a.label();
+        a.nop();
+        a.align(8);
+        assert_eq!(a.pos(), 8);
+        a.bind(slot);
+        a.nop8();
+        // lea rdx, [rip - 15] -> 48 8d 15 f1 ff ff ff (next_rip = 23, target = 8 -> -15)
+        a.lea_rip(Reg::Rdx, slot);
+        // mov ecx, [rip + 0] -> 8b 0d 00 00 00 00 (next_rip = 29, align(4) -> data at 32 -> +3)
+        a.mov_rm_rip32(Reg::Rcx, data);
+        a.align(4);
+        a.bind(data);
+        a.emit_u32(u32::MAX);
+        let code = a.finish();
+        assert_eq!(
+            &code[8..16],
+            &[0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(&code[16..19], &[0x48, 0x8d, 0x15]);
+        assert_eq!(i32::from_le_bytes(code[19..23].try_into().unwrap()), -15);
+        assert_eq!(&code[23..25], &[0x8b, 0x0d]);
+        assert_eq!(i32::from_le_bytes(code[25..29].try_into().unwrap()), 3);
+        assert_eq!(&code[32..36], &u32::MAX.to_le_bytes());
+    }
 
     #[test]
     fn encodes_sib_and_ebp_edge_cases() {

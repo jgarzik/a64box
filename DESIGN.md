@@ -267,16 +267,21 @@ Current T2 architecture:
   `SUBS`/`ADDS`/`TST`/`ANDS` + `B.cond`/`CSEL`/`FCSEL` directly to native
   compares and skips flag packing on edges whose target overwrites `NZCV`
   before any read or fault, while `sp_aligned_known` deduplicates repeated
-  `SP` alignment checks within a block. Each vCPU keeps a 1 MiB `JitL1`
-  (65,536 × 16-byte slots, 4 per cache line, XOR-hashed by
-  `(va >> 2) ^ (va >> 18)` and keyed by VA, 16-bit invalidation epoch,
-  8-bit TLB ASID set index and 8-bit context flags) so the single shared
-  epilogue per region probes `JitL1` inline and chains directly via
-  `return_call_indirect` without returning to the Rust dispatch loop.
-  `JitL1` survives EL0/EL1 and KPTI/context switches because both the
-  active TLB ASID slot and context flags are part of the slot tag, and a
-  2-hash 4096-bit TBI-aware page Bloom filter skips `TLBI VAE1` wipes when
-  an address has no cached blocks.
+  `SP` alignment check deduplication within a block. For intra-page direct
+  exits beyond a region's 4-block boundary, T1 and T2 emit 8-byte-aligned
+  patchable exit slots (`PATCH_NOP8` atomically CAS-patched via `WxArena::rw`
+  into `JMP rel32`, enforcing the same-half invariant `src_half == dst_half`
+  so ping-pong reclamation never leaves dangling cross-half links). Each vCPU
+  also keeps an inline 256-byte (16 × 16 B) L1d-resident Software Return Stack
+  Buffer (`RsbEntry`, sharing `JitL1`'s `(epoch << 16) | (asid_slot << 8) |
+  flags` tag) pushed on `BL`/`BLR` via a 4-byte patched return-offset slot and
+  popped on `RET`, plus a 1 MiB `JitL1` (65,536 × 16-byte slots, 4 per cache
+  line, XOR-hashed by `(va >> 2) ^ (va >> 18)`) for cross-page and indirect
+  tail-call chaining. `JitL1` survives EL0/EL1 and KPTI/context switches via
+  its ASID-slot and context-flag tag; single-page `TLBI VAE1` scans only the
+  affected 1,024-slot window (plus the 16 RSB entries) guarded by a 2-hash
+  4096-bit TBI-aware page Bloom filter, and `TLBI ASIDE1` skips wiping `JitL1`
+  on vCPUs whose TLB sets do not hold that ASID.
 - **Native AdvSIMD (NEON) & guarded IEEE-754 FP lifting (`simd_lift.rs`).**
   Hot integer AdvSIMD operations (bitwise/ternary select, arithmetic,
   min/max, pairwise/across reductions, widening 3-diff, shifts, permutes,
@@ -311,9 +316,9 @@ Remaining translation work:
 - **Remaining AdvSIMD / FP tail.** Lift rarer AdvSIMD/FP forms (e.g.
   multi-register `TBL`, saturating shifts, `FMIN`/`FMAX`) only if `fb_top`
   profiling shows material guest time spent in them.
-- **Optional direct T1 emitter / persistent cache.** Only if profiling on
-  cold-heavy workloads warrants them; `experiments/` compares direct
-  x86-64 emission against Cranelift on register-only blocks.
+- **Optional persistent cache.** Only if profiling on cold-heavy workloads
+  warrants it; `experiments/` compares direct x86-64 emission against Cranelift
+  on register-only blocks.
 
 Host features change performance, never guest-visible behaviour. Detect
 them at run time and test each fallback on Intel and AMD. BMI2, LZCNT,

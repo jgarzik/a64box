@@ -24,17 +24,22 @@ use super::super::sysreg::{
 };
 use super::simd_lift;
 use super::{
-    EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_SP_ALIGN, L1_SLOTS, STATUS_EXCL_FAIL,
-    STATUS_SMC, jit_atomic_rmw, jit_cas, jit_clock_now, jit_clrex, jit_crc, jit_dc_zva_slow,
-    jit_ldp_slow, jit_ldxr, jit_load_slow, jit_store_slow, jit_stp_slow, jit_stxr, jit_sync_tlb,
-    jit_vldp_slow, jit_vload_slow, jit_vstore_slow, jit_vstp_slow,
+    EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_SP_ALIGN, L1_SLOTS, PATCH_NOP8, RSB_SLOTS,
+    STATUS_EXCL_FAIL, STATUS_SMC, jit_atomic_rmw, jit_cas, jit_clock_now, jit_clrex, jit_crc,
+    jit_dc_zva_slow, jit_ldp_slow, jit_ldxr, jit_load_slow, jit_patch_rsb_slot, jit_store_slow,
+    jit_stp_slow, jit_stxr, jit_sync_tlb, jit_vldp_slow, jit_vload_slow, jit_vstore_slow,
+    jit_vstp_slow,
 };
 use crate::board::Board;
 use crate::cpu::Cpu;
+use cranelift_codegen::FinalizedRelocTarget;
+use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::immediates::Imm64;
 use cranelift_codegen::ir::{
-    AbiParam, Block, InstBuilder, MemFlagsData, SigRef, Signature, StackSlot, StackSlotData,
-    StackSlotKind, Value,
+    AbiParam, Block, ExtFuncData, ExternalName, FuncRef, GlobalValueData, InstBuilder,
+    MemFlagsData, SigRef, Signature, StackSlot, StackSlotData, StackSlotKind, UserExternalName,
+    Value,
     types::{I8, I8X16, I16, I32, I64, I64X2},
 };
 use cranelift_codegen::isa::{CallConv, TargetIsa};
@@ -56,6 +61,15 @@ pub const FLAG_EL0_VCT: u8 = 1 << 7;
 
 const MAX_BLOCKS: usize = 4;
 const MAX_INSNS: usize = 64;
+const MAX_DIRECT_EXITS: usize = 4;
+
+// Internal exit-hint codes passed to `exit_blk` in the `ret_code` parameter.
+// All continue/hint codes satisfy `(code & 3) == 0` so `ret_blk` masks with
+// `& 3` to return exact `EXIT_CONTINUE` (0) while preserving 1/2/3 statuses.
+const EXIT_HINT_RET: u64 = 0x10;
+const EXIT_HINT_DIRECT_BASE: u64 = 0x20;
+const NS_DIRECT_EXIT: u32 = 1;
+const NS_RSB_SLOT: u32 = 2;
 
 // Exact compile-time offsets into `#[repr(C)] Cpu` (with `ArchState` at offset 0).
 pub(super) const OFF_X0: i32 = offset_of!(Cpu, arch) as i32;
@@ -88,6 +102,9 @@ pub(super) const OFF_TPIDR_EL1: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, tp
 pub(super) const OFF_L1_PTR: i32 = (offset_of!(Cpu, jit) + offset_of!(super::JitState, l1)) as i32;
 pub(super) const OFF_L1_RX_BASE: i32 = OFF_L1_PTR + 8;
 pub(super) const OFF_L1_EPOCH: i32 = OFF_L1_PTR + 16;
+pub(super) const OFF_RSB_TOP: i32 =
+    (offset_of!(Cpu, jit) + offset_of!(super::JitState, rsb_top)) as i32;
+pub(super) const OFF_RSB: i32 = (offset_of!(Cpu, jit) + offset_of!(super::JitState, rsb)) as i32;
 pub(super) const OFF_T1_HITS: i32 =
     (offset_of!(Cpu, jit) + offset_of!(super::JitState, t1_hits)) as i32;
 const OFF_BOARD_TLB_EPOCH: i32 = offset_of!(Board, tlb_epoch) as i32;
@@ -120,6 +137,9 @@ pub fn host_isa() -> &'static Arc<dyn TargetIsa> {
 pub struct Compiler {
     ctx: Context,
     fbc: FunctionBuilderContext,
+    /// Reused buffer for appending trailing direct-link stubs and RSB slots
+    /// with zero per-compile heap allocations.
+    final_buf: Vec<u8>,
 }
 
 impl Default for Compiler {
@@ -127,6 +147,7 @@ impl Default for Compiler {
         Self {
             ctx: Context::new(),
             fbc: FunctionBuilderContext::new(),
+            final_buf: Vec::with_capacity(2048),
         }
     }
 }
@@ -905,8 +926,18 @@ pub(super) struct LiftEnv<'a, 'b> {
     /// changes inside a JIT block and cannot match high-half (`bit 55 == 1`) VAs.
     user_tlb0: Option<Value>,
     exit_blk: Block,
+    sig_tail: SigRef,
     helper_cc: CallConv,
     sigs: [Option<SigRef>; 9],
+    /// Direct intra-page exit targets (`(target_idx, FuncRef)`), capped at `MAX_DIRECT_EXITS`.
+    direct_exits: [(usize, Option<FuncRef>); MAX_DIRECT_EXITS],
+    n_direct_exits: usize,
+    /// Number of trailing 4-byte RSB return-offset slots emitted for `BL`/`BLR`.
+    n_rsb_slots: usize,
+    /// Whether this region contains a `RET` (`BranchReg { link: false, rn: 30 }`).
+    has_ret: bool,
+    /// Non-zero when direct linking and RSB slot patching are enabled.
+    enable_linking: bool,
     _marker: std::marker::PhantomData<&'b ()>,
 }
 
@@ -1240,6 +1271,109 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             .ins()
             .store(mem, updated, self.cpu_ptr, OFF_INSTRUCTIONS);
         cd_clamped
+    }
+
+    /// Allocates or reuses a direct intra-page exit slot for `target_idx`,
+    /// returning its `EXIT_HINT_DIRECT_*` code, or `EXIT_CONTINUE` if the cap
+    /// is reached or linking is disabled.
+    fn alloc_direct_exit(&mut self, target_idx: usize) -> u64 {
+        if !self.enable_linking {
+            return EXIT_CONTINUE;
+        }
+        for (i, &(t, _)) in self
+            .direct_exits
+            .iter()
+            .enumerate()
+            .take(self.n_direct_exits)
+        {
+            if t == target_idx {
+                return EXIT_HINT_DIRECT_BASE + ((i as u64) << 2);
+            }
+        }
+        if self.n_direct_exits >= MAX_DIRECT_EXITS {
+            return EXIT_CONTINUE;
+        }
+        let id = self.n_direct_exits;
+        let uref = self
+            .b
+            .func
+            .declare_imported_user_function(UserExternalName::new(NS_DIRECT_EXIT, id as u32));
+        let fref = self.b.func.import_function(ExtFuncData {
+            name: ExternalName::user(uref),
+            signature: self.sig_tail,
+            colocated: true,
+            patchable: false,
+        });
+        self.direct_exits[id] = (target_idx, Some(fref));
+        self.n_direct_exits += 1;
+        EXIT_HINT_DIRECT_BASE + ((id as u64) << 2)
+    }
+
+    /// Emits an inline Software RSB push for `BL`/`BLR` whose same-page return
+    /// continuation is `ret_va` (`idx + 1 < 1024`). Reads a 4-byte trailing
+    /// `ret_rx_off` slot via RIP-relative `lea`, calling `jit_patch_rsb_slot`
+    /// only on the cold unpatched path (`u32::MAX`).
+    fn emit_rsb_push(&mut self, ret_va: Value) {
+        if !self.enable_linking {
+            return;
+        }
+        let id = self.n_rsb_slots;
+        self.n_rsb_slots += 1;
+        let uref = self
+            .b
+            .func
+            .declare_imported_user_function(UserExternalName::new(NS_RSB_SLOT, id as u32));
+        let gv = self.b.func.create_global_value(GlobalValueData::Symbol {
+            name: ExternalName::user(uref),
+            offset: Imm64::new(0),
+            colocated: true,
+            tls: false,
+        });
+        let slot_addr = self.b.ins().symbol_value(I64, gv);
+        let mem = MemFlagsData::trusted();
+        let cached = self.b.ins().load(I32, mem, slot_addr, 0);
+        let is_empty = self.b.ins().icmp_imm_s(IntCC::Equal, cached, -1);
+
+        let patch_blk = self.b.create_block();
+        self.b.set_cold_block(patch_blk);
+        let push_blk = self.b.create_block();
+        self.b.append_block_param(push_blk, I32);
+        self.b
+            .ins()
+            .brif(is_empty, patch_blk, &[], push_blk, &[cached.into()]);
+
+        self.b.switch_to_block(patch_blk);
+        let meta = self
+            .b
+            .ins()
+            .iconst(I64, ((2u64 << 8) | (self.flags as u64)) as i64);
+        let res64 = self.emit_helper_call(
+            HelperSig::R5,
+            jit_patch_rsb_slot as *const () as usize,
+            &[self.cpu_ptr, self.board_ptr, ret_va, slot_addr, meta],
+        );
+        let res32 = self.b.ins().ireduce(I32, res64);
+        self.b.ins().jump(push_blk, &[res32.into()]);
+
+        self.b.switch_to_block(push_blk);
+        let rx_off = self.b.block_params(push_blk)[0];
+        let top = self.b.ins().load(I32, mem, self.cpu_ptr, OFF_RSB_TOP);
+        let next_raw = self.b.ins().iadd_imm_s(top, 1);
+        let next_top = self.b.ins().band_imm_u(next_raw, (RSB_SLOTS - 1) as i64);
+        self.b.ins().store(mem, next_top, self.cpu_ptr, OFF_RSB_TOP);
+
+        let idx64 = self.b.ins().uextend(I64, top);
+        let byte_off = self.b.ins().ishl_imm_u(idx64, 4);
+        let entry_ptr = self.b.ins().iadd(self.cpu_ptr, byte_off);
+        self.b.ins().store(mem, ret_va, entry_ptr, OFF_RSB);
+        self.b.ins().store(mem, rx_off, entry_ptr, OFF_RSB + 12);
+
+        let epoch_sh = self.b.ins().load(I32, mem, self.cpu_ptr, OFF_L1_EPOCH);
+        let want_meta = self.b.ins().bor_imm_u(epoch_sh, self.flags as i64);
+        let valid = self.b.ins().icmp_imm_s(IntCC::NotEqual, rx_off, -1);
+        let zero32 = self.b.ins().iconst(I32, 0);
+        let store_meta = self.b.ins().select(valid, want_meta, zero32);
+        self.b.ins().store(mem, store_meta, entry_ptr, OFF_RSB + 8);
     }
 
     pub(super) fn emit_exit(&mut self, next_pc: Value, extra_retired: i64, code: u64) {
@@ -2509,10 +2643,12 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             }
             return;
         }
-        let code = if let Some(t_idx) = target_idx
-            && !is_lifted(insns[t_idx], self.flags)
-        {
-            EXIT_FALLBACK
+        let code = if let Some(t_idx) = target_idx {
+            if !is_lifted(insns[t_idx], self.flags) {
+                EXIT_FALLBACK
+            } else {
+                self.alloc_direct_exit(t_idx)
+            }
         } else {
             EXIT_CONTINUE
         };
@@ -3261,6 +3397,10 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 if link {
                     let lr = self.insn_pc(idx + 1);
                     self.set_reg(30, lr);
+                    if idx + 1 < 1024 && is_lifted(insns[idx + 1], self.flags) {
+                        self.emit_rsb_push(lr);
+                    }
+                    let target_idx = intra_page_target(idx, offset);
                     let delta = ((idx as i64) - (self.start_idx as i64)) * 4 + (offset as i64);
                     let target_pc = if delta == 0 {
                         self.entry_pc
@@ -3268,7 +3408,14 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         let d = self.b.ins().iconst(I64, delta);
                         self.b.ins().iadd(self.entry_pc, d)
                     };
-                    self.emit_exit(target_pc, block_insns, EXIT_CONTINUE);
+                    let code = if let Some(t_idx) = target_idx
+                        && is_lifted(insns[t_idx], self.flags)
+                    {
+                        self.alloc_direct_exit(t_idx)
+                    } else {
+                        EXIT_CONTINUE
+                    };
+                    self.emit_exit(target_pc, block_insns, code);
                     return true;
                 }
                 self.advance_counters(block_insns);
@@ -3327,11 +3474,20 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             }
             Insn::BranchReg { link, rn } => {
                 let dest = self.get_reg(rn);
-                if link {
+                let code = if link {
                     let lr = self.insn_pc(idx + 1);
                     self.set_reg(30, lr);
-                }
-                self.emit_exit(dest, block_insns, EXIT_CONTINUE);
+                    if idx + 1 < 1024 && is_lifted(insns[idx + 1], self.flags) {
+                        self.emit_rsb_push(lr);
+                    }
+                    EXIT_CONTINUE
+                } else if rn == 30 && self.enable_linking {
+                    self.has_ret = true;
+                    EXIT_HINT_RET
+                } else {
+                    EXIT_CONTINUE
+                };
+                self.emit_exit(dest, block_insns, code);
                 return true;
             }
             Insn::Load {
@@ -4061,6 +4217,7 @@ impl Compiler {
         insns: &[Insn; 1024],
         start_idx: usize,
         flags: u8,
+        link_tramp: usize,
     ) -> Option<&[u8]> {
         let region = discover_region(insns, start_idx, flags)?;
 
@@ -4094,6 +4251,8 @@ impl Compiler {
         tail_sig.returns.push(AbiParam::new(I64));
         let sig_tail = self.ctx.func.import_signature(tail_sig);
 
+        let n_direct_exits: usize;
+        let n_rsb_slots: usize;
         {
             let mut b = FunctionBuilder::new(&mut self.ctx.func, &mut self.fbc);
             let prologue = b.create_block();
@@ -4191,8 +4350,14 @@ impl Compiler {
                 out_slot: None,
                 user_tlb0,
                 exit_blk,
+                sig_tail,
                 helper_cc,
                 sigs: [None; 9],
+                direct_exits: [(0, None); MAX_DIRECT_EXITS],
+                n_direct_exits: 0,
+                n_rsb_slots: 0,
+                has_ret: false,
+                enable_linking: link_tramp != 0,
                 _marker: std::marker::PhantomData,
             };
 
@@ -4245,7 +4410,8 @@ impl Compiler {
                 }
             }
 
-            // Emit the single shared epilogue block with inline `JitL1` tail-call chaining.
+            // Emit the single shared epilogue block with direct intra-page links,
+            // Software RSB lookup (for `RET`), and `JitL1` tail-call chaining.
             env.b.switch_to_block(exit_blk);
             let exit_params = env.b.block_params(exit_blk);
             let next_pc = exit_params[0];
@@ -4254,19 +4420,78 @@ impl Compiler {
             env.flush_arch_regs(next_pc);
             let cd_clamped = env.flush_counters_val(extra_retired);
 
+            let has_hints = env.n_direct_exits > 0 || env.has_ret;
+            let raw_status = if has_hints {
+                env.b.ins().band_imm_u(ret_code, 3)
+            } else {
+                ret_code
+            };
+
             let ret_blk = env.b.create_block();
+            let dispatch_blk = env.b.create_block();
             let probe_blk = env.b.create_block();
             let chain_blk = env.b.create_block();
-            let is_cont = env.b.ins().icmp_imm_s(IntCC::Equal, ret_code, 0);
+            let is_cont = env.b.ins().icmp_imm_s(IntCC::Equal, raw_status, 0);
             let has_budget = env
                 .b
                 .ins()
                 .icmp_imm_s(IntCC::SignedGreaterThan, cd_clamped, 0);
             let try_chain = env.b.ins().band(is_cont, has_budget);
-            env.b.ins().brif(try_chain, probe_blk, &[], ret_blk, &[]);
+            env.b.ins().brif(try_chain, dispatch_blk, &[], ret_blk, &[]);
+
+            env.b.switch_to_block(dispatch_blk);
+            let mem = MemFlagsData::trusted();
+            for i in 0..env.n_direct_exits {
+                let fref = env.direct_exits[i].1.unwrap();
+                let hint = (EXIT_HINT_DIRECT_BASE + ((i as u64) << 2)) as i64;
+                let is_this = env.b.ins().icmp_imm_s(IntCC::Equal, ret_code, hint);
+                let direct_blk = env.b.create_block();
+                let next_check = env.b.create_block();
+                env.b.ins().brif(is_this, direct_blk, &[], next_check, &[]);
+                env.b.switch_to_block(direct_blk);
+                env.b.ins().return_call(fref, &[env.cpu_ptr, env.board_ptr]);
+                env.b.switch_to_block(next_check);
+            }
+
+            if env.has_ret {
+                let is_ret = env
+                    .b
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, ret_code, EXIT_HINT_RET as i64);
+                let rsb_blk = env.b.create_block();
+                env.b.ins().brif(is_ret, rsb_blk, &[], probe_blk, &[]);
+
+                env.b.switch_to_block(rsb_blk);
+                let cur_top = env.b.ins().load(I32, mem, env.cpu_ptr, OFF_RSB_TOP);
+                let dec = env.b.ins().iadd_imm_s(cur_top, -1);
+                let pop_idx = env.b.ins().band_imm_u(dec, (RSB_SLOTS - 1) as i64);
+                env.b.ins().store(mem, pop_idx, env.cpu_ptr, OFF_RSB_TOP);
+                let idx64 = env.b.ins().uextend(I64, pop_idx);
+                let off = env.b.ins().ishl_imm_u(idx64, 4);
+                let eptr = env.b.ins().iadd(env.cpu_ptr, off);
+                let e_va = env.b.ins().load(I64, mem, eptr, OFF_RSB);
+                let e_meta = env.b.ins().load(I32, mem, eptr, OFF_RSB + 8);
+                let epoch_sh = env.b.ins().load(I32, mem, env.cpu_ptr, OFF_L1_EPOCH);
+                let want_meta = env.b.ins().bor_imm_u(epoch_sh, flags as i64);
+                let va_ok = env.b.ins().icmp(IntCC::Equal, e_va, next_pc);
+                let meta_ok = env.b.ins().icmp(IntCC::Equal, e_meta, want_meta);
+                let rsb_hit = env.b.ins().band(va_ok, meta_ok);
+                let rsb_jump_blk = env.b.create_block();
+                env.b.ins().brif(rsb_hit, rsb_jump_blk, &[], probe_blk, &[]);
+
+                env.b.switch_to_block(rsb_jump_blk);
+                let rx_base = env.b.ins().load(I64, mem, env.cpu_ptr, OFF_L1_RX_BASE);
+                let rx_off32 = env.b.ins().load(I32, mem, eptr, OFF_RSB + 12);
+                let rx_off = env.b.ins().uextend(I64, rx_off32);
+                let next_fn = env.b.ins().iadd(rx_base, rx_off);
+                env.b
+                    .ins()
+                    .return_call_indirect(sig_tail, next_fn, &[env.cpu_ptr, env.board_ptr]);
+            } else {
+                env.b.ins().jump(probe_blk, &[]);
+            }
 
             env.b.switch_to_block(probe_blk);
-            let mem = MemFlagsData::trusted();
             let l1_ptr = env.b.ins().load(I64, mem, env.cpu_ptr, OFF_L1_PTR);
             let hi = env.b.ins().ushr_imm_u(next_pc, 16);
             let mixed = env.b.ins().bxor(next_pc, hi);
@@ -4295,16 +4520,86 @@ impl Compiler {
                 .return_call_indirect(sig_tail, next_fn, &[env.cpu_ptr, env.board_ptr]);
 
             env.b.switch_to_block(ret_blk);
-            env.b.ins().return_(&[ret_code]);
+            env.b.ins().return_(&[raw_status]);
 
+            n_direct_exits = env.n_direct_exits;
+            n_rsb_slots = env.n_rsb_slots;
             env.b.seal_all_blocks();
             env.b.finalize(isa.frontend_config());
         }
 
-        let compiled = self
-            .ctx
+        self.ctx
             .compile(&**isa, &mut ControlPlane::default())
             .ok()?;
-        Some(compiled.code_buffer())
+        let compiled = self.ctx.compiled_code()?;
+        if n_direct_exits == 0 && n_rsb_slots == 0 {
+            return Some(compiled.code_buffer());
+        }
+
+        // Assemble final code with trailing 4B RSB slots and 8B-aligned 32B
+        // direct patch stubs, then resolve Cranelift's PC-relative relocs.
+        self.final_buf.clear();
+        self.final_buf.extend_from_slice(compiled.code_buffer());
+
+        let mut rsb_offs = [0usize; 8];
+        if n_rsb_slots > 0 {
+            debug_assert!(n_rsb_slots <= rsb_offs.len());
+            while (self.final_buf.len() & 3) != 0 {
+                self.final_buf.push(0x90);
+            }
+            for slot_off in rsb_offs.iter_mut().take(n_rsb_slots) {
+                *slot_off = self.final_buf.len();
+                self.final_buf.extend_from_slice(&u32::MAX.to_le_bytes());
+            }
+        }
+
+        let mut direct_offs = [0usize; MAX_DIRECT_EXITS];
+        if n_direct_exits > 0 {
+            while (self.final_buf.len() & 7) != 0 {
+                self.final_buf.push(0x90);
+            }
+            let meta = ((2u32 << 8) | (flags as u32)).to_le_bytes();
+            let tramp = (link_tramp as u64).to_le_bytes();
+            for stub_off in direct_offs.iter_mut().take(n_direct_exits) {
+                *stub_off = self.final_buf.len();
+                // +0..+8: 8-byte NOP (atomically patched to `jmp rel32 target_fn`).
+                self.final_buf.extend_from_slice(&PATCH_NOP8);
+                // +8..+15: `lea rdx, [rip - 15]` (computes exact `patch_rx_addr`).
+                self.final_buf
+                    .extend_from_slice(&[0x48, 0x8d, 0x15, 0xf1, 0xff, 0xff, 0xff]);
+                // +15..+20: `mov ecx, (2 << 8) | flags`.
+                self.final_buf.push(0xb9);
+                self.final_buf.extend_from_slice(&meta);
+                // +20..+30: `mov rax, link_tramp`.
+                self.final_buf.extend_from_slice(&[0x48, 0xb8]);
+                self.final_buf.extend_from_slice(&tramp);
+                // +30..+32: `jmp rax`.
+                self.final_buf.extend_from_slice(&[0xff, 0xe0]);
+            }
+        }
+
+        let user_funcs = &self.ctx.func.params.user_named_funcs();
+        for reloc in compiled.buffer.relocs() {
+            let FinalizedRelocTarget::ExternalName(ExternalName::User(uref)) = &reloc.target else {
+                return None;
+            };
+            let uname = &user_funcs[*uref];
+            let target_off = match uname.namespace {
+                NS_DIRECT_EXIT => direct_offs[uname.index as usize],
+                NS_RSB_SLOT => rsb_offs[uname.index as usize],
+                _ => return None,
+            };
+            match reloc.kind {
+                Reloc::X86CallPCRel4 | Reloc::X86PCRel4 => {
+                    let off = reloc.offset as usize;
+                    let disp = (target_off as i64) - (off as i64) + reloc.addend;
+                    let disp32 = i32::try_from(disp).ok()?;
+                    self.final_buf[off..off + 4].copy_from_slice(&disp32.to_le_bytes());
+                }
+                _ => return None,
+            }
+        }
+
+        Some(&self.final_buf)
     }
 }

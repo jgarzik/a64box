@@ -15,21 +15,25 @@ use super::super::mmu::Access;
 use super::super::sysreg::{DCZID, DCZID_EL0, NZCV, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0};
 use super::lift::{
     FLAG_FP_ENABLED, FLAG_SP_ALIGN, FLAG_USER, OFF_COUNTDOWN, OFF_INSTRUCTIONS, OFF_L1_EPOCH,
-    OFF_L1_PTR, OFF_L1_RX_BASE, OFF_NZCV, OFF_PC, OFF_SP, OFF_T1_HITS, OFF_TLB_TABLES,
-    OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0, OFF_V0, OFF_X0, TLB_ENTRY_BYTES, TLB_SLOTS,
+    OFF_L1_PTR, OFF_L1_RX_BASE, OFF_NZCV, OFF_PC, OFF_RSB, OFF_RSB_TOP, OFF_SP, OFF_T1_HITS,
+    OFF_TLB_TABLES, OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0, OFF_V0, OFF_X0, TLB_ENTRY_BYTES,
+    TLB_SLOTS,
 };
 use super::x64_asm::{Asm, Cc, Label, Reg};
 use super::{
-    EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_SP_ALIGN, L1_SLOTS, STATUS_SMC, jit_crc,
-    jit_ldp_slow, jit_load_slow, jit_promote_t1, jit_store_slow, jit_stp_slow,
+    EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_SP_ALIGN, L1_SLOTS, RSB_SLOTS, STATUS_SMC,
+    jit_crc, jit_ldp_slow, jit_link_direct, jit_load_slow, jit_patch_rsb_slot, jit_promote_t1,
+    jit_store_slow, jit_stp_slow,
 };
 
 const T1_MAX_BLOCKS: usize = 4;
 const T1_MAX_INSNS: usize = 64;
+const T1_MAX_DIRECT_EXITS: usize = 2;
 
 // Stack frame layout (`sub rsp, 24` after 6 callee-saved pushes -> 16B aligned).
 const FRAME_BYTES: i32 = 24;
 const STACK_RETIRED: i32 = 0; // accumulated retired insns across multi-block/loop regions
+const STACK_SCRATCH: i32 = 8; // temporary spill across cold `rsb_patch` calls on `BLR`
 
 // Fixed pinned callee-saved host registers across the entire T1 function.
 const CPU_REG: Reg = Reg::R12;
@@ -46,7 +50,11 @@ const CACHE_REGS: [Reg; 4] = [Reg::R8, Reg::R9, Reg::R10, Reg::R11];
 pub struct T1Trampolines {
     pub epilogue_plain: usize,
     pub epilogue_loop: usize,
+    pub epilogue_ret_plain: usize,
+    pub epilogue_ret_loop: usize,
     pub promote: usize,
+    pub link_direct: usize,
+    pub rsb_patch: usize,
     pub load_miss: usize,
     pub store_miss: usize,
     pub ldp_miss: usize,
@@ -56,17 +64,25 @@ pub struct T1Trampolines {
 /// Offsets inside the permanent 4 KiB T1 trampoline buffer.
 pub struct T1TrampOffsets {
     pub loop_off: usize,
+    pub ret_plain_off: usize,
+    pub ret_loop_off: usize,
     pub promote_off: usize,
+    pub link_direct_off: usize,
+    pub rsb_patch_off: usize,
     pub load_miss_off: usize,
     pub store_miss_off: usize,
     pub ldp_miss_off: usize,
     pub stp_miss_off: usize,
 }
 
-/// Generates all shared permanent T1 trampolines into one compact buffer (<1 KiB).
+/// Generates all shared permanent T1/T2 trampolines into one compact buffer (<1.5 KiB).
 pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
-    let mut a = Asm::with_capacity(768);
+    let mut a = Asm::with_capacity(1024);
     let body_lbl = a.label();
+    let ret_body_lbl = a.label();
+    let l1_probe_lbl = a.label();
+    let ret_lbl = a.label();
+    let tail_chain_lbl = a.label();
 
     // 1. `epilogue_plain` (offset 0) & `epilogue_loop`:
     //    rax = next_pc, rcx = extra_retired, rdx = exit_code, rsi = flags.
@@ -78,7 +94,6 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.add_rm(true, Reg::Rcx, Reg::Rsp, STACK_RETIRED);
 
     a.bind(body_lbl);
-    let ret_lbl = a.label();
     a.mov_mr(true, CPU_REG, OFF_PC, Reg::Rax);
 
     a.xor_rr(false, Reg::Rdi, Reg::Rdi);
@@ -95,6 +110,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.test_rr(false, COUNTDOWN_REG, COUNTDOWN_REG);
     a.jcc(Cc::Le, ret_lbl);
 
+    a.bind(l1_probe_lbl);
     a.mov_rr(true, Reg::Rcx, Reg::Rax);
     a.shr_ri(true, Reg::Rcx, 16);
     a.xor_rr(true, Reg::Rcx, Reg::Rax);
@@ -109,6 +125,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.jcc(Cc::Ne, ret_lbl);
 
     a.mov_rm(false, Reg::Rax, Reg::Rcx, 12);
+    a.bind(tail_chain_lbl);
     a.add_rm(true, Reg::Rax, CPU_REG, OFF_L1_RX_BASE);
     a.mov_rr(true, Reg::Rdi, CPU_REG);
     a.mov_rr(true, Reg::Rsi, BOARD_REG);
@@ -119,6 +136,45 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.mov_rr(true, Reg::Rax, Reg::Rdx);
     emit_teardown(&mut a);
     a.ret();
+
+    // 1b. `epilogue_ret_plain` & `epilogue_ret_loop`: Software RSB pop for `RET`,
+    //     falling straight into `l1_probe_lbl` on miss.
+    //     In: rax = next_pc, rcx = extra_retired, rdx = 0 (EXIT_CONTINUE), rsi = flags.
+    let ret_plain_off = a.pos();
+    a.sub_rr(false, COUNTDOWN_REG, Reg::Rcx);
+    a.jmp(ret_body_lbl);
+
+    let ret_loop_off = a.pos();
+    a.sub_rr(false, COUNTDOWN_REG, Reg::Rcx);
+    a.add_rm(true, Reg::Rcx, Reg::Rsp, STACK_RETIRED);
+
+    a.bind(ret_body_lbl);
+    a.mov_mr(true, CPU_REG, OFF_PC, Reg::Rax);
+    a.xor_rr(false, Reg::Rdi, Reg::Rdi);
+    a.test_rr(false, COUNTDOWN_REG, COUNTDOWN_REG);
+    a.cmov(false, Cc::S, COUNTDOWN_REG, Reg::Rdi);
+    a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
+    a.mov_rm(true, Reg::Rdi, CPU_REG, OFF_INSTRUCTIONS);
+    a.add_rr(true, Reg::Rdi, Reg::Rcx);
+    a.mov_mr(true, CPU_REG, OFF_INSTRUCTIONS, Reg::Rdi);
+    a.test_rr(false, COUNTDOWN_REG, COUNTDOWN_REG);
+    a.jcc(Cc::Le, ret_lbl);
+
+    // Pop `cpu.jit.rsb[(rsb_top - 1) & (RSB_SLOTS - 1)]`.
+    a.mov_rm(false, Reg::Rdi, CPU_REG, OFF_RSB_TOP);
+    a.sub_ri(false, Reg::Rdi, 1);
+    a.and_ri(false, Reg::Rdi, (RSB_SLOTS - 1) as i32);
+    a.mov_mr(false, CPU_REG, OFF_RSB_TOP, Reg::Rdi);
+    a.shl_ri(false, Reg::Rdi, 4);
+    a.lea_sib(Reg::Rcx, CPU_REG, Reg::Rdi, 1, OFF_RSB);
+    a.cmp_rm(true, Reg::Rax, Reg::Rcx, 0);
+    a.jcc(Cc::Ne, l1_probe_lbl);
+    a.mov_rm(false, Reg::Rdi, CPU_REG, OFF_L1_EPOCH);
+    a.or_rr(false, Reg::Rdi, Reg::Rsi);
+    a.cmp_rm(false, Reg::Rdi, Reg::Rcx, 8);
+    a.jcc(Cc::Ne, l1_probe_lbl);
+    a.mov_rm(false, Reg::Rax, Reg::Rcx, 12);
+    a.jmp(tail_chain_lbl);
 
     // 2. `promote`: called at T1 prologue (`r8..r11` empty), `rcx = flags`.
     //    Stack entry rsp % 16 == 8 -> `sub rsp, 8` aligns to 16 for C call.
@@ -131,6 +187,38 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.mov_ri64(Reg::Rax, jit_promote_t1 as *const () as usize as u64);
     a.call_reg(Reg::Rax);
     a.add_ri(true, Reg::Rsp, 8);
+    a.ret();
+
+    // 2b. `link_direct`: shared by both T1 and T2 unpatched intra-page exit stubs.
+    //     In: rdi = cpu, rsi = board, rdx = patch_rx_addr, rcx = meta, rsp % 16 == 8.
+    let link_direct_off = a.pos();
+    let link_ret_lbl = a.label();
+    a.sub_ri(true, Reg::Rsp, 24);
+    a.mov_mr(true, Reg::Rsp, 0, Reg::Rdi);
+    a.mov_mr(true, Reg::Rsp, 8, Reg::Rsi);
+    a.mov_ri64(Reg::Rax, jit_link_direct as *const () as usize as u64);
+    a.call_reg(Reg::Rax);
+    a.mov_rm(true, Reg::Rdi, Reg::Rsp, 0);
+    a.mov_rm(true, Reg::Rsi, Reg::Rsp, 8);
+    a.add_ri(true, Reg::Rsp, 24);
+    a.test_rr(true, Reg::Rax, Reg::Rax);
+    a.jcc(Cc::E, link_ret_lbl);
+    a.jmp_reg(Reg::Rax);
+    a.bind(link_ret_lbl);
+    a.ret();
+
+    // 2c. `rsb_patch`: called from T1 `BL`/`BLR` cold path (cache already flushed).
+    //     In: rdx = ret_va, rcx = slot_rx_addr, r8 = meta, rsp % 16 == 8.
+    //     Out: rax = rx_off (or u32::MAX), preserves rdx (ret_va).
+    let rsb_patch_off = a.pos();
+    a.sub_ri(true, Reg::Rsp, 24);
+    a.mov_mr(true, Reg::Rsp, 0, Reg::Rdx);
+    a.mov_rr(true, Reg::Rdi, CPU_REG);
+    a.mov_rr(true, Reg::Rsi, BOARD_REG);
+    a.mov_ri64(Reg::Rax, jit_patch_rsb_slot as *const () as usize as u64);
+    a.call_reg(Reg::Rax);
+    a.mov_rm(true, Reg::Rdx, Reg::Rsp, 0);
+    a.add_ri(true, Reg::Rsp, 24);
     a.ret();
 
     // Shared stack frame inside slow-memory trampolines (entry rsp % 16 == 8):
@@ -208,7 +296,11 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
 
     let offsets = T1TrampOffsets {
         loop_off,
+        ret_plain_off,
+        ret_loop_off,
         promote_off,
+        link_direct_off,
+        rsb_patch_off,
         load_miss_off,
         store_miss_off,
         ldp_miss_off,
@@ -628,6 +720,16 @@ enum ColdStub {
         wb: WritebackKind,
         cache: RegCache,
     },
+    DirectExit {
+        lbl: Label,
+        target_idx: usize,
+        block_insns: i64,
+    },
+    RsbPatch {
+        lbl: Label,
+        merge: Label,
+        slot_lbl: Label,
+    },
 }
 
 /// Reusable single-pass T1 x86-64-v3 compiler state (one per vCPU).
@@ -687,15 +789,22 @@ impl T1Compiler {
             };
         }
 
+        let ret_exit_lbl = self.asm.label();
         let mut env = T1Env {
             a: &mut self.asm,
             stubs: &mut self.stubs,
+            insns,
             cache: RegCache::default(),
             start_idx,
             flags,
             uses_loop_acc,
             sp_aligned_known: false,
             exit_lbl,
+            ret_exit_lbl,
+            has_ret: false,
+            direct_exits: 0,
+            rsb_slots: [exit_lbl; T1_MAX_BLOCKS],
+            n_rsb_slots: 0,
             blk_labels,
             n_blks: region.len,
             tramp,
@@ -746,6 +855,7 @@ impl T1Compiler {
 
         env.emit_cold_stubs();
         env.emit_epilogue_jump();
+        env.emit_rsb_data_slots();
 
         Some(self.asm.finish())
     }
@@ -754,12 +864,18 @@ impl T1Compiler {
 struct T1Env<'a> {
     a: &'a mut Asm,
     stubs: &'a mut Vec<ColdStub>,
+    insns: &'a [Insn; 1024],
     cache: RegCache,
     start_idx: usize,
     flags: u8,
     uses_loop_acc: bool,
     sp_aligned_known: bool,
     exit_lbl: Label,
+    ret_exit_lbl: Label,
+    has_ret: bool,
+    direct_exits: usize,
+    rsb_slots: [Label; T1_MAX_BLOCKS],
+    n_rsb_slots: usize,
     blk_labels: [(usize, Label); T1_MAX_BLOCKS],
     n_blks: usize,
     tramp: T1Trampolines,
@@ -833,6 +949,71 @@ impl T1Env<'_> {
         };
         self.a.mov_ri64(Reg::Rdi, addr as u64);
         self.a.jmp_reg(Reg::Rdi);
+
+        if self.has_ret {
+            self.a.bind(self.ret_exit_lbl);
+            self.a.mov_ri32(Reg::Rsi, self.flags as u32);
+            let addr = if self.uses_loop_acc {
+                self.tramp.epilogue_ret_loop
+            } else {
+                self.tramp.epilogue_ret_plain
+            };
+            self.a.mov_ri64(Reg::Rdi, addr as u64);
+            self.a.jmp_reg(Reg::Rdi);
+        }
+    }
+
+    /// Emits trailing 4-byte-aligned `u32::MAX` slots for `BL`/`BLR` RSB pushes.
+    fn emit_rsb_data_slots(&mut self) {
+        if self.n_rsb_slots == 0 {
+            return;
+        }
+        self.a.align(4);
+        for i in 0..self.n_rsb_slots {
+            self.a.bind(self.rsb_slots[i]);
+            self.a.emit_u32(u32::MAX);
+        }
+    }
+
+    /// Pushes `(ret_va, want_meta, ret_rx_off)` onto the per-vCPU Software RSB.
+    /// Expects `rdx = ret_va` and register cache already flushed. Preserves `rdx`.
+    fn emit_rsb_push(&mut self) {
+        if self.tramp.rsb_patch == 0 || self.n_rsb_slots >= T1_MAX_BLOCKS {
+            return;
+        }
+        let slot_lbl = self.a.label();
+        self.rsb_slots[self.n_rsb_slots] = slot_lbl;
+        self.n_rsb_slots += 1;
+
+        let patch_lbl = self.a.label();
+        let merge_lbl = self.a.label();
+        self.a.mov_rm_rip32(Reg::Rcx, slot_lbl);
+        self.a.cmp_ri(false, Reg::Rcx, -1);
+        self.a.jcc(Cc::E, patch_lbl);
+        self.a.bind(merge_lbl);
+        self.stubs.push(ColdStub::RsbPatch {
+            lbl: patch_lbl,
+            merge: merge_lbl,
+            slot_lbl,
+        });
+
+        // Advance `rsb_top = (top + 1) & (RSB_SLOTS - 1)` and store entry at `top`.
+        self.a.mov_rm(false, Reg::Rdi, CPU_REG, OFF_RSB_TOP);
+        self.a.lea(Reg::Rsi, Reg::Rdi, 1);
+        self.a.and_ri(false, Reg::Rsi, (RSB_SLOTS - 1) as i32);
+        self.a.mov_mr(false, CPU_REG, OFF_RSB_TOP, Reg::Rsi);
+
+        self.a.shl_ri(false, Reg::Rdi, 4);
+        self.a.lea_sib(Reg::Rsi, CPU_REG, Reg::Rdi, 1, OFF_RSB);
+        self.a.mov_mr(true, Reg::Rsi, 0, Reg::Rdx);
+        self.a.mov_mr(false, Reg::Rsi, 12, Reg::Rcx);
+
+        self.a.mov_rm(false, Reg::Rdi, CPU_REG, OFF_L1_EPOCH);
+        self.a.or_ri(false, Reg::Rdi, self.flags as i32);
+        self.a.xor_rr(false, Reg::Rax, Reg::Rax);
+        self.a.cmp_ri(false, Reg::Rcx, -1);
+        self.a.cmov(false, Cc::E, Reg::Rdi, Reg::Rax);
+        self.a.mov_mr(false, Reg::Rsi, 8, Reg::Rdi);
     }
 
     #[inline]
@@ -1313,6 +1494,24 @@ impl T1Env<'_> {
 
     /// Emits an edge from `src_idx` to an intra-page target `target_idx` (or
     /// region exit to `next_pc_idx` if `target_idx` is outside the region).
+    fn try_emit_direct_exit(&mut self, target_idx: usize, block_insns: i64) -> bool {
+        if self.tramp.link_direct == 0
+            || self.direct_exits >= T1_MAX_DIRECT_EXITS
+            || !super::is_lifted(self.insns[target_idx], self.flags)
+        {
+            return false;
+        }
+        self.direct_exits += 1;
+        let lbl = self.a.label();
+        self.a.jmp(lbl);
+        self.stubs.push(ColdStub::DirectExit {
+            lbl,
+            target_idx,
+            block_insns,
+        });
+        true
+    }
+
     fn emit_edge_to(
         &mut self,
         src_idx: usize,
@@ -1320,11 +1519,14 @@ impl T1Env<'_> {
         next_pc_idx: usize,
         block_insns: i64,
     ) {
-        if let Some(t) = target_idx
-            && let Some(lbl) = self.find_block_label(t)
-        {
-            self.emit_intra_region_jump(src_idx, t, lbl, block_insns);
-            return;
+        if let Some(t) = target_idx {
+            if let Some(lbl) = self.find_block_label(t) {
+                self.emit_intra_region_jump(src_idx, t, lbl, block_insns);
+                return;
+            }
+            if self.try_emit_direct_exit(t, block_insns) {
+                return;
+            }
         }
         self.emit_insn_pc(Reg::Rax, next_pc_idx);
         self.a.mov_ri64(Reg::Rcx, block_insns as u64);
@@ -1334,11 +1536,14 @@ impl T1Env<'_> {
 
     /// Emits an edge for a relative branch at `src_idx` with byte `offset`.
     fn emit_branch_edge(&mut self, src_idx: usize, offset: i32, block_insns: i64) {
-        if let Some(t) = page_target_idx(src_idx, offset)
-            && let Some(lbl) = self.find_block_label(t)
-        {
-            self.emit_intra_region_jump(src_idx, t, lbl, block_insns);
-            return;
+        if let Some(t) = page_target_idx(src_idx, offset) {
+            if let Some(lbl) = self.find_block_label(t) {
+                self.emit_intra_region_jump(src_idx, t, lbl, block_insns);
+                return;
+            }
+            if self.try_emit_direct_exit(t, block_insns) {
+                return;
+            }
         }
         self.emit_pc_offset(Reg::Rax, src_idx, offset);
         self.a.mov_ri64(Reg::Rcx, block_insns as u64);
@@ -1883,9 +2088,17 @@ impl T1Env<'_> {
             }
             Insn::Branch { link, offset } => {
                 if link {
-                    self.emit_insn_pc(Reg::Rax, idx + 1);
-                    self.write_zr(30, Reg::Rax);
+                    self.emit_insn_pc(Reg::Rdx, idx + 1);
+                    self.write_zr(30, Reg::Rdx);
                     self.cache.flush_dirty(self.a);
+                    if idx + 1 < 1024 && super::is_lifted(self.insns[idx + 1], self.flags) {
+                        self.emit_rsb_push();
+                    }
+                    if let Some(t) = page_target_idx(idx, offset)
+                        && self.try_emit_direct_exit(t, block_insns)
+                    {
+                        return true;
+                    }
                     self.emit_pc_offset(Reg::Rax, idx, offset);
                     self.a.mov_ri64(Reg::Rcx, block_insns as u64);
                     self.a.mov_ri64(Reg::Rdx, EXIT_CONTINUE);
@@ -1897,16 +2110,30 @@ impl T1Env<'_> {
                 return true;
             }
             Insn::BranchReg { rn, link } => {
-                self.read_zr_into(rn, Reg::Rdx, None);
+                self.read_zr_into(rn, Reg::Rax, None);
                 if link {
-                    self.emit_insn_pc(Reg::Rax, idx + 1);
-                    self.write_zr(30, Reg::Rax);
+                    self.a.mov_mr(true, Reg::Rsp, STACK_SCRATCH, Reg::Rax);
+                    self.emit_insn_pc(Reg::Rdx, idx + 1);
+                    self.write_zr(30, Reg::Rdx);
+                    self.cache.flush_dirty(self.a);
+                    if idx + 1 < 1024 && super::is_lifted(self.insns[idx + 1], self.flags) {
+                        self.emit_rsb_push();
+                    }
+                    self.a.mov_rm(true, Reg::Rax, Reg::Rsp, STACK_SCRATCH);
+                    self.a.mov_ri64(Reg::Rcx, block_insns as u64);
+                    self.a.mov_ri64(Reg::Rdx, EXIT_CONTINUE);
+                    self.a.jmp(self.exit_lbl);
+                } else {
+                    self.cache.flush_dirty(self.a);
+                    self.a.mov_ri64(Reg::Rcx, block_insns as u64);
+                    self.a.mov_ri64(Reg::Rdx, EXIT_CONTINUE);
+                    if rn == 30 && self.tramp.epilogue_ret_plain != 0 {
+                        self.has_ret = true;
+                        self.a.jmp(self.ret_exit_lbl);
+                    } else {
+                        self.a.jmp(self.exit_lbl);
+                    }
                 }
-                self.cache.flush_dirty(self.a);
-                self.a.mov_rr(true, Reg::Rax, Reg::Rdx);
-                self.a.mov_ri64(Reg::Rcx, block_insns as u64);
-                self.a.mov_ri64(Reg::Rdx, EXIT_CONTINUE);
-                self.a.jmp(self.exit_lbl);
                 return true;
             }
             Insn::BranchCond { offset, cond } => {
@@ -2797,6 +3024,60 @@ impl T1Env<'_> {
                     self.a.mov_ri64(Reg::Rdi, self.tramp.stp_miss as u64);
                     self.a.call_reg(Reg::Rdi);
                     self.emit_store_tramp_epilogue(merge, idx, retired_before, wb);
+                }
+                ColdStub::DirectExit {
+                    lbl,
+                    target_idx,
+                    block_insns,
+                } => {
+                    self.a.bind(lbl);
+                    let cd_zero_lbl = self.a.label();
+                    let patch_lbl = self.a.label();
+                    self.emit_insn_pc(Reg::Rax, target_idx);
+                    self.a.mov_ri32(Reg::Rcx, block_insns as u32);
+                    self.a.sub_rr(false, COUNTDOWN_REG, Reg::Rcx);
+                    self.a.jcc(Cc::Le, cd_zero_lbl);
+
+                    // Fast path (`countdown > 0`): commit pc/countdown/instructions,
+                    // tear down frame, and execute the 8B-aligned patchable `JMP rel32`.
+                    self.a.mov_mr(true, CPU_REG, OFF_PC, Reg::Rax);
+                    self.a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
+                    if self.uses_loop_acc {
+                        self.a.add_rm(true, Reg::Rcx, Reg::Rsp, STACK_RETIRED);
+                    }
+                    self.a.mov_rm(true, Reg::Rdi, CPU_REG, OFF_INSTRUCTIONS);
+                    self.a.add_rr(true, Reg::Rdi, Reg::Rcx);
+                    self.a.mov_mr(true, CPU_REG, OFF_INSTRUCTIONS, Reg::Rdi);
+                    self.a.mov_rr(true, Reg::Rdi, CPU_REG);
+                    self.a.mov_rr(true, Reg::Rsi, BOARD_REG);
+                    emit_teardown(self.a);
+
+                    self.a.align(8);
+                    self.a.bind(patch_lbl);
+                    self.a.nop8();
+                    self.a.lea_rip(Reg::Rdx, patch_lbl);
+                    self.a.mov_ri32(Reg::Rcx, (1u32 << 8) | (self.flags as u32));
+                    self.a.mov_ri64(Reg::Rax, self.tramp.link_direct as u64);
+                    self.a.jmp_reg(Reg::Rax);
+
+                    self.a.bind(cd_zero_lbl);
+                    self.a.add_rr(false, COUNTDOWN_REG, Reg::Rcx);
+                    self.a.xor_rr(false, Reg::Rdx, Reg::Rdx);
+                    self.a.jmp(self.exit_lbl);
+                }
+                ColdStub::RsbPatch {
+                    lbl,
+                    merge,
+                    slot_lbl,
+                } => {
+                    self.a.bind(lbl);
+                    // `rdx` already holds `ret_va`; `rsb_patch` preserves `rdx` and returns `rax`.
+                    self.a.lea_rip(Reg::Rcx, slot_lbl);
+                    self.a.mov_ri32(Reg::R8, (1u32 << 8) | (self.flags as u32));
+                    self.a.mov_ri64(Reg::Rdi, self.tramp.rsb_patch as u64);
+                    self.a.call_reg(Reg::Rdi);
+                    self.a.mov_rr(false, Reg::Rcx, Reg::Rax);
+                    self.a.jmp(merge);
                 }
             }
         }

@@ -25,7 +25,7 @@ use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{Error, Write};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 
@@ -34,6 +34,10 @@ pub use lift::{
     FLAG_SP_SEL, FLAG_USER, is_lifted,
 };
 pub use t1::{T1Compiler, T1Trampolines, is_lifted as t1_is_lifted};
+
+/// Canonical x86-64 8-byte NOP (`nop dword ptr [rax + rax*1 + 0]`), used as the
+/// unpatched initial bytes of an 8-byte-aligned direct-link jump slot.
+pub(super) const PATCH_NOP8: [u8; 8] = [0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00];
 
 /// Default W^X code cache size (256 MiB, split into two 128 MiB ping-pong halves
 /// for epoch-quiescent reclamation). Demand-paged via `memfd_create` so small
@@ -546,7 +550,12 @@ impl JitInner {
                 let t0 = std::time::Instant::now();
                 code_buf.clear();
                 let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if let Some(c) = compiler.compile_region(&job.insns, job.start_idx, job.flags) {
+                    if let Some(c) = compiler.compile_region(
+                        &job.insns,
+                        job.start_idx,
+                        job.flags,
+                        self.t1_tramp.link_direct,
+                    ) {
                         code_buf.extend_from_slice(c);
                         true
                     } else {
@@ -637,7 +646,11 @@ impl JitCache {
         let t1_tramp = T1Trampolines {
             epilogue_plain: tramp_base,
             epilogue_loop: tramp_base + offs.loop_off,
+            epilogue_ret_plain: tramp_base + offs.ret_plain_off,
+            epilogue_ret_loop: tramp_base + offs.ret_loop_off,
             promote: tramp_base + offs.promote_off,
+            link_direct: tramp_base + offs.link_direct_off,
+            rsb_patch: tramp_base + offs.rsb_patch_off,
             load_miss: tramp_base + offs.load_miss_off,
             store_miss: tramp_base + offs.store_miss_off,
             ldp_miss: tramp_base + offs.ldp_miss_off,
@@ -827,6 +840,71 @@ impl JitCache {
     }
 
     /// Publishes a T2 region (convenience wrapper over [`Self::publish_tier`]).
+    /// Atomically patches an 8-byte-aligned `PATCH_NOP8` slot inside `WxArena`
+    /// into a direct `JMP rel32` (`e9 disp32 90 90 90`) targeting `target_rx_addr`.
+    /// Enforces the same-half invariant (`src_half == dst_half`) so ping-pong
+    /// reclamation can never leave a dangling link across arena halves.
+    pub fn try_patch_direct_jump(&self, patch_rx_addr: usize, target_rx_addr: usize) -> bool {
+        let rx_base = self.inner.arena.rx.as_ptr() as usize;
+        let len = self.inner.arena.len;
+        let Some(patch_off) = patch_rx_addr.checked_sub(rx_base) else {
+            return false;
+        };
+        let Some(target_off) = target_rx_addr.checked_sub(rx_base) else {
+            return false;
+        };
+        if (patch_off & 7) != 0 || patch_off + 8 > len || target_off >= len {
+            return false;
+        }
+        if (patch_off / self.inner.half_len) != (target_off / self.inner.half_len) {
+            return false;
+        }
+        let Ok(rel32) = i32::try_from((target_off as isize) - (patch_off as isize + 5)) else {
+            return false;
+        };
+        let b = rel32.to_le_bytes();
+        let jmp_word = u64::from_le_bytes([0xe9, b[0], b[1], b[2], b[3], 0x90, 0x90, 0x90]);
+        let nop_word = u64::from_le_bytes(PATCH_NOP8);
+        // SAFETY: `patch_off` is 8-byte aligned and in-bounds of `arena.rw`; the
+        // calling vCPU is actively executing in `patch_off`'s half, preventing
+        // epoch-quiescent reclamation of this half during the atomic CAS.
+        unsafe {
+            let slot = AtomicU64::from_ptr(self.inner.arena.rw.as_ptr().add(patch_off).cast());
+            slot.compare_exchange(nop_word, jmp_word, Ordering::Release, Ordering::Relaxed)
+                .is_ok()
+        }
+    }
+
+    /// Atomically patches a 4-byte-aligned trailing RSB return-offset slot
+    /// (`u32::MAX` -> `target_rx_off`) inside `WxArena`, enforcing the same-half
+    /// invariant so surviving blocks never cache offsets into a reclaimed half.
+    pub fn try_patch_u32_slot(&self, slot_rx_addr: usize, target_rx_off: u32) -> bool {
+        let rx_base = self.inner.arena.rx.as_ptr() as usize;
+        let len = self.inner.arena.len;
+        let Some(slot_off) = slot_rx_addr.checked_sub(rx_base) else {
+            return false;
+        };
+        let target_off = target_rx_off as usize;
+        if (slot_off & 3) != 0 || slot_off + 4 > len || target_off >= len {
+            return false;
+        }
+        if (slot_off / self.inner.half_len) != (target_off / self.inner.half_len) {
+            return false;
+        }
+        // SAFETY: `slot_off` is 4-byte aligned and in-bounds of `arena.rw`; the
+        // calling vCPU is actively executing in `slot_off`'s half.
+        unsafe {
+            let slot = AtomicU32::from_ptr(self.inner.arena.rw.as_ptr().add(slot_off).cast());
+            slot.compare_exchange(
+                u32::MAX,
+                target_rx_off,
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        }
+    }
+
     pub fn publish(
         &self,
         phys_addr: u64,
@@ -951,6 +1029,24 @@ impl JitL1 {
             && (self.pages[h2 >> 6] & (1u64 << (h2 & 63))) != 0
     }
 
+    /// Invalidates only `JitL1` entries belonging to `va`'s 4 KiB page.
+    /// Because `l1_slot_index(va) = ((va >> 2) ^ (va >> 18)) & 65535` fixes bits
+    /// 15..10 across a 4 KiB page, all entries for that page reside in a single
+    /// contiguous 1,024-slot window, preserving the other 64,512 hot entries.
+    #[inline]
+    pub fn invalidate_page(&mut self, va: u64) {
+        if !self.may_contain_page(va) {
+            return;
+        }
+        let page_va = va & 0x00ff_ffff_ffff_f000;
+        let window = ((((va >> 12) ^ (va >> 28)) as usize) & 63) << 10;
+        for slot in &mut self.slots[window..window + 1024] {
+            if (slot.va & 0x00ff_ffff_ffff_f000) == page_va {
+                slot.meta = 0;
+            }
+        }
+    }
+
     #[inline]
     pub fn invalidate(&mut self) {
         let asid_bits = self.epoch_shifted & 0x0000_ff00;
@@ -1003,11 +1099,36 @@ const T1_THRESHOLD: u16 = 16;
 const T2_PROMOTE_WRAPS: u16 = 16;
 const HOT_SLOTS: usize = 16384;
 pub const T1_HITS_SLOTS: usize = 4096;
+pub const RSB_SLOTS: usize = 16;
 
-/// Per-vCPU JIT dispatch state: L1 cache, hotness counters, and reusable compilers.
+/// One 16-byte entry in the per-vCPU L1d-resident Software Return Stack Buffer.
+/// Shares the exact `(epoch << 16) | (asid_slot << 8) | flags` `meta` tag with
+/// [`L1Slot`] so epoch invalidations and ASID switches automatically invalidate
+/// stale RSB entries in O(1).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RsbEntry {
+    pub ret_va: u64,
+    pub meta: u32,
+    pub rx_off: u32,
+}
+
+const _: () = {
+    assert!(RSB_SLOTS.is_power_of_two());
+    assert!(std::mem::size_of::<RsbEntry>() == 16);
+    assert!(std::mem::offset_of!(RsbEntry, ret_va) == 0);
+    assert!(std::mem::offset_of!(RsbEntry, meta) == 8);
+    assert!(std::mem::offset_of!(RsbEntry, rx_off) == 12);
+};
+
+/// Per-vCPU JIT dispatch state: L1 cache, software RSB, hotness counters, and
+/// reusable compilers.
 #[repr(C)]
 pub struct JitState {
     pub l1: JitL1,
+    pub rsb_top: u32,
+    _rsb_pad: u32,
+    pub rsb: [RsbEntry; RSB_SLOTS],
     pub code_epoch: u64,
     pub reclaim_epoch: u64,
     /// Direct-mapped exact-tagged hotness counters: each `u64` packs
@@ -1019,7 +1140,7 @@ pub struct JitState {
     pub mode: JitMode,
     pub no_t1: bool,
     /// Inline 4 KiB per-vCPU hit counters ticked directly from T1 prologues
-    /// (`add byte ptr [cpu + OFF_T1_HITS + slot], 4`) for deterministic 64-hit
+    /// (`add byte ptr [cpu + OFF_T1_HITS + slot], 16`) for deterministic
     /// T1 → T2 promotion with zero pointer chase and zero overhead in T2.
     pub t1_hits: [u8; T1_HITS_SLOTS],
 }
@@ -1029,6 +1150,13 @@ impl Default for JitState {
         let dbg = debug_flags();
         Self {
             l1: JitL1::default(),
+            rsb_top: 0,
+            _rsb_pad: 0,
+            rsb: [RsbEntry {
+                ret_va: 1,
+                meta: 0,
+                rx_off: u32::MAX,
+            }; RSB_SLOTS],
             code_epoch: 0,
             reclaim_epoch: 0,
             hot: vec![0u64; HOT_SLOTS].into_boxed_slice(),
@@ -1042,6 +1170,17 @@ impl Default for JitState {
 }
 
 impl JitState {
+    /// Invalidates all per-vCPU `JitL1` and `RSB` entries on `va`'s 4 KiB page.
+    #[inline]
+    pub fn invalidate_page(&mut self, va: u64) {
+        self.l1.invalidate_page(va);
+        let page_va = va & 0x00ff_ffff_ffff_f000;
+        for entry in &mut self.rsb {
+            if (entry.ret_va & 0x00ff_ffff_ffff_f000) == page_va {
+                entry.meta = 0;
+            }
+        }
+    }
     /// Increments the hotness counter for `va` and returns `true` when it
     /// reaches `JIT_THRESHOLD` (resetting the counter afterwards).
     #[inline]
@@ -1082,6 +1221,92 @@ impl JitState {
     #[inline]
     pub fn t1_compiler(&mut self) -> &mut T1Compiler {
         self.t1_compiler.get_or_insert_with(Box::default)
+    }
+}
+
+/// Cold helper called from an unpatched intra-page direct-link exit stub.
+/// Looks up the same-page target block in `board.jit`, atomically patches
+/// `patch_rx_addr` into `JMP rel32` when eligible (`src_tier == 1 || dst_tier >= 2`
+/// and same `WxArena` half), and returns the target `JitFn` address (or 0 if
+/// not yet compiled so the trampoline returns `EXIT_CONTINUE` to Rust).
+pub(super) unsafe extern "C" fn jit_link_direct(
+    cpu: *mut Cpu,
+    board: *const Board,
+    patch_rx_addr: usize,
+    meta: u64,
+) -> usize {
+    // SAFETY: `cpu` and `board` are valid pointers passed from the link trampoline.
+    unsafe {
+        let cpu = &mut *cpu;
+        let board = &*board;
+        let flags = (meta & 0xff) as u8;
+        let src_tier = ((meta >> 8) & 0xff) as u8;
+        let user = (flags & FLAG_USER) != 0;
+        let target_va = cpu.arch.pc;
+        let page_va = target_va & !4095;
+        let page = if let Some(host) = cpu.tlb.lookup(page_va, Access::Fetch, user) {
+            host
+        } else {
+            match cpu.resolve(target_va, Access::Fetch, user) {
+                Ok(Ok(host)) => host.wrapping_sub((target_va & 4095) as usize),
+                _ => return 0,
+            }
+        };
+        let target_pa = cpu.ram.pa_of_host_ptr(page) + (target_va & 4095);
+        if let Some((func, epoch, dst_tier)) = board.jit.lookup_tier(&cpu.ram, target_pa, flags) {
+            if cpu.jit.code_epoch != epoch {
+                return 0;
+            }
+            if src_tier == 1 || dst_tier >= 2 {
+                board
+                    .jit
+                    .try_patch_direct_jump(patch_rx_addr, func as usize);
+            }
+            return func as usize;
+        }
+        0
+    }
+}
+
+/// Cold helper called on the first `BL`/`BLR` execution when its trailing
+/// 4-byte `ret_rx_off` slot is still `u32::MAX`. Resolves the same-page return
+/// continuation `ret_va`, patches the slot when compiled in the same half, and
+/// returns the resolved `rx_off` (or `u32::MAX` if not yet compiled).
+pub(super) unsafe extern "C" fn jit_patch_rsb_slot(
+    cpu: *mut Cpu,
+    board: *const Board,
+    ret_va: u64,
+    slot_rx_addr: usize,
+    meta: u64,
+) -> u64 {
+    // SAFETY: `cpu` and `board` are valid pointers passed from `BL`/`BLR` code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let board = &*board;
+        let flags = (meta & 0xff) as u8;
+        let src_tier = ((meta >> 8) & 0xff) as u8;
+        let user = (flags & FLAG_USER) != 0;
+        let page_va = ret_va & !4095;
+        let page = if let Some(host) = cpu.tlb.lookup(page_va, Access::Fetch, user) {
+            host
+        } else {
+            match cpu.resolve(ret_va, Access::Fetch, user) {
+                Ok(Ok(host)) => host.wrapping_sub((ret_va & 4095) as usize),
+                _ => return u32::MAX as u64,
+            }
+        };
+        let ret_pa = cpu.ram.pa_of_host_ptr(page) + (ret_va & 4095);
+        if let Some((func, epoch, dst_tier)) = board.jit.lookup_tier(&cpu.ram, ret_pa, flags) {
+            if cpu.jit.code_epoch != epoch {
+                return u32::MAX as u64;
+            }
+            let rx_off = ((func as usize) - board.jit.rx_base()) as u32;
+            if src_tier == 1 || dst_tier >= 2 {
+                board.jit.try_patch_u32_slot(slot_rx_addr, rx_off);
+            }
+            return rx_off as u64;
+        }
+        u32::MAX as u64
     }
 }
 
@@ -2968,5 +3193,149 @@ mod tests {
                 assert_eq!(cpu.sys.elr, 0x4000_0008);
             }
         }
+    }
+
+    #[test]
+    fn jit_direct_link_rsb_and_page_invalidation() {
+        // 1. Nested same-page + cross-page BL/BLR/RET + >4-block same-page chain +
+        //    intentional X30 redirect (RSB mispredict fallback) across T0, T1, T2.
+        let run = |mode: JitMode| {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.x[0] = 32; // outer loop count
+            cpu.x[1] = 0; // accumulator
+            cpu.x[10] = 0x4000_1000; // cross-page callee for BLR
+            cpu.x[11] = 0x4000_0180; // alternate return address for mispredict test
+
+            // Page 0:
+            //   0x000: loop: bl +0x80 (same-page callee_a)
+            //   0x004: blr x10 (cross-page callee_b at 0x4000_1000)
+            //   0x008: subs x0, x0, #1
+            //   0x00c: b.ne -12 (0x000)
+            //   0x010: bl +0x100 (callee_mispredict at 0x110 -> redirects X30 to X11)
+            //   0x014: add x1, x1, #999 (skipped by mispredict!)
+            let main_code = [
+                0x9400_0020u32, // 0x000: bl  +0x80 (0x080)
+                0xd63f_0140,    // 0x004: blr x10 (0x4000_1000)
+                0xf100_0400,    // 0x008: subs x0, x0, #1
+                0x54ff_ffa1,    // 0x00c: b.ne -12 (0x000)
+                0x9400_0040,    // 0x010: bl  +0x100 (0x110)
+                0x910f_9c21,    // 0x014: add x1, x1, #999 (unreachable)
+            ];
+            // 0x080: same-page callee_a: chains through 6 small branches (>MAX_BLOCKS=4)
+            //        forcing direct intra-page exits, nests a cross-page BLR to callee_b
+            //        (exercising 2-deep RSB push/pop), then RET.
+            let callee_a = [
+                0xaa1e_03ec,    // 0x080: mov x12, x30 (save caller LR)
+                0x9100_0421u32, // 0x084: add x1, x1, #1
+                0x1400_0002,    // 0x088: b +8 (0x090)
+                0xd503_201f,    // 0x08c: nop
+                0x9100_0821,    // 0x090: add x1, x1, #2
+                0x1400_0002,    // 0x094: b +8 (0x09c)
+                0xd503_201f,    // 0x098: nop
+                0x9100_0c21,    // 0x09c: add x1, x1, #3
+                0x1400_0002,    // 0x0a0: b +8 (0x0a8)
+                0xd503_201f,    // 0x0a4: nop
+                0x9100_1021,    // 0x0a8: add x1, x1, #4
+                0x1400_0002,    // 0x0ac: b +8 (0x0b4)
+                0xd503_201f,    // 0x0b0: nop
+                0x9100_1421,    // 0x0b4: add x1, x1, #5
+                0x1400_0002,    // 0x0b8: b +8 (0x0c0)
+                0xd503_201f,    // 0x0bc: nop
+                0xd63f_0140,    // 0x0c0: blr x10 (nested call to cross-page callee_b!)
+                0x9100_1821,    // 0x0c4: add x1, x1, #6
+                0xaa0c_03fe,    // 0x0c8: mov x30, x12 (restore LR)
+                0xd65f_03c0,    // 0x0cc: ret
+            ];
+            // 0x110: callee_mispredict: overwrites X30 with X11 (0x4000_0180) and RETs!
+            let callee_mispredict = [
+                0x9100_1c21u32, // 0x110: add x1, x1, #7
+                0xaa0b_03fe,    // 0x114: mov x30, x11
+                0xd65f_03c0,    // 0x118: ret (RSB mispredict -> must land at 0x4000_0180!)
+            ];
+            // 0x180: finish + PSCI poweroff
+            let finish = [
+                0x9100_2c21u32, // 0x180: add x1, x1, #11
+                0xd2b0_8000,    // movz x0, #0x8400, lsl #16
+                0xf280_0100,    // movk x0, #0x0008
+                0xd400_0002,    // hvc  #0
+            ];
+            // Page 1 (0x4000_1000): cross-page callee_b
+            let callee_b = [
+                0x9100_2821u32, // add x1, x1, #10
+                0xd65f_03c0,    // ret
+            ];
+            write_words(&board, 0x4000_0000, &main_code);
+            write_words(&board, 0x4000_0080, &callee_a);
+            write_words(&board, 0x4000_0110, &callee_mispredict);
+            write_words(&board, 0x4000_0180, &finish);
+            write_words(&board, 0x4000_1000, &callee_b);
+            cpu.run(&board);
+            let rsb_warm = cpu.jit.rsb.iter().any(|e| e.meta != 0);
+            (cpu.x[1], rsb_warm)
+        };
+        let (expected, _) = run(JitMode::Off);
+        // 32 * (1+2+3+4+5+10+6 + 10) + 7 + 11 = 32 * 41 + 18 = 1330
+        assert_eq!(expected, 1330);
+        let (t1_val, t1_rsb) = run(JitMode::T1Sync);
+        assert_eq!(t1_val, expected, "T1 direct-link + RSB must match T0");
+        assert!(t1_rsb, "T1 BL/BLR must populate Software RSB");
+        let (t2_val, t2_rsb) = run(JitMode::Sync);
+        assert_eq!(t2_val, expected, "T2 direct-link + RSB must match T0");
+        assert!(t2_rsb, "T2 BL/BLR must populate Software RSB");
+
+        // 2. Verify `try_patch_direct_jump` enforces same-half invariant and idempotency.
+        let ram = Arc::new(Ram::new(0x4000_0000, 64 * 1024).unwrap());
+        let jit = JitCache::with_capacity(Arc::clone(&ram), 1, 64 * 1024).unwrap();
+        let rx_base = jit.rx_base();
+        let half_len = jit.inner.half_len;
+        let pfn = ram.pfn(0x4000_0000).unwrap();
+        ram.mark_code_page(pfn);
+        let pe = ram.page_epoch(pfn);
+        let ic = ram.ic_all_epoch();
+        let f0 = jit
+            .publish(0x4000_0000, 0, pfn, pe, ic, &PATCH_NOP8)
+            .unwrap() as usize;
+        let f1 = jit.publish(0x4000_0004, 0, pfn, pe, ic, &[0xc3]).unwrap() as usize;
+        assert!(
+            jit.try_patch_direct_jump(f0, f1),
+            "same-half patch must succeed"
+        );
+        assert!(
+            !jit.try_patch_direct_jump(f0, f1),
+            "second patch must be rejected (idempotent CAS)"
+        );
+        // Cross-half target must be refused so ping-pong reclaim never leaves dangling links.
+        let f2 = jit
+            .publish(0x4000_0008, 0, pfn, pe, ic, &PATCH_NOP8)
+            .unwrap() as usize;
+        assert!(
+            !jit.try_patch_direct_jump(f2, rx_base + half_len),
+            "cross-half patch must be refused"
+        );
+
+        // 3. Verify `JitState::invalidate_page` clears only target page (incl. TBI) in L1 & RSB.
+        let mut st = JitState::default();
+        let f_dummy = unsafe { code_addr_to_fn(rx_base + 16) };
+        st.l1.insert(0x4000_1000, 0, rx_base, f_dummy);
+        st.l1.insert(0x4000_2000, 0, rx_base, f_dummy);
+        st.rsb[0] = RsbEntry {
+            ret_va: 0xab00_0000_4000_1004,
+            meta: st.l1.epoch_shifted,
+            rx_off: 16,
+        };
+        st.rsb[1] = RsbEntry {
+            ret_va: 0x4000_2004,
+            meta: st.l1.epoch_shifted,
+            rx_off: 16,
+        };
+        st.invalidate_page(0x4000_1000);
+        assert!(st.l1.lookup(0x4000_1000, 0).is_none());
+        assert!(st.l1.lookup(0x4000_2000, 0).is_some());
+        assert_eq!(
+            st.rsb[0].meta, 0,
+            "TBI-tagged RSB entry on flushed page cleared"
+        );
+        assert_ne!(st.rsb[1].meta, 0, "RSB entry on other page preserved");
     }
 }
