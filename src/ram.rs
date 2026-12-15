@@ -3,7 +3,7 @@
 //! Guest memory is accessed exclusively through raw pointers derived from the
 //! mapping's base pointer — never through `&[u8]` or `&mut [u8]` references
 //! spanning live guest RAM — so software-TLB pointers, DMA transfers and
-//! future concurrent vCPU threads never violate Rust's aliasing rules.
+//! concurrent vCPU threads never violate Rust's aliasing rules.
 //!
 //! A per-4 KiB-page atomic bitmap tracks pages that have cached decoded or
 //! translated code; any write (CPU slow path or DMA) clears the bit and

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Bare-metal architectural & SMP litmus suite executed identically on
-// QEMU 8.2.2, armemu T0 (interpreter), and armemu T2 (Cranelift JIT).
+// QEMU TCG and armemu (T0 interpreter, T1/T2 JIT, small-cache, optional KVM).
 //
 // Tests:
 //   1. mmu_pan_tlbi:  stage-1 4K/2M MMU, FEAT_PAN + TLB flush, LDTR bypass,

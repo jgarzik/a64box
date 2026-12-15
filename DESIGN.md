@@ -36,7 +36,7 @@ layer what exists and what it is designed to become.
                         |
          +--------------+---------------+
          |                              |
-  interpreter [exists]         native translation (Cranelift) [exists]
+  interpreter [exists]         native translation (T1 x86-64, T2 Cranelift) [exists]
          |                     W^X code cache, tail chaining, recovery
          +--------------+---------------+
                         |
@@ -81,7 +81,7 @@ Cryptographic Extensions `AES`/`PMULL`/`SHA1`/`SHA256`).
 - **Hot/cold state split.** Architectural registers live in a compact,
   16-byte-aligned `#[repr(C)]` `ArchState` block (800 bytes, with
   compile-time layout assertions) separated from cold debug registers and
-  telemetry, preparing a fixed vCPU pointer ABI for native translation.
+  telemetry, providing a fixed vCPU pointer ABI for native translation.
 - **Shared decode and page cache.** The decoder follows the Arm ARM
   encoding index and turns each word into a typed operation of at most 16
   bytes (enforced at compile time), cached in a bounded 2-way
@@ -140,7 +140,7 @@ advertised only when complete.
 | Feature | Priority |
 |---|---|
 | A64 integer, FP and NEON; EL0/EL1; generic timer | Essential |
-| LSE, CRC32, AES, SHA | Early |
+| LSE, CRC32, AES, SHA | Standard |
 | 16 and 64 KiB granules; FP16; dot product | Product target |
 | Pointer authentication, SVE/SVE2, MTE | Later |
 | AArch32, EL2 nested virtualization | Not planned |
@@ -265,7 +265,7 @@ It does not supply ARM semantics, precise exceptions, the MMU, exclusive
 monitors or a code-cache lifecycle. armemu owns those and uses Cranelift
 as a compiler library, not as a JIT runtime.
 
-Current T2 architecture:
+Translation architecture:
 
 - **Epoch-quiescent ping-pong W^X code cache (`WxArena`).** A bounded
   384 MiB anonymous `memfd_create` arena (or 2 MiB under
@@ -284,9 +284,10 @@ Current T2 architecture:
   `SCTLR_EL1.DZE` (`DZE`), CPU profile (`LSE`, `CRYPTO`), and
   `CNTKCTL_EL1.EL0VCTEN` (`EL0_VCT`). Entries carry `(page_epoch, ic_all_epoch)`
   and check `Ram::is_code_page` so SMC, DMA writes and `IC IALLU*` invalidate
-  stale code immediately. Exact-tagged per-vCPU hotness counters (fixed
-  threshold 64 in production `JitMode::Async`) prevent cold-block
-  modulo collisions before handing an `Arc` of the decoded page to a
+  stale code immediately. Exact-tagged per-vCPU hotness counters (`T1_THRESHOLD = 16`
+  for synchronous T1 compilation, promoting eligible T1 blocks to T2 after 256 hits,
+  or `JIT_THRESHOLD = 64` when T1 is disabled via `ARMEMU_DEBUG=not1`) prevent
+  cold-block modulo collisions before handing an `Arc` of the decoded page to a
   lazily-spawned background worker pool (1–4 threads scaled to spare host cores
   beyond `vcpus`, bounded 512-job queue) without stalling the vCPU.
 - **Zero-prologue persistent-frame T1 ABI & selective T2 promotion (`t1.rs`).**
@@ -384,8 +385,7 @@ Remaining translation work:
   multi-register `TBL`, saturating shifts, `FMIN`/`FMAX`) only if `fb_top`
   profiling shows material guest time spent in them.
 - **Optional persistent cache.** Only if profiling on cold-heavy workloads
-  warrants it; `experiments/` compares direct x86-64 emission against Cranelift
-  on register-only blocks.
+  warrants it.
 
 Host features change performance, never guest-visible behaviour. Detect
 them at run time and test each fallback on Intel and AMD. BMI2, LZCNT,

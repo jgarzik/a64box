@@ -1,4 +1,4 @@
-//! Shared helpers and tiny AArch64 bare-metal `Image` builder for TL2 tests.
+//! Shared helpers and tiny AArch64 bare-metal `Image` builder for integration tests.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -287,7 +287,7 @@ impl Asm {
     }
 }
 
-/// Convenience helper matching the legacy `tests/boot.rs` minimal image.
+/// Convenience helper building a minimal bare-metal image that prints `text` and powers off.
 pub fn hello_image(text: &[u8]) -> Vec<u8> {
     let mut a = Asm::new();
     a.print_str(text);

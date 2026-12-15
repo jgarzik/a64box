@@ -81,10 +81,7 @@ fn build_smp_atomic_image(use_lse: bool, iters: u16) -> Vec<u8> {
     let vcpu0_pos = a.pos();
     let rel = (vcpu0_pos as i32) - (branch_vcpu0 as i32);
     a.patch(branch_vcpu0, 0xb400_0000 | (((rel as u32) & 0x7ffff) << 5)); // cbz x0
-    let wait_lp = a.pos();
-    a.emit(0xc8df_fd42); // ldar x2, [x10] -> wait, we want [x10 + 8]!
-    // Use x11 = x10 + 8 before wait loop.
-    a.patch(wait_lp, 0x9100_214b); // add x11, x10, #8
+    a.emit(0x9100_214b); // add x11, x10, #8
     let poll_lp = a.pos();
     a.emit(0xc8df_fd62); // ldar x2, [x11]
     a.cmp_imm(2, 3);

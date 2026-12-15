@@ -158,16 +158,14 @@ tools/bench-pg ~/.cache/armemu/ubuntu-26.04 --runs 2 --json-out pg-results.json
 
 | Workload | Measures |
 |---|---|
-| Kernel and OS boot | Time to defined guest readiness |
 | SPEC CPU, open CPU suites | Sustained integer and FP performance |
-| Kernel, GCC/LLVM and Rust builds | CI wall time |
-| PostgreSQL pgbench, Redis | Server throughput and contention |
-| STREAM, pointer chasing, lmbench | Memory throughput and latency |
+| Kernel, GCC/LLVM and Rust builds | Large-project CI wall time |
+| Redis | In-memory server throughput and latency |
+| STREAM, lmbench | Memory bandwidth and OS micro-latency |
 | hackbench, futex tests | Scheduling and SMP scaling |
-| OpenSSL speed, vector kernels | Crypto and SIMD |
-| fio, iperf3 | Storage and network |
+| iperf3 | High-rate network throughput |
 | Concurrent VM boots and builds | Density and aggregate throughput |
-| stress-ng, mixed server load | Soak reliability and resource bounds |
+| stress-ng, mixed server load | Multi-day soak reliability and resource bounds |
 
 Scale from 1 to 32 vCPUs where the host allows. For engine work, also
 record host instructions and cycles per guest instruction, compile latency,

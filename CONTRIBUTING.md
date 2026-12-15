@@ -74,8 +74,8 @@ and the host-to-guest PostgreSQL E2E harness `tools/bench-pg` (requires host
 `tools/boot-live` is the full-system acceptance test. It boots the Ubuntu
 live ISO as a VirtIO disk through systemd and passes when the installer's
 first screen appears on the serial console with no failed unit. It takes
-about half an hour, too long for CI, so run it before a change to
-translation, exceptions or devices is merged:
+several minutes and requires the Ubuntu live ISO, too heavy for CI, so run it
+before a change to translation, exceptions or devices is merged:
 
 ```bash
 tools/boot-live target/boot ubuntu-26.04.1-live-server-arm64.iso
@@ -84,12 +84,6 @@ tools/boot-live target/boot ubuntu-26.04.1-live-server-arm64.iso
 Pass `--engine qemu` to run the same boot on the reference emulator. A unit
 that fails on armemu and not on QEMU is an emulation bug, however much it
 looks like a timeout.
-
-The translation experiment lives in its own crate with its own lock file.
-
-```bash
-cargo run --release --locked --manifest-path experiments/Cargo.toml
-```
 
 ## Debugging
 
@@ -121,8 +115,8 @@ cargo run --release --locked --manifest-path experiments/Cargo.toml
 
 - Keep commits small and bisectable. Each one builds and passes the checks.
 - Keep `unsafe` ring-fenced to five boundaries: guest RAM raw-pointer access
-  (`ram.rs`, `cpu/mmu.rs`, `cpu/cache.rs`), W^X JIT emission/dispatch/helpers
-  (`cpu/jit/mod.rs`), host x86-64 ISA asm (`cpu/crypto.rs`, `cpu/fp.rs`,
+  (`ram.rs`, `cpu/mmu.rs`, `cpu/cache.rs`, `cpu/mod.rs`), W^X JIT
+  emission/dispatch/helpers (`cpu/jit/mod.rs`, `cpu/mod.rs`), host x86-64 ISA asm (`cpu/crypto.rs`, `cpu/fp.rs`,
   `cpu/exec.rs`), Linux syscalls (`cpu/kvm/mod.rs`, `io_uring.rs`, `console.rs`, `loader.rs`,
   `dev/net_tap.rs`, `dev/net_user.rs`, `dev/virtio.rs`), and DMA scatter-gather
   (`dev/virtio.rs`, `dev/qcow2.rs`). Keep decoders, lifters, and pure device

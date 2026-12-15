@@ -6,7 +6,7 @@ heavy `fork`/`exec`, cold-code churn, dynamic linking, SMP compilation, signals,
 `mmap`/`mprotect`, git, compression, crypto, SQLite, and Python3:
   1. ci_c_build_test:     Generate 32-unit C project + pthreads/signals/mmap test suite,
                           parallel `make -jN` with `gcc -O2`, link & verify digest
-  2. ci_git_zstd_tar:     120-commit git repo (branches, merges, diffs, `git fsck`)
+  2. ci_git_zstd_tar:     100-commit git repo (branches, merges, diffs, `git fsck`)
                           + `tar | zstd` round-trip SHA-256 verification
   3. ci_openssl_sqlite_py: OpenSSL keygen/sign/verify/enc, SQLite 40k-row OLTP+join
                           digest, and Python3 AST/JSON/zlib workload

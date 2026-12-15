@@ -232,7 +232,7 @@ pub struct Cpu {
     pub sys: Sys,
     /// Bounded physical-page cache of decoded A64 instructions.
     pub(super) decode_cache: DecodeCache,
-    /// Per-vCPU JIT L1 cache, hotness counters, and reusable Cranelift compiler.
+    /// Per-vCPU JIT L1 cache, software RSB, hotness counters, and reusable compilers.
     pub(super) jit: jit::JitState,
     /// Shared guest RAM owned alongside the TLB so cached host pointers
     /// can never outlive the underlying mapping.
