@@ -371,12 +371,13 @@ impl Vcpu {
         self.fills += 1;
         true
     }
-    fn execute(&mut self, cpu: &Cpu, entry: usize, t2: bool) -> Result<Regs> {
+    fn execute(&mut self, cpu: &Cpu, code: std::ops::Range<usize>, t2: bool) -> Result<Regs> {
+        let region = BASE + code.start as u64..BASE + code.end as u64;
         let mut r = Regs {
             rip: if self.reload { BASE } else { BASE + CALL },
             rflags: 2,
             rsp: BASE + ROOT as u64,
-            r11: BASE + entry as u64,
+            r11: region.start,
             r12: STATE,
             r13: self.window,
             rsi: self.window,
@@ -422,10 +423,16 @@ impl Vcpu {
             let frame = (r.rsp - BASE) as usize;
             let mut s = Special::default();
             ioctl(&self.fd, KVM_GET_SREGS, &raw mut s as usize)?;
-            if self.get(frame) & !2 != 0
-                || self.get(frame + 8) < BASE
-                || self.get(frame + 8) >= STATE
-            {
+            // Only T2's fixed byte probe has a return address for FAIL.
+            // T1 faults directly on the access in the selected alias.
+            let rip = self.get(frame + 8);
+            let error = self.get(frame);
+            let expected = if t2 {
+                rip == PROBE_ADDR && error == 0
+            } else {
+                region.contains(&rip) && error == if s.cr2 >= WRITE { 2 } else { 0 }
+            };
+            if !expected || s.cr2 >= 2 * WRITE {
                 return Err(Error::other(format!(
                     "unexpected monitor fault at {:#x}",
                     s.cr2
@@ -433,7 +440,7 @@ impl Vcpu {
             }
             if self.fills - initial_fills > 16 || !self.fill(cpu, s.cr2) {
                 let recover = if t2 { BASE + FAIL as u64 } else { r.r15 };
-                if !(BASE..STATE).contains(&recover) {
+                if !t2 && !region.contains(&recover) {
                     return Err(Error::other("invalid recovery address"));
                 }
                 self.put(frame + 8, recover);
@@ -456,14 +463,16 @@ fn hardware_fault_and_retry() {
     let cpu = Cpu::new(ram.clone(), 0, 0);
     let mut v = create(ram, 1).unwrap().pop().unwrap();
     // mov eax,[0x40000000]; add eax,42; mov [0x40000000+WRITE],eax; ret
-    v.bytes(
-        START,
-        &[
-            0xa1, 0, 0, 0, 0x40, 0, 0, 0, 0, 0x83, 0xc0, 42, 0xa3, 0, 0, 0, 0x40, 0, 0x40, 0, 0,
-            0xc3,
-        ],
-    );
-    assert_eq!(v.execute(&cpu, START, false).unwrap().rax, 42);
+    let code = [
+        0xa1, 0, 0, 0, 0x40, 0, 0, 0, 0, 0x83, 0xc0, 42, 0xa3, 0, 0, 0, 0x40, 0, 0x40, 0, 0, 0xc3,
+    ];
+    v.bytes(START, &code);
+    let region = START..START + code.len();
+    assert_eq!(v.execute(&cpu, region.clone(), false).unwrap().rax, 42);
     assert_eq!(cpu.ram.read_u64(RAM_BASE), Some(42));
     assert_eq!(v.fills, 2);
+    // A fault in T2 code outside the call to PROBE must never return
+    // through FAIL, even if the fault address lies in the ARM window.
+    v.reset();
+    assert!(v.execute(&cpu, region, true).is_err());
 }

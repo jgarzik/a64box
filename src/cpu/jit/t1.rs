@@ -2889,6 +2889,21 @@ impl T1Env<'_> {
                 self.a.add_ri(true, Reg::Rdx, run.pre_off as i32);
             }
         }
+        // In KVM the first store itself can fault after the span checks.
+        // Allocate its sources now so neither read can evict a dirty slot
+        // between the recovery snapshot and the faulting instruction.
+        if self.shadow && run.is_write {
+            let sources = match run.items[0].op {
+                T1MemRunOp::Store { rt, .. } => [rt, 31],
+                T1MemRunOp::StorePair { rt, rt2, .. } => [rt, rt2],
+                _ => unreachable!(),
+            };
+            for r in sources {
+                if r != 31 {
+                    self.cache.get(self.a, r, None);
+                }
+            }
+        }
         // Snapshot `RegCache` AFTER `emit_base` (which may load `run.rn` and evict
         // an older slot) so `MemRunMiss` flushes the exact live registers at `miss_lbl`.
         let cache_before = self.cache;

@@ -13,7 +13,7 @@ armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB]
        [-device virtio-blk-device,drive=ID | virtio-net-device,netdev=ID[,mac=...]
         | virtio-rng-device]
        [-machine virt] [-cpu cortex-a57|neoverse-n1] [-smp 1..=8] [-nographic]
-       [--version] [--help]
+       [-accel tcg|kvm | -enable-kvm] [--version] [--help]
 ```
 
 | Option | Meaning |

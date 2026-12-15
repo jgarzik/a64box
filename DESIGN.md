@@ -208,6 +208,7 @@ Recycling occurs between runs. Short first runs and excessive faults
 disable the region in async mode until cache replacement.
 
 The first memory base register selects an aligned 64 TiB ARM VA range.
+For a literal load the PC-relative target selects the range.
 The generated code subtracts that base and checks the entire access span
 before using a low-canonical read or write alias. The walker gets the full
 original VA, including any top byte. A validated RAM block can fill a
@@ -217,7 +218,9 @@ are outside both ranges and unmapped in the monitor itself.
 
 On a miss, the monitor's x86 #PF gate halts. The host either fills the
 mapping and retries via IRETQ or redirects to a precise cold exit. T1
-keeps a recovery label in r15. T2 probes the alias before any side
+keeps a recovery label in r15. Both the faulting instruction and recovery
+label must lie in the active region. T2 faults are accepted only at the
+fixed read probe, which checks the alias before any side
 effect and reuses its fault epilogue. A fused span fits in one page,
 so a miss precedes its first effect. T0 handles MMIO, ARM aborts and
 cross-page accesses at the first pending instruction. No Rust host

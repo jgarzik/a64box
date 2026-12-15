@@ -883,19 +883,19 @@ impl Cpu {
     }
 
     /// Like [`Self::decode_page`], returning an [`Arc`] clone of the decoded page
-    /// together with `(code_epoch, page_epoch, ic_all_epoch)`.
-    ///
-    /// # Safety
-    /// `page` must point to a valid 4 KiB page inside `self.ram`.
-    pub(super) unsafe fn decode_page_arc(
+    /// together with `(code_epoch, page_epoch, ic_all_epoch)` for a RAM PFN.
+    pub(super) fn decode_page_arc(
         &mut self,
         board: &Board,
-        page: *mut u8,
+        pfn: usize,
     ) -> (Arc<[decode::Insn; 1024]>, u64, u64, u64) {
-        let pfn = self.ram.pfn_of_host_ptr(page);
+        let page = self.ram.page_ptr_by_pfn(pfn).expect("fetch TLB RAM page");
         if let Some(hit) = self.decode_cache.lookup_arc(&self.ram, pfn) {
             return hit;
         }
+        // A refill can evict the page backing the raw fetch pointer, even
+        // when the caller only needs a decoded page for compilation.
+        self.fetch_page.va = EMPTY_FETCH;
         self.ensure_code_page_marked(board, page, pfn);
         // SAFETY: `page` is a valid 4 KiB page inside `self.ram` matching `pfn`,
         // and `ensure_code_page_marked` just marked `pfn` and shot down remote Write-TLBs.
@@ -954,9 +954,7 @@ impl Cpu {
                 return JitLookup::Cold;
             }
         }
-        // SAFETY: `page` is a valid 4 KiB page inside `self.ram`.
-        let (insns_arc, code_epoch, page_epoch, ic_all) =
-            unsafe { self.decode_page_arc(board, page) };
+        let (insns_arc, code_epoch, page_epoch, ic_all) = self.decode_page_arc(board, pfn);
         self.fetch_page = FetchPage {
             va: page_va,
             user,
@@ -1268,7 +1266,7 @@ impl Cpu {
                                         || self.jit.mode != jit::JitMode::Async)
                                     && let Some(mut v) = self.kvm.take()
                                 {
-                                    let result = v.dispatch(self, tier);
+                                    let result = v.dispatch(self, board, tier);
                                     self.kvm = Some(v);
                                     match result {
                                         Ok(status) => status,

@@ -981,8 +981,11 @@ pub(super) struct LiftEnv<'a, 'b> {
     n_rsb_slots: usize,
     /// Whether this region contains a `RET` (`BranchReg { link: false, rn: 30 }`).
     has_ret: bool,
-    /// Non-zero when direct linking and RSB slot patching are enabled.
+    /// Use the monitor address windows and return misses to the host.
     shadow: bool,
+    /// Reject shadow code if lowering needs a host call other than a memory miss.
+    needs_host: bool,
+    /// Whether direct linking and RSB slot patching are enabled.
     enable_linking: bool,
     _marker: std::marker::PhantomData<&'b ()>,
 }
@@ -1046,8 +1049,19 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         args: &[Value],
     ) -> Value {
         if self.shadow {
-            // Only slow-memory calls are possible in the selected regions.
-            // Reuse their precise fault epilogue and retry in T0 outside KVM.
+            // Only memory misses have a precise fault epilogue for T0 retry.
+            // Fail compilation if another lowering starts using a host helper.
+            self.needs_host |= ![
+                jit_load_slow as *const () as usize,
+                jit_store_slow as *const () as usize,
+                jit_ldp_slow as *const () as usize,
+                jit_stp_slow as *const () as usize,
+                jit_vload_slow as *const () as usize,
+                jit_vstore_slow as *const () as usize,
+                jit_vldp_slow as *const () as usize,
+                jit_vstp_slow as *const () as usize,
+            ]
+            .contains(&ptr);
             return self.b.ins().iconst(I64, super::STATUS_FAULT as i64);
         }
         if let Some(stub) = super::preserve_all_stub(ptr) {
@@ -1067,6 +1081,10 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
 
     #[inline]
     pub(super) fn emit_helper_void(&mut self, sig_kind: HelperSig, ptr: usize, args: &[Value]) {
+        if self.shadow {
+            self.needs_host = true;
+            return;
+        }
         if let Some(stub) = super::preserve_all_stub(ptr) {
             let sig = self.pa_sig(args.len());
             let f = self.b.ins().iconst(I64, stub as i64);
@@ -3290,7 +3308,11 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             }
             return;
         }
-        let code = if let Some(t_idx) = target_idx {
+        // Shadow regions truncate the page at the loop edge. The sentinel
+        // says nothing about whether the real successor can run in the JIT.
+        let code = if self.shadow {
+            EXIT_CONTINUE
+        } else if let Some(t_idx) = target_idx {
             if !is_lifted(insns[t_idx], self.flags) {
                 EXIT_FALLBACK
             } else {
@@ -5320,6 +5342,7 @@ impl Compiler {
                 n_rsb_slots: 0,
                 has_ret: false,
                 shadow: self.shadow,
+                needs_host: false,
                 enable_linking: link_tramp != 0,
                 _marker: std::marker::PhantomData,
             };
@@ -5543,6 +5566,9 @@ impl Compiler {
             n_rsb_slots = env.n_rsb_slots;
             env.b.seal_all_blocks();
             env.b.finalize(isa.frontend_config());
+            if env.needs_host {
+                return None;
+            }
         }
 
         self.ctx
