@@ -241,6 +241,9 @@ pub struct Cpu {
     pub(super) ram_code_epoch: *const std::sync::atomic::AtomicU64,
     /// Reservation marked by the last exclusive load.
     pub(super) exclusive: Option<Exclusive>,
+    /// Warm `Ram::excl_monitors` bucket where this vCPU's holder bit is currently set
+    /// (cleared lazily at `poll()`/`wait()`/`run()` exit when `exclusive.is_none()`).
+    pub(super) excl_held_slot: Option<usize>,
     /// Deferred synchronous fault recorded by a JIT slow-memory helper.
     pub(super) pending_fault: Option<Fault>,
     /// Last cross-vCPU TLB/IC shootdown epoch applied to this vCPU.
@@ -316,6 +319,7 @@ impl Cpu {
             ram,
             ram_code_epoch,
             exclusive: None,
+            excl_held_slot: None,
             pending_fault: None,
             tlb_epoch: 0,
             pending_tlb_ack: 0,
@@ -689,8 +693,21 @@ impl Cpu {
         self.wait_tlb_ack(board, target, None);
     }
 
+    /// Releases this vCPU's warm `LDXR` holder bit if no exclusive reservation
+    /// is currently live (called lazily on `poll`, `WFI`, and vCPU exit so hot
+    /// LL/SC loops never bounce holder bits while idle buckets return to fast LSE).
+    #[inline]
+    pub(super) fn release_idle_excl_holder(&mut self) {
+        if self.exclusive.is_none()
+            && let Some(slot) = self.excl_held_slot.take()
+        {
+            self.ram.excl_release_holder(slot, self.vcpu_index());
+        }
+    }
+
     fn poll(&mut self, board: &Board) {
         self.countdown = POLL_INTERVAL;
+        self.release_idle_excl_holder();
         self.sync_tlb(board);
         let now = board.clock.now();
         let el = self.arch.el;
@@ -891,6 +908,8 @@ impl Cpu {
         self.tlb_epoch = board.register_vcpu(vcpu);
         board.set_active_asid(vcpu, self.regime.asid());
         let stop = self.run_loop(board);
+        self.exclusive = None;
+        self.release_idle_excl_holder();
         self.wait_pending_tlbi(board);
         self.report_final(board);
         if self.timer_state != [false; 2] {

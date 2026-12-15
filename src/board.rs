@@ -159,6 +159,9 @@ struct VcpuWake {
     low_has_global: AtomicBool,
     active_asid: AtomicU16,
     tlb_seen: AtomicU64,
+    /// `slot_idx + 1` while this vCPU is executing an LSE fast-path atomic on
+    /// `Ram::excl_monitors[slot_idx]`, or `0` otherwise. L1-private in steady state.
+    lse_slot: AtomicU64,
     thread: Mutex<Option<Thread>>,
     power: Mutex<CpuPower>,
     power_cv: Condvar,
@@ -173,6 +176,7 @@ impl VcpuWake {
             low_has_global: AtomicBool::new(false),
             active_asid: AtomicU16::new(0),
             tlb_seen: AtomicU64::new(0),
+            lse_slot: AtomicU64::new(0),
             thread: Mutex::new(None),
             power: Mutex::new(if initially_on {
                 CpuPower::On
@@ -382,6 +386,45 @@ impl Board {
                     Ordering::Release
                 },
             );
+        }
+    }
+
+    /// Marks `vcpu` as entering the lock-free LSE fast path on `excl_monitors[slot_idx]`
+    /// with `SeqCst` ordering so concurrent `LDXR` either drains this op or forces slow path.
+    #[inline]
+    pub fn enter_lse(&self, vcpu: usize, slot_idx: usize) {
+        if self.wakes.len() > 1
+            && let Some(wake) = self.wakes.get(vcpu)
+        {
+            wake.lse_slot.swap((slot_idx + 1) as u64, Ordering::SeqCst);
+        }
+    }
+
+    /// Clears `vcpu`'s fast-path LSE indicator after the native atomic completes.
+    #[inline]
+    pub fn exit_lse(&self, vcpu: usize) {
+        if self.wakes.len() > 1
+            && let Some(wake) = self.wakes.get(vcpu)
+        {
+            wake.lse_slot.store(0, Ordering::Release);
+        }
+    }
+
+    /// Waits for any sibling vCPU already in the fast-path LSE window on
+    /// `excl_monitors[slot_idx]` to finish before `LDXR` samples guest RAM.
+    #[inline]
+    pub fn wait_lse_slot(&self, exclude_vcpu: usize, slot_idx: usize) {
+        if self.wakes.len() <= 1 {
+            return;
+        }
+        let target = (slot_idx + 1) as u64;
+        for (i, wake) in self.wakes.iter().enumerate() {
+            if i == exclude_vcpu {
+                continue;
+            }
+            while wake.lse_slot.load(Ordering::Acquire) == target {
+                std::hint::spin_loop();
+            }
         }
     }
 

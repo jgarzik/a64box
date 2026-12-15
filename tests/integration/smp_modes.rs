@@ -156,11 +156,12 @@ fn smp_4vcpu_llsc_and_lse_counters_and_stats_exact_across_tiers() {
 /// - vCPU 0 brings up vCPU 1, runs `LDAXR x6, [target]` (sees `0xAAAA`),
 ///   sets `[0x4010_0100] = 1` (go), spins until `[0x4010_0108] == 1` (done).
 /// - vCPU 1 spins for `go == 1`, atomically transitions `[target]`:
-///   `0xAAAA -> 0xBBBB -> 0xAAAA` via LL/SC, sets `done = 1`, calls `PSCI_CPU_OFF`.
+///   `0xAAAA -> 0xBBBB -> 0xAAAA` via LL/SC (`use_lse = false`) or LSE `SWPAL`
+///   (`use_lse = true`), sets `done = 1`, calls `PSCI_CPU_OFF`.
 /// - vCPU 0 then runs `STLXR w7, x8, [target]` (writing `0xCCCC`) and prints
 ///   `w7` (must be `1` = failed, NEVER `0` = ABA corruption!) and final `[target]`
 ///   (must remain `0xAAAA`).
-fn build_llsc_aba_image() -> Vec<u8> {
+fn build_llsc_aba_image(use_lse: bool) -> Vec<u8> {
     let mut a = Asm::new();
     // Base 0x4010_0000: +0x000 target, +0x100 go, +0x108 done.
     a.mov_imm64(10, 0x4010_0000);
@@ -220,21 +221,29 @@ fn build_llsc_aba_image() -> Vec<u8> {
     let gback = (wait_go as i32) - (a.pos() as i32);
     a.b_cond_rel(0x1, gback);
 
-    // Transition A (0xAAAA) -> B (0xBBBB) via LL/SC
-    a.movz(4, 0xBBBB, 0);
-    let ab = a.pos();
-    a.emit(0xc85f_fd42); // ldaxr x2, [x10]
-    a.emit(0xc803_fd44); // stlxr w3, x4, [x10]
-    let ab_back = (ab as i32) - (a.pos() as i32);
-    a.cbnz_rel(3, ab_back);
+    if use_lse {
+        // Transition A -> B -> A via LSE SWPAL while vCPU 0 holds LDAXR.
+        a.movz(4, 0xBBBB, 0);
+        a.emit(0xf8e4_8142); // swpal x4, x2, [x10]
+        a.movz(4, 0xAAAA, 0);
+        a.emit(0xf8e4_8142); // swpal x4, x2, [x10]
+    } else {
+        // Transition A (0xAAAA) -> B (0xBBBB) via LL/SC
+        a.movz(4, 0xBBBB, 0);
+        let ab = a.pos();
+        a.emit(0xc85f_fd42); // ldaxr x2, [x10]
+        a.emit(0xc803_fd44); // stlxr w3, x4, [x10]
+        let ab_back = (ab as i32) - (a.pos() as i32);
+        a.cbnz_rel(3, ab_back);
 
-    // Transition B (0xBBBB) -> A (0xAAAA) via LL/SC
-    a.movz(4, 0xAAAA, 0);
-    let ba = a.pos();
-    a.emit(0xc85f_fd42); // ldaxr x2, [x10]
-    a.emit(0xc803_fd44); // stlxr w3, x4, [x10]
-    let ba_back = (ba as i32) - (a.pos() as i32);
-    a.cbnz_rel(3, ba_back);
+        // Transition B (0xBBBB) -> A (0xAAAA) via LL/SC
+        a.movz(4, 0xAAAA, 0);
+        let ba = a.pos();
+        a.emit(0xc85f_fd42); // ldaxr x2, [x10]
+        a.emit(0xc803_fd44); // stlxr w3, x4, [x10]
+        let ba_back = (ba as i32) - (a.pos() as i32);
+        a.cbnz_rel(3, ba_back);
+    }
 
     // Signal done ([0x4010_0108] = 1) and power off vCPU 1.
     a.add_imm(12, 10, 0x108);
@@ -248,28 +257,37 @@ fn build_llsc_aba_image() -> Vec<u8> {
 #[test]
 fn smp_llsc_rejects_aba_intervening_writes_across_tiers() {
     let dir = TempDir::new("smp-llsc-aba");
-    let img = dir.write("aba.img", &build_llsc_aba_image());
+    let img_llsc = dir.write("aba-llsc.img", &build_llsc_aba_image(false));
+    let img_lse = dir.write("aba-lse.img", &build_llsc_aba_image(true));
     let expected = "0000000000000001\n000000000000aaaa\n";
-    for mode in ["nojit", "t1-sync", "jit-sync", "jit-sync,small-cache"] {
-        let out = armemu_env(
-            &[
-                "-m",
-                "128",
-                "-smp",
-                "2",
-                "-cpu",
-                "cortex-a57",
-                "-kernel",
-                img.to_str().unwrap(),
-            ],
-            &[("ARMEMU_DEBUG", mode)],
-            Duration::from_secs(30),
-        );
-        assert!(out.status.success(), "ABA mode {mode} failed: {out:?}");
-        assert_eq!(
-            String::from_utf8(out.stdout).unwrap(),
-            expected,
-            "LL/SC ABA violation in {mode}: STXR succeeded despite intervening A->B->A write!"
-        );
+    for (cpu, img, label) in [
+        ("cortex-a57", &img_llsc, "LL/SC"),
+        ("neoverse-n1", &img_lse, "LSE+LL/SC"),
+    ] {
+        for mode in ["nojit", "t1-sync", "jit-sync", "jit-sync,small-cache"] {
+            let out = armemu_env(
+                &[
+                    "-m",
+                    "128",
+                    "-smp",
+                    "2",
+                    "-cpu",
+                    cpu,
+                    "-kernel",
+                    img.to_str().unwrap(),
+                ],
+                &[("ARMEMU_DEBUG", mode)],
+                Duration::from_secs(30),
+            );
+            assert!(
+                out.status.success(),
+                "{label} ABA mode {mode} failed: {out:?}"
+            );
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap(),
+                expected,
+                "{label} ABA violation in {mode}: STXR succeeded despite intervening A->B->A write!"
+            );
+        }
     }
 }
