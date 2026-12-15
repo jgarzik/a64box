@@ -713,6 +713,7 @@ impl JitCache {
             store_miss: tramp_base + offs.store_miss_off,
             ldp_miss: tramp_base + offs.ldp_miss_off,
             stp_miss: tramp_base + offs.stp_miss_off,
+            cache_maint: tramp_base + offs.cache_maint_off,
         };
         Ok(Self {
             inner: Arc::new(JitInner {
@@ -1901,6 +1902,43 @@ pub(super) unsafe extern "C" fn jit_clock_now(board: *const Board) -> u64 {
     unsafe { (*board).clock.now() }
 }
 
+/// Cold helper: EL1 `DC CVAC`/`DC CVAU`/`DC CIVAC` (`is_ic == 0`) or
+/// `IC IVAU` (`is_ic != 0`). Returns `STATUS_OK`, `STATUS_FAULT`, or
+/// `STATUS_SMC` (when `IC IVAU` invalidated a code page or broadcast `CodeSync`).
+pub(super) unsafe extern "C" fn jit_cache_maint_slow(
+    cpu: *mut Cpu,
+    board: *const Board,
+    va: u64,
+    is_ic: u64,
+) -> u64 {
+    // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
+    unsafe {
+        let cpu = &mut *cpu;
+        let board = &*board;
+        let pa = match cpu.cache_maint_pa(board, va, false) {
+            Ok(pa) => pa,
+            Err(fault) => {
+                cpu.pending_fault = Some(fault);
+                return STATUS_FAULT;
+            }
+        };
+        if is_ic != 0 {
+            let invalidated = cpu.ram.invalidate_code_range(pa & !4095, 4096);
+            let ep = cpu.ram.code_epoch();
+            if invalidated || board.code_sync_needed(ep) {
+                if let Some(pfn) = cpu.ram.pfn(pa) {
+                    cpu.decode_cache.invalidate_pfn(pfn);
+                }
+                cpu.invalidate_fetch();
+                cpu.shootdown_tlb(board, crate::board::TlbOp::CodeSync);
+                board.mark_code_synced(ep);
+                return STATUS_SMC;
+            }
+        }
+        STATUS_OK
+    }
+}
+
 /// Cold helper: slow `DC ZVA` (Write-TLB miss, code page SMC, or MMIO/abort).
 pub(super) unsafe extern "C" fn jit_dc_zva_slow(
     cpu: *mut Cpu,
@@ -2423,9 +2461,11 @@ pub(super) unsafe extern "C" fn jit_lazy_nzcv(cpu: *mut Cpu, tag: u64, a: u64, b
 /// helpers' `rax` to `[cpu + OFF_HELPER_RET]`, and restores every register.
 /// Calling these stubs with `CallConv::PreserveAll` (`NO_CLOBBERS`) lets
 /// Cranelift keep all 14 GPRs and 16 XMMs live across cold TLB/FP miss paths.
+const PRESERVE_ALL_COUNT: usize = 24;
+
 struct PreserveAllTable {
     _arena: WxArena,
-    entries: [(usize, usize); 23],
+    entries: [(usize, usize); PRESERVE_ALL_COUNT],
 }
 
 static PRESERVE_ALL_TRAMPS: OnceLock<PreserveAllTable> = OnceLock::new();
@@ -2433,7 +2473,7 @@ static PRESERVE_ALL_TRAMPS: OnceLock<PreserveAllTable> = OnceLock::new();
 fn preserve_all_table() -> &'static PreserveAllTable {
     PRESERVE_ALL_TRAMPS.get_or_init(|| {
         use x64_asm::{Asm, Reg};
-        let helpers: [(usize, bool); 23] = [
+        let helpers: [(usize, bool); PRESERVE_ALL_COUNT] = [
             (jit_load_slow as *const () as usize, true),
             (jit_store_slow as *const () as usize, true),
             (jit_ldp_slow as *const () as usize, true),
@@ -2443,6 +2483,7 @@ fn preserve_all_table() -> &'static PreserveAllTable {
             (jit_vldp_slow as *const () as usize, true),
             (jit_vstp_slow as *const () as usize, true),
             (jit_dc_zva_slow as *const () as usize, true),
+            (jit_cache_maint_slow as *const () as usize, true),
             (jit_patch_rsb_slot as *const () as usize, true),
             (jit_ldxr as *const () as usize, true),
             (jit_stxr as *const () as usize, true),
@@ -2511,7 +2552,7 @@ fn preserve_all_table() -> &'static PreserveAllTable {
         a.call_reg(Reg::R11);
         a.jmp(restore_tail);
 
-        let mut stub_offs = [0usize; 23];
+        let mut stub_offs = [0usize; PRESERVE_ALL_COUNT];
         for (i, &(helper_ptr, has_ret)) in helpers.iter().enumerate() {
             stub_offs[i] = a.pos();
             a.push(Reg::R11);
@@ -2528,7 +2569,7 @@ fn preserve_all_table() -> &'static PreserveAllTable {
         }
         std::sync::atomic::fence(Ordering::Release);
         let rx_base = arena.rx.as_ptr() as usize;
-        let mut entries = [(0usize, 0usize); 23];
+        let mut entries = [(0usize, 0usize); PRESERVE_ALL_COUNT];
         for (i, &(helper_ptr, _)) in helpers.iter().enumerate() {
             entries[i] = (helper_ptr, rx_base + stub_offs[i]);
         }
@@ -4334,6 +4375,159 @@ mod tests {
             assert!(!t1::is_lifted(insn, 0));
             assert!(!lift::is_lifted(insn, 0));
         }
+    }
+
+    #[test]
+    fn t1_and_t2_el1_cache_maint_dc_cvau_ic_ivau_match_t0_and_fault_precisely() {
+        use super::super::sysreg::{DC_CIVAC, DC_CVAC, DC_CVAU, IC_IVAU};
+        let enc_sys = |k: u16, rt: u32| -> u32 { 0xd500_0000 | ((k as u32) << 5) | rt };
+        for k in [DC_CVAC, DC_CVAU, DC_CIVAC, IC_IVAU] {
+            let insn = super::super::decode::decode(enc_sys(k, 0));
+            assert!(t1::is_lifted(insn, 0), "T1 must lift EL1 {k:#x}");
+            assert!(lift::is_lifted(insn, 0), "T2 must lift EL1 {k:#x}");
+            assert!(
+                !t1::is_lifted(insn, FLAG_USER),
+                "T1 must not lift EL0 {k:#x}"
+            );
+            assert!(
+                !lift::is_lifted(insn, FLAG_USER),
+                "T2 must not lift EL0 {k:#x}"
+            );
+        }
+
+        // 1. Self-looping DC CVAU + IC IVAU over a 4 KiB page + SMC patch of a target
+        //    function at 0x4000_2000 must match T0 bit-for-bit across T0, T1, and T2.
+        let run_smc = |mode: JitMode| -> (u64, u64) {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            // Target function at 0x4000_2000 initially returns x0 = 11.
+            write_words(
+                &board,
+                0x4000_2000,
+                &[
+                    0xd280_0160, // mov x0, #11
+                    0xd65f_03c0, // ret
+                ],
+            );
+            // Main program at 0x4000_0000:
+            //   bl 0x4000_2000 (x10 = 11)
+            //   patch 0x4000_2000 to `mov x0, #42` (0xd280_0540)
+            //   loop 64x `dc cvau` + `ic ivau` over [0x4000_2000, 0x4000_3000)
+            //   isb
+            //   bl 0x4000_2000 (x11 = 42)
+            let prog = [
+                0x9400_0800, // bl +0x2000 (0x4000_2000)
+                0xaa00_03ea, // mov x10, x0
+                0x5280_a803, // movz w3, #0x0540
+                0x72ba_5003, // movk w3, #0xd280, lsl #16 -> 0xd280_0540 (`mov x0, #42`)
+                0xd2a8_0001, // movz x1, #0x4000, lsl #16
+                0xf284_0001, // movk x1, #0x2000 -> x1 = 0x4000_2000
+                0xb900_0023, // str w3, [x1]
+                0x9140_0422, // add x2, x1, #0x1000 -> end
+                0xaa01_03e4, // mov x4, x1
+                // DC CVAU loop (offset 9):
+                enc_sys(DC_CVAU, 4),
+                0x9101_0084, // add x4, x4, #64
+                0xeb02_009f, // cmp x4, x2
+                0x54ff_ffa3, // b.lo -12
+                // IC IVAU loop (offset 13):
+                enc_sys(IC_IVAU, 1),
+                0x9101_0021, // add x1, x1, #64
+                0xeb02_003f, // cmp x1, x2
+                0x54ff_ffa3, // b.lo -12
+                0xd503_3fdf, // isb
+                0x9400_07ee, // bl 0x4000_2000 (pc=0x4000_0048 -> +0x1fb8 = 0x7ee*4)
+                0xaa00_03eb, // mov x11, x0
+                0xd2b0_8000, // PSCI_SYSTEM_OFF
+                0xf280_0100,
+                0xd400_0002,
+            ];
+            write_words(&board, 0x4000_0000, &prog);
+            cpu.run(&board);
+            (cpu.x[10], cpu.x[11])
+        };
+        assert_eq!(run_smc(JitMode::Off), (11, 42));
+        assert_eq!(run_smc(JitMode::T1Sync), (11, 42));
+        assert_eq!(run_smc(JitMode::Sync), (11, 42));
+
+        // 2. Unmapped VA under MMU raises Data Abort with ESR.CM=1 (bit 8) in T0, T1, and T2,
+        //    preserving dirty registers up to the faulting cache-maintenance op.
+        for k in [DC_CVAU, IC_IVAU] {
+            let run_fault = |mode: JitMode| -> (u64, u64, u64) {
+                let (mut cpu, board) = crate::cpu::tests::machine();
+                cpu.jit.mode = mode;
+                // Identity-map 0x4000_0000..0x4020_0000 (2 MiB L2 block) at L1[1] -> L2[0],
+                // leaving VA 0x0000_1000 unmapped.
+                let l1 = 0x4001_0000u64;
+                let l2 = 0x4001_1000u64;
+                let write_pte = |pa: u64, val: u64| {
+                    write_words(&board, pa, &[val as u32, (val >> 32) as u32]);
+                };
+                write_pte(l1 + 8, l2 | 0x3); // L1[1] (1 GiB @ 0x4000_0000) -> L2
+                write_pte(l2, 0x4000_0000u64 | 0x401); // L2[0] 2 MiB block, AF=1, EL1 RWX
+                // L2[1] (VA 0x4020_0000): user-accessible (AP[1]=1 -> bit 6) to verify PAN non-pollution.
+                write_pte(l2 + 8, 0x4020_0000u64 | 0x441);
+                cpu.regime.tcr = 25 | (25 << 16) | (2 << 32);
+                cpu.regime.ttbr = [l1, l1];
+                cpu.regime.sctlr |= 1; // MMU on
+                cpu.sys.vbar = 0x4000_4000;
+                // Sync EL1h handler at VBAR + 0x200: power off cleanly so we inspect ESR/FAR/x5.
+                write_words(
+                    &board,
+                    0x4000_4200,
+                    &[0xd2b0_8000, 0xf280_0100, 0xd400_0002],
+                );
+                write_words(
+                    &board,
+                    0x4000_0000,
+                    &[
+                        0xd280_0fe5, // mov x5, #127 (dirty cached reg before fault)
+                        0xd282_0000, // mov x0, #0x1000 (unmapped VA)
+                        enc_sys(k, 0),
+                        0xd2b0_8000,
+                        0xf280_0100,
+                        0xd400_0002,
+                    ],
+                );
+                cpu.run(&board);
+                (cpu.sys.esr, cpu.sys.far, cpu.x[5])
+            };
+            let t0 = run_fault(JitMode::Off);
+            let t1 = run_fault(JitMode::T1Sync);
+            let t2 = run_fault(JitMode::Sync);
+            assert_eq!(t1, t0, "T1 fault mismatch for {k:#x}");
+            assert_eq!(t2, t0, "T2 fault mismatch for {k:#x}");
+            assert_ne!(t0.0 & (1 << 8), 0, "expected ESR.CM=1 for {k:#x}");
+            assert_eq!(t0.1, 0x1000);
+            assert_eq!(t0.2, 127);
+        }
+
+        // 3. PAN=1: EL1 `DC CVAU` on a user-accessible page succeeds via `walk_ignoring_pan`
+        //    without populating the EL1 Read-TLB.
+        let (mut cpu, board) = crate::cpu::tests::machine();
+        let l1 = 0x4001_0000u64;
+        let l2 = 0x4001_1000u64;
+        write_words(
+            &board,
+            l1 + 8,
+            &[(l2 | 0x3) as u32, ((l2 | 0x3) >> 32) as u32],
+        );
+        let upte = 0x4020_0000u64 | 0x441; // AP[1]=1 (EL0 RW)
+        write_words(&board, l2 + 8, &[upte as u32, (upte >> 32) as u32]);
+        cpu.regime.tcr = 25 | (25 << 16) | (2 << 32);
+        cpu.regime.ttbr = [l1, l1];
+        cpu.regime.sctlr |= 1;
+        cpu.regime.pan = true;
+        assert_eq!(
+            cpu.cache_maint_pa(&board, 0x4020_0000, false),
+            Ok(0x4020_0000)
+        );
+        assert!(
+            cpu.tlb
+                .lookup(0x4020_0000, super::super::mmu::Access::Read, false)
+                .is_none(),
+            "PAN=1 cache maintenance on a user page must not populate EL1 Read-TLB"
+        );
     }
 
     #[test]

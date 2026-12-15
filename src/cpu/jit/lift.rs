@@ -19,17 +19,17 @@ use super::super::decode::{
 };
 use super::super::mmu::{Access, Regime};
 use super::super::sysreg::{
-    CNTFRQ_EL0, CNTPCT_EL0, CNTVCT_EL0, CTR, CTR_EL0, CURRENT_EL, DAIF, DC_ZVA, DCZID_EL0, ELR_EL1,
-    ESR_EL1, FAR_EL1, NZCV, SP_EL0, SPSR_EL1, Sys, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0, TTBR0_EL1,
-    TTBR1_EL1, VBAR_EL1, dczid_value,
+    CNTFRQ_EL0, CNTPCT_EL0, CNTVCT_EL0, CTR, CTR_EL0, CURRENT_EL, DAIF, DC_CIVAC, DC_CVAC, DC_CVAU,
+    DC_ZVA, DCZID_EL0, ELR_EL1, ESR_EL1, FAR_EL1, IC_IVAU, NZCV, SP_EL0, SPSR_EL1, Sys, TPIDR_EL0,
+    TPIDR_EL1, TPIDRRO_EL0, TTBR0_EL1, TTBR1_EL1, VBAR_EL1, dczid_value,
 };
 use super::simd_lift;
 use super::{
     EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_IRQ_YIELD, EXIT_SP_ALIGN, L1_SLOTS, PATCH_NOP8,
-    RSB_SLOTS, STATUS_EXCL_FAIL, STATUS_SMC, jit_atomic_rmw, jit_cas, jit_clock_now, jit_clrex,
-    jit_crc, jit_dc_zva_slow, jit_lazy_nzcv, jit_ldp_slow, jit_ldxr, jit_load_slow,
-    jit_patch_rsb_slot, jit_store_slow, jit_stp_slow, jit_stxr, jit_sync_tlb, jit_vldp_slow,
-    jit_vload_slow, jit_vstore_slow, jit_vstp_slow,
+    RSB_SLOTS, STATUS_EXCL_FAIL, STATUS_SMC, jit_atomic_rmw, jit_cache_maint_slow, jit_cas,
+    jit_clock_now, jit_clrex, jit_crc, jit_dc_zva_slow, jit_lazy_nzcv, jit_ldp_slow, jit_ldxr,
+    jit_load_slow, jit_patch_rsb_slot, jit_store_slow, jit_stp_slow, jit_stxr, jit_sync_tlb,
+    jit_vldp_slow, jit_vload_slow, jit_vstore_slow, jit_vstp_slow,
 };
 use crate::board::Board;
 use crate::cpu::Cpu;
@@ -251,9 +251,8 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
             read: false, key, ..
         } => match key {
             TPIDR_EL0 | NZCV => true,
-            TPIDR_EL1 | TPIDRRO_EL0 | DAIF | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1 => {
-                !user
-            }
+            TPIDR_EL1 | TPIDRRO_EL0 | DAIF | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1
+            | DC_CVAC | DC_CVAU | DC_CIVAC | IC_IVAU => !user,
             DC_ZVA => !user || dze,
             SP_EL0 => !user && sp_sel,
             _ => false,
@@ -4315,6 +4314,40 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             } => {
                 let mem = MemFlagsData::trusted();
                 match key {
+                    DC_CVAC | DC_CVAU | DC_CIVAC => {
+                        let va = self.get_reg(rt);
+                        let hit_blk = self.b.create_block();
+                        self.b.append_block_param(hit_blk, I64);
+                        let miss_blk = self.b.create_block();
+                        let merge_blk = self.b.create_block();
+                        self.b.set_cold_block(miss_blk);
+                        self.emit_tlb_probe(va, 1, Access::Read, false, hit_blk, miss_blk);
+
+                        self.b.switch_to_block(hit_blk);
+                        self.b.ins().jump(merge_blk, &[]);
+
+                        self.b.switch_to_block(miss_blk);
+                        let is_ic = self.b.ins().iconst(I64, 0);
+                        let status = self.emit_helper_call(
+                            HelperSig::R4,
+                            jit_cache_maint_slow as *const () as usize,
+                            &[self.cpu_ptr, self.board_ptr, va, is_ic],
+                        );
+                        self.emit_store_slow_epilogue(status, None, pos, merge_blk);
+                        self.b.switch_to_block(merge_blk);
+                    }
+                    IC_IVAU => {
+                        let va = self.get_reg(rt);
+                        let merge_blk = self.b.create_block();
+                        let is_ic = self.b.ins().iconst(I64, 1);
+                        let status = self.emit_helper_call(
+                            HelperSig::R4,
+                            jit_cache_maint_slow as *const () as usize,
+                            &[self.cpu_ptr, self.board_ptr, va, is_ic],
+                        );
+                        self.emit_store_slow_epilogue(status, None, pos, merge_blk);
+                        self.b.switch_to_block(merge_blk);
+                    }
                     DC_ZVA => {
                         let va = self.get_reg(rt);
                         let aligned = self.b.ins().band_imm_s(va, !63i64);

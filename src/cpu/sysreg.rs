@@ -195,10 +195,10 @@ const OSDLR_EL1: u16 = key(2, 0, 1, 3, 4);
 const DBGPRCR_EL1: u16 = key(2, 0, 1, 4, 4);
 
 pub(super) const DC_ZVA: u16 = key(1, 3, 7, 4, 1);
-const IC_IVAU: u16 = key(1, 3, 7, 5, 1);
-const DC_CVAC: u16 = key(1, 3, 7, 10, 1);
-const DC_CVAU: u16 = key(1, 3, 7, 11, 1);
-const DC_CIVAC: u16 = key(1, 3, 7, 14, 1);
+pub(super) const IC_IVAU: u16 = key(1, 3, 7, 5, 1);
+pub(super) const DC_CVAC: u16 = key(1, 3, 7, 10, 1);
+pub(super) const DC_CVAU: u16 = key(1, 3, 7, 11, 1);
+pub(super) const DC_CIVAC: u16 = key(1, 3, 7, 14, 1);
 
 fn fields(k: u16) -> (u16, u16, u16, u16, u16) {
     (k >> 14, k >> 11 & 7, k >> 7 & 15, k >> 3 & 15, k & 7)
@@ -617,17 +617,7 @@ impl Cpu {
                 }
             }
             (3, 7, 5, 1) => {
-                let pa = if let Some(host) = self.tlb.lookup(value, Access::Read, self.el == 0) {
-                    self.ram.pa_of_host_ptr(host)
-                } else {
-                    self.walk_ignoring_pan(value, Access::Read, self.el == 0)
-                        .map_err(|code| Fault::Abort {
-                            va: value,
-                            code,
-                            access: Access::Read,
-                            cache: true,
-                        })?
-                };
+                let pa = self.cache_maint_pa(board, value, self.el == 0)?;
                 let invalidated = self.ram.invalidate_code_range(pa & !4095, 4096);
                 let ep = self.ram.code_epoch();
                 if invalidated || board.code_sync_needed(ep) {
@@ -644,15 +634,7 @@ impl Cpu {
             // hit already proves stage-1 read permission (even under PAN, which is
             // strictly narrower than `walk_ignoring_pan`).
             (3, 7, 10 | 11 | 14, 1) => {
-                if self.tlb.lookup(value, Access::Read, self.el == 0).is_none() {
-                    self.walk_ignoring_pan(value, Access::Read, self.el == 0)
-                        .map_err(|code| Fault::Abort {
-                            va: value,
-                            code,
-                            access: Access::Read,
-                            cache: true,
-                        })?;
-                }
+                self.cache_maint_pa(board, value, self.el == 0)?;
             }
             // `DC IVAC` (EL1 data cache invalidate by VA) requires stage-1 write
             // permission and ignores `PSTATE.PAN` (Arm ASL `CreateAccDescDC`: `pan = FALSE`).

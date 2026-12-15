@@ -17,8 +17,9 @@ use super::super::decode::{
 };
 use super::super::mmu::Access;
 use super::super::sysreg::{
-    CNTFRQ_EL0, CTR, CTR_EL0, CURRENT_EL, DCZID_EL0, ELR_EL1, ESR_EL1, FAR_EL1, NZCV, SP_EL0,
-    SPSR_EL1, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0, TTBR0_EL1, TTBR1_EL1, VBAR_EL1, dczid_value,
+    CNTFRQ_EL0, CTR, CTR_EL0, CURRENT_EL, DC_CIVAC, DC_CVAC, DC_CVAU, DCZID_EL0, ELR_EL1, ESR_EL1,
+    FAR_EL1, IC_IVAU, NZCV, SP_EL0, SPSR_EL1, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0, TTBR0_EL1,
+    TTBR1_EL1, VBAR_EL1, dczid_value,
 };
 use super::lift::{
     FLAG_DZE, FLAG_EL0_VCT, FLAG_FP_ENABLED, FLAG_SP_ALIGN, FLAG_SP_SEL, FLAG_USER, OFF_BANKED_SP0,
@@ -30,8 +31,8 @@ use super::lift::{
 use super::x64_asm::{Asm, Cc, Label, Reg};
 use super::{
     EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_SP_ALIGN, L1_SLOTS, RSB_SLOTS, STATUS_SMC,
-    jit_crc, jit_ldp_slow, jit_link_direct, jit_link_direct_t1, jit_load_slow, jit_patch_rsb_slot,
-    jit_promote_t1, jit_store_slow, jit_stp_slow,
+    jit_cache_maint_slow, jit_crc, jit_ldp_slow, jit_link_direct, jit_link_direct_t1,
+    jit_load_slow, jit_patch_rsb_slot, jit_promote_t1, jit_store_slow, jit_stp_slow,
 };
 
 const T1_MAX_BLOCKS: usize = 16;
@@ -73,6 +74,7 @@ pub struct T1Trampolines {
     pub store_miss: usize,
     pub ldp_miss: usize,
     pub stp_miss: usize,
+    pub cache_maint: usize,
 }
 
 /// Offsets inside the permanent 4 KiB T1 trampoline buffer.
@@ -87,6 +89,7 @@ pub struct T1TrampOffsets {
     pub store_miss_off: usize,
     pub ldp_miss_off: usize,
     pub stp_miss_off: usize,
+    pub cache_maint_off: usize,
 }
 
 /// Generates all shared permanent T1/T2 trampolines into one compact buffer (<1.5 KiB).
@@ -346,6 +349,16 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     emit_restore_cache_regs(&mut a, TRAMP_FRAME);
     a.ret();
 
+    // 7. `cache_maint`: in `rdx=va, rcx=is_ic (0=dc_clean, 1=ic_ivau)` -> out `rax=status`.
+    let cache_maint_off = a.pos();
+    emit_save_cache_regs(&mut a, TRAMP_FRAME);
+    a.mov_rr(true, Reg::Rdi, CPU_REG);
+    a.mov_rm(true, Reg::Rsi, CPU_REG, OFF_BOARD_PTR);
+    a.mov_ri64(Reg::Rax, jit_cache_maint_slow as *const () as usize as u64);
+    a.call_reg(Reg::Rax);
+    emit_restore_cache_regs(&mut a, TRAMP_FRAME);
+    a.ret();
+
     let offsets = T1TrampOffsets {
         enter_t1_off,
         ret_off,
@@ -357,6 +370,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
         store_miss_off,
         ldp_miss_off,
         stp_miss_off,
+        cache_maint_off,
     };
     (a.finish().to_vec(), offsets)
 }
@@ -443,7 +457,8 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
             read: false, key, ..
         } => match key {
             TPIDR_EL0 | NZCV => true,
-            TPIDR_EL1 | TPIDRRO_EL0 | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1 => !user,
+            TPIDR_EL1 | TPIDRRO_EL0 | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1
+            | DC_CVAC | DC_CVAU | DC_CIVAC | IC_IVAU => !user,
             SP_EL0 => !user && (flags & FLAG_SP_SEL != 0),
             _ => false,
         },
@@ -1277,6 +1292,19 @@ enum ColdStub {
     Promote {
         lbl: Label,
         ret_lbl: Label,
+    },
+    CacheMaintMiss {
+        lbl: Label,
+        merge: Label,
+        idx: usize,
+        retired_before: i64,
+        cache: RegCache,
+    },
+    CacheMaintNonOk {
+        lbl: Label,
+        idx: usize,
+        retired_before: i64,
+        cache: RegCache,
     },
     LoadMiss {
         lbl: Label,
@@ -3297,6 +3325,43 @@ impl T1Env<'_> {
                 }
                 self.a.mfence();
             }
+            Insn::System {
+                read: false,
+                key: DC_CVAC | DC_CVAU | DC_CIVAC,
+                rt,
+            } => {
+                self.read_zr_into(rt, Reg::Rdx, None);
+                let miss_lbl = self.a.label();
+                let merge_lbl = self.a.label();
+                self.emit_tlb_probe(Reg::Rdx, Reg::Rax, 1, Access::Read, false, miss_lbl);
+                self.a.bind(merge_lbl);
+                self.stubs.push(ColdStub::CacheMaintMiss {
+                    lbl: miss_lbl,
+                    merge: merge_lbl,
+                    idx,
+                    retired_before,
+                    cache: self.cache,
+                });
+            }
+            Insn::System {
+                read: false,
+                key: IC_IVAU,
+                rt,
+            } => {
+                self.read_zr_into(rt, Reg::Rdx, None);
+                self.a.mov_ri32(Reg::Rcx, 1);
+                self.a.mov_ri64(Reg::Rax, self.tramp.cache_maint as u64);
+                self.a.call_reg(Reg::Rax);
+                let non_ok = self.a.label();
+                self.a.test_rr(true, Reg::Rax, Reg::Rax);
+                self.a.jcc(Cc::Ne, non_ok);
+                self.stubs.push(ColdStub::CacheMaintNonOk {
+                    lbl: non_ok,
+                    idx,
+                    retired_before,
+                    cache: self.cache,
+                });
+            }
             Insn::System { read, key, rt } => self.emit_move_sys(key, rt, !read),
             Insn::Hint(_) | Insn::Prefetch => {}
             _ => unreachable!("non-T1-lifted instruction reached T1 emitter"),
@@ -4225,6 +4290,46 @@ impl T1Env<'_> {
                     self.a.mov_ri64(Reg::Rax, self.tramp.promote as u64);
                     self.a.call_reg(Reg::Rax);
                     self.a.jmp(ret_lbl);
+                }
+                ColdStub::CacheMaintMiss {
+                    lbl,
+                    merge,
+                    idx,
+                    retired_before,
+                    cache,
+                } => {
+                    self.a.bind(lbl);
+                    self.a.mov_ri32(Reg::Rcx, 0);
+                    self.a.mov_ri64(Reg::Rax, self.tramp.cache_maint as u64);
+                    self.a.call_reg(Reg::Rax);
+                    self.a.test_rr(true, Reg::Rax, Reg::Rax);
+                    self.a.jcc(Cc::E, merge);
+                    cache.emit_flush_snapshot(self.a);
+                    self.emit_insn_pc(Reg::Rax, idx);
+                    self.a.mov_ri32(Reg::Rcx, (retired_before + 1) as u32);
+                    self.a.mov_ri32(Reg::Rdx, EXIT_FAULT as u32);
+                    self.a.jmp(self.exit_lbl);
+                }
+                ColdStub::CacheMaintNonOk {
+                    lbl,
+                    idx,
+                    retired_before,
+                    cache,
+                } => {
+                    self.a.bind(lbl);
+                    cache.emit_flush_snapshot(self.a);
+                    let smc_lbl = self.a.label();
+                    self.a.cmp_ri(false, Reg::Rax, STATUS_SMC as i32);
+                    self.a.jcc(Cc::E, smc_lbl);
+                    self.emit_insn_pc(Reg::Rax, idx);
+                    self.a.mov_ri32(Reg::Rcx, (retired_before + 1) as u32);
+                    self.a.mov_ri32(Reg::Rdx, EXIT_FAULT as u32);
+                    self.a.jmp(self.exit_lbl);
+                    self.a.bind(smc_lbl);
+                    self.emit_insn_pc(Reg::Rax, idx + 1);
+                    self.a.mov_ri32(Reg::Rcx, (retired_before + 1) as u32);
+                    self.a.mov_ri32(Reg::Rdx, EXIT_CONTINUE as u32);
+                    self.a.jmp(self.exit_lbl);
                 }
                 ColdStub::LoadMiss {
                     lbl,

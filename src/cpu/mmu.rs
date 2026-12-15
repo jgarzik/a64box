@@ -1083,6 +1083,35 @@ impl Cpu {
         regime.walk(|pa| self.ram.read_u64(pa), va, access, user)
     }
 
+    /// Resolves `va` to a physical address for VA-based cache maintenance
+    /// (`DC CVAC`/`DC CVAU`/`DC CIVAC`/`IC IVAU`), filling the Read-TLB when
+    /// permitted by the active regime (including `PAN`) so cache-line loops
+    /// avoid redundant page-table walks, and falling back to `walk_ignoring_pan`
+    /// without polluting the TLB when `PAN` denies an EL1 read of a user page.
+    pub(super) fn cache_maint_pa(
+        &mut self,
+        board: &Board,
+        va: u64,
+        user: bool,
+    ) -> Result<u64, Fault> {
+        if let Some(host) = self.tlb.lookup(va, Access::Read, user) {
+            return Ok(self.ram.pa_of_host_ptr(host));
+        }
+        if let Ok(resolved) = self.resolve(board, va, Access::Read, user) {
+            return Ok(match resolved {
+                Ok(host) => self.ram.pa_of_host_ptr(host),
+                Err(pa) => pa,
+            });
+        }
+        self.walk_ignoring_pan(va, Access::Read, user)
+            .map_err(|code| Fault::Abort {
+                va,
+                code,
+                access: Access::Read,
+                cache: true,
+            })
+    }
+
     fn abort(va: u64, code: u8, access: Access) -> Fault {
         Fault::Abort {
             va,
