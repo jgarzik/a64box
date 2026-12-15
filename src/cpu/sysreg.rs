@@ -448,6 +448,21 @@ impl Cpu {
             )
     }
 
+    /// Updates `TTBR0_EL1` (`which == 0`) or `TTBR1_EL1` (`which == 1`) and
+    /// synchronizes the software TLB, active ASID, fetch cache, and `JitL1` slot.
+    pub(crate) fn write_ttbr(&mut self, board: &Board, which: usize, value: u64) {
+        self.regime.ttbr[which] = value;
+        let asid = self.regime.asid();
+        let recycled = self.tlb.switch(asid);
+        board.set_active_asid(self.vcpu_index(), asid);
+        self.sync_tlb(board);
+        self.fetch_page.va = super::EMPTY_FETCH;
+        if recycled {
+            self.jit.l1.invalidate();
+        }
+        self.jit.l1.set_asid_slot(self.tlb.current_set());
+    }
+
     fn write_register(&mut self, board: &Board, k: u16, rt: u8) -> Result<(), Fault> {
         self.check_level(k)?;
         // Read-only registers are architecturally UNDEFINED on write, even at EL0
@@ -472,18 +487,7 @@ impl Cpu {
             }
             ACTLR_EL1 => self.sys.actlr = value,
             CPACR_EL1 => self.sys.cpacr = value & 3 << 20,
-            TTBR0_EL1 | TTBR1_EL1 => {
-                self.regime.ttbr[(k & 1) as usize] = value;
-                let asid = self.regime.asid();
-                let recycled = self.tlb.switch(asid);
-                board.set_active_asid(self.vcpu_index(), asid);
-                self.sync_tlb(board);
-                self.fetch_page.va = super::EMPTY_FETCH;
-                if recycled {
-                    self.jit.l1.invalidate();
-                }
-                self.jit.l1.set_asid_slot(self.tlb.current_set());
-            }
+            TTBR0_EL1 | TTBR1_EL1 => self.write_ttbr(board, (k & 1) as usize, value),
             TCR_EL1 => {
                 self.regime.tcr = value;
                 self.tlb.flush();

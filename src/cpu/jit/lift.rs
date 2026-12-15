@@ -29,7 +29,7 @@ use super::{
     RSB_SLOTS, STATUS_EXCL_FAIL, STATUS_SMC, jit_atomic_rmw, jit_cache_maint_slow, jit_cas,
     jit_clock_now, jit_clrex, jit_crc, jit_dc_zva_slow, jit_lazy_nzcv, jit_ldp_slow, jit_ldxr,
     jit_load_slow, jit_patch_rsb_slot, jit_store_slow, jit_stp_slow, jit_stxr, jit_sync_tlb,
-    jit_vldp_slow, jit_vload_slow, jit_vstore_slow, jit_vstp_slow,
+    jit_vldp_slow, jit_vload_slow, jit_vstore_slow, jit_vstp_slow, jit_write_ttbr,
 };
 use crate::board::Board;
 use crate::cpu::Cpu;
@@ -252,7 +252,7 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
         } => match key {
             TPIDR_EL0 | NZCV => true,
             TPIDR_EL1 | TPIDRRO_EL0 | DAIF | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1
-            | DC_CVAC | DC_CVAU | DC_CIVAC | IC_IVAU => !user,
+            | TTBR0_EL1 | TTBR1_EL1 | DC_CVAC | DC_CVAU | DC_CIVAC | IC_IVAU => !user,
             DC_ZVA => !user || dze,
             SP_EL0 => !user && sp_sel,
             _ => false,
@@ -909,7 +909,13 @@ fn discover_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Option<
                     }
                     break;
                 }
-                Insn::Branch { link: true, .. } | Insn::BranchReg { .. } => break,
+                Insn::Branch { link: true, .. }
+                | Insn::BranchReg { .. }
+                | Insn::System {
+                    read: false,
+                    key: TTBR0_EL1 | TTBR1_EL1,
+                    ..
+                } => break,
                 Insn::BranchCond { offset, .. }
                 | Insn::CompareBranch { offset, .. }
                 | Insn::TestBranch { offset, .. } => {
@@ -955,6 +961,11 @@ fn discover_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Option<
                     | Insn::CompareBranch { .. }
                     | Insn::TestBranch { .. }
                     | Insn::BranchReg { .. }
+                    | Insn::System {
+                        read: false,
+                        key: TTBR0_EL1 | TTBR1_EL1,
+                        ..
+                    }
             ) {
                 break;
             }
@@ -995,6 +1006,7 @@ pub(super) enum HelperSig {
     R5 = 5,
     R6 = 6,
     R3 = 7,
+    V4 = 8,
 }
 
 impl HelperSig {
@@ -1009,6 +1021,7 @@ impl HelperSig {
             Self::R5 => (5, true),
             Self::R6 => (6, true),
             Self::R3 => (3, true),
+            Self::V4 => (4, false),
         }
     }
 }
@@ -1076,7 +1089,7 @@ pub(super) struct LiftEnv<'a, 'b> {
     exit_blk: Block,
     sig_tail: SigRef,
     helper_cc: CallConv,
-    sigs: [Option<SigRef>; 8],
+    sigs: [Option<SigRef>; 9],
     pa_sigs: [Option<SigRef>; 7],
     /// Direct intra-page exit targets (`(target_idx, FuncRef)`), capped at `MAX_DIRECT_EXITS`.
     direct_exits: [(usize, Option<FuncRef>); MAX_DIRECT_EXITS],
@@ -4487,6 +4500,18 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         self.b.ins().store(mem, new_daif, self.cpu_ptr, OFF_DAIF);
                         self.emit_irq_unmask_exit(new_daif, pos);
                     }
+                    TTBR0_EL1 | TTBR1_EL1 => {
+                        let val = self.get_reg(rt);
+                        let which = self.b.ins().iconst(I64, (key & 1) as i64);
+                        self.emit_helper_void(
+                            HelperSig::V4,
+                            jit_write_ttbr as *const () as usize,
+                            &[self.cpu_ptr, self.board_ptr, which, val],
+                        );
+                        let next_pc = self.insn_pc(idx + 1);
+                        self.emit_exit(next_pc, pos.retired_before + 1, EXIT_CONTINUE);
+                        return true;
+                    }
                     _ => {
                         let val = self.get_reg(rt);
                         match key {
@@ -5525,7 +5550,7 @@ impl Compiler {
                 exit_blk,
                 sig_tail,
                 helper_cc,
-                sigs: [None; 8],
+                sigs: [None; 9],
                 pa_sigs: [None; 7],
                 direct_exits: [(0, None); MAX_DIRECT_EXITS],
                 n_direct_exits: 0,

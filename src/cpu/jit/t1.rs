@@ -33,6 +33,7 @@ use super::{
     EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_SP_ALIGN, L1_SLOTS, RSB_SLOTS, STATUS_SMC,
     jit_cache_maint_slow, jit_crc, jit_ldp_slow, jit_link_direct, jit_link_direct_t1,
     jit_load_slow, jit_patch_rsb_slot, jit_promote_t1, jit_store_slow, jit_stp_slow,
+    jit_write_ttbr,
 };
 
 const T1_MAX_BLOCKS: usize = 16;
@@ -75,6 +76,7 @@ pub struct T1Trampolines {
     pub ldp_miss: usize,
     pub stp_miss: usize,
     pub cache_maint: usize,
+    pub write_ttbr: usize,
 }
 
 /// Offsets inside the permanent 4 KiB T1 trampoline buffer.
@@ -90,6 +92,7 @@ pub struct T1TrampOffsets {
     pub ldp_miss_off: usize,
     pub stp_miss_off: usize,
     pub cache_maint_off: usize,
+    pub write_ttbr_off: usize,
 }
 
 /// Generates all shared permanent T1/T2 trampolines into one compact buffer (<1.5 KiB).
@@ -359,6 +362,19 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     emit_restore_cache_regs(&mut a, TRAMP_FRAME);
     a.ret();
 
+    // 8. `write_ttbr`: in `rdx=which (0=ttbr0, 1=ttbr1), rcx=value`.
+    //    Invoked at block end after cache flush; updates TTBR/TLB/ASID/JitL1 and
+    //    reloads `USER_TLB_REG` before returning to the epilogue chain.
+    let write_ttbr_off = a.pos();
+    a.sub_ri(true, Reg::Rsp, 8);
+    a.mov_rr(true, Reg::Rdi, CPU_REG);
+    a.mov_rm(true, Reg::Rsi, CPU_REG, OFF_BOARD_PTR);
+    a.mov_ri64(Reg::Rax, jit_write_ttbr as *const () as usize as u64);
+    a.call_reg(Reg::Rax);
+    a.mov_rm(true, USER_TLB_REG, CPU_REG, OFF_TLB_MASKS);
+    a.add_ri(true, Reg::Rsp, 8);
+    a.ret();
+
     let offsets = T1TrampOffsets {
         enter_t1_off,
         ret_off,
@@ -371,6 +387,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
         ldp_miss_off,
         stp_miss_off,
         cache_maint_off,
+        write_ttbr_off,
     };
     (a.finish().to_vec(), offsets)
 }
@@ -458,7 +475,7 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
         } => match key {
             TPIDR_EL0 | NZCV => true,
             TPIDR_EL1 | TPIDRRO_EL0 | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1
-            | DC_CVAC | DC_CVAU | DC_CIVAC | IC_IVAU => !user,
+            | TTBR0_EL1 | TTBR1_EL1 | DC_CVAC | DC_CVAU | DC_CIVAC | IC_IVAU => !user,
             SP_EL0 => !user && (flags & FLAG_SP_SEL != 0),
             _ => false,
         },
@@ -475,6 +492,11 @@ fn is_terminator(insn: Insn) -> bool {
             | Insn::BranchCond { .. }
             | Insn::CompareBranch { .. }
             | Insn::TestBranch { .. }
+            | Insn::System {
+                read: false,
+                key: TTBR0_EL1 | TTBR1_EL1,
+                ..
+            }
     )
 }
 
@@ -589,7 +611,13 @@ fn discover_t1_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Opti
                     }
                     break;
                 }
-                Insn::Branch { link: true, .. } | Insn::BranchReg { .. } => break,
+                Insn::Branch { link: true, .. }
+                | Insn::BranchReg { .. }
+                | Insn::System {
+                    read: false,
+                    key: TTBR0_EL1 | TTBR1_EL1,
+                    ..
+                } => break,
                 Insn::BranchCond { offset, .. }
                 | Insn::CompareBranch { offset, .. }
                 | Insn::TestBranch { offset, .. } => {
@@ -3368,6 +3396,24 @@ impl T1Env<'_> {
                     retired_before,
                     cache: self.cache,
                 });
+            }
+            Insn::System {
+                read: false,
+                key: key @ (TTBR0_EL1 | TTBR1_EL1),
+                rt,
+            } => {
+                self.read_zr_into(rt, Reg::Rcx, None);
+                self.cache.flush_dirty(self.a);
+                self.cache.clear();
+                self.a.mov_ri32(Reg::Rdx, (key & 1) as u32);
+                self.a.mov_ri64(Reg::Rax, self.tramp.write_ttbr as u64);
+                self.a.call_reg(Reg::Rax);
+                // Chain through JitL1 at `pc + 4` using the updated ASID slot / epoch.
+                self.emit_insn_pc(Reg::Rax, idx + 1);
+                self.a.mov_ri64(Reg::Rcx, block_insns as u64);
+                self.a.mov_ri64(Reg::Rdx, EXIT_CONTINUE);
+                self.a.jmp(self.exit_lbl);
+                return true;
             }
             Insn::System { read, key, rt } => self.emit_move_sys(key, rt, !read),
             Insn::Hint(_) | Insn::Prefetch => {}

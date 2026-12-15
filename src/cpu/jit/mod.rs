@@ -714,6 +714,7 @@ impl JitCache {
             ldp_miss: tramp_base + offs.ldp_miss_off,
             stp_miss: tramp_base + offs.stp_miss_off,
             cache_maint: tramp_base + offs.cache_maint_off,
+            write_ttbr: tramp_base + offs.write_ttbr_off,
         };
         Ok(Self {
             inner: Arc::new(JitInner {
@@ -1902,6 +1903,19 @@ pub(super) unsafe extern "C" fn jit_clock_now(board: *const Board) -> u64 {
     unsafe { (*board).clock.now() }
 }
 
+/// Helper: EL1 `MSR TTBR0_EL1` (`which == 0`) or `MSR TTBR1_EL1` (`which == 1`).
+pub(super) unsafe extern "C" fn jit_write_ttbr(
+    cpu: *mut Cpu,
+    board: *const Board,
+    which: u64,
+    value: u64,
+) {
+    // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
+    unsafe {
+        (*cpu).write_ttbr(&*board, (which & 1) as usize, value);
+    }
+}
+
 /// Cold helper: EL1 `DC CVAC`/`DC CVAU`/`DC CIVAC` (`is_ic == 0`) or
 /// `IC IVAU` (`is_ic != 0`). Returns `STATUS_OK`, `STATUS_FAULT`, or
 /// `STATUS_SMC` (when `IC IVAU` invalidated a code page or broadcast `CodeSync`).
@@ -2461,7 +2475,7 @@ pub(super) unsafe extern "C" fn jit_lazy_nzcv(cpu: *mut Cpu, tag: u64, a: u64, b
 /// helpers' `rax` to `[cpu + OFF_HELPER_RET]`, and restores every register.
 /// Calling these stubs with `CallConv::PreserveAll` (`NO_CLOBBERS`) lets
 /// Cranelift keep all 14 GPRs and 16 XMMs live across cold TLB/FP miss paths.
-const PRESERVE_ALL_COUNT: usize = 24;
+const PRESERVE_ALL_COUNT: usize = 25;
 
 struct PreserveAllTable {
     _arena: WxArena,
@@ -2498,6 +2512,7 @@ fn preserve_all_table() -> &'static PreserveAllTable {
             (jit_clrex as *const () as usize, false),
             (jit_simd_fp_slow as *const () as usize, false),
             (jit_lazy_nzcv as *const () as usize, false),
+            (jit_write_ttbr as *const () as usize, false),
         ];
 
         let mut a = Asm::with_capacity(1024);
@@ -5286,5 +5301,80 @@ mod tests {
         let (tv1, tf1, _) = run_fp(JitMode::Off, 1 << 4);
         assert_eq!((v1, f1), (tv1, tf1));
         assert_eq!(c1, 1);
+    }
+
+    #[test]
+    fn t1_and_t2_el1_msr_ttbr_updates_asid_and_traps_at_el0() {
+        use super::super::sysreg::{TTBR0_EL1, TTBR1_EL1};
+        let enc_sys = |read: bool, k: u16, rt: u8| -> u32 {
+            0xd500_0000 | ((read as u32) << 21) | ((k as u32) << 5) | (rt as u32 & 31)
+        };
+        let msr_ttbr0 = Insn::System {
+            read: false,
+            key: TTBR0_EL1,
+            rt: 1,
+        };
+        let msr_ttbr1 = Insn::System {
+            read: false,
+            key: TTBR1_EL1,
+            rt: 2,
+        };
+        assert!(t1::is_lifted(msr_ttbr0, 0));
+        assert!(t1::is_lifted(msr_ttbr1, 0));
+        assert!(is_lifted(msr_ttbr0, 0));
+        assert!(is_lifted(msr_ttbr1, 0));
+        assert!(!t1::is_lifted(msr_ttbr0, FLAG_USER));
+        assert!(!t1::is_lifted(msr_ttbr1, FLAG_USER));
+        assert!(!is_lifted(msr_ttbr0, FLAG_USER));
+        assert!(!is_lifted(msr_ttbr1, FLAG_USER));
+
+        // Execute MSR TTBR0_EL1 (switching ASID) + MSR TTBR1_EL1 + readback across T0, T1, T2.
+        // Because MSR TTBR terminates the block and chains through JitL1 at pc+4, verify
+        // both architectural values, active TLB/ASID slot, and zero fallbacks in T1/T2.
+        let prog = [
+            enc_sys(false, TTBR0_EL1, 1), // msr ttbr0_el1, x1 (ASID 0x42)
+            enc_sys(false, TTBR1_EL1, 2), // msr ttbr1_el1, x2
+            enc_sys(true, TTBR0_EL1, 3),  // mrs x3, ttbr0_el1
+            enc_sys(true, TTBR1_EL1, 4),  // mrs x4, ttbr1_el1
+            0x9100_0463,                  // add x3, x3, #1 (post-switch execution check)
+            0xd2b0_8000,                  // movz x0, #0x8400, lsl #16 (PSCI_SYSTEM_OFF)
+            0xf280_0100,                  // movk x0, #8
+            0xd400_0002,                  // hvc #0
+        ];
+        let run = |mode: JitMode| {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.x[1] = (0x42u64 << 48) | 0x4002_0000;
+            cpu.x[2] = (0x77u64 << 48) | 0x4003_0000;
+            write_words(&board, 0x4000_0000, &prog);
+            cpu.run(&board);
+            (
+                cpu.x[3],
+                cpu.x[4],
+                cpu.regime.ttbr,
+                cpu.tlb.current_set(),
+                ((cpu.jit.l1.epoch_shifted >> 8) & 0xff) as u8,
+                board.jit.compiled_count(),
+            )
+        };
+        let t0 = run(JitMode::Off);
+        let t1 = run(JitMode::T1Sync);
+        let t2 = run(JitMode::Sync);
+        assert_eq!(
+            (t1.0, t1.1, t1.2, t1.3, t1.4),
+            (t0.0, t0.1, t0.2, t0.3, t0.4)
+        );
+        assert_eq!(
+            (t2.0, t2.1, t2.2, t2.3, t2.4),
+            (t0.0, t0.1, t0.2, t0.3, t0.4)
+        );
+        assert_eq!(
+            t1.3, t1.4,
+            "JitL1 ASID slot must match TLB set after MSR TTBR"
+        );
+        assert!(
+            t1.5 >= 3 && t2.5 >= 3,
+            "each MSR TTBR terminates block and chains pc+4"
+        );
     }
 }
