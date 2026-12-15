@@ -19,9 +19,10 @@ use super::super::decode::{
 };
 use super::super::mmu::{Access, Regime};
 use super::super::sysreg::{
-    CNTFRQ_EL0, CNTPCT_EL0, CNTVCT_EL0, CTR, CTR_EL0, CURRENT_EL, DAIF, DC_CIVAC, DC_CVAC, DC_CVAU,
-    DC_ZVA, DCZID_EL0, ELR_EL1, ESR_EL1, FAR_EL1, IC_IVAU, NZCV, SP_EL0, SPSR_EL1, Sys, TPIDR_EL0,
-    TPIDR_EL1, TPIDRRO_EL0, TTBR0_EL1, TTBR1_EL1, VBAR_EL1, dczid_value,
+    CNTFRQ_EL0, CNTPCT_EL0, CNTV_CTL_EL0, CNTV_CVAL_EL0, CNTV_TVAL_EL0, CNTVCT_EL0, CTR, CTR_EL0,
+    CURRENT_EL, DAIF, DC_CIVAC, DC_CVAC, DC_CVAU, DC_ZVA, DCZID_EL0, ELR_EL1, ESR_EL1, FAR_EL1,
+    FPCR, FPCR_MASK, FPSR, FPSR_MASK, IC_IVAU, NZCV, SP_EL0, SPSR_EL1, Sys, TPIDR_EL0, TPIDR_EL1,
+    TPIDRRO_EL0, TTBR0_EL1, TTBR1_EL1, Timer, VBAR_EL1, dczid_value,
 };
 use super::simd_lift;
 use super::{
@@ -110,6 +111,10 @@ pub(super) const OFF_ELR: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, elr)) as
 pub(super) const OFF_ESR: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, esr)) as i32;
 pub(super) const OFF_FAR: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, far)) as i32;
 pub(super) const OFF_VBAR: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, vbar)) as i32;
+pub(super) const OFF_CNTV_CONTROL: i32 =
+    (offset_of!(Cpu, sys) + offset_of!(Sys, cntv) + offset_of!(Timer, control)) as i32;
+pub(super) const OFF_CNTV_COMPARE: i32 =
+    (offset_of!(Cpu, sys) + offset_of!(Sys, cntv) + offset_of!(Timer, compare)) as i32;
 pub(super) const OFF_TTBR0: i32 = (offset_of!(Cpu, regime) + offset_of!(Regime, ttbr)) as i32;
 pub(super) const OFF_TTBR1: i32 = OFF_TTBR0 + 8;
 pub(super) const OFF_L1_PTR: i32 = (offset_of!(Cpu, jit) + offset_of!(super::JitState, l1)) as i32;
@@ -244,8 +249,10 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
             read: true, key, ..
         } => match key {
             TPIDR_EL0 | TPIDRRO_EL0 | NZCV | DCZID_EL0 => true,
-            TPIDR_EL1 | DAIF | CURRENT_EL | CNTPCT_EL0 | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1
-            | VBAR_EL1 | TTBR0_EL1 | TTBR1_EL1 | CTR_EL0 => !user,
+            FPCR | FPSR => fp,
+            TPIDR_EL1 | DAIF | CURRENT_EL | CNTPCT_EL0 | CNTV_TVAL_EL0 | CNTV_CTL_EL0
+            | CNTV_CVAL_EL0 | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1 | TTBR0_EL1
+            | TTBR1_EL1 | CTR_EL0 => !user,
             CNTVCT_EL0 | CNTFRQ_EL0 => !user || el0_vct,
             SP_EL0 => !user && sp_sel,
             _ => false,
@@ -254,8 +261,10 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
             read: false, key, ..
         } => match key {
             TPIDR_EL0 | NZCV => true,
-            TPIDR_EL1 | TPIDRRO_EL0 | DAIF | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1
-            | TTBR0_EL1 | TTBR1_EL1 | DC_CVAC | DC_CVAU | DC_CIVAC | IC_IVAU => !user,
+            FPCR | FPSR => fp,
+            TPIDR_EL1 | TPIDRRO_EL0 | DAIF | CNTV_TVAL_EL0 | CNTV_CTL_EL0 | CNTV_CVAL_EL0
+            | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1 | TTBR0_EL1 | TTBR1_EL1
+            | DC_CVAC | DC_CVAU | DC_CIVAC | IC_IVAU => !user,
             DC_ZVA => !user || dze,
             SP_EL0 => !user && sp_sel,
             _ => false,
@@ -916,7 +925,7 @@ fn discover_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Option<
                 | Insn::BranchReg { .. }
                 | Insn::System {
                     read: false,
-                    key: TTBR0_EL1 | TTBR1_EL1,
+                    key: TTBR0_EL1 | TTBR1_EL1 | CNTV_CTL_EL0,
                     ..
                 } => break,
                 Insn::BranchCond { offset, .. }
@@ -966,7 +975,7 @@ fn discover_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Option<
                     | Insn::BranchReg { .. }
                     | Insn::System {
                         read: false,
-                        key: TTBR0_EL1 | TTBR1_EL1,
+                        key: TTBR0_EL1 | TTBR1_EL1 | CNTV_CTL_EL0,
                         ..
                     }
             ) {
@@ -1165,7 +1174,7 @@ pub(super) struct LiftEnv<'a, 'b> {
     user_tlb_wr: Option<Value>,
     /// Region-hoisted `FPCR == 0` invariant (`MSR FPCR` is never lifted in T2) and
     /// sticky `FPCR == 0 && FPSR.IXC != 0` SSA variable (refreshed only on cold FP slow paths).
-    pub(super) fpcr_ok: Option<Value>,
+    pub(super) fpcr_ok_var: Option<Variable>,
     pub(super) fp_ctx_ixc_var: Option<Variable>,
     exit_blk: Block,
     sig_tail: SigRef,
@@ -4514,6 +4523,47 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         jit_clock_now as *const () as usize,
                         &[self.board_ptr],
                     ),
+                    CNTV_CVAL_EL0 => {
+                        if self.shadow {
+                            self.needs_host = true;
+                        }
+                        self.b.ins().load(I64, mem, self.cpu_ptr, OFF_CNTV_COMPARE)
+                    }
+                    CNTV_CTL_EL0 => {
+                        let now = self.emit_helper_call(
+                            HelperSig::R1,
+                            jit_clock_now as *const () as usize,
+                            &[self.board_ptr],
+                        );
+                        let cmp = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_CNTV_COMPARE);
+                        let fired = self
+                            .b
+                            .ins()
+                            .icmp(IntCC::UnsignedGreaterThanOrEqual, now, cmp);
+                        let fired64 = self.b.ins().uextend(I64, fired);
+                        let istatus = self.b.ins().ishl_imm_u(fired64, 2);
+                        let ctl = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_CNTV_CONTROL);
+                        self.b.ins().bor(ctl, istatus)
+                    }
+                    CNTV_TVAL_EL0 => {
+                        let now = self.emit_helper_call(
+                            HelperSig::R1,
+                            jit_clock_now as *const () as usize,
+                            &[self.board_ptr],
+                        );
+                        let cmp = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_CNTV_COMPARE);
+                        let diff = self.b.ins().isub(cmp, now);
+                        let lo = self.b.ins().ireduce(I32, diff);
+                        self.b.ins().uextend(I64, lo)
+                    }
+                    FPCR => {
+                        let v = self.b.ins().load(I32, mem, self.cpu_ptr, OFF_FPCR);
+                        self.b.ins().uextend(I64, v)
+                    }
+                    FPSR => {
+                        let v = self.b.ins().load(I32, mem, self.cpu_ptr, OFF_FPSR);
+                        self.b.ins().uextend(I64, v)
+                    }
                     CNTFRQ_EL0 => self.b.ins().iconst(I64, TIMER_HZ as i64),
                     DCZID_EL0 => {
                         let dczid = dczid_value(self.user(), self.flags & FLAG_DZE != 0);
@@ -4612,6 +4662,74 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         let next_pc = self.insn_pc(idx + 1);
                         self.emit_exit(next_pc, pos.retired_before + 1, EXIT_CONTINUE);
                         return true;
+                    }
+                    CNTV_CTL_EL0 => {
+                        if self.shadow {
+                            self.needs_host = true;
+                        }
+                        let val = self.get_reg(rt);
+                        let masked = self.b.ins().band_imm_u(val, 3);
+                        self.b
+                            .ins()
+                            .store(mem, masked, self.cpu_ptr, OFF_CNTV_CONTROL);
+                        let next_pc = self.insn_pc(idx + 1);
+                        self.emit_exit(next_pc, pos.retired_before + 1, EXIT_IRQ_YIELD);
+                        return true;
+                    }
+                    CNTV_CVAL_EL0 | CNTV_TVAL_EL0 => {
+                        if self.shadow {
+                            self.needs_host = true;
+                        }
+                        let val = self.get_reg(rt);
+                        let cmp = if key == CNTV_CVAL_EL0 {
+                            val
+                        } else {
+                            let now = self.emit_helper_call(
+                                HelperSig::R1,
+                                jit_clock_now as *const () as usize,
+                                &[self.board_ptr],
+                            );
+                            let lo = self.b.ins().ireduce(I32, val);
+                            let delta = self.b.ins().sextend(I64, lo);
+                            self.b.ins().iadd(now, delta)
+                        };
+                        self.b.ins().store(mem, cmp, self.cpu_ptr, OFF_CNTV_COMPARE);
+                        // Only yield to `poll_board` when the virtual timer is currently
+                        // enabled and unmasked (`control & 3 == 1`); otherwise changing
+                        // `compare` cannot change `Timer::fired()`.
+                        let ctl = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_CNTV_CONTROL);
+                        let ctl_bits = self.b.ins().band_imm_u(ctl, 3);
+                        let active = self.b.ins().icmp_imm_s(IntCC::Equal, ctl_bits, 1);
+                        let yield_blk = self.b.create_block();
+                        let cont_blk = self.b.create_block();
+                        self.b.set_cold_block(yield_blk);
+                        self.b.ins().brif(active, yield_blk, &[], cont_blk, &[]);
+                        self.b.switch_to_block(yield_blk);
+                        let next_pc = self.insn_pc(idx + 1);
+                        self.emit_exit(next_pc, pos.retired_before + 1, EXIT_IRQ_YIELD);
+                        self.b.switch_to_block(cont_blk);
+                    }
+                    FPCR => {
+                        let val = self.get_reg(rt);
+                        let masked = self.b.ins().band_imm_u(val, FPCR_MASK as i64);
+                        let v32 = self.b.ins().ireduce(I32, masked);
+                        self.b.ins().store(mem, v32, self.cpu_ptr, OFF_FPCR);
+                        if let Some(var) = self.fpcr_ok_var {
+                            let ok = self.b.ins().icmp_imm_s(IntCC::Equal, v32, 0);
+                            self.b.def_var(var, ok);
+                        }
+                        if self.fp_ctx_ixc_var.is_some() {
+                            self.refresh_fp_ctx_ixc();
+                        }
+                    }
+                    FPSR => {
+                        let val = self.get_reg(rt);
+                        let masked = self.b.ins().band_imm_u(val, FPSR_MASK as i64);
+                        let v32 = self.b.ins().ireduce(I32, masked);
+                        self.b.ins().store(mem, v32, self.cpu_ptr, OFF_FPSR);
+                        if self.fp_ctx_ixc_var.is_some() {
+                            self.refresh_fp_ctx_ixc();
+                        }
                     }
                     _ => {
                         let val = self.get_reg(rt);
@@ -5849,7 +5967,11 @@ impl Compiler {
                 let fpcr = b.ins().load(I32, mem, cpu_ptr, OFF_FPCR);
                 b.ins().icmp_imm_s(IntCC::Equal, fpcr, 0)
             });
-            let fpcr_ok = if has_fp_no_ixc { fpcr_ok_tmp } else { None };
+            let fpcr_ok_var = has_fp_no_ixc.then(|| {
+                let var = b.declare_var(I8);
+                b.def_var(var, fpcr_ok_tmp.unwrap());
+                var
+            });
             let fp_ctx_ixc_var = has_fp_ixc.then(|| {
                 let fpsr = b.ins().load(I32, mem, cpu_ptr, OFF_FPSR);
                 let ixc = b.ins().band_imm_u(fpsr, super::super::fp::IXC as i64);
@@ -5916,7 +6038,7 @@ impl Compiler {
                 user_tlb_mask,
                 user_tlb_rd,
                 user_tlb_wr,
-                fpcr_ok,
+                fpcr_ok_var,
                 fp_ctx_ixc_var,
                 exit_blk,
                 sig_tail,

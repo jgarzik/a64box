@@ -2505,11 +2505,14 @@ impl LiftEnv<'_, '_> {
     }
 
     /// Returns `I8` boolean: `cpu.fpcr == 0` (RN, FZ=0, DN=0) and, if `need_ixc`,
-    /// `cpu.fpsr & IXC != 0`, hoisted once at region entry (and refreshed only on
-    /// cold FP slow paths).
+    /// `cpu.fpsr & IXC != 0`, hoisted once at region entry (and refreshed on
+    /// cold FP slow paths or `MSR FPCR`/`FPSR`).
     fn fp_ctx_ok(&mut self, need_ixc: bool) -> Value {
         if !need_ixc {
-            return self.fpcr_ok.expect("fpcr_ok hoisted for guarded FP region");
+            let var = self
+                .fpcr_ok_var
+                .expect("fpcr_ok_var hoisted for guarded FP region");
+            return self.b.use_var(var);
         }
         let var = self
             .fp_ctx_ixc_var
@@ -2518,15 +2521,17 @@ impl LiftEnv<'_, '_> {
     }
 
     /// Refreshes the cached `FPCR == 0 && FPSR.IXC != 0` SSA variable after a cold
-    /// FP slow helper returns (in case `FPSR.IXC` transitioned `0 -> 1`). Reloads
-    /// `OFF_FPCR` on this cold path when `fpcr_ok` is not otherwise live in the region.
-    fn refresh_fp_ctx_ixc(&mut self) {
+    /// FP slow helper or `MSR FPCR`/`FPSR` returns.
+    pub(super) fn refresh_fp_ctx_ixc(&mut self) {
         let var = self.fp_ctx_ixc_var.expect("fp_ctx_ixc_var hoisted");
         let mem = MemFlagsData::trusted();
-        let fpcr_ok = self.fpcr_ok.unwrap_or_else(|| {
-            let fpcr = self.b.ins().load(I32, mem, self.cpu_ptr, OFF_FPCR);
-            self.b.ins().icmp_imm_s(IntCC::Equal, fpcr, 0)
-        });
+        let fpcr_ok = match self.fpcr_ok_var {
+            Some(v) => self.b.use_var(v),
+            None => {
+                let fpcr = self.b.ins().load(I32, mem, self.cpu_ptr, OFF_FPCR);
+                self.b.ins().icmp_imm_s(IntCC::Equal, fpcr, 0)
+            }
+        };
         let fpsr = self.b.ins().load(I32, mem, self.cpu_ptr, OFF_FPSR);
         let ixc = self.b.ins().band_imm_u(fpsr, fp::IXC as i64);
         let ixc_ok = self.b.ins().icmp_imm_s(IntCC::NotEqual, ixc, 0);

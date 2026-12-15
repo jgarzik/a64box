@@ -6076,4 +6076,150 @@ mod tests {
         assert_eq!(cpu.x[0], 0x1234_5678_dead_beef);
         assert_eq!(cpu.pc, 0x4000_0100);
     }
+
+    #[test]
+    fn t1_and_t2_cntv_timer_and_fpcr_fpsr_match_t0_and_trap_precisely() {
+        use crate::cpu::decode::Insn;
+        use crate::cpu::sysreg::{CNTV_CTL_EL0, CNTV_CVAL_EL0, CNTV_TVAL_EL0, FPCR, FPSR};
+
+        let enc_sys = |read: bool, key: u16, rt: u32| -> u32 {
+            0xd500_0000 | ((read as u32) << 21) | ((key as u32) << 5) | rt
+        };
+
+        // 1. Gating: FPCR/FPSR require FLAG_FP_ENABLED; CNTV_* require EL1 (!FLAG_USER).
+        for key in [FPCR, FPSR] {
+            for read in [true, false] {
+                let insn = Insn::System { read, key, rt: 0 };
+                assert!(!t1::is_lifted(insn, 0));
+                assert!(!lift::is_lifted(insn, 0));
+                assert!(t1::is_lifted(insn, FLAG_FP_ENABLED));
+                assert!(lift::is_lifted(insn, FLAG_FP_ENABLED));
+                assert!(t1::is_lifted(insn, FLAG_USER | FLAG_FP_ENABLED));
+                assert!(lift::is_lifted(insn, FLAG_USER | FLAG_FP_ENABLED));
+            }
+        }
+        for key in [CNTV_TVAL_EL0, CNTV_CTL_EL0, CNTV_CVAL_EL0] {
+            for read in [true, false] {
+                let insn = Insn::System { read, key, rt: 0 };
+                assert!(t1::is_lifted(insn, 0));
+                assert!(lift::is_lifted(insn, 0));
+                assert!(!t1::is_lifted(insn, FLAG_USER));
+                assert!(!lift::is_lifted(insn, FLAG_USER));
+            }
+        }
+
+        // 2. Functional parity across T0, T1Sync, and T2 Sync:
+        //    - MSR/MRS FPCR + FPSR masking, plus mid-block MSR FPCR changing rounding
+        //      mode (RZ = 3 << 22) and clearing FPSR.IXC right before guarded FP ops!
+        //    - MSR/MRS CNTV_CVAL_EL0, CNTV_TVAL_EL0, CNTV_CTL_EL0 (ISTATUS bit 2).
+        let prog = [
+            enc_sys(false, FPCR, 1),  // msr fpcr, x1 (0xffff_ffff -> masked)
+            enc_sys(true, FPCR, 2),   // mrs x2, fpcr
+            enc_sys(false, FPSR, 1),  // msr fpsr, x1 (0xffff_ffff -> masked)
+            enc_sys(true, FPSR, 3),   // mrs x3, fpsr
+            enc_sys(false, FPCR, 4),  // msr fpcr, x4 (RZ = 3 << 22 -> disables hoisted fpcr_ok!)
+            0x1e61_1802,              // fdiv d2, d0, d1 (1.0 / 3.0 under RZ!)
+            enc_sys(false, FPCR, 31), // msr fpcr, xzr (back to RN)
+            enc_sys(false, FPSR, 31), // msr fpsr, xzr (clears IXC -> refreshes fp_ctx_ixc_var!)
+            0x1e61_1803,              // fdiv d3, d0, d1 (1.0 / 3.0 under RN -> must set IXC!)
+            enc_sys(true, FPSR, 5),   // mrs x5, fpsr (must have IXC bit 4 set!)
+            // Virtual timer: park compare = u64::MAX with CTL masked (2), check ISTATUS=0,
+            // then set compare = 0, check ISTATUS=1, then write TVAL = -1000 and check CVAL.
+            enc_sys(false, CNTV_CTL_EL0, 6), // msr cntv_ctl_el0, x6 (2 = IMASK, ENABLE=0)
+            enc_sys(false, CNTV_CVAL_EL0, 1), // msr cntv_cval_el0, x1 (u64::MAX)
+            enc_sys(true, CNTV_CVAL_EL0, 7), // mrs x7, cntv_cval_el0 (u64::MAX)
+            enc_sys(true, CNTV_CTL_EL0, 8),  // mrs x8, cntv_ctl_el0 (2 -> ISTATUS=0)
+            enc_sys(false, CNTV_CVAL_EL0, 31), // msr cntv_cval_el0, xzr (0)
+            enc_sys(true, CNTV_CTL_EL0, 9),  // mrs x9, cntv_ctl_el0 (2 | 4 = 6 -> ISTATUS=1)
+            enc_sys(false, CNTV_TVAL_EL0, 10), // msr cntv_tval_el0, x10 (1_000_000)
+            enc_sys(true, CNTV_CTL_EL0, 11), // mrs x11, cntv_ctl_el0 (2 -> ISTATUS=0)
+            0xd2b0_8000,                     // PSCI_SYSTEM_OFF
+            0xf280_0100,
+            0xd400_0002,
+        ];
+        let run = |mode: JitMode| {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.sys.cpacr = 3 << 20; // enable FP/SIMD
+            cpu.x[1] = u64::MAX;
+            cpu.x[4] = 3 << 22; // FPCR.RMode = RZ
+            cpu.x[6] = 2; // CNTV_CTL = IMASK
+            cpu.x[10] = 1_000_000_000; // +16s ahead so ISTATUS == 0 deterministically
+            cpu.v[0] = 5.0f64.to_bits() as u128;
+            cpu.v[1] = 3.0f64.to_bits() as u128;
+            write_words(&board, 0x4000_0000, &prog);
+            cpu.run(&board);
+            (
+                cpu.x[2],
+                cpu.x[3],
+                cpu.v[2] as u64,
+                cpu.v[3] as u64,
+                cpu.x[5],
+                cpu.x[7],
+                cpu.x[8],
+                cpu.x[9],
+                cpu.x[11],
+            )
+        };
+        let t0 = run(JitMode::Off);
+        let t1 = run(JitMode::T1Sync);
+        let t2 = run(JitMode::Sync);
+        assert_eq!(t1, t0, "T1 CNTV/FPCR/FPSR must match T0 bit-for-bit");
+        assert_eq!(
+            t2, t0,
+            "T2 CNTV/FPCR/FPSR + FpCtx coherence must match T0 bit-for-bit"
+        );
+        assert_eq!(t0.6, 2, "CNTV_CTL with compare=MAX must have ISTATUS=0");
+        assert_eq!(t0.7, 6, "CNTV_CTL with compare=0 must have ISTATUS=1");
+        assert_eq!(t0.8, 2, "CNTV_CTL after positive TVAL must have ISTATUS=0");
+        assert_ne!(
+            t0.2, t0.3,
+            "RZ vs RN 1.0/3.0 must differ (proving FPCR change took effect)"
+        );
+        assert_ne!(
+            t0.4 & (1 << 4),
+            0,
+            "FPSR.IXC must be set after inexact FDIV"
+        );
+
+        // 3. Verify `MSR CNTV_CTL_EL0` with compare=0 and DAIF.I=0 delivers PPI 27 immediately!
+        let irq_prog = [
+            0xd503_42ff,                       // msr daifclr, #2 (unmask I)
+            enc_sys(false, CNTV_CVAL_EL0, 31), // msr cntv_cval_el0, xzr (due immediately)
+            enc_sys(false, CNTV_CTL_EL0, 1), // msr cntv_ctl_el0, x1 (1 = ENABLE, unmasked -> EXIT_IRQ_YIELD)
+            0x9100_0442,                     // add x2, x2, #1 (must not run before IRQ!)
+            0xd2b0_8000,
+            0xf280_0100,
+            0xd400_0002,
+        ];
+        let irq_handler = [
+            0xd280_0c63, // movz x3, #99 (marks IRQ taken)
+            0xd2b0_8000, // PSCI_SYSTEM_OFF
+            0xf280_0100,
+            0xd400_0002,
+        ];
+        for mode in [JitMode::T1Sync, JitMode::Sync] {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.arch.sp_sel = true;
+            cpu.daif = 0xf;
+            cpu.sys.vbar = 0x4000_2000;
+            cpu.x[1] = 1; // ENABLE=1, IMASK=0
+            write_words(&board, 0x4000_0000, &irq_prog);
+            write_words(&board, 0x4000_2280, &irq_handler);
+            board.write(0, 0x0800_0000, 4, 1); // GICD_CTLR
+            board.write(0, 0x0800_0100, 4, 1 << 27); // GICD_ISENABLER0 |= PPI 27
+            board.write(0, 0x0801_0000, 4, 1); // GICC_CTLR
+            board.write(0, 0x0801_0004, 4, 0xff); // GICC_PMR
+            cpu.run(&board);
+            assert_eq!(
+                cpu.x[3], 99,
+                "MSR CNTV_CTL_EL0 must deliver due PPI 27 in {mode:?}"
+            );
+            assert_eq!(
+                cpu.x[2], 0,
+                "post-CNTV_CTL insn must not run before PPI 27 in {mode:?}"
+            );
+        }
+    }
 }

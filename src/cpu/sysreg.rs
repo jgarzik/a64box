@@ -60,10 +60,11 @@ pub(super) const fn dczid_value(user: bool, dze: bool) -> u64 {
     }
 }
 
-const FPCR_MASK: u64 = 0x07c0_0000;
-const FPSR_MASK: u64 = 0xf800_009f;
+pub(super) const FPCR_MASK: u64 = 0x07c0_0000;
+pub(super) const FPSR_MASK: u64 = 0xf800_009f;
 
 #[derive(Clone, Copy, Default)]
+#[repr(C)]
 pub struct Timer {
     pub control: u64,
     pub compare: u64,
@@ -167,8 +168,8 @@ pub(super) const CURRENT_EL: u16 = el1(4, 2, 2);
 const PAN: u16 = el1(4, 2, 3);
 pub(super) const NZCV: u16 = el0(4, 2, 0);
 pub(super) const DAIF: u16 = el0(4, 2, 1);
-const FPCR: u16 = el0(4, 4, 0);
-const FPSR: u16 = el0(4, 4, 1);
+pub(super) const FPCR: u16 = el0(4, 4, 0);
+pub(super) const FPSR: u16 = el0(4, 4, 1);
 const AFSR0_EL1: u16 = el1(5, 1, 0);
 const AFSR1_EL1: u16 = el1(5, 1, 1);
 pub(super) const ESR_EL1: u16 = el1(5, 2, 0);
@@ -186,6 +187,9 @@ const CNTKCTL_EL1: u16 = el1(14, 1, 0);
 pub(super) const CNTFRQ_EL0: u16 = el0(14, 0, 0);
 pub(super) const CNTPCT_EL0: u16 = el0(14, 0, 1);
 pub(super) const CNTVCT_EL0: u16 = el0(14, 0, 2);
+pub(super) const CNTV_TVAL_EL0: u16 = el0(14, 3, 0);
+pub(super) const CNTV_CTL_EL0: u16 = el0(14, 3, 1);
+pub(super) const CNTV_CVAL_EL0: u16 = el0(14, 3, 2);
 const MDCCINT_EL1: u16 = key(2, 0, 0, 2, 0);
 const MDSCR_EL1: u16 = key(2, 0, 0, 2, 2);
 const MDRAR_EL1: u16 = key(2, 0, 1, 0, 0);
@@ -750,8 +754,6 @@ mod tests {
     use super::*;
 
     const CNTP_TVAL_EL0: u16 = el0(14, 2, 0);
-    const CNTV_CTL_EL0: u16 = el0(14, 3, 1);
-    const CNTV_CVAL_EL0: u16 = el0(14, 3, 2);
 
     /// `mrs x<rt>, reg` or `msr reg, x<rt>`.
     fn access(k: u16, rt: u32, read: bool) -> u32 {

@@ -17,18 +17,20 @@ use super::super::decode::{
 };
 use super::super::mmu::Access;
 use super::super::sysreg::{
-    CNTFRQ_EL0, CNTPCT_EL0, CNTVCT_EL0, CTR, CTR_EL0, CURRENT_EL, DAIF, DC_CIVAC, DC_CVAC, DC_CVAU,
-    DCZID_EL0, ELR_EL1, ESR_EL1, FAR_EL1, IC_IVAU, NZCV, SP_EL0, SPSR_EL1, TPIDR_EL0, TPIDR_EL1,
-    TPIDRRO_EL0, TTBR0_EL1, TTBR1_EL1, VBAR_EL1, dczid_value,
+    CNTFRQ_EL0, CNTPCT_EL0, CNTV_CTL_EL0, CNTV_CVAL_EL0, CNTV_TVAL_EL0, CNTVCT_EL0, CTR, CTR_EL0,
+    CURRENT_EL, DAIF, DC_CIVAC, DC_CVAC, DC_CVAU, DCZID_EL0, ELR_EL1, ESR_EL1, FAR_EL1, FPCR,
+    FPCR_MASK, FPSR, FPSR_MASK, IC_IVAU, NZCV, SP_EL0, SPSR_EL1, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0,
+    TTBR0_EL1, TTBR1_EL1, VBAR_EL1, dczid_value,
 };
 use super::lift::{
     ConstAdrFusion, FLAG_DZE, FLAG_EL0_VCT, FLAG_FP_ENABLED, FLAG_LSE, FLAG_SP_ALIGN, FLAG_SP_SEL,
-    FLAG_USER, OFF_BANKED_SP0, OFF_BOARD_PTR, OFF_BOARD_TLB_EPOCH, OFF_COUNTDOWN,
-    OFF_CPU_CODE_EPOCH, OFF_CPU_IRQ, OFF_CPU_PENDING_TLB_ACK, OFF_CPU_TLB_EPOCH, OFF_DAIF, OFF_ELR,
-    OFF_ESR, OFF_EXCL_ACTIVE_PTR, OFF_FAR, OFF_L1_EPOCH, OFF_L1_PTR, OFF_L1_RX_BASE, OFF_LSE_SLOT,
-    OFF_NZCV, OFF_PC, OFF_RAM_CODE_EPOCH_PTR, OFF_RSB, OFF_RSB_TOP, OFF_SP, OFF_SPSR, OFF_T1_HITS,
-    OFF_TLB_MASKS, OFF_TLB_TABLES, OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0, OFF_TTBR0,
-    OFF_TTBR1, OFF_V0, OFF_VBAR, OFF_X0, detect_const_or_adr_fusion, fence_absorbed_ahead,
+    FLAG_USER, OFF_BANKED_SP0, OFF_BOARD_PTR, OFF_BOARD_TLB_EPOCH, OFF_CNTV_COMPARE,
+    OFF_CNTV_CONTROL, OFF_COUNTDOWN, OFF_CPU_CODE_EPOCH, OFF_CPU_IRQ, OFF_CPU_PENDING_TLB_ACK,
+    OFF_CPU_TLB_EPOCH, OFF_DAIF, OFF_ELR, OFF_ESR, OFF_EXCL_ACTIVE_PTR, OFF_FAR, OFF_FPCR,
+    OFF_FPSR, OFF_L1_EPOCH, OFF_L1_PTR, OFF_L1_RX_BASE, OFF_LSE_SLOT, OFF_NZCV, OFF_PC,
+    OFF_RAM_CODE_EPOCH_PTR, OFF_RSB, OFF_RSB_TOP, OFF_SP, OFF_SPSR, OFF_T1_HITS, OFF_TLB_MASKS,
+    OFF_TLB_TABLES, OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0, OFF_TTBR0, OFF_TTBR1, OFF_V0,
+    OFF_VBAR, OFF_X0, detect_const_or_adr_fusion, fence_absorbed_ahead,
     insn_preserves_clean_store_buf,
 };
 use super::x64_asm::{Asm, Cc, Label, Reg};
@@ -556,8 +558,10 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
             read: true, key, ..
         } => match key {
             TPIDR_EL0 | TPIDRRO_EL0 | NZCV | DCZID_EL0 => true,
-            TPIDR_EL1 | DAIF | CURRENT_EL | CNTPCT_EL0 | CTR_EL0 | SPSR_EL1 | ELR_EL1 | ESR_EL1
-            | FAR_EL1 | VBAR_EL1 | TTBR0_EL1 | TTBR1_EL1 => !user,
+            FPCR | FPSR => fp,
+            TPIDR_EL1 | DAIF | CURRENT_EL | CNTPCT_EL0 | CNTV_TVAL_EL0 | CNTV_CTL_EL0
+            | CNTV_CVAL_EL0 | CTR_EL0 | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1
+            | TTBR0_EL1 | TTBR1_EL1 => !user,
             CNTVCT_EL0 | CNTFRQ_EL0 => !user || (flags & FLAG_EL0_VCT != 0),
             SP_EL0 => !user && (flags & FLAG_SP_SEL != 0),
             _ => false,
@@ -566,8 +570,10 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
             read: false, key, ..
         } => match key {
             TPIDR_EL0 | NZCV => true,
-            TPIDR_EL1 | TPIDRRO_EL0 | DAIF | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1
-            | TTBR0_EL1 | TTBR1_EL1 | DC_CVAC | DC_CVAU | DC_CIVAC | IC_IVAU => !user,
+            FPCR | FPSR => fp,
+            TPIDR_EL1 | TPIDRRO_EL0 | DAIF | CNTV_TVAL_EL0 | CNTV_CTL_EL0 | CNTV_CVAL_EL0
+            | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1 | TTBR0_EL1 | TTBR1_EL1
+            | DC_CVAC | DC_CVAU | DC_CIVAC | IC_IVAU => !user,
             SP_EL0 => !user && (flags & FLAG_SP_SEL != 0),
             _ => false,
         },
@@ -586,7 +592,7 @@ fn is_terminator(insn: Insn) -> bool {
             | Insn::TestBranch { .. }
             | Insn::System {
                 read: false,
-                key: TTBR0_EL1 | TTBR1_EL1,
+                key: TTBR0_EL1 | TTBR1_EL1 | CNTV_CTL_EL0,
                 ..
             }
     )
@@ -678,7 +684,12 @@ fn discover_t1_region(
                         ..
                     }
                     | Insn::System {
-                        key: CNTVCT_EL0 | CNTPCT_EL0 | DAIF,
+                        key: CNTVCT_EL0
+                            | CNTPCT_EL0
+                            | CNTV_TVAL_EL0
+                            | CNTV_CTL_EL0
+                            | CNTV_CVAL_EL0
+                            | DAIF,
                         ..
                     }
                     | Insn::System {
@@ -740,7 +751,7 @@ fn discover_t1_region(
                 | Insn::BranchReg { .. }
                 | Insn::System {
                     read: false,
-                    key: TTBR0_EL1 | TTBR1_EL1,
+                    key: TTBR0_EL1 | TTBR1_EL1 | CNTV_CTL_EL0,
                     ..
                 } => break,
                 Insn::BranchCond { offset, .. }
@@ -3918,6 +3929,42 @@ impl T1Env<'_> {
             }
             Insn::System {
                 read: false,
+                key: CNTV_CTL_EL0,
+                rt,
+            } => {
+                self.read_zr_into(rt, Reg::Rax, None);
+                self.a.and_ri(true, Reg::Rax, 3);
+                self.a.mov_mr(true, CPU_REG, OFF_CNTV_CONTROL, Reg::Rax);
+                self.cache.flush_dirty(self.a);
+                self.cache.clear();
+                self.emit_insn_pc(Reg::Rax, idx + 1);
+                self.a.mov_ri64(Reg::Rcx, block_insns as u64);
+                self.a.mov_ri64(Reg::Rdx, EXIT_IRQ_YIELD);
+                self.a.jmp(self.exit_lbl);
+                return true;
+            }
+            Insn::System {
+                read: false,
+                key: key @ (CNTV_CVAL_EL0 | CNTV_TVAL_EL0),
+                rt,
+            } => {
+                if key == CNTV_CVAL_EL0 {
+                    self.read_zr_into(rt, Reg::Rax, None);
+                } else {
+                    self.emit_call_tramp(self.tramp.clock_now, Reg::Rax);
+                    self.read_zr_into(rt, Reg::Rcx, None);
+                    self.a.movsxd_rr32(Reg::Rcx, Reg::Rcx);
+                    self.a.add_rr(true, Reg::Rax, Reg::Rcx);
+                }
+                self.a.mov_mr(true, CPU_REG, OFF_CNTV_COMPARE, Reg::Rax);
+                let yield_lbl = self.push_cold_exit(idx + 1, retired_before + 1, EXIT_IRQ_YIELD);
+                self.a.mov_rm(true, Reg::Rax, CPU_REG, OFF_CNTV_CONTROL);
+                self.a.and_ri(false, Reg::Rax, 3);
+                self.a.cmp_ri(false, Reg::Rax, 1);
+                self.a.jcc(Cc::E, yield_lbl);
+            }
+            Insn::System {
+                read: false,
                 key: DAIF,
                 rt,
             } => {
@@ -4756,6 +4803,7 @@ impl T1Env<'_> {
             SP_EL0 => Some(OFF_BANKED_SP0),
             TTBR0_EL1 if !write => Some(OFF_TTBR0),
             TTBR1_EL1 if !write => Some(OFF_TTBR1),
+            CNTV_CVAL_EL0 if !write => Some(OFF_CNTV_COMPARE),
             _ => None,
         };
         if let Some(off) = off {
@@ -4794,6 +4842,43 @@ impl T1Env<'_> {
             CNTVCT_EL0 | CNTPCT_EL0 => {
                 self.emit_call_tramp(self.tramp.clock_now, Reg::Rax);
                 self.write_zr(rt, Reg::Rax);
+            }
+            CNTV_CTL_EL0 => {
+                self.emit_call_tramp(self.tramp.clock_now, Reg::Rax);
+                self.a.xor_rr(false, Reg::Rcx, Reg::Rcx);
+                self.a.cmp_rm(true, Reg::Rax, CPU_REG, OFF_CNTV_COMPARE);
+                self.a.setcc(Cc::Ae, Reg::Rcx);
+                self.a.shl_ri(false, Reg::Rcx, 2);
+                self.a.mov_rm(true, Reg::Rax, CPU_REG, OFF_CNTV_CONTROL);
+                self.a.or_rr(true, Reg::Rax, Reg::Rcx);
+                self.write_zr(rt, Reg::Rax);
+            }
+            CNTV_TVAL_EL0 => {
+                self.emit_call_tramp(self.tramp.clock_now, Reg::Rax);
+                self.a.mov_rm(true, Reg::Rcx, CPU_REG, OFF_CNTV_COMPARE);
+                self.a.sub_rr(true, Reg::Rcx, Reg::Rax);
+                self.a.mov_rr(false, Reg::Rax, Reg::Rcx);
+                self.write_zr(rt, Reg::Rax);
+            }
+            FPCR => {
+                if write {
+                    self.read_zr_into(rt, Reg::Rax, None);
+                    self.a.and_ri(false, Reg::Rax, FPCR_MASK as i32);
+                    self.a.mov_mr(false, CPU_REG, OFF_FPCR, Reg::Rax);
+                } else {
+                    self.a.mov_rm(false, Reg::Rax, CPU_REG, OFF_FPCR);
+                    self.write_zr(rt, Reg::Rax);
+                }
+            }
+            FPSR => {
+                if write {
+                    self.read_zr_into(rt, Reg::Rax, None);
+                    self.a.and_ri(false, Reg::Rax, FPSR_MASK as i32);
+                    self.a.mov_mr(false, CPU_REG, OFF_FPSR, Reg::Rax);
+                } else {
+                    self.a.mov_rm(false, Reg::Rax, CPU_REG, OFF_FPSR);
+                    self.write_zr(rt, Reg::Rax);
+                }
             }
             DAIF => {
                 self.a.movzx_rm8(Reg::Rax, CPU_REG, OFF_DAIF);
