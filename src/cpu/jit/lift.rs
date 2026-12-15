@@ -119,6 +119,8 @@ pub(super) const OFF_T1_HITS: i32 =
     (offset_of!(Cpu, jit) + offset_of!(super::JitState, t1_hits)) as i32;
 pub(super) const OFF_HELPER_RET: i32 =
     (offset_of!(Cpu, jit) + offset_of!(super::JitState, helper_ret)) as i32;
+pub(super) const OFF_BOARD_PTR: i32 =
+    (offset_of!(Cpu, jit) + offset_of!(super::JitState, board_ptr)) as i32;
 const OFF_BOARD_TLB_EPOCH: i32 = offset_of!(Board, tlb_epoch) as i32;
 
 /// Shared immutable host TargetIsa (built once per process).

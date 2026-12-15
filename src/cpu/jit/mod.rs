@@ -1243,6 +1243,9 @@ pub struct JitState {
     /// Scratch return slot populated by `PreserveAll` cold-helper trampolines
     /// (since Cranelift's `CallConv::PreserveAll` is void-return).
     pub helper_ret: u64,
+    /// Active `&Board` pointer saved by `enter_t1` so cold T1 trampolines can
+    /// reload it on demand without pinning `r13` across T1 execution.
+    pub board_ptr: usize,
     /// Direct-mapped exact-tagged hotness counters: each `u64` packs
     /// `(va & !0xffff) | (count as u64)`, pairing with the 14-bit index
     /// `(va >> 2) & 0x3fff` to match all 62 bits of aligned `va`.
@@ -1272,6 +1275,7 @@ impl Default for JitState {
             code_epoch: 0,
             reclaim_epoch: 0,
             helper_ret: 0,
+            board_ptr: 0,
             hot: vec![0u64; HOT_SLOTS].into_boxed_slice(),
             compiler: None,
             t1_compiler: None,
@@ -4494,5 +4498,47 @@ mod tests {
             // Promotable T1 return slot stays unpatched (`u32::MAX`) so later T2 promotion takes effect.
             assert_eq!((slot_promotable as *const u32).read(), u32::MAX);
         }
+    }
+
+    #[test]
+    fn t1_five_slot_gpr_cache_preserves_r13_across_slow_memory_helpers() {
+        // Exercises all 5 non-shadow T1 GPR cache slots (`r8..r11` + callee-saved `r13`)
+        // across cold-TLB load/store/ldp/stp slow-path trampolines that reload `board_ptr`
+        // from `Cpu.jit.board_ptr`, verifying bit-exact equivalence against T0.
+        let program = [
+            0x9100_0421, // add x1, x1, #1
+            0x9100_0842, // add x2, x2, #2
+            0x9100_0c63, // add x3, x3, #3
+            0x9100_1084, // add x4, x4, #4
+            0x9100_14a5, // add x5, x5, #5  (populates 5th slot: r13)
+            0xf900_00c1, // str x1, [x6]    (cold TLB -> store_miss trampoline)
+            0xf940_00c7, // ldr x7, [x6]    (hit or miss)
+            0xa901_0cc2, // stp x2, x3, [x6, #16]
+            0xa941_24c8, // ldp x8, x9, [x6, #16]
+            0x8b05_0021, // add x1, x1, x5  (uses dirty r13 after slow helpers)
+            0x8b04_0042, // add x2, x2, x4
+            0x8b03_0063, // add x3, x3, x3
+            0x8b08_00e7, // add x7, x7, x8
+            0x8b09_00e7, // add x7, x7, x9
+            0xd2b0_8000, // movz x0, #0x8400, lsl #16 (PSCI_SYSTEM_OFF)
+            0xf280_0100, // movk x0, #8
+            0xd400_0002, // hvc #0
+        ];
+        let run = |mode: JitMode| -> [u64; 31] {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.x[1] = 0x1111_0000;
+            cpu.x[2] = 0x2222_0000;
+            cpu.x[3] = 0x3333_0000;
+            cpu.x[4] = 0x4444_0000;
+            cpu.x[5] = 0x5555_0000;
+            cpu.x[6] = 0x4001_0000; // cold data page
+            write_words(&board, 0x4000_0000, &program);
+            cpu.run(&board);
+            cpu.x
+        };
+        let t0 = run(JitMode::Off);
+        let t1 = run(JitMode::T1Sync);
+        assert_eq!(t1, t0);
     }
 }

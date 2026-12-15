@@ -292,9 +292,10 @@ Translation architecture:
   beyond `vcpus`, bounded 512-job queue) without stalling the vCPU.
 - **Zero-prologue persistent-frame T1 ABI & selective T2 promotion (`t1.rs`).**
   A single `enter_t1(cpu, board, entry)` trampoline saves callee-saved host
-  registers once per execution slice and pins `CPU_REG` (`r12`), `BOARD_REG`
-  (`r13`), `ENTRY_PC_REG` (`r14`), `COUNTDOWN_REG` (`ebx`), `USER_TLB_REG`
-  (`r15`), and guest `SP` (`rbp`) across all T1 blocks. T1 blocks emit zero
+  registers once per execution slice, stores `board` in `Cpu.jit.board_ptr`,
+  and pins `CPU_REG` (`r12`), `ENTRY_PC_REG` (`r14`), `COUNTDOWN_REG` (`ebx`),
+  `USER_TLB_REG` (`r15`), and guest `SP` (`rbp`) across all T1 blocks (freeing
+  callee-saved `r13` as a 5th guest GPR cache slot alongside `r8..r11`). T1 blocks emit zero
   prologue/epilogue and zero `pc`/`countdown` memory commits across T1→T1
   `JitL1`/`RSB` chains and patched `JMP rel32` direct exits; `L1Slot::rx_off`
   and `RsbEntry::rx_off` carry `ENTRY_TIER2_BIT` (`0x8000_0000`) so T1↔T2

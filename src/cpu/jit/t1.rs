@@ -2,8 +2,9 @@
 //!
 //! Compiles warm and pure-scalar hot intra-page regions (up to 16 basic blocks /
 //! 256 instructions / 8 direct exits) synchronously in ~1–3 µs inside one shared
-//! `enter_t1` persistent host frame (`CPU_REG=r12`, `BOARD_REG=r13`,
-//! `ENTRY_PC_REG=r14`, `COUNTDOWN_REG=ebx`, `USER_TLB_REG=r15`, `SP_REG=rbp`),
+//! `enter_t1` persistent host frame (`CPU_REG=r12`, `ENTRY_PC_REG=r14`,
+//! `COUNTDOWN_REG=ebx`, `USER_TLB_REG=r15`, `SP_REG=rbp`; `board` is stored in
+//! `Cpu.jit.board_ptr` so `r13` joins `r8..r11` as a 5th guest GPR cache slot),
 //! bridging seamlessly to/from T2 Cranelift via `ENTRY_TIER2_BIT` in `JitL1` /
 //! `RsbEntry`. All T1 blocks share one permanent 4 KiB trampoline page
 //! (frame entry, epilogues, slow-memory helpers, direct-link patching, and
@@ -21,9 +22,10 @@ use super::super::sysreg::{
 };
 use super::lift::{
     FLAG_DZE, FLAG_EL0_VCT, FLAG_FP_ENABLED, FLAG_SP_ALIGN, FLAG_SP_SEL, FLAG_USER, OFF_BANKED_SP0,
-    OFF_COUNTDOWN, OFF_ELR, OFF_ESR, OFF_FAR, OFF_L1_EPOCH, OFF_L1_PTR, OFF_L1_RX_BASE, OFF_NZCV,
-    OFF_PC, OFF_RSB, OFF_RSB_TOP, OFF_SP, OFF_SPSR, OFF_T1_HITS, OFF_TLB_MASKS, OFF_TLB_TABLES,
-    OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0, OFF_TTBR0, OFF_TTBR1, OFF_V0, OFF_VBAR, OFF_X0,
+    OFF_BOARD_PTR, OFF_COUNTDOWN, OFF_ELR, OFF_ESR, OFF_FAR, OFF_L1_EPOCH, OFF_L1_PTR,
+    OFF_L1_RX_BASE, OFF_NZCV, OFF_PC, OFF_RSB, OFF_RSB_TOP, OFF_SP, OFF_SPSR, OFF_T1_HITS,
+    OFF_TLB_MASKS, OFF_TLB_TABLES, OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0, OFF_TTBR0,
+    OFF_TTBR1, OFF_V0, OFF_VBAR, OFF_X0,
 };
 use super::x64_asm::{Asm, Cc, Label, Reg};
 use super::{
@@ -43,14 +45,19 @@ const STACK_SCRATCH: i32 = 8; // temporary spill across cold `rsb_patch` calls o
 
 // Fixed pinned callee-saved host registers across the entire persistent T1 frame.
 const CPU_REG: Reg = Reg::R12;
-const BOARD_REG: Reg = Reg::R13;
+// In KVM shadow mode only, `r13` holds the 64 TiB shadow-window base; ordinary
+// T1 stores `board_ptr` in `Cpu.jit.board_ptr` and uses `r13` in `CACHE_REGS`.
+const SHADOW_BASE_REG: Reg = Reg::R13;
 const ENTRY_PC_REG: Reg = Reg::R14;
 const USER_TLB_REG: Reg = Reg::R15;
 const COUNTDOWN_REG: Reg = Reg::Rbx;
 const SP_REG: Reg = Reg::Rbp;
 
-// Four-slot 1-pass dirty guest GPR cache (`X0..X30`; `SP` is pinned in `SP_REG`).
-const CACHE_REGS: [Reg; 4] = [Reg::R8, Reg::R9, Reg::R10, Reg::R11];
+// Up to 5-slot 1-pass dirty guest GPR cache (`X0..X30`; `SP` is pinned in `SP_REG`).
+// Non-shadow T1 uses all 5 slots (`r8..r11` + callee-saved `r13`); KVM shadow
+// mode reserves `r13` as `SHADOW_BASE_REG` and uses the first 4 slots.
+const MAX_CACHE_SLOTS: usize = 5;
+const CACHE_REGS: [Reg; MAX_CACHE_SLOTS] = [Reg::R8, Reg::R9, Reg::R10, Reg::R11, Reg::R13];
 
 /// Shared permanent T1 trampoline entry addresses (allocated once per `JitCache`).
 #[derive(Clone, Copy, Default)]
@@ -131,7 +138,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.mov_mr(true, CPU_REG, OFF_SP, SP_REG);
     a.mov_rr(true, Reg::Rdx, Reg::Rdi);
     a.mov_rr(true, Reg::Rdi, CPU_REG);
-    a.mov_rr(true, Reg::Rsi, BOARD_REG);
+    a.mov_rm(true, Reg::Rsi, CPU_REG, OFF_BOARD_PTR);
     emit_teardown(&mut a);
     a.jmp_reg(Reg::Rdx);
 
@@ -144,7 +151,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.ret();
 
     // 1a. `enter_t1`: single-entry persistent T1 frame (`extern "C" fn(cpu, board, entry) -> u64`).
-    //     Saves callee-saved regs ONCE per slice and pins CPU/BOARD/PC/COUNTDOWN/USER_TLB_MASK/SP.
+    //     Saves callee-saved regs ONCE per slice and pins CPU/PC/COUNTDOWN/USER_TLB_MASK/SP.
     let enter_t1_lbl = a.label();
     a.bind(enter_t1_lbl);
     let enter_t1_off = a.pos();
@@ -156,7 +163,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.push(Reg::R15);
     a.sub_ri(true, Reg::Rsp, FRAME_BYTES);
     a.mov_rr(true, CPU_REG, Reg::Rdi);
-    a.mov_rr(true, BOARD_REG, Reg::Rsi);
+    a.mov_mr(true, CPU_REG, OFF_BOARD_PTR, Reg::Rsi);
     a.mov_rm(true, ENTRY_PC_REG, CPU_REG, OFF_PC);
     a.mov_rm(false, COUNTDOWN_REG, CPU_REG, OFF_COUNTDOWN);
     a.mov_rm(true, USER_TLB_REG, CPU_REG, OFF_TLB_MASKS);
@@ -191,7 +198,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     let promote_off = a.pos();
     a.sub_ri(true, Reg::Rsp, 8);
     a.mov_rr(true, Reg::Rdi, CPU_REG);
-    a.mov_rr(true, Reg::Rsi, BOARD_REG);
+    a.mov_rm(true, Reg::Rsi, CPU_REG, OFF_BOARD_PTR);
     a.mov_rr(true, Reg::Rdx, ENTRY_PC_REG);
     // rcx already holds flags
     a.mov_ri64(Reg::Rax, jit_promote_t1 as *const () as usize as u64);
@@ -232,7 +239,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     let link_t1_t2_lbl = a.label();
     a.mov_mr(true, CPU_REG, OFF_PC, ENTRY_PC_REG);
     a.mov_rr(true, Reg::Rdi, CPU_REG);
-    a.mov_rr(true, Reg::Rsi, BOARD_REG);
+    a.mov_rm(true, Reg::Rsi, CPU_REG, OFF_BOARD_PTR);
     a.mov_ri64(Reg::Rax, jit_link_direct_t1 as *const () as usize as u64);
     a.call_reg(Reg::Rax);
     a.test_rr(true, Reg::Rax, Reg::Rax);
@@ -247,7 +254,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.mov_mr(true, CPU_REG, OFF_SP, SP_REG);
     a.mov_rr(true, Reg::Rdx, Reg::Rax);
     a.mov_rr(true, Reg::Rdi, CPU_REG);
-    a.mov_rr(true, Reg::Rsi, BOARD_REG);
+    a.mov_rm(true, Reg::Rsi, CPU_REG, OFF_BOARD_PTR);
     emit_teardown(&mut a);
     a.jmp_reg(Reg::Rdx);
     a.bind(link_t1_miss_lbl);
@@ -264,7 +271,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.sub_ri(true, Reg::Rsp, 24);
     a.mov_mr(true, Reg::Rsp, 0, Reg::Rdx);
     a.mov_rr(true, Reg::Rdi, CPU_REG);
-    a.mov_rr(true, Reg::Rsi, BOARD_REG);
+    a.mov_rm(true, Reg::Rsi, CPU_REG, OFF_BOARD_PTR);
     a.mov_ri64(Reg::Rax, jit_patch_rsb_slot as *const () as usize as u64);
     a.call_reg(Reg::Rax);
     a.mov_rm(true, Reg::Rdx, Reg::Rsp, 0);
@@ -284,7 +291,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.mov_mr(true, Reg::Rsp, T_VA, Reg::Rdx);
     a.mov_rr(true, Reg::R8, Reg::Rsi);
     a.mov_rr(true, Reg::Rdi, CPU_REG);
-    a.mov_rr(true, Reg::Rsi, BOARD_REG);
+    a.mov_rm(true, Reg::Rsi, CPU_REG, OFF_BOARD_PTR);
     a.lea(Reg::R9, Reg::Rsp, T_OUT);
     a.mov_ri64(Reg::Rax, jit_load_slow as *const () as usize as u64);
     a.call_reg(Reg::Rax);
@@ -300,7 +307,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.mov_rr(true, Reg::R8, Reg::Rax);
     a.mov_rr(true, Reg::R9, Reg::Rsi);
     a.mov_rr(true, Reg::Rdi, CPU_REG);
-    a.mov_rr(true, Reg::Rsi, BOARD_REG);
+    a.mov_rm(true, Reg::Rsi, CPU_REG, OFF_BOARD_PTR);
     a.mov_ri64(Reg::Rax, jit_store_slow as *const () as usize as u64);
     a.call_reg(Reg::Rax);
     a.mov_rm(true, Reg::Rdx, Reg::Rsp, T_VA);
@@ -316,7 +323,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.mov_rr(true, Reg::R8, Reg::Rax);
     a.lea(Reg::R9, Reg::Rsp, T_OUT);
     a.mov_rr(true, Reg::Rdi, CPU_REG);
-    a.mov_rr(true, Reg::Rsi, BOARD_REG);
+    a.mov_rm(true, Reg::Rsi, CPU_REG, OFF_BOARD_PTR);
     a.mov_ri64(Reg::Rax, jit_ldp_slow as *const () as usize as u64);
     a.call_reg(Reg::Rax);
     a.mov_rm(true, Reg::Rcx, Reg::Rsp, T_OUT);
@@ -332,7 +339,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.mov_rr(true, Reg::R8, Reg::Rax);
     a.mov_rr(true, Reg::R9, Reg::Rsi);
     a.mov_rr(true, Reg::Rdi, CPU_REG);
-    a.mov_rr(true, Reg::Rsi, BOARD_REG);
+    a.mov_rm(true, Reg::Rsi, CPU_REG, OFF_BOARD_PTR);
     a.mov_ri64(Reg::Rax, jit_stp_slow as *const () as usize as u64);
     a.call_reg(Reg::Rax);
     a.mov_rm(true, Reg::Rdx, Reg::Rsp, T_VA);
@@ -625,72 +632,100 @@ fn discover_t1_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Opti
     })
 }
 
+const EMPTY_SLOT: u8 = u8::MAX;
+
 #[derive(Clone, Copy)]
 struct CacheSlot {
     guest: u8,
     dirty: bool,
-    age: u32,
+    age: u16,
 }
 
-#[derive(Clone, Copy, Default)]
+impl CacheSlot {
+    const EMPTY: Self = Self {
+        guest: EMPTY_SLOT,
+        dirty: false,
+        age: 0,
+    };
+
+    #[inline]
+    fn is_empty(self) -> bool {
+        self.guest == EMPTY_SLOT
+    }
+}
+
+#[derive(Clone, Copy)]
 struct RegCache {
-    slots: [Option<CacheSlot>; 4],
-    tick: u32,
+    slots: [CacheSlot; MAX_CACHE_SLOTS],
+    tick: u16,
+    cap: u8,
 }
 
 impl RegCache {
+    fn with_cap(cap: usize) -> Self {
+        debug_assert!(cap <= MAX_CACHE_SLOTS);
+        Self {
+            slots: [CacheSlot::EMPTY; MAX_CACHE_SLOTS],
+            tick: 0,
+            cap: cap as u8,
+        }
+    }
+
+    #[inline]
+    fn cap(&self) -> usize {
+        self.cap as usize
+    }
+
     fn clear(&mut self) {
-        self.slots = [None; 4];
+        self.slots = [CacheSlot::EMPTY; MAX_CACHE_SLOTS];
         self.tick = 0;
     }
 
     fn find(&self, guest: u8) -> Option<usize> {
-        self.slots
+        self.slots[..self.cap()]
             .iter()
-            .position(|s| matches!(s, Some(c) if c.guest == guest))
+            .position(|s| s.guest == guest)
     }
 
     fn alloc_slot(&mut self, a: &mut Asm, guest: u8, avoid: Option<usize>) -> usize {
         if let Some(i) = self.find(guest) {
-            self.tick += 1;
-            self.slots[i].as_mut().unwrap().age = self.tick;
+            self.tick = self.tick.wrapping_add(1);
+            self.slots[i].age = self.tick;
             return i;
         }
-        let empty = self
-            .slots
+        let cap = self.cap();
+        let empty = self.slots[..cap]
             .iter()
             .enumerate()
-            .find(|&(i, s)| s.is_none() && Some(i) != avoid)
+            .find(|&(i, s)| s.is_empty() && Some(i) != avoid)
             .map(|(i, _)| i);
         let idx = match empty {
             Some(i) => i,
-            None => self
-                .slots
+            None => self.slots[..cap]
                 .iter()
                 .enumerate()
                 .filter(|&(i, _)| Some(i) != avoid)
-                .min_by_key(|&(_, s)| s.unwrap().age)
+                .min_by_key(|&(_, s)| s.age)
                 .map(|(i, _)| i)
                 .unwrap(),
         };
-        if let Some(old) = self.slots[idx]
-            && old.dirty
-        {
+        let old = self.slots[idx];
+        if !old.is_empty() && old.dirty {
             a.mov_mr(true, CPU_REG, gpr_off(old.guest), CACHE_REGS[idx]);
         }
-        self.tick += 1;
-        self.slots[idx] = Some(CacheSlot {
+        self.tick = self.tick.wrapping_add(1);
+        self.slots[idx] = CacheSlot {
             guest,
             dirty: false,
             age: self.tick,
-        });
+        };
         idx
     }
 
     fn get(&mut self, a: &mut Asm, guest: u8, avoid: Option<usize>) -> (usize, Reg) {
         if let Some(i) = self.find(guest) {
-            self.tick += 1;
-            self.slots[i].as_mut().unwrap().age = self.tick;
+            self.tick = self.tick.wrapping_add(1);
+            self.slots[i].age = self.tick;
             return (i, CACHE_REGS[i]);
         }
         let i = self.alloc_slot(a, guest, avoid);
@@ -701,14 +736,13 @@ impl RegCache {
     fn set(&mut self, a: &mut Asm, guest: u8, src: Reg) {
         let i = self.alloc_slot(a, guest, None);
         a.mov_rr(true, CACHE_REGS[i], src);
-        self.slots[i].as_mut().unwrap().dirty = true;
+        self.slots[i].dirty = true;
     }
 
     fn flush_dirty(&mut self, a: &mut Asm) {
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            if let Some(c) = slot
-                && c.dirty
-            {
+        let cap = self.cap();
+        for (i, c) in self.slots[..cap].iter_mut().enumerate() {
+            if !c.is_empty() && c.dirty {
                 a.mov_mr(true, CPU_REG, gpr_off(c.guest), CACHE_REGS[i]);
                 c.dirty = false;
             }
@@ -716,10 +750,8 @@ impl RegCache {
     }
 
     fn emit_flush_snapshot(&self, a: &mut Asm) {
-        for (i, slot) in self.slots.iter().enumerate() {
-            if let Some(c) = slot
-                && c.dirty
-            {
+        for (i, c) in self.slots[..self.cap()].iter().enumerate() {
+            if !c.is_empty() && c.dirty {
                 a.mov_mr(true, CPU_REG, gpr_off(c.guest), CACHE_REGS[i]);
             }
         }
@@ -1098,7 +1130,7 @@ impl T1Compiler {
             a: &mut self.asm,
             stubs: &mut self.stubs,
             insns,
-            cache: RegCache::default(),
+            cache: RegCache::with_cap(if self.shadow { 4 } else { MAX_CACHE_SLOTS }),
             start_idx,
             flags,
             sp_aligned_known: false,
@@ -1214,7 +1246,7 @@ impl T1Env<'_> {
 
     fn emit_prologue(&mut self, promote_slot: Option<usize>) {
         // Zero-prologue persistent T1 frame: `enter_t1` already saved callee-saved
-        // registers and pinned `CPU_REG`, `BOARD_REG`, `ENTRY_PC_REG`, `COUNTDOWN_REG`,
+        // registers and pinned `CPU_REG`, `ENTRY_PC_REG`, `COUNTDOWN_REG`,
         // `USER_TLB_REG`, and `SP_REG` once for the entire execution slice.
         if let Some(slot) = promote_slot {
             let stub_lbl = self.a.label();
@@ -1886,7 +1918,7 @@ impl T1Env<'_> {
             // fault. r15 holds the exact cold continuation for that access.
             use crate::cpu::kvm::WRITE;
             self.a.mov_rr(true, host_dst, va_reg);
-            self.a.sub_rr(true, host_dst, BOARD_REG);
+            self.a.sub_rr(true, host_dst, SHADOW_BASE_REG);
             self.a.mov_rr(true, Reg::Rcx, host_dst);
             self.a.shr_ri(true, Reg::Rcx, 46);
             self.a.jcc(Cc::Ne, miss_lbl);
@@ -3793,8 +3825,8 @@ impl T1Env<'_> {
 
                     // Reload `cache_after` slots from `Cpu` so both fast and miss paths
                     // enter `merge` with identical `CACHE_REGS` contents.
-                    for (slot_i, slot) in cache_after.slots.iter().enumerate() {
-                        if let Some(c) = slot {
+                    for (slot_i, c) in cache_after.slots[..cache_after.cap()].iter().enumerate() {
+                        if !c.is_empty() {
                             self.a
                                 .mov_rm(true, CACHE_REGS[slot_i], CPU_REG, gpr_off(c.guest));
                         }
