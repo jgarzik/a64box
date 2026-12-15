@@ -4442,6 +4442,106 @@ mod tests {
     }
 
     #[test]
+    fn t2_sat_add_sub_matches_t0_and_qc() {
+        let sat3 = |q: bool,
+                    u: bool,
+                    scalar: bool,
+                    size: u32,
+                    sub: bool,
+                    rm: u32,
+                    rn: u32,
+                    rd: u32|
+         -> u32 {
+            0x0e20_0400
+                | ((q as u32) << 30)
+                | ((u as u32) << 29)
+                | ((scalar as u32) << 28)
+                | (size << 22)
+                | (rm << 16)
+                | ((if sub { 0b00101 } else { 0b00001 }) << 11)
+                | (rn << 5)
+                | rd
+        };
+        assert_eq!(sat3(true, true, true, 1, true, 0, 0, 0), 0x7e60_2c00);
+
+        let run_one = |word: u32, v1: u128, v2: u128, mode: JitMode| -> (u128, u32, usize) {
+            let program = [
+                word,
+                0xd2b0_8000, // movz x0, #0x8400, lsl #16 (PSCI_SYSTEM_OFF)
+                0xf280_0100, // movk x0, #8
+                0xd400_0002, // hvc #0
+            ];
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.sys.cpacr = 3 << 20;
+            cpu.v[0] = u128::MAX; // pre-fill rd to verify upper-bit zeroing
+            cpu.v[1] = v1;
+            cpu.v[2] = v2;
+            write_words(&board, 0x4000_0000, &program);
+            cpu.run(&board);
+            (cpu.v[0], cpu.fpsr, board.jit.compiled_count())
+        };
+
+        // Test pairs: (inactive-only saturation, active saturation, signed/unsigned boundaries).
+        let pairs: &[(u128, u128)] = &[
+            // Low lane does not saturate, high 64-bit / high bytes would saturate if not masked.
+            (
+                0xffff_8000_7fff_ffff_0000_0000_0000_0010,
+                0xffff_7fff_8000_0001_0000_0000_0000_0005,
+            ),
+            // Active saturation on both unsigned and signed ops across B/H/S/D.
+            (
+                0x8000_0000_8000_0000_7fff_ffff_7fff_ffff,
+                0x0000_0001_ffff_ffff_0000_0001_8000_0001,
+            ),
+            (
+                0x0000_0000_0000_0000_0000_0000_0000_0001,
+                0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff,
+            ),
+            (
+                0x7fff_ffff_ffff_ffff_8000_0000_0000_0000,
+                0x0000_0000_0000_0001_8000_0000_0000_0000,
+            ),
+        ];
+
+        for &u in &[false, true] {
+            for &sub in &[false, true] {
+                for size in 0u32..=3 {
+                    for &(scalar, q) in &[(true, true), (false, false), (false, true)] {
+                        if !scalar && size == 3 && !q {
+                            continue;
+                        }
+                        let word = sat3(q, u, scalar, size, sub, 2, 1, 0);
+                        assert!(
+                            simd_lift::decode_lifted(word).is_some(),
+                            "expected saturating op {word:08x} to lift natively in T2"
+                        );
+                        for &(v1, v2) in pairs {
+                            let (t0_v, t0_fpsr, _) = run_one(word, v1, v2, JitMode::Off);
+                            let (t2_v, t2_fpsr, compiled) = run_one(word, v1, v2, JitMode::Sync);
+                            assert_eq!(
+                                (t2_v, t2_fpsr),
+                                (t0_v, t0_fpsr),
+                                "mismatch for word={word:08x} v1={v1:032x} v2={v2:032x}"
+                            );
+                            assert_eq!(compiled, 1);
+                        }
+                    }
+                }
+            }
+        }
+        // Verify scalar uqsub h0, h1, h2 does not set QC when only upper bytes underflow.
+        let uqsub_h = sat3(true, true, true, 1, true, 2, 1, 0);
+        let (v, fpsr, _) = run_one(
+            uqsub_h,
+            0x0000_0000_0000_0000_0000_0000_0000_0020,
+            0xffff_ffff_ffff_ffff_ffff_ffff_ffff_0010,
+            JitMode::Sync,
+        );
+        assert_eq!((v, fpsr), (0x10, 0));
+    }
+
+    #[test]
     fn t2_patches_non_promotable_t1_rsb_slot_and_preserves_promotable_t1() {
         let (mut cpu, board) = crate::cpu::tests::machine();
         let pfn = board.ram.pfn(0x4000_0000).unwrap();

@@ -681,6 +681,8 @@ pub(super) fn decode_lifted(word: u32) -> Option<SimdOp> {
                     return None;
                 }
                 let ok = match opcode {
+                    // SQADD/UQADD(00001), SQSUB/UQSUB(00101): all sizes, scalar or vector.
+                    0b00001 | 0b00101 => true,
                     // CMGT/CMHI(00110), CMGE/CMHS(00111), ADD/SUB(10000), CMTST/CMEQ(10001)
                     0b00110 | 0b00111 | 0b10000 | 0b10001 => !scalar || size == 3,
                     // SHADD/UHADD(00000), SRHADD/URHADD(00010), SMAX/UMAX(01100),
@@ -1316,6 +1318,21 @@ impl LiftEnv<'_, '_> {
                 rn,
                 rm,
             } => {
+                if matches!(opcode, 0b00001 | 0b00101) {
+                    let sub = opcode == 0b00101;
+                    let ty = vec_type(size);
+                    let a = self.get_vec(rn);
+                    let b = self.get_vec(rm);
+                    let av = self.vcast(a, ty);
+                    let bv = self.vcast(b, ty);
+                    let out = if scalar {
+                        self.emit_sat_add_sub_scalar(u, sub, size, av, bv)
+                    } else {
+                        self.emit_sat_add_sub_vec(q, u, sub, size, av, bv)
+                    };
+                    self.set_vec(rd, out);
+                    return;
+                }
                 let ty = vec_type(size);
                 let a = self.get_vec(rn);
                 let b = self.get_vec(rm);
@@ -3159,6 +3176,166 @@ impl LiftEnv<'_, '_> {
                 self.b.ins().sshr(av, sh)
             }
         }
+    }
+
+    /// Branchlessly sets `FPSR.QC` (bit 27) when `sat` (`I8` boolean) is non-zero.
+    fn set_fpsr_qc_if(&mut self, sat: Value) {
+        const QC: i64 = 1 << 27;
+        let mem = MemFlagsData::trusted();
+        let fpsr = self.b.ins().load(I32, mem, self.cpu_ptr, OFF_FPSR);
+        let fpsr_qc = self.b.ins().bor_imm_u(fpsr, QC);
+        let updated = self.b.ins().select(sat, fpsr_qc, fpsr);
+        self.b.ins().store(mem, updated, self.cpu_ptr, OFF_FPSR);
+    }
+
+    /// Emits bit-exact scalar `SQADD` / `UQADD` / `SQSUB` / `UQSUB` with
+    /// branchless `FPSR.QC` saturation tracking and zero-extension above `8<<size`.
+    fn emit_sat_add_sub_scalar(
+        &mut self,
+        u: bool,
+        sub: bool,
+        size: u8,
+        av: Value,
+        bv: Value,
+    ) -> Value {
+        let width = 8u32 << size;
+        let x_raw = self.b.ins().extractlane(av, 0);
+        let y_raw = self.b.ins().extractlane(bv, 0);
+        let (res64, sat) = if size < 3 {
+            if u {
+                let x = self.b.ins().uextend(I64, x_raw);
+                let y = self.b.ins().uextend(I64, y_raw);
+                if sub {
+                    let sat = self.b.ins().icmp(IntCC::UnsignedLessThan, x, y);
+                    let diff = self.b.ins().isub(x, y);
+                    let z = self.b.ins().iconst(I64, 0);
+                    (self.b.ins().select(sat, z, diff), sat)
+                } else {
+                    let max = self.b.ins().iconst(I64, ((1u64 << width) - 1) as i64);
+                    let sum = self.b.ins().iadd(x, y);
+                    let sat = self.b.ins().icmp(IntCC::UnsignedGreaterThan, sum, max);
+                    (self.b.ins().select(sat, max, sum), sat)
+                }
+            } else {
+                let x = self.b.ins().sextend(I64, x_raw);
+                let y = self.b.ins().sextend(I64, y_raw);
+                let raw = if sub {
+                    self.b.ins().isub(x, y)
+                } else {
+                    self.b.ins().iadd(x, y)
+                };
+                let min_v = self.b.ins().iconst(I64, -(1i64 << (width - 1)));
+                let max_v = self.b.ins().iconst(I64, (1i64 << (width - 1)) - 1);
+                let hi = self.b.ins().icmp(IntCC::SignedGreaterThan, raw, max_v);
+                let lo = self.b.ins().icmp(IntCC::SignedLessThan, raw, min_v);
+                let clamped_lo = self.b.ins().select(lo, min_v, raw);
+                let clamped = self.b.ins().select(hi, max_v, clamped_lo);
+                let sat = self.b.ins().bor(hi, lo);
+                let mask = self.b.ins().iconst(I64, ((1u64 << width) - 1) as i64);
+                (self.b.ins().band(clamped, mask), sat)
+            }
+        } else if u {
+            if sub {
+                let sat = self.b.ins().icmp(IntCC::UnsignedLessThan, x_raw, y_raw);
+                let diff = self.b.ins().isub(x_raw, y_raw);
+                let z = self.b.ins().iconst(I64, 0);
+                (self.b.ins().select(sat, z, diff), sat)
+            } else {
+                let sum = self.b.ins().iadd(x_raw, y_raw);
+                let sat = self.b.ins().icmp(IntCC::UnsignedLessThan, sum, x_raw);
+                let max = self.b.ins().iconst(I64, -1);
+                (self.b.ins().select(sat, max, sum), sat)
+            }
+        } else {
+            let raw = if sub {
+                self.b.ins().isub(x_raw, y_raw)
+            } else {
+                self.b.ins().iadd(x_raw, y_raw)
+            };
+            let ovf = if sub {
+                let xy = self.b.ins().bxor(x_raw, y_raw);
+                let xr = self.b.ins().bxor(x_raw, raw);
+                self.b.ins().band(xy, xr)
+            } else {
+                let xr = self.b.ins().bxor(x_raw, raw);
+                let yr = self.b.ins().bxor(y_raw, raw);
+                self.b.ins().band(xr, yr)
+            };
+            let sat = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, ovf, 0);
+            let sign_bit = self.b.ins().ushr_imm_u(x_raw, 63);
+            let smax = self.b.ins().iconst(I64, i64::MAX);
+            let clamp = self.b.ins().iadd(smax, sign_bit);
+            (self.b.ins().select(sat, clamp, raw), sat)
+        };
+        self.set_fpsr_qc_if(sat);
+        let out64 = self.b.ins().scalar_to_vector(I64X2, res64);
+        self.vcast(out64, I8X16)
+    }
+
+    /// Emits bit-exact vector `SQADD` / `UQADD` / `SQSUB` / `UQSUB` with
+    /// branchless `FPSR.QC` tracking over active lanes only (`!q` masks high 64 bits).
+    fn emit_sat_add_sub_vec(
+        &mut self,
+        q: bool,
+        u: bool,
+        sub: bool,
+        size: u8,
+        av: Value,
+        bv: Value,
+    ) -> Value {
+        let ty = vec_type(size);
+        let width = 8u32 << size;
+        // Native saturating ops on I8X16/I16X8, exact SIMD bit-math on I32X4/I64X2.
+        let (res, sat_vec) = if size <= 1 {
+            let res = match (u, sub) {
+                (true, false) => self.b.ins().uadd_sat(av, bv),
+                (true, true) => self.b.ins().usub_sat(av, bv),
+                (false, false) => self.b.ins().sadd_sat(av, bv),
+                (false, true) => self.b.ins().ssub_sat(av, bv),
+            };
+            let wrap = if sub {
+                self.b.ins().isub(av, bv)
+            } else {
+                self.b.ins().iadd(av, bv)
+            };
+            let sat_vec = self.b.ins().bxor(res, wrap);
+            (res, sat_vec)
+        } else if u {
+            if sub {
+                let diff = self.b.ins().isub(av, bv);
+                let sat_mask = self.b.ins().icmp(IntCC::UnsignedLessThan, av, bv);
+                (self.b.ins().band_not(diff, sat_mask), sat_mask)
+            } else {
+                let sum = self.b.ins().iadd(av, bv);
+                let sat_mask = self.b.ins().icmp(IntCC::UnsignedLessThan, sum, av);
+                (self.b.ins().bor(sum, sat_mask), sat_mask)
+            }
+        } else {
+            let raw = if sub {
+                self.b.ins().isub(av, bv)
+            } else {
+                self.b.ins().iadd(av, bv)
+            };
+            let ovf = if sub {
+                let xy = self.b.ins().bxor(av, bv);
+                let xr = self.b.ins().bxor(av, raw);
+                self.b.ins().band(xy, xr)
+            } else {
+                let xr = self.b.ins().bxor(av, raw);
+                let yr = self.b.ins().bxor(bv, raw);
+                self.b.ins().band(xr, yr)
+            };
+            let z = self.vzero(ty);
+            let sat_mask = self.b.ins().icmp(IntCC::SignedLessThan, ovf, z);
+            let sign_bit = self.emit_vec_shr(av, ty, width, width - 1, true);
+            let smax = self.vconst_u128(ty, splat_lane_mask(size, (1u64 << (width - 1)) - 1));
+            let clamp = self.b.ins().iadd(smax, sign_bit);
+            (self.b.ins().bitselect(sat_mask, clamp, raw), sat_mask)
+        };
+        let sat_active = self.finish_q(sat_vec, q);
+        let any_sat = self.b.ins().vany_true(sat_active);
+        self.set_fpsr_qc_if(any_sat);
+        self.finish_q(res, q)
     }
 
     fn widen_half(&mut self, v: Value, narrow_ty: Type, unsigned: bool, high: bool) -> Value {
