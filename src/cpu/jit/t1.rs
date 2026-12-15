@@ -53,7 +53,7 @@ const SP_REG: Reg = Reg::Rbp;
 const CACHE_REGS: [Reg; 4] = [Reg::R8, Reg::R9, Reg::R10, Reg::R11];
 
 /// Shared permanent T1 trampoline entry addresses (allocated once per `JitCache`).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct T1Trampolines {
     pub enter_t1: usize,
     pub epilogue: usize,
@@ -1019,6 +1019,7 @@ enum ColdStub {
 
 /// Reusable single-pass T1 x86-64-v3 compiler state (one per vCPU).
 pub struct T1Compiler {
+    shadow: bool,
     asm: Asm,
     stubs: Vec<ColdStub>,
 }
@@ -1026,6 +1027,7 @@ pub struct T1Compiler {
 impl Default for T1Compiler {
     fn default() -> Self {
         Self {
+            shadow: false,
             asm: Asm::with_capacity(4096),
             stubs: Vec::with_capacity(32),
         }
@@ -1033,6 +1035,13 @@ impl Default for T1Compiler {
 }
 
 impl T1Compiler {
+    pub(in crate::cpu) fn shadow() -> Self {
+        Self {
+            shadow: true,
+            ..Self::default()
+        }
+    }
+
     /// Compiles an intra-page multi-block region (up to 16 blocks / 256 insns)
     /// starting at `start_idx` into zero-prologue persistent-frame x86-64-v3 code
     /// entered via `T1Trampolines::enter_t1`. When `promote_slot` is `Some(s)` and
@@ -1059,6 +1068,7 @@ impl T1Compiler {
 
         let ret_exit_lbl = self.asm.label();
         let mut env = T1Env {
+            shadow: self.shadow,
             a: &mut self.asm,
             stubs: &mut self.stubs,
             insns,
@@ -1135,6 +1145,7 @@ impl T1Compiler {
 }
 
 struct T1Env<'a> {
+    shadow: bool,
     a: &'a mut Asm,
     stubs: &'a mut Vec<ColdStub>,
     insns: &'a [Insn; 1024],
@@ -1196,6 +1207,15 @@ impl T1Env<'_> {
     /// Tiny jump into the permanent shared epilogue trampoline.
     fn emit_epilogue_jump(&mut self) {
         self.a.bind(self.exit_lbl);
+        if self.shadow {
+            self.a.sub_rr(false, COUNTDOWN_REG, Reg::Rcx);
+            self.a.mov_mr(true, CPU_REG, OFF_PC, Reg::Rax);
+            self.a.mov_mr(false, CPU_REG, OFF_COUNTDOWN, COUNTDOWN_REG);
+            self.a.mov_mr(true, CPU_REG, OFF_SP, SP_REG);
+            self.a.mov_rr(true, Reg::Rax, Reg::Rdx);
+            self.a.ret();
+            return;
+        }
         self.a.mov_ri32(Reg::Rsi, self.flags as u32);
         self.a.mov_ri64(Reg::Rdi, self.tramp.epilogue as u64);
         self.a.jmp_reg(Reg::Rdi);
@@ -1833,6 +1853,29 @@ impl T1Env<'_> {
         user: bool,
         miss_lbl: Label,
     ) {
+        if self.shadow {
+            // r13 holds the aligned 64 TiB ARM window base.
+            // The full span must fit in one page so only its first access can
+            // fault. r15 holds the exact cold continuation for that access.
+            use crate::cpu::kvm::WRITE;
+            self.a.mov_rr(true, host_dst, va_reg);
+            self.a.sub_rr(true, host_dst, BOARD_REG);
+            self.a.mov_rr(true, Reg::Rcx, host_dst);
+            self.a.shr_ri(true, Reg::Rcx, 46);
+            self.a.jcc(Cc::Ne, miss_lbl);
+            if bytes > 1 {
+                self.a.mov_rr(false, Reg::Rcx, host_dst);
+                self.a.and_ri(false, Reg::Rcx, 4095);
+                self.a.cmp_ri(false, Reg::Rcx, 4096 - bytes as i32);
+                self.a.jcc(Cc::A, miss_lbl);
+            }
+            if access == Access::Write {
+                self.a.mov_ri64(Reg::Rcx, WRITE);
+                self.a.add_rr(true, host_dst, Reg::Rcx);
+            }
+            self.a.lea_rip(Reg::R15, miss_lbl);
+            return;
+        }
         self.a.mov_rr(true, Reg::Rcx, va_reg);
         self.a.shr_ri(true, Reg::Rcx, 8);
         if user && self.user() {
@@ -2846,6 +2889,21 @@ impl T1Env<'_> {
                 self.a.add_ri(true, Reg::Rdx, run.pre_off as i32);
             }
         }
+        // In KVM the first store itself can fault after the span checks.
+        // Allocate its sources now so neither read can evict a dirty slot
+        // between the recovery snapshot and the faulting instruction.
+        if self.shadow && run.is_write {
+            let sources = match run.items[0].op {
+                T1MemRunOp::Store { rt, .. } => [rt, 31],
+                T1MemRunOp::StorePair { rt, rt2, .. } => [rt, rt2],
+                _ => unreachable!(),
+            };
+            for r in sources {
+                if r != 31 {
+                    self.cache.get(self.a, r, None);
+                }
+            }
+        }
         // Snapshot `RegCache` AFTER `emit_base` (which may load `run.rn` and evict
         // an older slot) so `MemRunMiss` flushes the exact live registers at `miss_lbl`.
         let cache_before = self.cache;
@@ -3344,6 +3402,56 @@ impl T1Env<'_> {
     fn emit_cold_stubs(&mut self) {
         let stubs = std::mem::take(self.stubs);
         for stub in stubs {
+            // Returning to T0 at the first uncommitted instruction avoids
+            // calling any host function from the private VM.
+            let stub = if self.shadow {
+                match stub {
+                    ColdStub::LoadMiss {
+                        lbl,
+                        idx,
+                        retired_before,
+                        cache,
+                        ..
+                    }
+                    | ColdStub::StoreMiss {
+                        lbl,
+                        idx,
+                        retired_before,
+                        cache,
+                        ..
+                    }
+                    | ColdStub::LoadPairMiss {
+                        lbl,
+                        idx,
+                        retired_before,
+                        cache,
+                        ..
+                    }
+                    | ColdStub::StorePairMiss {
+                        lbl,
+                        idx,
+                        retired_before,
+                        cache,
+                        ..
+                    }
+                    | ColdStub::MemRunMiss {
+                        lbl,
+                        idx,
+                        retired_before,
+                        cache_before: cache,
+                        ..
+                    } => ColdStub::Exit {
+                        lbl,
+                        idx,
+                        extra_retired: retired_before,
+                        cache,
+                        code: EXIT_FALLBACK,
+                    },
+                    other => other,
+                }
+            } else {
+                stub
+            };
             match stub {
                 ColdStub::Exit {
                     lbl,

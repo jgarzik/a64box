@@ -222,6 +222,7 @@ pub struct Tlb {
     /// currently have a cached Write-TLB entry, letting `evict_write_host_page`
     /// skip table scans in O(1) with zero hash-collision false positives.
     write_pfns: Box<[u64]>,
+    pub(super) shadow_epoch: u64,
     pub counts: TlbCounts,
 }
 
@@ -270,6 +271,7 @@ impl Tlb {
         sets[0].low = Some(TlbTable::new(MIN_SLOTS));
         let pfn_words = ram_pages.div_ceil(64).max(1);
         let mut tlb = Self {
+            shadow_epoch: 0,
             masks: [0; 2],
             tables: [std::ptr::null_mut(); HALF_TABLE_STRIDE * 2],
             global,
@@ -490,6 +492,7 @@ impl Tlb {
     }
 
     pub fn flush(&mut self) {
+        self.shadow_epoch = self.shadow_epoch.wrapping_add(1);
         // Clear `global` and `sets[current]` in-place (never reallocating while
         // `jit_sync_tlb` may be called from inside an active JIT frame).
         self.global.clear();
@@ -531,6 +534,7 @@ impl Tlb {
     /// set actually held `asid` (allowing callers to skip `JitL1` invalidation
     /// on remote vCPUs that never cached that ASID).
     pub fn flush_asid(&mut self, asid: u16) -> bool {
+        self.shadow_epoch = self.shadow_epoch.wrapping_add(1);
         self.counts.asid_flushes += 1;
         let mut matched = false;
         for (idx, set) in self.sets.iter_mut().enumerate() {
@@ -597,6 +601,7 @@ impl Tlb {
     /// decode and JIT caches invalidate immediately.
     #[inline]
     pub fn evict_write_host_page(&mut self, host_page: *mut u8, pfn: usize) {
+        self.shadow_epoch = self.shadow_epoch.wrapping_add(1);
         let word = pfn >> 6;
         let bit = 1u64 << (pfn & 63);
         if self.write_pfns.get(word).copied().unwrap_or(0) & bit == 0 {
@@ -636,6 +641,7 @@ impl Tlb {
     /// in the comparison.
     /// Returns `true` if the invalidation widened to a 2 MiB or 1 GiB block.
     pub fn flush_page(&mut self, va: u64, asid: Option<u16>) -> bool {
+        self.shadow_epoch = self.shadow_epoch.wrapping_add(1);
         let large = self.large >> (va >> 30 & 63) & 1 != 0;
         let medium = self.medium[(va >> 27 & 63) as usize] >> (va >> 21 & 63) & 1 != 0;
         let shift = match (medium, large) {
@@ -710,7 +716,7 @@ pub const PA_BITS: u32 = 40;
 
 /// The translation controls a walk depends on.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Regime {
     pub sctlr: u64,
     pub tcr: u64,

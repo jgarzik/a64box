@@ -346,6 +346,8 @@ def run(engine, args, blob, work, expect):
                    "-serial", "stdio", "-m", "256", "-kernel", path]
     else:
         command = [args.armemu, "-cpu", args.cpu, "-m", "256", "-kernel", path]
+        if args.kvm:
+            command += ["-accel", "kvm"]
     try:
         result = subprocess.run(command, stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=args.timeout)
@@ -402,6 +404,7 @@ def main():
     parser.add_argument("--show", type=int, default=5, help="mismatches to explain")
     parser.add_argument("--timeout", type=int, default=60)
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--kvm", action="store_true", help="run armemu JIT with -accel kvm")
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory() as directory:

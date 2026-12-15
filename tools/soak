@@ -89,6 +89,7 @@ def main():
     parser.add_argument("boot", type=Path, help="directory containing Image and initrd")
     parser.add_argument("--armemu", default="target/release/armemu")
     parser.add_argument("--smp", type=int, default=4)
+    parser.add_argument("--kvm", action="store_true", help="run armemu JIT with -accel kvm")
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory(prefix="armemu-soak-") as tmp:
@@ -128,7 +129,7 @@ def main():
         env = os.environ.copy()
         env["ARMEMU_DEBUG"] = "small-cache"
         cmd = [
-            args.armemu,
+            args.armemu, *(["-accel", "kvm"] if args.kvm else []),
             "-machine", "virt",
             "-nographic",
             "-cpu", "neoverse-n1",

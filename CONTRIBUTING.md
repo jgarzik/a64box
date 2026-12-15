@@ -35,6 +35,11 @@ tools/risu --count 40
 tools/archtest
 ```
 
+On a KVM host, add `--kvm` to `tools/archtest` to exercise both tiers and
+check that the VM retired ARM instructions. The same switch selects KVM
+for the JIT runs in `tools/difftest`, `tools/risu`, `tools/boot-live` and
+`tools/soak`. Short probes may stay entirely on the software path.
+
 The debug-profile test run keeps integer overflow checks on (including the
 structured fuzz tests in `src/fuzz_tests.rs`; run `tools/fuzz` for scaled
 multi-seed fuzzing and `tools/soak target/boot` for end-to-end Linux guest
@@ -114,7 +119,7 @@ cargo run --release --locked --manifest-path experiments/Cargo.toml
 - Keep `unsafe` ring-fenced to five boundaries: guest RAM raw-pointer access
   (`ram.rs`, `cpu/mmu.rs`, `cpu/cache.rs`), W^X JIT emission/dispatch/helpers
   (`cpu/jit/mod.rs`), host x86-64 ISA asm (`cpu/crypto.rs`, `cpu/fp.rs`,
-  `cpu/exec.rs`), Linux syscalls (`io_uring.rs`, `console.rs`, `loader.rs`,
+  `cpu/exec.rs`), Linux syscalls (`cpu/kvm/mod.rs`, `io_uring.rs`, `console.rs`, `loader.rs`,
   `dev/net_tap.rs`, `dev/net_user.rs`, `dev/virtio.rs`), and DMA scatter-gather
   (`dev/virtio.rs`, `dev/qcow2.rs`). Keep decoders, lifters, and pure device
   logic 100% safe Rust, prefer typed function pointers over `transmute`, and

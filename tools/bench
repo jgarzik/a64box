@@ -93,6 +93,7 @@ def main():
     parser.add_argument("--cpu", default="cortex-a57",
                         choices=["cortex-a57", "neoverse-n1"])
     parser.add_argument("--only", choices=["qemu", "armemu"])
+    parser.add_argument("--kvm", action="store_true", help="run armemu JIT with -accel kvm")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
@@ -107,14 +108,23 @@ def main():
                  "-serial", "stdio"] + common,
         "armemu": [args.armemu, "-machine", "virt", "-nographic"] + common,
     }
+    if args.kvm:
+        if args.only == "qemu":
+            parser.error("--kvm requires an armemu run")
+        commands["kvm"] = commands["armemu"] + ["-accel", "kvm"]
     order = [args.only] if args.only else list(commands)
+    if args.kvm and args.only:
+        order.append("kvm")
     results = {name: [] for name in order}
     for _ in range(args.runs):
         for name in order:
             sample = measure(commands[name], args.smp)
             results[name].append(sample["seconds"])
             print(json.dumps({"engine": name, **sample}), flush=True)
-        order.reverse()
+        if args.kvm:
+            order.append(order.pop(0))
+        else:
+            order.reverse()
     medians = {name: {task: statistics.median(r[task] for r in rows)
                       for task in rows[0]} for name, rows in results.items()}
     print(json.dumps({"median_seconds": medians}))
@@ -122,6 +132,11 @@ def main():
         ratios = {task: medians["armemu"][task] / value
                   for task, value in medians["qemu"].items()}
         print(json.dumps({"armemu_over_qemu": ratios}))
+        if args.kvm:
+            hardware = {task: medians["kvm"][task] / value
+                        for task, value in medians["qemu"].items()}
+            print(json.dumps({"kvm_over_qemu": hardware}))
+            return int(max(hardware.values()) > 1.10 or max(ratios.values()) > 1.10)
         return int(max(ratios.values()) > 1.10)
 
 

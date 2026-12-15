@@ -13,7 +13,7 @@ armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB]
        [-device virtio-blk-device,drive=ID | virtio-net-device,netdev=ID[,mac=...]
         | virtio-rng-device]
        [-machine virt] [-cpu cortex-a57|neoverse-n1] [-smp 1..=8] [-nographic]
-       [--version] [--help]
+       [-accel tcg|kvm | -enable-kvm] [--version] [--help]
 ```
 
 | Option | Meaning |
@@ -27,12 +27,30 @@ armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB]
 | `-device OPTIONS` | Attach `virtio-blk-device`, `virtio-net-device`, or `virtio-rng-device` to the 8-slot VirtIO-MMIO bus. |
 | `-cpu MODEL` | `cortex-a57` (default, ARMv8.0) or `neoverse-n1` (adds LSE atomics, `FEAT_PAN`, and ARMv8.0 Crypto `AES`/`PMULL`/`SHA1`/`SHA256`). |
 | `-smp N` | Number of vCPUs, 1–8 (GICv2). Default 1. |
+| `-accel tcg` | Default armemu JIT and software MMU. |
+| `-accel kvm`, `-enable-kvm` | Experimental hardware-assisted address translation. |
 | `-machine virt`, `-nographic` | Accepted for QEMU compatibility. |
 | `--version`, `-version` | Print `armemu VERSION` and exit. |
 | `--help` | Print command-line usage and exit. |
 
 Option names match `qemu-system-aarch64`. Any other option or value is an
 error; armemu never ignores an argument.
+
+## Experimental KVM acceleration
+
+On x86-64 Linux, KVM runs translated x86 code for selected single-page
+memory loops. Both profiles and all 1–8 vCPU configurations retain the
+same ARM CPU and devices. Code outside these loops, atomics, and accesses
+requiring special handling continue through the software engine. Linux
+workloads can spend most of their time there. VM transitions and mapping
+churn can make this option slower. Measure your workload before choosing it.
+
+An explicit KVM request fails on initialization errors and conflicts with
+`ARMEMU_DEBUG=nojit`. Set `ARMEMU_STATS=FILE` to check vCPU 0. `kvm_t1`
+and `kvm_t2` count ARM instructions retired in the VM. `kvm_entries`
+counts run attempts, `kvm_fills` counts new mappings, `kvm_flush` counts
+root resets, `kvm_fallback` counts exits requesting interpretation, and
+`kvm_pt_bytes` reports currently allocated page-table bytes.
 
 ## Guest machine
 

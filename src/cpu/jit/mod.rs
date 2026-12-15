@@ -1437,7 +1437,7 @@ pub(super) unsafe extern "C" fn jit_promote_t1(
                 return;
             }
             let start_idx = ((pc & 4095) >> 2) as usize;
-            let (insns_arc, _, page_epoch, ic_all) = cpu.decode_page_arc(board, page);
+            let (insns_arc, _, page_epoch, ic_all) = cpu.decode_page_arc(board, pfn);
             if is_lifted(insns_arc[start_idx], flags) {
                 board.jit.enqueue(CompileJob {
                     phys_addr: pa,
