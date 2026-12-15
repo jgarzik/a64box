@@ -1841,21 +1841,31 @@ pub(super) unsafe extern "C" fn jit_ldxr(
             return STATUS_FAULT;
         }
         let user = cpu.arch.el == 0;
-        let (value, pa) = match cpu.atomic_load(board, va, bytes, user) {
-            Ok(v) => v,
-            Err(fault) => {
-                cpu.pending_fault = Some(fault);
-                return STATUS_FAULT;
-            }
-        };
-        if exclusive {
+        let value = if exclusive {
+            let (value, pa, epoch) = match cpu.atomic_load_exclusive(board, va, bytes, user) {
+                Ok(v) => v,
+                Err(fault) => {
+                    cpu.pending_fault = Some(fault);
+                    return STATUS_FAULT;
+                }
+            };
             cpu.exclusive = Some(Exclusive {
                 va,
                 pa,
                 bytes: bytes as u8,
                 value,
+                epoch,
             });
-        }
+            value
+        } else {
+            match cpu.atomic_load(board, va, bytes, user) {
+                Ok((v, _)) => v,
+                Err(fault) => {
+                    cpu.pending_fault = Some(fault);
+                    return STATUS_FAULT;
+                }
+            }
+        };
         let res = if pair {
             let half = 8 << size;
             let low = (value & ((1u128 << half) - 1)) as u64;
@@ -1915,7 +1925,14 @@ pub(super) unsafe extern "C" fn jit_stxr(
         let before_code = cpu.ram.code_epoch();
         let before_l1 = cpu.jit.l1.epoch();
         if let Some(mon) = mon {
-            match cpu.atomic_cas(board, va, bytes, Some(mon.pa), mon.value, value) {
+            match cpu.atomic_cas(
+                board,
+                va,
+                bytes,
+                Some((mon.pa, mon.epoch)),
+                mon.value,
+                value,
+            ) {
                 Ok((true, _)) => {
                     if cpu.ram.code_epoch() != before_code || cpu.jit.l1.epoch() != before_l1 {
                         STATUS_SMC

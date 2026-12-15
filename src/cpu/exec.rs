@@ -848,15 +848,20 @@ impl Cpu {
                         cache: false,
                     });
                 }
-                let (value, pa) = self.atomic_load(board, va, bytes, self.el == 0)?;
-                if exclusive {
+                let value = if exclusive {
+                    let (value, pa, epoch) =
+                        self.atomic_load_exclusive(board, va, bytes, self.el == 0)?;
                     self.exclusive = Some(super::Exclusive {
                         va,
                         pa,
                         bytes: bytes as u8,
                         value,
+                        epoch,
                     });
-                }
+                    value
+                } else {
+                    self.atomic_load(board, va, bytes, self.el == 0)?.0
+                };
                 if pair {
                     let half = 8 << size;
                     let low = value & ((1u128 << half) - 1);
@@ -906,8 +911,14 @@ impl Cpu {
                     self.reg(rt) as u128
                 };
                 if let Some(mon) = mon {
-                    let (ok, _) =
-                        self.atomic_cas(board, va, bytes, Some(mon.pa), mon.value, value)?;
+                    let (ok, _) = self.atomic_cas(
+                        board,
+                        va,
+                        bytes,
+                        Some((mon.pa, mon.epoch)),
+                        mon.value,
+                        value,
+                    )?;
                     self.set_reg(rs, u64::from(!ok));
                 } else {
                     self.atomic_store_release(board, va, bytes, value, self.el == 0)?;

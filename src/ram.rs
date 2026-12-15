@@ -16,6 +16,10 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE_EPOCHS: usize = 4096;
+/// Number of 16-byte Exclusive Reservation Granule (ERG) monitor buckets.
+/// Matches `CTR_EL0.ERG = 2` (4 words = 16 bytes) so concurrent LL/SC and LSE
+/// atomics detect ABA intervening writes with zero overhead on ordinary stores.
+const EXCL_MONITORS: usize = 4096;
 
 pub struct Ram {
     /// Kept solely to unmap on drop; never dereferenced after construction.
@@ -28,6 +32,9 @@ pub struct Ram {
     /// Per-PFN-bucket monotonic invalidation counters so a page that is
     /// written and immediately re-marked still invalidates older cached code.
     page_epochs: Box<[AtomicU64]>,
+    /// Per-16-byte-ERG `(version << 1) | lock_bit` words for ABA-safe LL/SC
+    /// global exclusive monitors.
+    excl_monitors: Box<[AtomicU64]>,
     /// Incremented whenever any tracked code page is invalidated.
     code_epoch: AtomicU64,
     /// Incremented on global instruction-cache invalidation (`IC IALLU`).
@@ -55,6 +62,7 @@ impl Ram {
         let words = pages.div_ceil(64);
         let code_pages = (0..words).map(|_| AtomicU64::new(0)).collect();
         let page_epochs = (0..PAGE_EPOCHS).map(|_| AtomicU64::new(1)).collect();
+        let excl_monitors = (0..EXCL_MONITORS).map(|_| AtomicU64::new(0)).collect();
         Ok(Self {
             _map: map,
             ptr,
@@ -62,6 +70,7 @@ impl Ram {
             base,
             code_pages,
             page_epochs,
+            excl_monitors,
             code_epoch: AtomicU64::new(1),
             ic_all_epoch: AtomicU64::new(1),
         })
@@ -228,6 +237,93 @@ impl Ram {
     }
 
     #[inline]
+    fn excl_slot(&self, pa: u64) -> &AtomicU64 {
+        &self.excl_monitors[((pa >> 4) as usize) & (EXCL_MONITORS - 1)]
+    }
+
+    /// Reads the current quiescent (even) exclusive-monitor version for the
+    /// 16-byte granule containing `pa`.
+    #[inline]
+    pub fn excl_epoch(&self, pa: u64) -> u64 {
+        let slot = self.excl_slot(pa);
+        loop {
+            let cur = slot.load(Ordering::Acquire);
+            if cur & 1 == 0 {
+                return cur;
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Atomically locks the 16-byte granule monitor for `pa` iff its version
+    /// still matches `expected_even`. Returns `false` if any intervening atomic
+    /// write modified the granule (preventing LL/SC ABA).
+    #[inline]
+    pub fn excl_lock_if_epoch(&self, pa: u64, expected_even: u64) -> bool {
+        debug_assert_eq!(expected_even & 1, 0);
+        let slot = self.excl_slot(pa);
+        loop {
+            let cur = slot.load(Ordering::Acquire);
+            if cur & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if cur != expected_even {
+                return false;
+            }
+            if slot
+                .compare_exchange_weak(
+                    expected_even,
+                    expected_even | 1,
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    /// Acquires the 16-byte granule monitor lock for `pa` regardless of version,
+    /// returning the prior even version for [`Ram::excl_unlock_bump`] or
+    /// [`Ram::excl_unlock_unchanged`].
+    #[inline]
+    pub fn excl_lock_any(&self, pa: u64) -> u64 {
+        let slot = self.excl_slot(pa);
+        loop {
+            let cur = slot.load(Ordering::Acquire);
+            if cur & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if slot
+                .compare_exchange_weak(cur, cur | 1, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+            {
+                return cur;
+            }
+        }
+    }
+
+    /// Releases a locked granule monitor and increments its version so any
+    /// sibling vCPU holding an older exclusive reservation fails its `STXR`.
+    #[inline]
+    pub fn excl_unlock_bump(&self, pa: u64, old_even: u64) {
+        debug_assert_eq!(old_even & 1, 0);
+        self.excl_slot(pa)
+            .store(old_even.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Releases a locked granule monitor without bumping its version (e.g. a
+    /// failed LSE `CAS` that did not write memory).
+    #[inline]
+    pub fn excl_unlock_unchanged(&self, pa: u64, old_even: u64) {
+        debug_assert_eq!(old_even & 1, 0);
+        self.excl_slot(pa).store(old_even, Ordering::Release);
+    }
+
+    #[inline]
     pub fn read_u16(&self, pa: u64) -> Option<u16> {
         let offset = self.offset(pa, 2)?;
         // SAFETY: bounds checked above; unaligned raw read without aliasing slice refs.
@@ -342,5 +438,26 @@ mod tests {
         ram.write_bytes(0x4000_1000, &[5, 6]).unwrap();
         assert!(!ram.is_code_page(pfn1));
         assert_eq!(ram.code_epoch(), epoch0 + 1);
+    }
+
+    #[test]
+    fn excl_monitors_detect_aba_and_respect_erg() {
+        let ram = Ram::new(0x4000_0000, 4096).unwrap();
+        let pa = 0x4000_0040;
+        let same_erg = 0x4000_0048; // same 16-byte ERG
+        let other_erg = 0x4000_0050; // next 16-byte ERG
+
+        let e0 = ram.excl_epoch(pa);
+        let e_other = ram.excl_epoch(other_erg);
+        assert_eq!(e0 & 1, 0);
+
+        // Intervening atomic write in the same 16-byte ERG bumps the version.
+        let prev = ram.excl_lock_any(same_erg);
+        ram.excl_unlock_bump(same_erg, prev);
+        assert!(!ram.excl_lock_if_epoch(pa, e0));
+        // Distinct ERG is unaffected.
+        assert!(ram.excl_lock_if_epoch(other_erg, e_other));
+        ram.excl_unlock_unchanged(other_erg, e_other);
+        assert_eq!(ram.excl_epoch(other_erg), e_other);
     }
 }
