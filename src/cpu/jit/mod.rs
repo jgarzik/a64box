@@ -5753,4 +5753,47 @@ mod tests {
             "instruction after DAIFCLR must not execute before IRQ entry"
         );
     }
+
+    #[test]
+    fn t1_shadow_discovery_stops_before_host_pointer_instructions() {
+        use crate::cpu::decode::{Insn, decode};
+        // Each second instruction requires host pointers/trampolines and must
+        // be excluded from KVM shadow T1 blocks even in Pass 2.
+        let banned = [
+            0x88e3_fc24u32, // casal w3, w4, [x1]
+            0xd503_3f9f,    // dsb sy
+            0xd503_3fdf,    // isb
+            0xd503_42ff,    // msr daifclr, #2
+            0xd518_2001,    // msr ttbr0_el1, x1
+            0xd53b_e043,    // mrs x3, cntvct_el0
+        ];
+        let tramp = T1Trampolines::default();
+        let mut shadow = t1::T1Compiler::shadow();
+        // Baseline 1-insn block: `add x0, x0, #1` followed by `Undefined`.
+        let mut base_page = [Insn::Undefined; 1024];
+        base_page[0] = decode(0x9100_0400);
+        let base_len = shadow
+            .compile_block(&base_page, 0, FLAG_LSE, tramp, None)
+            .unwrap()
+            .len();
+        for &w in &banned {
+            let mut page = [Insn::Undefined; 1024];
+            page[0] = decode(0x9100_0400); // add x0, x0, #1
+            page[1] = decode(w);
+            let code = shadow
+                .compile_block(&page, 0, FLAG_LSE, tramp, None)
+                .unwrap();
+            assert_eq!(
+                code.len(),
+                base_len,
+                "shadow T1 block must stop before host-only insn {w:#010x}"
+            );
+            assert!(
+                shadow
+                    .compile_block(&page, 1, FLAG_LSE, tramp, None)
+                    .is_none(),
+                "shadow T1 must reject entry at host-only insn {w:#010x}"
+            );
+        }
+    }
 }

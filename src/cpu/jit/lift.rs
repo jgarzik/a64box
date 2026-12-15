@@ -3428,12 +3428,18 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             .atomic_rmw(I32, MemFlagsData::trusted(), AtomicRmwOp::Add, addr, zero);
     }
 
-    /// Emits an inline TLB/code-epoch staleness check (with an optional full
-    /// host memory fence for `Barrier`). On mismatch, calls `jit_sync_tlb` and
-    /// exits cleanly past the instruction so subsequent fetches re-validate.
-    fn emit_sync_epochs(&mut self, idx: usize, pos: InsnPos, fence: bool) {
+    /// Emits an inline TLB/code-epoch staleness check (with optional full
+    /// Store-Load fence and `pending_tlb_ack` check). On mismatch, calls
+    /// `jit_sync_tlb` and exits cleanly past the instruction.
+    fn emit_sync_epochs(
+        &mut self,
+        idx: usize,
+        pos: InsnPos,
+        emit_fence: bool,
+        check_pending: bool,
+    ) {
         let mem = MemFlagsData::trusted();
-        if fence {
+        if emit_fence {
             self.emit_store_load_fence();
         }
         let local_tlb = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_CPU_TLB_EPOCH);
@@ -3453,7 +3459,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         let global_code = self.b.ins().load(I64, mem, code_ptr, 0);
         let code_stale = self.b.ins().icmp(IntCC::NotEqual, local_code, global_code);
         let mut stale = self.b.ins().bor(tlb_stale, code_stale);
-        if fence {
+        if check_pending {
             let pending = self
                 .b
                 .ins()
@@ -4675,11 +4681,11 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     }
                 }
                 BarrierKind::Dsb => {
-                    self.emit_sync_epochs(idx, pos, true);
+                    self.emit_sync_epochs(idx, pos, !self.store_buf_clean, true);
                     self.store_buf_clean = true;
                 }
                 BarrierKind::Isb => {
-                    self.emit_sync_epochs(idx, pos, false);
+                    self.emit_sync_epochs(idx, pos, false, false);
                 }
             },
             Insn::Clrex => {
@@ -5395,7 +5401,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 self.lift_simd(op, pos);
             }
             Insn::Hint(1 | 2) => {
-                self.emit_sync_epochs(idx, pos, false);
+                self.emit_sync_epochs(idx, pos, false, false);
             }
             Insn::Hint(_) | Insn::Prefetch => (),
             _ => unreachable!("non-lifted instruction reached lifter"),

@@ -582,8 +582,9 @@ struct T1Region {
     blocks: [T1Block; T1_MAX_BLOCKS],
     len: usize,
     /// True if any edge in this region stops at an instruction that T2 Cranelift
-    /// lifts natively (`SIMD`, `FP`, `Crypto`, `LSE`, `LL/SC`, `CNTVCT`, `DC ZVA`)
-    /// so promoting this region to T2 avoids falling back or bouncing across tiers.
+    /// lifts natively (`AdvSIMD`, `FP`, `Crypto`, `CASP`/min-max LSE, `LL/SC`,
+    /// `CLREX`, `DC ZVA`) so promoting this region to T2 avoids falling back or
+    /// bouncing across tiers.
     needs_t2: bool,
 }
 
@@ -603,8 +604,17 @@ fn discover_t1_region(
                     | Insn::Atomic { .. }
                     | Insn::Barrier(BarrierKind::Dsb | BarrierKind::Isb)
                     | Insn::MsrImm { .. }
+                    | Insn::Binary {
+                        op: Binary::Crc { .. },
+                        ..
+                    }
                     | Insn::System {
                         key: CNTVCT_EL0 | CNTPCT_EL0 | DAIF,
+                        ..
+                    }
+                    | Insn::System {
+                        read: false,
+                        key: TTBR0_EL1 | TTBR1_EL1 | DC_CVAC | DC_CVAU | DC_CIVAC | IC_IVAU,
                         ..
                     }
             )
@@ -694,7 +704,7 @@ fn discover_t1_region(
         let mut count = 0usize;
         while idx < 1024 && count < T1_MAX_INSNS {
             let insn = insns[idx];
-            if !is_lifted(insn, flags) {
+            if !lifted(insn) {
                 break;
             }
             idx += 1;
@@ -2005,9 +2015,6 @@ impl T1Env<'_> {
         lbl
     }
 
-    /// Emits alignment check, inline write-TLB probe (`host` -> `Reg::Rsi`),
-    /// and asymmetric Dekker LSE entry (`lse_slot` -> `Reg::Rdi`), falling back
-    /// to T0 on unaligned/TLB miss or any active `LDXR` holder.
     /// Emits an inline TLB/code-epoch (and optional `pending_tlb_ack`) staleness
     /// check for T1 `DSB`/`ISB`, exiting to T0 (`EXIT_FALLBACK`) on mismatch.
     fn emit_sync_epochs(&mut self, idx: usize, retired_before: i64, check_pending: bool) {
@@ -2042,6 +2049,9 @@ impl T1Env<'_> {
         self.a.bind(done_lbl);
     }
 
+    /// Emits alignment check, inline write-TLB probe (`host` -> `Reg::Rsi`),
+    /// and asymmetric Dekker LSE entry (`lse_slot` -> `Reg::Rdi`), falling back
+    /// to T0 on unaligned/TLB miss or any active `LDXR` holder.
     fn emit_lse_enter(&mut self, rn: u8, size: u8, idx: usize, retired_before: i64) {
         self.emit_base(rn, Reg::Rdx, idx, retired_before);
         let bytes = 1i64 << size;
@@ -3490,7 +3500,7 @@ impl T1Env<'_> {
                     self.a.or_ri(false, Reg::Rax, crm as i32);
                     self.a.mov_mr8(CPU_REG, OFF_DAIF, Reg::Rax);
                 } else {
-                    self.a.and_ri(false, Reg::Rax, (!(crm as i32)) & 0xff);
+                    self.a.and_ri(false, Reg::Rax, !(crm as i32));
                     self.a.mov_mr8(CPU_REG, OFF_DAIF, Reg::Rax);
                     self.emit_irq_unmask_exit(Reg::Rax, idx, retired_before);
                 }

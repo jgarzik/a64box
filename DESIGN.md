@@ -309,14 +309,18 @@ Translation architecture:
   transitions bridge transparently. T1 compiles up to 16 basic blocks / 256
   instructions / 8 direct exits per 4 KiB page, fuses consecutive same-base
   scalar/pair loads and stores (2–8 instructions within 4 KiB) under one inline
-  TLB probe with sequential slow-path replay, lifts hot zero-side-effect EL1
+  TLB probe with sequential slow-path replay, lifts hot EL1/EL0
   sysregs (`SPSR_EL1`, `ELR_EL1`, `ESR_EL1`, `FAR_EL1`, `VBAR_EL1`,
-  `TTBR0/1_EL1` reads, `SP_EL0`, `CTR_EL0`) as well as EL1 cache maintenance
-  (`DC CVAC`/`CVAU`/`CIVAC` with inline Read-TLB fast path and `IC IVAU`),
-  and selectively promotes to
+  `TTBR0/1_EL1` reads and block-terminating EL1 `MSR TTBR0/1_EL1` via
+  `jit_write_ttbr`, `SP_EL0`, `CTR_EL0`, `DAIF` + `DAIFSET`/`DAIFCLR` with
+  `EXIT_IRQ_YIELD`, and `CNTVCT_EL0`/`CNTPCT_EL0` via a compact `clock_now`
+  trampoline), EL1 cache maintenance (`DC CVAC`/`CVAU`/`CIVAC` with inline
+  Read-TLB fast path and `IC IVAU`), `DSB`/`ISB` inline epoch checks, and
+  inline ARMv8.1 scalar LSE atomics (`CAS`, `LDADD`, `SWP`, `LDCLR`, `LDSET`,
+  `LDEOR` and `ST*`), selectively promoting to
   Cranelift T2 only when a region reaches T2-only operations (`AdvSIMD`, `FP`,
-  `Crypto`, `LSE`, `LL/SC`, `CNTVCT_EL0`, `DC ZVA`), keeping pure scalar
-  code in compact zero-prologue T1.
+  `Crypto`, `CASP`/min-max LSE, `LL/SC`, `CLREX`, `DC ZVA`), keeping pure
+  scalar kernel and user code in compact zero-prologue T1.
 - **Multi-block intra-page T2 regions, SSA promotion & tail-call chaining (`lift.rs`, `simd_lift.rs`).**
   T2 regions lift up to 24 basic blocks / 384 instructions within one 4 KiB
   page using Cranelift `opt_level = "none"` (measured faster end-to-end
@@ -370,11 +374,13 @@ Translation architecture:
   edge case to cold `fp::*`/`simd::execute` helpers without exiting the JIT
   block.
 - **Inline software TLB, `PreserveAll` cold helpers, memory-run fusion & precise fault recovery.**
-  Scalar and vector loads/stores (plus EL1 `DC CVAC`/`CVAU`/`CIVAC`) probe
+  Scalar and vector loads/stores (plus EL1 `DC CVAC`/`CVAU`/`CIVAC` and
+  scalar ARMv8.1 LSE `CAS`/`LDADD`/`SWP`/`LDCLR`/`LDSET`/`LDEOR`) probe
   `Cpu.tlb` inline with a single branch checking
   page match and end-of-access page-boundary containment, falling back to cold
-  helpers on TLB misses, cross-page accesses, MMIO, code-page writes, and
-  atomics. All 24 cold memory, atomic, cache-maintenance, RSB, barrier, lazy-`NZCV`, and FP helpers route through
+  helpers on TLB misses, cross-page accesses, MMIO, code-page writes, active
+  `LDXR` Dekker contention, `CASP`/min-max LSE, and `LL/SC`. All 25 cold memory,
+  atomic, cache-maintenance, `TTBR`, RSB, barrier, lazy-`NZCV`, and FP helpers route through
   one process-wide 4 KiB W^X `CallConv::PreserveAll` trampoline page that saves
   and restores volatile GPRs and `xmm0..xmm15` only on the cold path (returning
   status via `Cpu.jit.helper_ret`), eliminating caller-saved register spills and
@@ -428,20 +434,27 @@ GIC SPI updates stay atomic.
 
 x86-64 TSO is stronger than the ARM memory model: `DMB *LD` and `DMB *ST`
 require only compiler ordering (zero emitted instructions in T1/T2), full
-`DMB` (`SY`/`ISH`/`OSH`/`NSH`) emits a store-load fence without an epoch
-exit, `ISB` drains pending TLB/code epochs without a redundant store-load
-fence, and `DSB` emits both. Non-exclusive `LDAR*`/`STLR*` take inline
-alignment-checked software-TLB fast paths in T1 and T2 (with a store-load
-fence on `STLR*` to preserve ARMv8 RCsc ordering against subsequent `LDAR*`).
-LSE atomics map onto locked x86 instructions (`LOCK CMPXCHG`,
-`LOCK CMPXCHG16B`, `LOCK XADD`, `XCHG`), and LL/SC exclusives validate their
-captured `(pa, value, epoch)` via cache-line-isolated per-16-byte-ERG monitors
-(`Ram::excl_monitors`) so intervening ABA writes invalidate `STXR` with zero
-false sharing across distinct 16-byte ERGs. An asymmetric Dekker fast path
-pairs per-ERG `holders` bitmasks (cleared lazily at `Cpu::poll`) with
-L1-private per-vCPU `lse_slot` indicators so ARMv8.1 LSE atomics execute
+`DMB` (`SY`/`ISH`/`OSH`/`NSH`) emits a private-stack `LOCK ADD` Store-Load
+barrier (avoiding `MFENCE` pipeline serialization) without an epoch
+exit, `ISB` drains pending TLB/code epochs without a redundant Store-Load
+barrier, and `DSB` emits both. Same-block CrossMapping fence coalescing in T1
+and T2 absorbs `DMB SY`/`STLR` barriers ahead of a guaranteed `DMB SY`/`DSB`
+and elides redundant `DMB SY`/`DSB` barriers while the store buffer remains
+clean after a prior barrier or `LOCK` atomic. Non-exclusive `LDAR*`/`STLR*`
+take inline alignment-checked software-TLB fast paths in T1 and T2 (with a
+Store-Load barrier on `STLR*` to preserve ARMv8 RCsc ordering against
+subsequent `LDAR*`). Scalar LSE atomics (`CAS`, `LDADD`, `SWP`, `LDCLR`,
+`LDSET`, `LDEOR`, `ST*`) execute inline via native locked x86 instructions
+(`LOCK CMPXCHG`, `LOCK XADD`, `XCHG`, `LOCK AND/OR/XOR`) in both T1 and T2,
+while `CASP` (`LOCK CMPXCHG16B`), min/max LSE, and LL/SC exclusives validate
+against cache-line-isolated per-16-byte-ERG monitors (`Ram::excl_monitors`)
+so intervening ABA writes invalidate `STXR` with zero false sharing across
+distinct 16-byte ERGs. An asymmetric Dekker fast path pairs per-ERG `holders`
+bitmasks and a global `Ram::excl_active_vcpus` mask (cleared lazily at
+`Cpu::poll`) with L1-private per-vCPU `lse_slot` indicators (including
+wildcard `u64::MAX` for inline JIT LSE) so ARMv8.1 LSE atomics execute
 without writing or spinning on `excl_monitors` whenever no vCPU holds an
-`LDXR` reservation on that ERG.
+`LDXR` reservation.
 
 Inner-shareable `TLBI *IS` and `IC IALLUIS`/`IC IVAU` broadcasts push into
 a lock-free 256-entry per-slot seqlock shootdown ring with a cache-line-isolated
@@ -469,9 +482,11 @@ raw and QCOW2 v2/v3 storage (batched `READV`/`WRITEV`, `FALLOCATE`, and
 strict refcount-then-L2 metadata writeback), and user/TAP networking
 (`RECV`/`SEND`/`RECVMSG`/`SENDMSG`/`ACCEPT`/`POLL_ADD` + `eventfd` wakeup,
 RFC-7323 TCP Window Scale, and `CSUM`/`TSO4` offloads on `user`) all run
-through `io_uring`. Every address the guest puts in a virtqueue ring is
-bounds-checked against RAM before use; a ring the device cannot follow marks
-the device as needing reset and touches nothing else.
+through `io_uring`. VirtIO split rings honor `VRING_AVAIL_F_NO_INTERRUPT`
+(with `Release`/`SeqCst` barriers per VirtIO 1.2 §2.7.7.2) and batch
+used-ring notifications per drain pass. Every address the guest puts in a
+virtqueue ring is bounds-checked against RAM before use; a ring the device
+cannot follow marks the device as needing reset and touches nothing else.
 
 Timers derive from the host monotonic clock rather than an instruction
 count, so guest time tracks wall time. The CPU loop polls for interrupts at
