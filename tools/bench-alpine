@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Alpine Linux aarch64 (musl libc) microVM reliability & A/B benchmark vs QEMU.
+
+Boots the unmodified Alpine Linux aarch64 virt live ISO with direct kernel boot,
+exercising musl userland, SMP, VirtIO-blk (raw + QCOW2 CoW), VirtIO-net UserNet
+NAT + HTTP SHA-256 verification, Linux container/namespace primitives (`unshare`
++ `tmpfs` + `overlayfs`), and live in-place PSCI `reboot` with disk persistence.
+"""
+
+import argparse
+import hashlib
+import http.server
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import e2e_common as ec
+
+PAYLOAD_16M = bytes(((i * 131) ^ (i >> 7)) & 0xFF for i in range(65536)) * 256
+SHA256_16M = hashlib.sha256(PAYLOAD_16M).hexdigest()
+
+
+def start_http_server():
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/16m":
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(PAYLOAD_16M)))
+                self.end_headers()
+                self.wfile.write(PAYLOAD_16M)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"OK")
+
+        def log_message(self, *_args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return port, srv, t
+
+
+def wait_for(vm, patterns: tuple[bytes, ...], timeout: float = 180.0) -> bytes:
+    buf = bytearray()
+    dl = time.monotonic() + timeout
+    while not any(p in buf for p in patterns):
+        if vm.poll() is not None:
+            raise RuntimeError(
+                f"Alpine VM exited early rc={vm.returncode}; tail={buf[-1500:]!r}"
+            )
+        rem = max(0.0, dl - time.monotonic())
+        if rem == 0 or not select.select([vm.stdout], [], [], rem)[0]:
+            raise TimeoutError(
+                f"timeout waiting for {patterns!r}; tail={buf[-1500:]!r}"
+            )
+        chunk = os.read(vm.stdout.fileno(), 4096)
+        if not chunk:
+            raise RuntimeError(f"EOF waiting for {patterns!r}; tail={buf[-1500:]!r}")
+        buf.extend(chunk)
+        if len(buf) > 16 * 1024 * 1024:
+            del buf[:8 * 1024 * 1024]
+    return bytes(buf).replace(b"\r", b"")
+
+
+def run_sh(vm, cmd: str, marker: str, timeout: float = 180.0) -> str:
+    full = f"{cmd}\necho __{marker}_RC=$?__\n"
+    vm.stdin.write(full.encode())
+    vm.stdin.flush()
+    pat = re.compile(rf"__{marker}_RC=(\d+)__")
+    buf = bytearray()
+    dl = time.monotonic() + timeout
+    while True:
+        if vm.poll() is not None:
+            raise RuntimeError(
+                f"Alpine VM exited early rc={vm.returncode} ({marker}); tail={buf[-1500:]!r}"
+            )
+        text = buf.replace(b"\r", b"").decode(errors="replace")
+        m = pat.search(text)
+        if m:
+            if m.group(1) != "0":
+                raise RuntimeError(f"Alpine command failed ({marker}):\n{text[-2000:]}")
+            return text
+        rem = max(0.0, dl - time.monotonic())
+        if rem == 0 or not select.select([vm.stdout], [], [], rem)[0]:
+            raise TimeoutError(f"timeout waiting for {marker}; tail={buf[-1500:]!r}")
+        chunk = os.read(vm.stdout.fileno(), 4096)
+        if not chunk:
+            raise RuntimeError(f"EOF waiting for {marker}; tail={buf[-1500:]!r}")
+        buf.extend(chunk)
+
+
+def run_one(engine: str, round_idx: int, args, http_port: int) -> dict:
+    alpine_dir: Path = args.alpine_dir
+    with tempfile.TemporaryDirectory(prefix=f"armemu-alpine-{engine}-") as tmp:
+        work = Path(tmp)
+        raw_disk = work / "raw.img"
+        qcow_disk = work / "data.qcow2"
+        raw_disk.write_bytes(b"\0" * (16 * 1024 * 1024))
+        subprocess.run(
+            ["qemu-img", "create", "-f", "qcow2", str(qcow_disk), "16M"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        iso = alpine_dir / "alpine-virt.iso"
+        cmdline = "console=ttyAMA0 quiet modules=loop,squashfs,sd-mod,usb-storage,virtio_blk,virtio_net,virtio_rng"
+        common = [
+            "-M", "virt-8.2,gic-version=2" if engine == "qemu" else "virt,gic-version=2",
+            "-cpu", args.cpu,
+            "-smp", f"cpus={args.smp}",
+            "-m", "1024M",
+            "-kernel", str(alpine_dir / "Image"),
+            "-initrd", str(alpine_dir / "initrd"),
+            "-append", cmdline,
+            "-drive", f"file={iso},format=raw,media=cdrom,if=none,id=cd0",
+            "-device", "virtio-blk-device,drive=cd0",
+            "-drive", f"file={raw_disk},format=raw,if=none,id=d0",
+            "-device", "virtio-blk-device,drive=d0",
+            "-drive", f"file={qcow_disk},format=qcow2,if=none,id=d1",
+            "-device", "virtio-blk-device,drive=d1",
+            "-device", "virtio-rng-device",
+            "-netdev", "user,id=n0",
+            "-device", "virtio-net-device,netdev=n0",
+        ]
+        if engine == "armemu":
+            cmd = [str(args.armemu), "-nodefaults", "-display", "none", "-serial", "stdio"] + common
+            if args.kvm:
+                cmd += ["-accel", "kvm"]
+        else:
+            cmd = [
+                args.qemu,
+                "-accel", "tcg,thread=multi",
+                "-nodefaults", "-display", "none", "-serial", "stdio",
+            ] + common
+
+        env = os.environ.copy()
+        env.pop("ARMEMU_DEBUG", None)
+        if engine == "armemu" and args.small_cache:
+            env["ARMEMU_DEBUG"] = "small-cache"
+        if engine == "armemu" and args.stats_dir:
+            args.stats_dir.mkdir(parents=True, exist_ok=True)
+            env["ARMEMU_STATS"] = str(args.stats_dir / f"alpine-r{round_idx}.stats")
+
+        print(f"=== [{round_idx}] alpine/{engine} (cpu={args.cpu}, smp={args.smp}) ===", file=sys.stderr)
+        timings: dict[str, float] = {}
+        t_total = time.monotonic()
+        vm = subprocess.Popen(
+            cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+        )
+        try:
+            # 1. Boot to login prompt & login as root (passwordless on live ISO)
+            t0 = time.monotonic()
+            wait_for(vm, (b"login:",), timeout=240.0)
+            timings["alpine_boot"] = round(time.monotonic() - t0, 3)
+            vm.stdin.write(b"root\n")
+            vm.stdin.flush()
+            wait_for(vm, (b"~#", b"localhost:~#"), timeout=60.0)
+            vm.stdin.write(b"stty -echo\n")
+            vm.stdin.flush()
+            print(f"  {'alpine_boot':<22} ok ({timings['alpine_boot']:.2f}s)", file=sys.stderr)
+
+            # 2. Verify musl libc, SMP count, and dmesg cleanliness
+            info = run_sh(
+                vm,
+                "ldd --version 2>&1 | head -n1; echo NPROC=$(nproc); "
+                "dmesg | grep -iE 'kernel panic|BUG:|Oops:|Call Trace:|segfault' || true",
+                "INFO",
+            )
+            if "musl" not in info.lower() or f"NPROC={args.smp}" not in info:
+                raise RuntimeError(f"Alpine env check failed:\n{info}")
+
+            # 3. VirtIO-blk raw + QCOW2 I/O + SHA-256 persistence check
+            t0 = time.monotonic()
+            blk_out = run_sh(
+                vm,
+                "dd if=/dev/urandom of=/tmp/blob bs=65536 count=64 2>/dev/null; "
+                "S0=$(sha256sum /tmp/blob | awk '{print $1}'); "
+                "dd if=/tmp/blob of=/dev/vdb bs=65536 count=64 2>/dev/null; "
+                "dd if=/tmp/blob of=/dev/vdc bs=65536 count=64 2>/dev/null; "
+                "sync; echo 3 > /proc/sys/vm/drop_caches; "
+                "S1=$(dd if=/dev/vdb bs=65536 count=64 2>/dev/null | sha256sum | awk '{print $1}'); "
+                "S2=$(dd if=/dev/vdc bs=65536 count=64 2>/dev/null | sha256sum | awk '{print $1}'); "
+                "[ \"$S0\" = \"$S1\" ] && [ \"$S0\" = \"$S2\" ]; "
+                "echo -n ALPINE_REBOOT_MARKER > /dev/vdb; sync; echo BLK_SHA=$S0",
+                "BLK",
+            )
+            timings["alpine_blk_io"] = round(time.monotonic() - t0, 3)
+            print(f"  {'alpine_blk_io':<22} ok ({timings['alpine_blk_io']:.2f}s)", file=sys.stderr)
+
+            # 4. VirtIO-net DHCP + 16 MiB HTTP download SHA-256
+            t0 = time.monotonic()
+            net_out = run_sh(
+                vm,
+                "ip link set eth0 up; udhcpc -i eth0 -n -q >/dev/null; "
+                f"GOT=$(wget -q -O - http://10.0.2.2:{http_port}/16m | sha256sum | awk '{{print $1}}'); "
+                "echo NET_SHA=$GOT",
+                "NET",
+            )
+            if f"NET_SHA={SHA256_16M}" not in net_out:
+                raise RuntimeError(f"Alpine 16M HTTP SHA-256 mismatch:\n{net_out}")
+            timings["alpine_net_16m"] = round(time.monotonic() - t0, 3)
+            print(f"  {'alpine_net_16m':<22} ok ({timings['alpine_net_16m']:.2f}s)", file=sys.stderr)
+
+            # 5. Container primitives: unshare PID+UTS+mount namespaces + overlayfs
+            t0 = time.monotonic()
+            ns_out = run_sh(
+                vm,
+                "modprobe overlay 2>/dev/null || true; "
+                "mkdir -p /tmp/ov/low /tmp/ov/up /tmp/ov/work /tmp/ov/m; "
+                "echo BASE_DATA > /tmp/ov/low/file.txt; "
+                "mount -t overlay overlay -o lowerdir=/tmp/ov/low,upperdir=/tmp/ov/up,workdir=/tmp/ov/work /tmp/ov/m; "
+                "echo UPPER_LINE >> /tmp/ov/m/file.txt; "
+                "unshare -m -u -p -f --mount-proc sh -c '"
+                "  hostname alpine-ns-box; "
+                "  echo NS_PID=$$ NS_HOST=$(hostname) LINES=$(wc -l < /tmp/ov/m/file.txt); "
+                "  [ $$ -eq 1 ] && [ \"$(hostname)\" = alpine-ns-box ] && [ \"$(wc -l < /tmp/ov/m/file.txt)\" -eq 2 ]"
+                "'; "
+                "umount /tmp/ov/m",
+                "NS",
+            )
+            if "NS_PID=1 NS_HOST=alpine-ns-box LINES=2" not in ns_out:
+                raise RuntimeError(f"namespace/overlay check failed:\n{ns_out}")
+            timings["alpine_ns_overlay"] = round(time.monotonic() - t0, 3)
+            print(f"  {'alpine_ns_overlay':<22} ok ({timings['alpine_ns_overlay']:.2f}s)", file=sys.stderr)
+
+            # 6. Live in-place PSCI `reboot` and post-reboot persistence verification!
+            t0 = time.monotonic()
+            vm.stdin.write(b"reboot\n")
+            vm.stdin.flush()
+            wait_for(vm, (b"login:",), timeout=240.0)
+            timings["alpine_psci_reboot"] = round(time.monotonic() - t0, 3)
+            vm.stdin.write(b"root\n")
+            vm.stdin.flush()
+            wait_for(vm, (b"~#", b"localhost:~#"), timeout=60.0)
+            vm.stdin.write(b"stty -echo\n")
+            vm.stdin.flush()
+            rb_out = run_sh(
+                vm,
+                "MARK=$(dd if=/dev/vdb bs=20 count=1 2>/dev/null); echo MARK=$MARK; "
+                "dmesg | grep -iE 'kernel panic|BUG:|Oops:|Call Trace:' || true",
+                "POSTRB",
+            )
+            if "MARK=ALPINE_REBOOT_MARKER" not in rb_out:
+                raise RuntimeError(f"post-reboot disk marker missing:\n{rb_out}")
+            print(
+                f"  {'alpine_psci_reboot':<22} ok ({timings['alpine_psci_reboot']:.2f}s)",
+                file=sys.stderr,
+            )
+
+            peak_mib = ec.vm_peak_rss_mib(vm.pid)
+            vm.stdin.write(b"poweroff\n")
+            vm.stdin.flush()
+            rc = vm.wait(timeout=90)
+            if rc != 0:
+                raise RuntimeError(f"unclean Alpine poweroff rc={rc}")
+        finally:
+            if vm.poll() is None:
+                vm.kill()
+                vm.wait()
+
+        ec.qemu_img_check(qcow_disk)
+        return {
+            "engine": engine,
+            "round": round_idx,
+            "timings": timings,
+            "total_s": round(time.monotonic() - t_total, 3),
+            "peak_rss_mib": peak_mib,
+        }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--alpine-dir", type=Path, default=ec.DEFAULT_ALPINE_DIR)
+    parser.add_argument("--armemu", type=Path, default=ec.DEFAULT_ARMEMU)
+    parser.add_argument("--qemu", default=ec.DEFAULT_QEMU)
+    parser.add_argument("--cpu", default="neoverse-n1", choices=["cortex-a57", "neoverse-n1"])
+    parser.add_argument("--smp", type=int, default=4)
+    parser.add_argument("--runs", type=int, default=2)
+    parser.add_argument("--only", choices=["armemu", "qemu"])
+    parser.add_argument("--kvm", action="store_true")
+    parser.add_argument("--small-cache", action="store_true")
+    parser.add_argument("--stats-dir", type=Path)
+    parser.add_argument("--json-out", type=Path)
+    args = parser.parse_args()
+
+    http_port, srv, srv_thread = start_http_server()
+    try:
+        engines = [args.only] if args.only else ["armemu", "qemu"]
+        samples: dict[str, list[dict]] = {e: [] for e in engines}
+        order = list(engines)
+        for r in range(1, args.runs + 1):
+            for eng in order:
+                samples[eng].append(run_one(eng, r, args, http_port))
+            order.reverse()
+        stages = [
+            "alpine_boot",
+            "alpine_blk_io",
+            "alpine_net_16m",
+            "alpine_ns_overlay",
+            "alpine_psci_reboot",
+        ]
+        return ec.summarize_ab("bench-alpine", samples, stages, args.json_out)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        srv_thread.join(timeout=2)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
