@@ -41,7 +41,7 @@ layer what exists and what it is designed to become.
          +--------------+---------------+
                         |
   guest memory: software TLB [exists]
-                fastmem, KVM shadow tables [planned]
+                KVM shadow tables [experimental], fastmem [planned]
                         |
   board: GICv2, timers, PL011, PL031, PSCI, 8-slot VirtIO-MMIO
          (blk raw/qcow2 via io_uring, net user/tap, rng) [exists]
@@ -50,8 +50,8 @@ layer what exists and what it is designed to become.
                 x86-64-v3 Linux host
 ```
 
-The CPU core and device model are shared by every execution path. A second
-execution environment inside KVM is planned; it runs the same core.
+The CPU core and device model are shared by every execution path. The optional KVM
+environment reuses both native emitters and the ARM stage-one walker.
 
 ## Boot
 
@@ -195,25 +195,40 @@ page tables outside the virtual address windows. Separate read and write
 aliases cache only RAM accesses authorized by the stage-one walker. A
 monitor page fault exits to the host for refill or precise recovery.
 
-QEMU pays a software TLB check on every guest access. Letting the x86 MMU
-do that work for stable mappings is armemu's main structural opportunity.
-The design keeps several modes and selects per address space:
+The default software MMU remains authoritative. With `-accel kvm`, each host
+vCPU thread also owns one x86 KVM vCPU in the machine's internal VM. At a
+poll boundary with a JIT hit, the dispatcher looks for a straight-line loop
+of at most 256 instructions ending in a back edge to its entry. Only
+self-contained integer operations and ordinary scalar, pair and vector
+memory transfers qualify. Other regions retain normal host JIT chaining.
+Synchronous debug modes also consider mid-slice JIT hits. Each private
+cache holds up to 16,384 decisions and just under 2 MiB of code. It keys
+on physical address, tier, JIT flags and page and instruction-cache epochs.
+Recycling occurs between runs. Short first runs and excessive faults
+disable the region in async mode until cache replacement.
 
-1. **Software MMU.** Authoritative, and the fallback for high-churn cases.
-2. **Userspace fastmem.** Host virtual-memory mappings in an ordinary
-   process, for hosts without `/dev/kvm`.
-3. **KVM shadow tables.** An internal x86-64 VM holds the runtime and
-   translated code. armemu maintains x86 page tables that cache the ARM
-   tables' effect, so a guest load is a plain x86 load.
+The first memory base register selects an aligned 64 TiB ARM VA range.
+The generated code subtracts that base and checks the entire access span
+before using a low-canonical read or write alias. The walker gets the full
+original VA, including any top byte. A validated RAM block can fill a
+2 MiB read mapping. Writes always use 4 KiB pages and exclude tracked
+code. The monitor lives in the opposite canonical half. Its page tables
+are outside both ranges and unmapped in the monitor itself.
 
-```text
-ARM virtual address -> shadow x86 page tables -> EPT/NPT -> host RAM
-```
+On a miss, the monitor's x86 #PF gate halts. The host either fills the
+mapping and retries via IRETQ or redirects to a precise cold exit. T1
+keeps a recovery label in r15. T2 probes the alias before any side
+effect and reuses its fault epilogue. A fused span fits in one page,
+so a miss precedes its first effect. T0 handles MMIO, ARM aborts and
+cross-page accesses at the first pending instruction. No Rust host
+object or native helper pointer is needed in the VM.
 
-KVM executes no ARM instructions and accelerates nothing by itself. VM
-exits, nested walks and mapping churn can erase the gain, so each mode must
-win by measurement. Generated code specializes on its mode and is
-invalidated when the mode changes.
+A vCPU reuses its root while the translation regime, EL, window and
+invalidation generation match. TLBI and code-page write eviction advance
+that generation even if no software entry matched. The existing shootdown
+protocol waits for other vCPUs to leave their bounded execution slices.
+The next entry after invalidation rebuilds the root and reloads CR3.
+PCID retention, finer invalidation and userspace fastmem remain future work.
 
 Invariants for every mode:
 

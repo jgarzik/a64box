@@ -1,5 +1,6 @@
 //! Private x86 long-mode execution environment. Only trusted generated code
 //! runs here. The ARM address windows never include the monitor or its stack.
+mod regions;
 use super::{Cpu, mmu::Access};
 use crate::{board::RAM_BASE, ram::Ram};
 use memmap2::{MmapMut, MmapOptions};
@@ -18,14 +19,46 @@ const ROOT: usize = 4 * M;
 const NX: u64 = 1 << 63;
 const PAGE: usize = 4096;
 const COUNT: usize = std::mem::offset_of!(Cpu, countdown);
+const CALL: u64 = 18;
 const PF: usize = 128;
 const PROBE: usize = 160;
+pub(super) const PROBE_ADDR: u64 = BASE + PROBE as u64;
 const FAIL: usize = 176;
 const START: usize = 256;
-const LIMIT: u64 = 1 << 45;
-const WRITE: u64 = 2 * LIMIT;
+pub(super) const WRITE: u64 = 1 << 46;
 
 // linux/kvm.h and asm/kvm.h, x86-64 API v12. No pointer-bearing structs.
+const KVM_SET_USER_MEMORY_REGION: u64 = 0x4020ae46;
+const KVM_GET_API_VERSION: u64 = 0xae00;
+const KVM_GET_VCPU_MMAP_SIZE: u64 = 0xae04;
+const KVM_GET_SUPPORTED_CPUID: u64 = 0xc008ae05;
+const KVM_CREATE_VM: u64 = 0xae01;
+const KVM_CREATE_VCPU: u64 = 0xae41;
+const KVM_SET_CPUID2: u64 = 0x4008ae90;
+const KVM_GET_SREGS: u64 = 0x8138ae83;
+const KVM_SET_SREGS: u64 = 0x4138ae84;
+const KVM_SET_REGS: u64 = 0x4090ae82;
+const KVM_RUN: u64 = 0xae80;
+const KVM_GET_REGS: u64 = 0x8090ae81;
+const KVM_CHECK_EXTENSION: u64 = 0xae03;
+
+const KVM_CAP_SYNC_REGS: usize = 74;
+const KVM_SYNC_X86_REGS: u64 = 1;
+
+// kvm_run has a fixed header and a 256-byte exit union before the sync area.
+#[repr(C)]
+struct Run {
+    request: u64,
+    reason: u32,
+    flags: u32,
+    cr8: u64,
+    apic_base: u64,
+    exit: [u8; 256],
+    valid: u64,
+    dirty: u64,
+    regs: Regs,
+}
+
 #[repr(C)]
 #[derive(Default)]
 struct Segment {
@@ -73,7 +106,7 @@ struct Special {
     irq: [u64; 4],
 }
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Regs {
     rax: u64,
     rbx: u64,
@@ -97,6 +130,7 @@ struct Regs {
 const _: () = {
     assert!(size_of::<Special>() == 312);
     assert!(size_of::<Regs>() == 144);
+    assert!(std::mem::offset_of!(Run, regs) == 304 && size_of::<Run>() <= PAGE);
     assert!(COUNT + 4 < M);
 };
 
@@ -115,7 +149,7 @@ fn device(fd: &File, op: u64, id: usize) -> Result<File> {
 }
 fn slot(vm: &File, id: u64, pa: u64, len: u64, ptr: *mut u8) -> Result<()> {
     let region = [id, pa, len, ptr as u64];
-    ioctl(vm, 0x4020ae46, region.as_ptr() as usize)?;
+    ioctl(vm, KVM_SET_USER_MEMORY_REGION, region.as_ptr() as usize)?;
     Ok(())
 }
 
@@ -125,28 +159,33 @@ struct Vm {
     memory: Vec<memmap2::MmapRaw>,
 }
 pub(crate) struct Vcpu {
-    run: MmapMut,
+    run: memmap2::MmapRaw,
+    sync: bool,
+    reload: bool,
     fd: File,
     vm: Arc<Vm>,
     id: usize,
     next: usize,
     fills: u64,
     entries: u64,
+    window: u64,
+    regions: regions::Regions,
 }
 pub(crate) fn create(ram: Arc<Ram>, n: usize) -> Result<Vec<Vcpu>> {
     let sys = OpenOptions::new().read(true).write(true).open("/dev/kvm")?;
-    if ioctl(&sys, 0xae00, 0)? != 12 {
+    if ioctl(&sys, KVM_GET_API_VERSION, 0)? != 12 {
         return Err(Error::other("expected KVM API 12"));
     }
-    let run_size = ioctl(&sys, 0xae04, 0)? as usize;
+    let sync = ioctl(&sys, KVM_CHECK_EXTENSION, KVM_CAP_SYNC_REGS)? as u64 & KVM_SYNC_X86_REGS != 0;
+    let run_size = ioctl(&sys, KVM_GET_VCPU_MMAP_SIZE, 0)? as usize;
     if run_size < PAGE {
         return Err(Error::other("short kvm_run"));
     }
     let mut cpuid = [0u64; 1 + 256 * 5];
     cpuid[0] = 256;
-    ioctl(&sys, 0xc008ae05, cpuid.as_mut_ptr() as usize)?;
+    ioctl(&sys, KVM_GET_SUPPORTED_CPUID, cpuid.as_mut_ptr() as usize)?;
     let mut vm = Vm {
-        fd: device(&sys, 0xae01, 0)?,
+        fd: device(&sys, KVM_CREATE_VM, 0)?,
         ram,
         memory: Vec::new(),
     };
@@ -169,18 +208,21 @@ pub(crate) fn create(ram: Arc<Ram>, n: usize) -> Result<Vec<Vcpu>> {
     let vm = Arc::new(vm);
     (0..n)
         .map(|id| {
-            let fd = device(&vm.fd, 0xae41, id)?;
-            ioctl(&fd, 0x4008ae90, cpuid.as_ptr() as usize)?;
-            // SAFETY: KVM_GET_VCPU_MMAP_SIZE supplies the shared run buffer length.
-            let run = unsafe { MmapOptions::new().len(run_size).map_mut(&fd)? };
+            let fd = device(&vm.fd, KVM_CREATE_VCPU, id)?;
+            ioctl(&fd, KVM_SET_CPUID2, cpuid.as_ptr() as usize)?;
+            let run = MmapOptions::new().len(run_size).map_raw(&fd)?;
             let mut v = Vcpu {
                 run,
+                sync,
+                reload: true,
                 fd,
                 vm: vm.clone(),
                 id,
                 next: 0,
                 fills: 0,
                 entries: 0,
+                window: 0,
+                regions: Default::default(),
             };
             v.init()?;
             Ok(v)
@@ -204,7 +246,13 @@ impl Vcpu {
     fn bytes(&mut self, off: usize, b: &[u8]) {
         self.mem()[off..off + b.len()].copy_from_slice(b)
     }
+    fn run_page(&mut self) -> &mut Run {
+        // SAFETY: page-aligned vCPU mapping with checked length. Only this
+        // thread enters KVM_RUN and no borrow is held across that ioctl.
+        unsafe { &mut *self.run.as_mut_ptr().cast::<Run>() }
+    }
     fn reset(&mut self) {
+        self.reload = true;
         let pa = (self.id * SLOT) as u64;
         self.mem()[ROOT..ROOT + 3 * PAGE].fill(0);
         self.put(ROOT + 256 * 8, pa + (ROOT + PAGE) as u64 + 3);
@@ -215,7 +263,7 @@ impl Vcpu {
     }
     fn init(&mut self) -> Result<()> {
         self.reset();
-        // Reload CR3 before entering a region. Enable SSE/AVX via XSETBV.
+        // Reload CR3 after invalidation. Enable SSE/AVX via XSETBV.
         // mov rax,cr3; mov cr3,rax; xor ecx,ecx; xor edx,edx;
         // mov eax,7; xsetbv; call r11; hlt
         self.bytes(
@@ -239,7 +287,7 @@ impl Vcpu {
         );
         self.put(3 * M + PAGE + 14 * 16 + 8, handler >> 32);
         let mut s = Special::default();
-        ioctl(&self.fd, 0x8138ae83, &raw mut s as usize)?;
+        ioctl(&self.fd, KVM_GET_SREGS, &raw mut s as usize)?;
         s.cs = Segment {
             limit: u32::MAX,
             selector: 8,
@@ -270,27 +318,24 @@ impl Vcpu {
         s.cr3 = (self.id * SLOT + ROOT) as u64;
         s.cr4 = 0x40620; // PAE, OSFXSR, OSXMMEXCPT, OSXSAVE
         s.efer = 0xd00; // LME, LMA, NXE
-        ioctl(&self.fd, 0x4138ae84, &raw const s as usize)?;
+        ioctl(&self.fd, KVM_SET_SREGS, &raw const s as usize)?;
         Ok(())
     }
     fn fill(&mut self, cpu: &Cpu, addr: u64) -> bool {
-        let write = addr.wrapping_sub(LIMIT) < WRITE;
-        let va = if write {
-            addr.wrapping_sub(WRITE)
-        } else {
-            addr
-        };
-        if va.wrapping_add(LIMIT) >= WRITE || self.next + 3 * PAGE > SLOT {
+        if addr >= 2 * WRITE || self.next + 3 * PAGE > SLOT {
             return false;
         }
+        let write = addr >= WRITE;
+        let va = self.window | (addr & (WRITE - 1));
         let ram = &self.vm.ram;
         let access = if write { Access::Write } else { Access::Read };
-        let Ok(pa) = cpu
+        let Ok(mapping) = cpu
             .regime
-            .walk(|p| ram.read_u64(p), va, access, cpu.el == 0)
+            .walk_mapping(|p| ram.read_u64(p), va, access, cpu.el == 0)
         else {
             return false;
         };
+        let pa = mapping.pa;
         let Some(pfn) = ram.pfn(pa) else { return false };
         if write && ram.is_code_page(pfn) {
             return false;
@@ -300,6 +345,16 @@ impl Vcpu {
         for shift in [39, 30, 21] {
             let off = table + ((addr >> shift) as usize & 511) * 8;
             let entry = self.get(off);
+            // Read-only block mappings need no per-PFN code-page guards.
+            // A write always uses the separate 4 KiB permission window.
+            if shift == 21 && entry == 0 && !write && mapping.shift >= 21 {
+                let block = pa & !0x1f_ffff;
+                if self.vm.ram.host_range(block, 2 * M).is_some() {
+                    self.put(off, block | NX | 0x81);
+                    self.fills += 1;
+                    return true;
+                }
+            }
             if entry == 0 {
                 table = self.next;
                 self.next += PAGE;
@@ -318,30 +373,45 @@ impl Vcpu {
     }
     fn execute(&mut self, cpu: &Cpu, entry: usize, t2: bool) -> Result<Regs> {
         let mut r = Regs {
-            rip: BASE,
+            rip: if self.reload { BASE } else { BASE + CALL },
             rflags: 2,
             rsp: BASE + ROOT as u64,
             r11: BASE + entry as u64,
             r12: STATE,
+            r13: self.window,
+            rsi: self.window,
             rdi: STATE,
             rbp: cpu.sp,
             r14: cpu.pc,
             rbx: cpu.countdown as u64,
             ..Default::default()
         };
-        ioctl(&self.fd, 0x4090ae82, &raw const r as usize)?;
+        let initial_fills = self.fills;
+        self.reload = false;
+        if self.sync {
+            let run = self.run_page();
+            run.valid = KVM_SYNC_X86_REGS;
+            run.dirty = KVM_SYNC_X86_REGS;
+            run.regs = r;
+        } else {
+            ioctl(&self.fd, KVM_SET_REGS, &raw const r as usize)?;
+        }
         loop {
             self.entries += 1;
-            match ioctl(&self.fd, 0xae80, 0) {
+            match ioctl(&self.fd, KVM_RUN, 0) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 other => other?,
             };
-            let reason = u32::from_le_bytes(self.run[8..12].try_into().unwrap());
-            ioctl(&self.fd, 0x8090ae81, &raw mut r as usize)?;
+            let reason = self.run_page().reason;
+            if self.sync {
+                r = self.run_page().regs;
+            } else {
+                ioctl(&self.fd, KVM_GET_REGS, &raw mut r as usize)?;
+            }
             if reason != 5 {
                 return Err(Error::other(format!("KVM exit {reason} at {:#x}", r.rip)));
             }
-            if r.rip == BASE + 22 {
+            if r.rip == BASE + CALL + 4 {
                 return Ok(r);
             }
             if r.rip != BASE + PF as u64 + 1
@@ -351,7 +421,7 @@ impl Vcpu {
             }
             let frame = (r.rsp - BASE) as usize;
             let mut s = Special::default();
-            ioctl(&self.fd, 0x8138ae83, &raw mut s as usize)?;
+            ioctl(&self.fd, KVM_GET_SREGS, &raw mut s as usize)?;
             if self.get(frame) & !2 != 0
                 || self.get(frame + 8) < BASE
                 || self.get(frame + 8) >= STATE
@@ -361,8 +431,8 @@ impl Vcpu {
                     s.cr2
                 )));
             }
-            if !self.fill(cpu, s.cr2) {
-                let recover = if t2 { BASE + FAIL as u64 } else { r.rdi };
+            if self.fills - initial_fills > 16 || !self.fill(cpu, s.cr2) {
+                let recover = if t2 { BASE + FAIL as u64 } else { r.r15 };
                 if !(BASE..STATE).contains(&recover) {
                     return Err(Error::other("invalid recovery address"));
                 }

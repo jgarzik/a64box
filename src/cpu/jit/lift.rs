@@ -143,6 +143,7 @@ pub fn host_isa() -> &'static Arc<dyn TargetIsa> {
 
 /// Per-vCPU reusable Cranelift compilation state (allocated lazily).
 pub struct Compiler {
+    shadow: bool,
     ctx: Context,
     fbc: FunctionBuilderContext,
     /// Reused buffer for appending trailing direct-link stubs and RSB slots
@@ -153,6 +154,7 @@ pub struct Compiler {
 impl Default for Compiler {
     fn default() -> Self {
         Self {
+            shadow: false,
             ctx: Context::new(),
             fbc: FunctionBuilderContext::new(),
             final_buf: Vec::with_capacity(4096),
@@ -980,6 +982,7 @@ pub(super) struct LiftEnv<'a, 'b> {
     /// Whether this region contains a `RET` (`BranchReg { link: false, rn: 30 }`).
     has_ret: bool,
     /// Non-zero when direct linking and RSB slot patching are enabled.
+    shadow: bool,
     enable_linking: bool,
     _marker: std::marker::PhantomData<&'b ()>,
 }
@@ -1042,6 +1045,11 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         ptr: usize,
         args: &[Value],
     ) -> Value {
+        if self.shadow {
+            // Only slow-memory calls are possible in the selected regions.
+            // Reuse their precise fault epilogue and retry in T0 outside KVM.
+            return self.b.ins().iconst(I64, super::STATUS_FAULT as i64);
+        }
         if let Some(stub) = super::preserve_all_stub(ptr) {
             let sig = self.pa_sig(args.len());
             let f = self.b.ins().iconst(I64, stub as i64);
@@ -1968,6 +1976,38 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         hit_blk: Block,
         miss_blk: Block,
     ) {
+        if self.shadow {
+            use crate::cpu::kvm::{PROBE_ADDR, WRITE};
+            let va = self.b.ins().isub(va, self.board_ptr);
+            let valid = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedLessThan, va, WRITE as i64);
+            let offset = self.b.ins().band_imm_u(va, 4095);
+            let fits =
+                self.b
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, offset, 4096 - bytes);
+            let ok = self.b.ins().band(valid, fits);
+            let check = self.b.create_block();
+            self.b.ins().brif(ok, check, &[], miss_blk, &[]);
+            self.b.switch_to_block(check);
+            let alias = if access == Access::Write {
+                self.b.ins().iadd_imm_s(va, WRITE as i64)
+            } else {
+                va
+            };
+            // A fixed read probe faults before any effects of a fused run.
+            // Write aliases are installed only after checking ARM write access.
+            let sig = self.sig(HelperSig::R1);
+            let probe = self.b.ins().iconst(I64, PROBE_ADDR as i64);
+            let call = self.b.ins().call_indirect(sig, probe, &[alias]);
+            let hit = self.b.inst_results(call)[0];
+            self.b
+                .ins()
+                .brif(hit, hit_blk, &[alias.into()], miss_blk, &[]);
+            return;
+        }
         let mem = MemFlagsData::trusted();
 
         // Select `(mask, table)`: for EL0 (`user == true`) reuse selectively
@@ -5081,6 +5121,13 @@ fn fused_aes_pair(first: Insn, second: Insn) -> Option<(bool, u8, u8)> {
 }
 
 impl Compiler {
+    pub(in crate::cpu) fn shadow() -> Self {
+        Self {
+            shadow: true,
+            ..Self::default()
+        }
+    }
+
     /// Compiles an intra-page multi-block region starting at `start_idx` into
     /// native x86-64 machine code matching the [`super::JitFn`] ABI.
     /// Borrows Cranelift's internal code buffer directly (zero intermediate copy).
@@ -5226,7 +5273,7 @@ impl Compiler {
                 }
                 entries[i] = (blk.start, b.create_block(), kill);
             }
-            let lazy_nzcv = (has_except_fault && written.nzcv).then(|| {
+            let lazy_nzcv = (!self.shadow && has_except_fault && written.nzcv).then(|| {
                 let tv = b.declare_var(I8);
                 let av = b.declare_var(I64);
                 let bv = b.declare_var(I64);
@@ -5272,6 +5319,7 @@ impl Compiler {
                 n_direct_exits: 0,
                 n_rsb_slots: 0,
                 has_ret: false,
+                shadow: self.shadow,
                 enable_linking: link_tramp != 0,
                 _marker: std::marker::PhantomData,
             };
@@ -5376,7 +5424,11 @@ impl Compiler {
                 .b
                 .ins()
                 .icmp_imm_s(IntCC::SignedGreaterThan, cd_clamped, 0);
-            let try_chain = env.b.ins().band(is_cont, has_budget);
+            let try_chain = if self.shadow {
+                env.b.ins().iconst(I8, 0)
+            } else {
+                env.b.ins().band(is_cont, has_budget)
+            };
             env.b.ins().brif(try_chain, dispatch_blk, &[], ret_blk, &[]);
 
             env.b.switch_to_block(dispatch_blk);

@@ -10,8 +10,7 @@ pub mod decode;
 mod exec;
 mod fp;
 pub mod jit;
-#[cfg(test)]
-mod kvm;
+pub(crate) mod kvm;
 pub mod mmu;
 mod simd;
 mod stats;
@@ -97,6 +96,7 @@ impl Profile {
 /// Why the machine or a vCPU stopped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stop {
+    Accelerator(String),
     CpuOff,
     PowerOff,
     Reset,
@@ -252,6 +252,7 @@ pub struct Cpu {
     /// Virtual CPU feature profile (`-cpu`).
     pub profile: Profile,
     diag: Option<Box<Diagnostics>>,
+    kvm: Option<Box<kvm::Vcpu>>,
 }
 
 const _: () = {
@@ -318,6 +319,7 @@ impl Cpu {
             profile: Profile::default(),
             instructions: 0,
             diag: None,
+            kvm: None,
         }
     }
 
@@ -683,6 +685,9 @@ impl Cpu {
             if count != 0 {
                 let _ = write!(counters, " ec{class:02x}={count}");
             }
+        }
+        if let Some(kvm) = &self.kvm {
+            counters.push_str(&kvm.counters());
         }
         counters
     }
@@ -1258,9 +1263,28 @@ impl Cpu {
                                     diag.jit_execs += 1;
                                 }
                                 let cd_before = self.countdown;
+                                let hardware = if self.kvm.is_some()
+                                    && (self.countdown == POLL_INTERVAL
+                                        || self.jit.mode != jit::JitMode::Async)
+                                    && let Some(mut v) = self.kvm.take()
+                                {
+                                    let result = v.dispatch(self, tier);
+                                    self.kvm = Some(v);
+                                    match result {
+                                        Ok(status) => status,
+                                        Err(e) => {
+                                            return Self::finish_stop(
+                                                board,
+                                                Stop::Accelerator(e.to_string()),
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
                                 // SAFETY: `f` lives in `board.jit`'s RX arena: T1 uses the
                                 // zero-prologue persistent frame via `enter_t1`, T2 uses `JitFn`.
-                                let status = unsafe {
+                                let status = hardware.unwrap_or_else(|| unsafe {
                                     if tier == 1 {
                                         let enter = jit::enter_t1_addr_to_fn(
                                             board.jit.t1_trampolines().enter_t1,
@@ -1269,7 +1293,7 @@ impl Cpu {
                                     } else {
                                         f(self as *mut Cpu, board as *const Board)
                                     }
-                                };
+                                });
                                 self.instructions += (cd_before - self.countdown) as u64;
                                 match status {
                                     jit::EXIT_CONTINUE => {
@@ -1360,11 +1384,15 @@ pub fn run_machine(
     tree: u64,
     profile: Profile,
     stats: Option<Stats>,
+    accelerators: Vec<kvm::Vcpu>,
 ) -> (Stop, u64) {
     let vcpus = board.vcpus();
     let total = std::sync::atomic::AtomicU64::new(0);
     std::thread::scope(|scope| {
+        let mut accelerators = accelerators.into_iter().map(Box::new);
+        let mut primary = accelerators.next();
         for id in 1..vcpus {
+            let mut accelerator = accelerators.next();
             let b = Arc::clone(board);
             let total_ref = &total;
             scope.spawn(move || {
@@ -1372,7 +1400,12 @@ pub fn run_machine(
                     let mut cpu = Cpu::new(Arc::clone(&b.ram), start.entry, start.context);
                     cpu.arch.vcpu_id = id as u64;
                     cpu.profile = profile;
+                    cpu.kvm = accelerator.take();
                     let stop = cpu.run(&b);
+                    accelerator = cpu.kvm.take();
+                    if let Some(v) = &mut accelerator {
+                        v.restart()
+                    }
                     total_ref.fetch_add(cpu.instructions, std::sync::atomic::Ordering::Relaxed);
                     if stop != Stop::CpuOff || b.is_stopped() {
                         break;
@@ -1387,7 +1420,12 @@ pub fn run_machine(
             cpu0.set_stats(s);
         }
         loop {
+            cpu0.kvm = primary.take();
             let stop = cpu0.run(board);
+            primary = cpu0.kvm.take();
+            if let Some(v) = &mut primary {
+                v.restart()
+            }
             total.fetch_add(cpu0.instructions, std::sync::atomic::Ordering::Relaxed);
             if stop != Stop::CpuOff || board.is_stopped() {
                 break;
@@ -1746,7 +1784,7 @@ pub mod tests {
             ram.write_bytes(0x4000_0100 + 4 * i as u64, &w.to_le_bytes())
                 .unwrap();
         }
-        let (stop, insns) = run_machine(&board, 0x4000_0000, 0, Profile::CortexA57, None);
+        let (stop, insns) = run_machine(&board, 0x4000_0000, 0, Profile::CortexA57, None, vec![]);
         assert_eq!(stop, Stop::PowerOff);
         assert!(insns > 13);
         assert_eq!(ram.read_u64(0x4000_2000), Some(0x551));
@@ -1765,7 +1803,7 @@ pub mod tests {
             ram.write_bytes(0x4000_0000 + 4 * i as u64, &w.to_le_bytes())
                 .unwrap();
         }
-        let (stop, _) = run_machine(&board, 0x4000_0000, 0, Profile::CortexA57, None);
+        let (stop, _) = run_machine(&board, 0x4000_0000, 0, Profile::CortexA57, None, vec![]);
         assert_eq!(stop, Stop::PowerOff);
     }
 

@@ -55,8 +55,8 @@ end-to-end across both suites). Remaining translation work:
 
 - Lift remaining AdvSIMD/FP edge-case forms only as `fb_top` profiling
   identifies hot workloads.
-- Add opt-in `-accel kvm` / CAPTIVE-style hardware-assisted MMU mode alongside
-  the userspace software-TLB mode and validate A/B under churn.
+- Expand experimental `-accel kvm` beyond single-page memory loops where
+  measured workload coverage and VM transition cost justify it.
 
 ### SMP
 

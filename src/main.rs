@@ -35,7 +35,7 @@ const USAGE: &str = "armemu -kernel Image [-initrd FILE] [-append CMDLINE] [-m M
 [-drive file=FILE,format=raw|qcow2,if=virtio|none[,id=ID][,readonly=on]] \
 [-netdev user,id=ID[,hostfwd=tcp|udp::H-:G] | tap,id=ID,ifname=NAME|fd=N] \
 [-device virtio-blk-device,drive=ID | virtio-net-device,netdev=ID[,mac=..] | virtio-rng-device] \
-[-machine virt] [-cpu cortex-a57|neoverse-n1] [-smp 1..=8] [-nographic] [--version] [--help]";
+[-machine virt] [-accel tcg|kvm] [-enable-kvm] [-cpu cortex-a57|neoverse-n1] [-smp 1..=8] [-nographic] [--version] [--help]";
 const MAX_MIB: u64 = 64 << 10;
 const MAX_SMP: usize = 8;
 
@@ -62,6 +62,7 @@ struct NetDeviceSpec {
 
 #[derive(Debug, PartialEq, Eq)]
 struct Config {
+    kvm: bool,
     kernel: PathBuf,
     initrd: Option<PathBuf>,
     cmdline: String,
@@ -201,6 +202,7 @@ enum Action {
 fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
     let mut args = args.into_iter();
     let mut kernel = None;
+    let mut kvm = None;
     let mut initrd = None;
     let mut mib = 2048;
     let mut smp = 1;
@@ -217,6 +219,20 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
     while let Some(option) = args.next() {
         let mut value = || args.next().ok_or_else(usage);
         match option.to_str() {
+            Some("-accel" | "-enable-kvm") => {
+                let enable = if option == "-enable-kvm" {
+                    true
+                } else {
+                    match value()?.to_str() {
+                        Some("tcg") => false,
+                        Some("kvm") => true,
+                        _ => return Err("expected -accel tcg or kvm".into()),
+                    }
+                };
+                if kvm.replace(enable).is_some() {
+                    return Err("duplicate accelerator selection".into());
+                }
+            }
             Some("-kernel") => kernel = Some(PathBuf::from(value()?)),
             Some("-initrd") => initrd = Some(PathBuf::from(value()?)),
             Some("-append") => cmdline = value()?.into_string().map_err(|_| usage())?,
@@ -364,6 +380,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
         return Err(format!("at most {MAX_VIRTIO} VirtIO devices are supported"));
     }
     Ok(Action::Run(Box::new(Config {
+        kvm: kvm.unwrap_or(false),
         kernel: kernel.ok_or_else(usage)?,
         initrd,
         cmdline,
@@ -412,6 +429,15 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
         return Err("this host lacks x86-64-v3 CPU features required by armemu".into());
     }
     let ram = Arc::new(ram::Ram::new(RAM_BASE, (config.mib << 20) as usize)?);
+    let accelerators = if config.kvm {
+        if cpu::jit::debug_flags().jit_mode == cpu::jit::JitMode::Off {
+            return Err("-accel kvm requires the JIT".into());
+        }
+        cpu::kvm::create(ram.clone(), config.smp)
+            .map_err(|e| format!("KVM initialization (/dev/kvm): {e}"))?
+    } else {
+        Vec::new()
+    };
     let mut devices =
         Vec::with_capacity(config.drives.len() + config.net_devices.len() + config.rng_count);
     for drive in &config.drives {
@@ -451,9 +477,11 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
-    let (stop, instructions) = cpu::run_machine(&board, entry, tree, config.cpu, stats);
+    let (stop, instructions) =
+        cpu::run_machine(&board, entry, tree, config.cpu, stats, accelerators);
     board.poll();
     match stop {
+        Stop::Accelerator(e) => Err(format!("KVM execution failed: {e}").into()),
         Stop::PowerOff | Stop::Reset | Stop::CpuOff => Ok(()),
         Stop::Unimplemented { word, pc } => Err(format!(
             "unimplemented instruction {word:08x} at {pc:x} after {instructions} instructions",
@@ -521,6 +549,7 @@ mod tests {
         assert_eq!(
             config,
             Config {
+                kvm: false,
                 kernel: "Image".into(),
                 initrd: Some("rd".into()),
                 cmdline: "quiet".into(),
@@ -541,6 +570,16 @@ mod tests {
         assert_eq!(args(&["--help"]), Ok(Action::Help));
         assert_eq!(args(&["--version"]), Ok(Action::Version));
         assert_eq!(args(&["-version"]), Ok(Action::Version));
+    }
+
+    #[test]
+    fn accelerator_options() {
+        assert!(!run_config(&["-kernel", "Image"]).kvm);
+        assert!(!run_config(&["-kernel", "Image", "-accel", "tcg"]).kvm);
+        assert!(run_config(&["-kernel", "Image", "-accel", "kvm"]).kvm);
+        assert!(run_config(&["-kernel", "Image", "-enable-kvm"]).kvm);
+        assert!(args(&["-kernel", "Image", "-accel", "hvf"]).is_err());
+        assert!(args(&["-kernel", "Image", "-enable-kvm", "-accel", "tcg"]).is_err());
     }
 
     #[test]

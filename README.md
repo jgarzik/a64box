@@ -9,6 +9,8 @@ x86-64-v3 instruction, CPU feature, and Linux kernel facility directly:
 
 - Cranelift-based x86-64 JIT with native NEON/FP/Crypto lowering and a
   reference interpreter oracle.
+- Optional experimental x86 KVM shadow page tables for translated memory
+  loops, with the software MMU retained as the default.
 - Guest SMP (1–8 vCPUs) with precise exceptions, architectural memory
   ordering, and `cortex-a57` / `neoverse-n1` CPU profiles.
 - Modern VirtIO block (`raw` and R/W `qcow2`), network (rootless `user` NAT
@@ -44,6 +46,10 @@ cargo build --release --locked
 target/release/armemu -kernel Image -initrd initrd \
     -cpu neoverse-n1 -smp 4 -append "console=ttyAMA0" -m 2048
 ```
+
+Add `-accel kvm` to try hardware address translation on supported hosts
+with read/write access to `/dev/kvm`. The guest remains AArch64. See the
+[user guide](doc/user-guide.md) for coverage and limitations.
 
 The serial console uses stdin and stdout. See the
 [user guide](doc/user-guide.md) for all options, disks, networking, and

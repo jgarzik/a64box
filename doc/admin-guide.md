@@ -11,8 +11,13 @@ the [user guide](user-guide.md).
   Optional `AES-NI`, `PCLMULQDQ` and `SHA-NI` extensions accelerate guest
   ARMv8 Crypto automatically when present.
 - Rust 1.96 or newer (2024 edition).
-- No privileges, kernel modules or `/dev/kvm` access (only `-netdev tap`
-  requires a pre-configured TAP device).
+- The default accelerator needs no privileges or KVM. TAP networking
+  requires a pre-configured TAP device.
+- Experimental `-accel kvm` requires an x86 KVM host with virtualization
+  enabled and read/write access to `/dev/kvm`. Use the distribution's KVM
+  group permissions. Each vCPU reserves another 8 MiB for the monitor,
+  code, stack and shadow page tables, plus host-side cache metadata.
+  The hardware tests run automatically when the device can be opened.
 
 ## Build and install
 
