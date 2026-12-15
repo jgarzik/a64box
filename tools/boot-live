@@ -2,7 +2,7 @@
 """Boot the Ubuntu Server live ISO to its installer on the serial console.
 
 Passes when the installer's first screen appears and no systemd unit failed.
-The boot takes about half an hour on armemu and seven minutes on QEMU.
+A full live-ISO boot through systemd takes several minutes.
 """
 
 import argparse
@@ -18,7 +18,7 @@ import time
 # The installer's first serial screen offers this choice.
 READY = b"Continue in basic mode"
 FATAL = [b"unimplemented instruction", b"Kernel panic", b"emergency mode"]
-# Device units wait 90 s by default, which an interpreter can exceed.
+# Device units wait 90 s by default; extend for slow hosts or ARMEMU_DEBUG=nojit.
 CMDLINE = "console=ttyAMA0 systemd.default_device_timeout_sec=1800"
 # Fails on every machine without Qualcomm hardware, QEMU's included.
 EXPECTED_FAILURES = (b"pd-mapper.service",)

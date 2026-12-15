@@ -1981,11 +1981,13 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     /// Emits a single-branch inline software TLB lookup for `(va, bytes, access, user)`.
     ///
     /// Proof of combined page-crossing + tag check:
-    /// `slot` is indexed by `(va >> 12) & 1023`, so `table[slot].tag` can only
-    /// equal `EMPTY (1)` or a page address `P` with `(P >> 12) & 1023 == slot`.
-    /// When `va` crosses a 4 KiB page boundary, `end_page = (va + bytes - 1) & !4095`
-    /// lies on the next page whose low 10 VPN bits are `(slot + 1) & 1023 != slot`,
-    /// making `tag == end_page` impossible on any crossing access.
+    /// `slot` is indexed by `(va >> 12) & (slots - 1)` (where `slots` is a power
+    /// of two in `256..=8192`), so `table[slot].tag` can only equal `EMPTY (1)` or
+    /// a page address `P` with `(P >> 12) & (slots - 1) == slot`. When `va`
+    /// crosses a 4 KiB page boundary, `end_page = (va + bytes - 1) & !4095` lies
+    /// on the next page whose low `log2(slots)` VPN bits are
+    /// `(slot + 1) & (slots - 1) != slot`, making `tag == end_page` impossible on
+    /// any crossing access.
     pub(super) fn emit_tlb_probe(
         &mut self,
         va: Value,

@@ -267,9 +267,9 @@ const ENTRY_TIER2_BIT: u32 = 1 << 31;
 const ENTRY_PROMOTABLE_BIT: u32 = 1 << 30;
 const ENTRY_OFF_MASK: u32 = 0x3fff_ffff;
 
-/// Compact 24-byte `JitCache` shard entry (40% smaller than storing raw
-/// `JitFn` + `usize` + `u8` padding). `rx_off_tier` packs `(rx_off & 0x3fff_ffff)`
-/// with bit 31 set for T2 Cranelift entries and bit 30 set for promotable T1 entries.
+/// Compact 24-byte `JitCache` shard entry. `rx_off_tier` packs
+/// `(rx_off & 0x3fff_ffff)` with bit 31 set for T2 Cranelift entries and
+/// bit 30 set for promotable T1 entries.
 #[derive(Clone, Copy)]
 struct Entry {
     pfn: u32,
@@ -1251,7 +1251,7 @@ pub struct JitState {
     t1_compiler: Option<Box<T1Compiler>>,
     pub mode: JitMode,
     pub no_t1: bool,
-    /// Inline 4 KiB per-vCPU hit counters ticked directly from T1 prologues
+    /// Inline 4 KiB per-vCPU hit counters ticked at promotable T1 block entries
     /// (`add byte ptr [cpu + OFF_T1_HITS + slot], 16`) for deterministic
     /// T1 → T2 promotion with zero pointer chase and zero overhead in T2.
     pub t1_hits: [u8; T1_HITS_SLOTS],
@@ -1525,7 +1525,7 @@ pub(super) unsafe extern "C" fn jit_patch_rsb_slot(
     }
 }
 
-/// Cold helper called from a T1 prologue every 64 hits: either upgrades this
+/// Cold helper called from promotable T1 entries every 16 hits: either upgrades this
 /// vCPU's `JitL1` slot to an already-published T2 Cranelift region or enqueues
 /// async background T2 compilation.
 pub(super) unsafe extern "C" fn jit_promote_t1(
@@ -1534,7 +1534,7 @@ pub(super) unsafe extern "C" fn jit_promote_t1(
     pc: u64,
     flags: u64,
 ) {
-    // SAFETY: `cpu` and `board` are valid pointers passed from T1 prologue code.
+    // SAFETY: `cpu` and `board` are valid pointers passed from promotable T1 entry code.
     unsafe {
         let cpu = &mut *cpu;
         let board = &*board;

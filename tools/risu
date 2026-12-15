@@ -9,6 +9,7 @@ architectural state byte-for-byte across:
   2. armemu interpreter (ARMEMU_DEBUG=nojit)
   3. armemu T1 x86-64 JIT (ARMEMU_DEBUG=t1-sync)
   4. armemu Cranelift T2 JIT (ARMEMU_DEBUG=jit-sync)
+  (Add `--kvm` to also run the JIT modes with `-accel kvm`.)
 """
 
 import argparse
@@ -186,7 +187,7 @@ def rand_alu(rng):
 
 
 # ---------------------------------------------------------------------------
-# 5 program generators (each returns <= PROG_WORDS instructions, padded with NOP)
+# 6 program generators (each returns <= PROG_WORDS instructions, padded with NOP)
 # ---------------------------------------------------------------------------
 
 def gen_alu_cfg(rng):

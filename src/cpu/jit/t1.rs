@@ -186,7 +186,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.mov_rm(false, Reg::Rdi, Reg::Rcx, 12);
     a.jmp(tail_chain_lbl);
 
-    // 2. `promote`: called at T1 prologue (`r8..r11` empty), `rcx = flags`.
+    // 2. `promote`: called at promotable T1 block entry (`r8..r11` empty), `rcx = flags`.
     //    Stack entry rsp % 16 == 8 -> `sub rsp, 8` aligns to 16 for C call.
     let promote_off = a.pos();
     a.sub_ri(true, Reg::Rsp, 8);

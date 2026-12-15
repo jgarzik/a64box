@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Long-running pure-Rust structured fuzzing campaign driver.
 
-Repeatedly runs `cargo test --release --locked fuzz_` with escalating seeds
+Repeatedly runs `cargo test --release --locked -- fuzz_tests::` with escalating seeds
 and iteration scale for soak/overnight fuzzing without requiring libFuzzer/C.
 """
 
