@@ -4730,7 +4730,7 @@ mod tests {
 
     #[test]
     fn t1_exact_fit_self_loop_preserves_regs_and_handles_countdown_yield() {
-        // Tight exact-fit self-loop (4 distinct GPRs <= 5 slots) iterating 5,000 times
+        // Tight exact-fit self-loop (3 distinct GPRs <= 5 slots) iterating 5,000 times
         // so it crosses multiple `POLL_INTERVAL` countdown yields on the backedge,
         // exercising zero-spill backedge residency and yield/exit flush fidelity.
         let program = [

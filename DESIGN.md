@@ -295,7 +295,13 @@ Translation architecture:
   registers once per execution slice, stores `board` in `Cpu.jit.board_ptr`,
   and pins `CPU_REG` (`r12`), `ENTRY_PC_REG` (`r14`), `COUNTDOWN_REG` (`ebx`),
   `USER_TLB_REG` (`r15`), and guest `SP` (`rbp`) across all T1 blocks (freeing
-  callee-saved `r13` as a 5th guest GPR cache slot alongside `r8..r11`). T1 blocks emit zero
+  callee-saved `r13` as a 5th guest GPR cache slot alongside `r8..r11`, while
+  KVM shadow mode retains `r13` as `SHADOW_BASE_REG` with 4 slots). The GPR
+  cache uses an O(N) per-block reverse liveness pass for future-aware next-use
+  eviction and dead-register write bypass, lowers hot ALU/shift/address ops
+  directly in cached slots with x86-64-v3 BMI1/BMI2 (`ANDN`, `SHLX`/`SHRX`/
+  `SARX`, `RORX`) and `LEA`/`LEA SIB`, and preserves resident GPRs across
+  exact-fit self-loop backedges with zero per-iteration spills/reloads. T1 blocks emit zero
   prologue/epilogue and zero `pc`/`countdown` memory commits across T1→T1
   `JitL1`/`RSB` chains and patched `JMP rel32` direct exits; `L1Slot::rx_off`
   and `RsbEntry::rx_off` carry `ENTRY_TIER2_BIT` (`0x8000_0000`) so T1↔T2
@@ -338,7 +344,8 @@ Translation architecture:
   `CodeSync` shootdowns while preserving exact SMC coherence.
 - **Native AdvSIMD (NEON) & guarded IEEE-754 FP lifting (`simd_lift.rs`).**
   Hot integer AdvSIMD operations (bitwise/ternary select, arithmetic,
-  halving adds `SHADD`/`UHADD`/`SRHADD`/`URHADD`, absolute difference &
+  scalar and vector saturating add/sub `SQADD`/`UQADD`/`SQSUB`/`UQSUB` with
+  branchless `FPSR.QC` tracking, halving adds `SHADD`/`UHADD`/`SRHADD`/`URHADD`, absolute difference &
   accumulate `SABD`/`UABD`/`SABA`/`UABA`/`SABDL`/`UABDL`/`SABAL`/`UABAL`,
   min/max, pairwise/long/across reductions including `SADDLP`/`UADDLP`/
   `SADALP`/`UADALP`, widening & high-narrow 3-diff including `ADDHN`/
