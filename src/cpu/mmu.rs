@@ -1562,7 +1562,11 @@ impl Cpu {
                 }
                 Ok(())
             }
-            Err(_) => self.store_slow(board, va, bytes, value, user),
+            Err(_) => {
+                self.store_slow(board, va, bytes, value, user)?;
+                std::sync::atomic::fence(Ordering::SeqCst);
+                Ok(())
+            }
         }
     }
 
@@ -1649,8 +1653,10 @@ impl Cpu {
                     let cur = self.load_slow(board, va, bytes, user)?;
                     if cur == expected {
                         self.store_slow(board, va, bytes, new, user)?;
+                        std::sync::atomic::fence(Ordering::SeqCst);
                         Ok((true, cur))
                     } else {
+                        std::sync::atomic::fence(Ordering::SeqCst);
                         Ok((false, cur))
                     }
                 }
@@ -1705,6 +1711,7 @@ impl Cpu {
                 let old = self.load_slow(board, va, bytes, user)? as u64;
                 let new = apply_rmw_value(bytes, op, old, operand);
                 self.store_slow(board, va, bytes, new as u128, user)?;
+                std::sync::atomic::fence(Ordering::SeqCst);
                 Ok(old)
             }
         }

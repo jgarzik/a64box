@@ -38,7 +38,7 @@ use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::immediates::Imm64;
 use cranelift_codegen::ir::{
-    AbiParam, Block, ExtFuncData, ExternalName, FuncRef, GlobalValueData, InstBuilder,
+    AbiParam, AtomicRmwOp, Block, ExtFuncData, ExternalName, FuncRef, GlobalValueData, InstBuilder,
     MemFlagsData, SigRef, Signature, StackSlot, StackSlotData, StackSlotKind, UserExternalName,
     Value,
     types::{I8, I8X16, I16, I32, I64, I64X2},
@@ -1056,6 +1056,80 @@ enum PendingFlags {
     },
 }
 
+/// Returns `true` when `insns[start..blk_end]` reaches a guaranteed full
+/// Store-Load fence (`DMB SY` or `DSB`) through strictly non-faulting,
+/// non-memory, non-branching instructions. Any preceding `DMB SY` or `STLR`
+/// fence is therefore absorbed by that later fence without weakening ARMv8
+/// RCsc or fault-precise ordering.
+pub(super) fn fence_absorbed_ahead(insns: &[Insn; 1024], start: usize, blk_end: usize) -> bool {
+    for &insn in &insns[start..blk_end] {
+        match insn {
+            Insn::Barrier(BarrierKind::DmbFull | BarrierKind::Dsb) => return true,
+            Insn::AddSubImm { .. }
+            | Insn::AddSubShift { .. }
+            | Insn::AddSubExtend { .. }
+            | Insn::AddSubCarry { .. }
+            | Insn::LogicImm { .. }
+            | Insn::LogicReg { .. }
+            | Insn::MoveWide { .. }
+            | Insn::Bitfield { .. }
+            | Insn::Extract { .. }
+            | Insn::Adr { .. }
+            | Insn::Multiply { .. }
+            | Insn::Unary { .. }
+            | Insn::Binary { .. }
+            | Insn::CondSelect { .. }
+            | Insn::CondCompare { .. }
+            | Insn::Barrier(BarrierKind::DmbLd | BarrierKind::DmbSt)
+            | Insn::Hint(0)
+            | Insn::Prefetch => continue,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Returns `true` when `insn` is guaranteed not to write guest memory, so an
+/// already-drained x86-64 store buffer (`store_buf_clean`) remains empty after
+/// `insn` completes (under x86 TSO, subsequent `DMB SY` needs no fence).
+pub(super) fn insn_preserves_clean_store_buf(insn: Insn) -> bool {
+    matches!(
+        insn,
+        Insn::AddSubImm { .. }
+            | Insn::AddSubShift { .. }
+            | Insn::AddSubExtend { .. }
+            | Insn::AddSubCarry { .. }
+            | Insn::LogicImm { .. }
+            | Insn::LogicReg { .. }
+            | Insn::MoveWide { .. }
+            | Insn::Bitfield { .. }
+            | Insn::Extract { .. }
+            | Insn::Adr { .. }
+            | Insn::Multiply { .. }
+            | Insn::Unary { .. }
+            | Insn::Binary { .. }
+            | Insn::CondSelect { .. }
+            | Insn::CondCompare { .. }
+            | Insn::Load { .. }
+            | Insn::LoadPair { .. }
+            | Insn::LoadExclusive { .. }
+            | Insn::FpUnary { .. }
+            | Insn::FpBinary { .. }
+            | Insn::FpMulAdd { .. }
+            | Insn::FpCompare { .. }
+            | Insn::FpCondCompare { .. }
+            | Insn::FpCondSelect { .. }
+            | Insn::FpImm { .. }
+            | Insn::FpConvert { .. }
+            | Insn::IntToFp { .. }
+            | Insn::FpToInt { .. }
+            | Insn::FpMoveGeneral { .. }
+            | Insn::Barrier(BarrierKind::DmbLd | BarrierKind::DmbSt)
+            | Insn::Hint(0)
+            | Insn::Prefetch
+    )
+}
+
 pub(super) struct LiftEnv<'a, 'b> {
     pub(super) b: FunctionBuilder<'a>,
     pub(super) cpu_ptr: Value,
@@ -1067,6 +1141,10 @@ pub(super) struct LiftEnv<'a, 'b> {
     v_vars: [Option<Variable>; 32],
     sp_var: Option<Variable>,
     sp_aligned_known: bool,
+    /// True when a full x86 Store-Load barrier has already drained the local
+    /// store buffer in this basic block with no intervening guest stores.
+    store_buf_clean: bool,
+    blk_end: usize,
     nzcv_var: Option<Variable>,
     /// Cross-block lazy NZCV state `(tag: I8, a: I64, b: I64)` allocated only in
     /// regions with an `NzcvKill::ExceptFault` block (typically loop headers with
@@ -3333,13 +3411,27 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         }
     }
 
+    /// Emits a full x86-64 Store-Load barrier (`lock add dword ptr [rsp + disp], 0`)
+    /// against this vCPU's private L1d-hot stack slot, avoiding `mfence`'s full
+    /// pipeline serialization stall while draining the store buffer for ARMv8
+    /// `DMB SY`, `DSB`, and RCsc `STLR`.
+    fn emit_store_load_fence(&mut self) {
+        let slot = self.out_slot();
+        let addr = self.b.ins().stack_addr(I64, slot, 0);
+        let zero = self.b.ins().iconst(I32, 0);
+        let _ = self
+            .b
+            .ins()
+            .atomic_rmw(I32, MemFlagsData::trusted(), AtomicRmwOp::Add, addr, zero);
+    }
+
     /// Emits an inline TLB/code-epoch staleness check (with an optional full
     /// host memory fence for `Barrier`). On mismatch, calls `jit_sync_tlb` and
     /// exits cleanly past the instruction so subsequent fetches re-validate.
     fn emit_sync_epochs(&mut self, idx: usize, pos: InsnPos, fence: bool) {
         let mem = MemFlagsData::trusted();
         if fence {
-            self.b.ins().fence();
+            self.emit_store_load_fence();
         }
         let local_tlb = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_CPU_TLB_EPOCH);
         let global_tlb = self
@@ -4573,10 +4665,15 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 // reordering.
                 BarrierKind::DmbLd | BarrierKind::DmbSt => {}
                 BarrierKind::DmbFull => {
-                    self.b.ins().fence();
+                    if !self.store_buf_clean && !fence_absorbed_ahead(insns, idx + 1, self.blk_end)
+                    {
+                        self.emit_store_load_fence();
+                        self.store_buf_clean = true;
+                    }
                 }
                 BarrierKind::Dsb => {
                     self.emit_sync_epochs(idx, pos, true);
+                    self.store_buf_clean = true;
                 }
                 BarrierKind::Isb => {
                     self.emit_sync_epochs(idx, pos, false);
@@ -4731,8 +4828,13 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         self.b.ins().store(mem, v1, host, 0);
                     }
                 }
-                // Preserve ARMv8 RCsc ordering between STLR and subsequent LDAR.
-                self.b.ins().fence();
+                // Preserve ARMv8 RCsc ordering between STLR and subsequent LDAR
+                // unless an upcoming `DMB SY`/`DSB` in this same basic block
+                // unconditionally absorbs the Store-Load fence before any load.
+                let absorbed = fence_absorbed_ahead(insns, idx + 1, self.blk_end);
+                if !absorbed {
+                    self.emit_store_load_fence();
+                }
                 self.b.ins().jump(merge_blk, &[]);
 
                 self.b.switch_to_block(miss_blk);
@@ -4746,6 +4848,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 self.emit_store_slow_epilogue(status, None, pos, merge_blk);
 
                 self.b.switch_to_block(merge_blk);
+                self.store_buf_clean = !absorbed;
             }
             Insn::StoreExclusive {
                 size,
@@ -5536,6 +5639,8 @@ impl Compiler {
                 v_vars,
                 sp_var,
                 sp_aligned_known: false,
+                store_buf_clean: false,
+                blk_end: 0,
                 nzcv_var,
                 lazy_nzcv,
                 pending_flags: PendingFlags::None,
@@ -5566,6 +5671,8 @@ impl Compiler {
                 env.b.switch_to_block(clif_blocks.entries[i].1);
                 env.pending_flags = PendingFlags::None;
                 env.sp_aligned_known = false;
+                env.store_buf_clean = false;
+                env.blk_end = blk.end;
                 let block_insns = (blk.end - blk.start) as i64;
                 let mut terminated = false;
                 let mut idx = blk.start;
@@ -5631,10 +5738,31 @@ impl Compiler {
                     };
                     if let Some(run) = detect_mem_run(insns, idx, blk.end, flags) {
                         env.emit_mem_run(&run, pos);
+                        if run.is_write {
+                            env.store_buf_clean = false;
+                        }
                         idx += run.len;
                         continue;
                     }
-                    if env.lift_insn(insns[idx], pos, block_insns, &clif_blocks, insns) {
+                    let insn = insns[idx];
+                    let terminated_here =
+                        env.lift_insn(insn, pos, block_insns, &clif_blocks, insns);
+                    match insn {
+                        Insn::Barrier(BarrierKind::DmbFull | BarrierKind::Dsb)
+                        | Insn::StoreExclusive {
+                            pair: false,
+                            exclusive: false,
+                            ..
+                        } => {}
+                        Insn::Cas { .. } | Insn::Atomic { .. } => {
+                            env.store_buf_clean = true;
+                        }
+                        _ if !insn_preserves_clean_store_buf(insn) => {
+                            env.store_buf_clean = false;
+                        }
+                        _ => {}
+                    }
+                    if terminated_here {
                         terminated = true;
                         break;
                     }

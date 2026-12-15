@@ -260,8 +260,11 @@ impl Asm {
         self.u8(0x90);
     }
 
-    pub fn mfence(&mut self) {
-        self.buf.extend_from_slice(&[0x0f, 0xae, 0xf0]);
+    /// `lock add dword ptr [rsp], 0` — full x86-64 Store-Load memory barrier
+    /// on this vCPU's private L1d-hot stack slot without `mfence`'s pipeline
+    /// serialization penalty. Clobbers `RFLAGS`.
+    pub fn lock_add_rsp0(&mut self) {
+        self.buf.extend_from_slice(&[0xf0, 0x83, 0x04, 0x24, 0x00]);
     }
 
     pub fn jmp(&mut self, label: Label) {

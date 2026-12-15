@@ -27,6 +27,7 @@ use super::lift::{
     OFF_L1_PTR, OFF_L1_RX_BASE, OFF_NZCV, OFF_PC, OFF_RSB, OFF_RSB_TOP, OFF_SP, OFF_SPSR,
     OFF_T1_HITS, OFF_TLB_MASKS, OFF_TLB_TABLES, OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0,
     OFF_TTBR0, OFF_TTBR1, OFF_V0, OFF_VBAR, OFF_X0, detect_const_or_adr_fusion,
+    fence_absorbed_ahead, insn_preserves_clean_store_buf,
 };
 use super::x64_asm::{Asm, Cc, Label, Reg};
 use super::{
@@ -1481,6 +1482,7 @@ impl T1Compiler {
             start_idx,
             flags,
             sp_aligned_known: false,
+            store_buf_clean: false,
             exit_lbl,
             ret_exit_lbl,
             has_ret: false,
@@ -1508,6 +1510,7 @@ impl T1Compiler {
             env.a.bind(lbl);
             env.cache.clear();
             env.sp_aligned_known = false;
+            env.store_buf_clean = false;
             env.blk_start = blk.start;
             let blk_len = blk.end - blk.start;
             env.blk_len = blk_len;
@@ -1552,6 +1555,9 @@ impl T1Compiler {
                 let retired_before = (idx - blk.start) as i64;
                 if let Some(run) = detect_t1_mem_run(insns, idx, blk.end) {
                     env.emit_mem_run(run, idx, retired_before);
+                    if run.is_write {
+                        env.store_buf_clean = false;
+                    }
                     idx += run.len;
                     continue;
                 }
@@ -1582,7 +1588,21 @@ impl T1Compiler {
                     idx += consumed;
                     continue;
                 }
-                if env.emit_insn(insns[idx], idx, retired_before, block_insns) {
+                let insn = insns[idx];
+                let terminated_here = env.emit_insn(insn, idx, retired_before, block_insns);
+                match insn {
+                    Insn::Barrier(BarrierKind::DmbFull)
+                    | Insn::StoreExclusive {
+                        pair: false,
+                        exclusive: false,
+                        ..
+                    } => {}
+                    _ if !insn_preserves_clean_store_buf(insn) => {
+                        env.store_buf_clean = false;
+                    }
+                    _ => {}
+                }
+                if terminated_here {
                     terminated = true;
                     break;
                 }
@@ -1618,6 +1638,7 @@ struct T1Env<'a> {
     start_idx: usize,
     flags: u8,
     sp_aligned_known: bool,
+    store_buf_clean: bool,
     exit_lbl: Label,
     ret_exit_lbl: Label,
     has_ret: bool,
@@ -3308,7 +3329,14 @@ impl T1Env<'_> {
             }
             Insn::Barrier(kind) => match kind {
                 BarrierKind::DmbLd | BarrierKind::DmbSt => {}
-                BarrierKind::DmbFull => self.a.mfence(),
+                BarrierKind::DmbFull => {
+                    if !self.store_buf_clean
+                        && !fence_absorbed_ahead(self.insns, idx + 1, self.blk_start + self.blk_len)
+                    {
+                        self.a.lock_add_rsp0();
+                        self.store_buf_clean = true;
+                    }
+                }
                 BarrierKind::Dsb | BarrierKind::Isb => unreachable!(),
             },
             Insn::LoadExclusive {
@@ -3358,7 +3386,12 @@ impl T1Env<'_> {
                     2 => self.a.mov_mr(false, Reg::Rsi, 0, Reg::Rax),
                     _ => self.a.mov_mr(true, Reg::Rsi, 0, Reg::Rax),
                 }
-                self.a.mfence();
+                let absorbed =
+                    fence_absorbed_ahead(self.insns, idx + 1, self.blk_start + self.blk_len);
+                if !absorbed {
+                    self.a.lock_add_rsp0();
+                }
+                self.store_buf_clean = !absorbed;
             }
             Insn::System {
                 read: false,

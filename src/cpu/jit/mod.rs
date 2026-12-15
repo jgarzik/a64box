@@ -5377,4 +5377,124 @@ mod tests {
             "each MSR TTBR terminates block and chains pc+4"
         );
     }
+
+    #[test]
+    fn jit_coalesces_same_block_fences_and_uses_lock_add_barrier() {
+        use crate::cpu::decode::{BarrierKind, Insn, decode};
+        const LOCK_ADD_RSP0: [u8; 5] = [0xf0, 0x83, 0x04, 0x24, 0x00];
+        const MFENCE: [u8; 3] = [0x0f, 0xae, 0xf0];
+        let count_seq = |haystack: &[u8], needle: &[u8]| -> usize {
+            haystack
+                .windows(needle.len())
+                .filter(|w| *w == needle)
+                .count()
+        };
+
+        let make_page = |words: &[u32]| -> [Insn; 1024] {
+            let mut page = [Insn::Undefined; 1024];
+            for (i, &w) in words.iter().enumerate() {
+                page[i] = decode(w);
+            }
+            page
+        };
+
+        // `stlr x1, [x0]; add x2, x2, #1; dmb ish; ret` -> 1 barrier (STLR absorbed by DMB SY).
+        let stlr_add_dmb = [
+            0xc89f_fc01u32, // stlr x1, [x0]
+            0x9100_0442,    // add x2, x2, #1
+            0xd503_3bbf,    // dmb ish
+            0xd65f_03c0,    // ret
+        ];
+        // `stlr x1, [x0]; ldar x3, [x0]; dmb ish; ret` -> 1 barrier (STLR keeps RCsc barrier, DMB elided).
+        let stlr_ldar_dmb = [
+            0xc89f_fc01u32, // stlr x1, [x0]
+            0xc8df_fc03,    // ldar x3, [x0]
+            0xd503_3bbf,    // dmb ish
+            0xd65f_03c0,    // ret
+        ];
+        // `stlr x1, [x0]; str x1, [x0, #8]; dmb ish; ret` -> 2 barriers (STR dirties store buffer).
+        let stlr_str_dmb = [
+            0xc89f_fc01u32, // stlr x1, [x0]
+            0xf900_0401,    // str x1, [x0, #8]
+            0xd503_3bbf,    // dmb ish
+            0xd65f_03c0,    // ret
+        ];
+
+        let tramp = T1Trampolines::default();
+        let mut t1 = t1::T1Compiler::default();
+
+        let p1 = make_page(&stlr_add_dmb);
+        let c1 = t1.compile_block(&p1, 0, 0, tramp, None).unwrap();
+        assert_eq!(
+            count_seq(c1, &MFENCE),
+            0,
+            "T1 must use lock-add, not mfence"
+        );
+        assert_eq!(
+            count_seq(c1, &LOCK_ADD_RSP0),
+            1,
+            "STLR + ALU + DMB SY must coalesce to 1 Store-Load barrier"
+        );
+
+        let p2 = make_page(&stlr_ldar_dmb);
+        let c2 = t1.compile_block(&p2, 0, 0, tramp, None).unwrap();
+        assert_eq!(
+            count_seq(c2, &LOCK_ADD_RSP0),
+            1,
+            "STLR + LDAR + DMB SY must emit STLR barrier and elide redundant DMB SY"
+        );
+
+        let p3 = make_page(&stlr_str_dmb);
+        let c3 = t1.compile_block(&p3, 0, 0, tramp, None).unwrap();
+        assert_eq!(
+            count_seq(c3, &LOCK_ADD_RSP0),
+            2,
+            "intervening STR must prevent coalescing STLR and DMB SY"
+        );
+
+        // Verify exact architectural execution across T0, T1, and T2 (including LSE CAS + DMB SY).
+        let prog = [
+            0xc89f_fc22u32, // stlr x2, [x1]
+            0x9100_0442,    // add x2, x2, #1
+            0xd503_3bbf,    // dmb ish
+            0xc8df_fc23,    // ldar x3, [x1]
+            0xd503_3bbf,    // dmb ish (elided: store_buf_clean)
+            0xc8e3_fc22,    // casal x3, x2, [x1] (swaps x3->x2 in [x1])
+            0xd503_3bbf,    // dmb ish (elided after LSE LOCK CAS)
+            0xf940_0024,    // ldr x4, [x1]
+            0xd2b0_8000,    // movz x0, #0x8400, lsl #16 (PSCI_SYSTEM_OFF)
+            0xf280_0100,    // movk x0, #8
+            0xd400_0002,    // hvc #0
+        ];
+        assert!(lift::fence_absorbed_ahead(&p1, 1, 4));
+        assert!(!lift::fence_absorbed_ahead(&p2, 1, 4));
+        assert!(!lift::fence_absorbed_ahead(&p3, 1, 4));
+        assert!(lift::insn_preserves_clean_store_buf(Insn::Barrier(
+            BarrierKind::DmbLd
+        )));
+
+        let run = |mode: JitMode| {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.profile = crate::cpu::Profile::NeoverseN1;
+            cpu.jit.mode = mode;
+            cpu.x[1] = 0x4001_0000;
+            cpu.x[2] = 0x1122_3344_5566_7788;
+            write_words(&board, 0x4000_0000, &prog);
+            cpu.run(&board);
+            (cpu.x[2], cpu.x[3], cpu.x[4])
+        };
+        let t0 = run(JitMode::Off);
+        let t1_res = run(JitMode::T1Sync);
+        let t2_res = run(JitMode::Sync);
+        assert_eq!(t1_res, t0);
+        assert_eq!(t2_res, t0);
+        assert_eq!(
+            t2_res,
+            (
+                0x1122_3344_5566_7789,
+                0x1122_3344_5566_7788,
+                0x1122_3344_5566_7789
+            )
+        );
+    }
 }
