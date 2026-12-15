@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""Networking-heavy E2E A/B benchmark & stress test vs QEMU 8.2.2.
+
+Drives concurrent host<->guest TCP, HTTPS/TLS (`nginx`), outbound NAT bulk
+transfers, bidirectional echo + half-close + RST churn + slow-reader
+backpressure, and UDP datagram bursts over rootless UserNet (`hostfwd` + NAT),
+verifying exact SHA-256 digests and zero connection leaks.
+"""
+
+import argparse
+import concurrent.futures
+import hashlib
+import http.server
+import os
+from pathlib import Path
+import socket
+import ssl
+import struct
+import sys
+import threading
+import time
+import urllib.request
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import e2e_common as ec
+
+BLOB_1M = bytes(((i * 97) ^ (i >> 5)) & 0xFF for i in range(65536)) * 16
+SHA256_1M = hashlib.sha256(BLOB_1M).hexdigest()
+BLOB_32M = BLOB_1M * 32
+SHA256_32M = hashlib.sha256(BLOB_32M).hexdigest()
+
+
+def start_host_servers():
+    """Start host HTTP (32 MiB bulk + /ok) and UDP echo servers for outbound NAT."""
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/32m":
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(BLOB_32M)))
+                self.end_headers()
+                mv = memoryview(BLOB_32M)
+                for off in range(0, len(BLOB_32M), 262144):
+                    self.wfile.write(mv[off : off + 262144])
+            else:
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"OK")
+
+        def log_message(self, *_args):
+            pass
+
+    http_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    http_port = http_srv.server_address[1]
+    t_http = threading.Thread(target=http_srv.serve_forever, daemon=True)
+    t_http.start()
+
+    udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_sock.bind(("127.0.0.1", 0))
+    udp_sock.settimeout(0.25)
+    udp_port = udp_sock.getsockname()[1]
+    stop = threading.Event()
+
+    def udp_echo():
+        while not stop.is_set():
+            try:
+                data, addr = udp_sock.recvfrom(2048)
+                udp_sock.sendto(data, addr)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+        udp_sock.close()
+
+    t_udp = threading.Thread(target=udp_echo, daemon=True)
+    t_udp.start()
+    return http_port, udp_port, http_srv, stop, t_http, t_udp
+
+
+def fetch_url(url: str, ctx=None) -> bytes:
+    with urllib.request.urlopen(url, timeout=60, context=ctx) as r:
+        return r.read()
+
+
+def stage_hostfwd_http(http_port: int) -> float:
+    t0 = time.monotonic()
+    # 16 concurrent 1 MiB downloads + 100 rapid /ok requests
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+        futs = [
+            ex.submit(fetch_url, f"http://127.0.0.1:{http_port}/1m.bin")
+            for _ in range(16)
+        ]
+        for f in futs:
+            data = f.result()
+            if len(data) != len(BLOB_1M) or hashlib.sha256(data).hexdigest() != SHA256_1M:
+                raise RuntimeError(f"HTTP /1m.bin corruption: len={len(data)}")
+        small = [
+            ex.submit(fetch_url, f"http://127.0.0.1:{http_port}/ok.txt")
+            for _ in range(100)
+        ]
+        for f in small:
+            if f.result().strip() != b"OK":
+                raise RuntimeError("HTTP /ok.txt mismatch")
+    return round(time.monotonic() - t0, 3)
+
+
+def stage_hostfwd_tls(https_port: int) -> float:
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    t0 = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        futs = [
+            ex.submit(fetch_url, f"https://127.0.0.1:{https_port}/1m.bin", ctx)
+            for _ in range(8)
+        ]
+        for f in futs:
+            data = f.result()
+            if len(data) != len(BLOB_1M) or hashlib.sha256(data).hexdigest() != SHA256_1M:
+                raise RuntimeError(f"HTTPS /1m.bin corruption: len={len(data)}")
+    return round(time.monotonic() - t0, 3)
+
+
+def _bidi_worker(echo_port: int, wid: int) -> None:
+    payload = bytes(((wid * 29 + i * 17) & 0xFF) for i in range(131072))
+    want = hashlib.sha256(payload).hexdigest()
+    with socket.create_connection(("127.0.0.1", echo_port), timeout=30) as s:
+        s.settimeout(60.0)
+        # Interleave send & slow-read backpressure, then half-close SHUT_WR.
+        recvd = bytearray()
+        sent = 0
+        mv = memoryview(payload)
+        while sent < len(payload):
+            chunk = mv[sent : sent + 16384]
+            s.sendall(chunk)
+            sent += len(chunk)
+            if wid % 4 == 0:
+                time.sleep(0.002)
+            s.setblocking(False)
+            try:
+                while True:
+                    d = s.recv(8192)
+                    if not d:
+                        break
+                    recvd.extend(d)
+            except BlockingIOError:
+                pass
+            finally:
+                s.settimeout(60.0)
+        s.shutdown(socket.SHUT_WR)
+        while True:
+            d = s.recv(32768)
+            if not d:
+                break
+            recvd.extend(d)
+    if len(recvd) != len(payload) or hashlib.sha256(recvd).hexdigest() != want:
+        raise RuntimeError(
+            f"bidi echo worker {wid} mismatch: len={len(recvd)} vs {len(payload)}"
+        )
+
+
+def _rst_worker(echo_port: int, wid: int) -> None:
+    with socket.create_connection(("127.0.0.1", echo_port), timeout=15) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        s.sendall(f"rst-{wid}".encode() * 64)
+
+
+def stage_bidi_churn(echo_port: int) -> float:
+    t0 = time.monotonic()
+    # 1. Rapid RST churn (32 abrupt teardowns) to verify UserNet slot reclamation.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+        for f in [ex.submit(_rst_worker, echo_port, i) for i in range(32)]:
+            f.result()
+    # 2. 24 concurrent bidirectional 128 KiB echo streams with half-close & backpressure.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=24) as ex:
+        for f in [ex.submit(_bidi_worker, echo_port, i) for i in range(24)]:
+            f.result()
+    return round(time.monotonic() - t0, 3)
+
+
+def run_one(engine: str, round_idx: int, args, host_http_port: int, host_udp_port: int) -> dict:
+    guest_dir: Path = args.guest_dir
+    base = guest_dir / "base.qcow2"
+    key = guest_dir / "id_ed25519"
+    root_uuid = (guest_dir / "root-uuid").read_text().strip()
+    tag = f"net-{engine}-r{round_idx}-{os.getpid()}"
+
+    os_ov = guest_dir / f".ov-{tag}.qcow2"
+    log_path = guest_dir / f".log-{tag}.log"
+    ec.create_cow_overlay(base, os_ov)
+
+    ssh_port = ec.free_port()
+    http_fwd = ec.free_port()
+    https_fwd = ec.free_port()
+    echo_fwd = ec.free_port()
+
+    env = os.environ.copy()
+    env.pop("ARMEMU_DEBUG", None)
+    if engine == "armemu" and args.small_cache:
+        env["ARMEMU_DEBUG"] = "small-cache"
+    if engine == "armemu" and args.stats_dir:
+        args.stats_dir.mkdir(parents=True, exist_ok=True)
+        env["ARMEMU_STATS"] = str(args.stats_dir / f"{tag}.stats")
+
+    cmd = ec.build_ubuntu_vm_cmd(
+        engine, args.armemu, args.qemu, guest_dir, os_ov, root_uuid,
+        args.cpu, args.smp, args.mem, ssh_port,
+        extra_hostfwds=[
+            f"hostfwd=tcp:127.0.0.1:{http_fwd}-:8080",
+            f"hostfwd=tcp:127.0.0.1:{https_fwd}-:8443",
+            f"hostfwd=tcp:127.0.0.1:{echo_fwd}-:9000",
+        ],
+        kvm=args.kvm,
+    )
+
+    timings: dict[str, float] = {}
+    t_total = time.monotonic()
+    failed = False
+    print(f"=== [{round_idx}] net/{engine} (cpu={args.cpu}, smp={args.smp}) ===", file=sys.stderr)
+    try:
+        with ec.run_vm(cmd, env, log_path) as vm:
+            timings["boot_to_ssh"] = round(ec.wait_for_ssh(vm, ssh_port, key), 3)
+            ec.check_guest_health(ssh_port, key, args.smp)
+            print(f"  {'boot_to_ssh':<22} ok ({timings['boot_to_ssh']:.2f}s)", file=sys.stderr)
+
+            # Configure guest nginx (HTTP :8080 + TLS :8443) and async TCP echo server (:9000).
+            setup = ec.ssh_run(
+                ssh_port, key,
+                f"""
+set -e
+mkdir -p /tmp/www /tmp/tls
+python3 - <<'PY'
+from pathlib import Path
+blob = bytes(((i * 97) ^ (i >> 5)) & 0xFF for i in range(65536)) * 16
+Path("/tmp/www/1m.bin").write_bytes(blob)
+Path("/tmp/www/ok.txt").write_text("OK\\n")
+PY
+openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/tls/k.pem -out /tmp/tls/c.pem \
+  -days 1 -subj "/CN=armemu" 2>/dev/null
+cat >/tmp/nginx.conf <<'NGX'
+worker_processes 4;
+pid /tmp/nginx.pid;
+error_log /tmp/nginx-err.log warn;
+events {{ worker_connections 256; }}
+http {{
+  access_log off;
+  sendfile on;
+  client_body_temp_path /tmp/ngx-body;
+  proxy_temp_path /tmp/ngx-proxy;
+  fastcgi_temp_path /tmp/ngx-fcgi;
+  uwsgi_temp_path /tmp/ngx-uwsgi;
+  scgi_temp_path /tmp/ngx-scgi;
+  server {{
+    listen 8080;
+    root /tmp/www;
+  }}
+  server {{
+    listen 8443 ssl;
+    ssl_certificate /tmp/tls/c.pem;
+    ssl_certificate_key /tmp/tls/k.pem;
+    root /tmp/www;
+  }}
+}}
+NGX
+nginx -c /tmp/nginx.conf
+
+cat >/tmp/echo_srv.py <<'PY'
+import asyncio
+
+async def handle(reader, writer):
+    try:
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                break
+            writer.write(data)
+            await writer.drain()
+    except (ConnectionResetError, BrokenPipeError, OSError):
+        pass
+    finally:
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except OSError:
+            pass
+
+async def main():
+    srv = await asyncio.start_server(handle, "0.0.0.0", 9000, backlog=128)
+    async with srv:
+        await srv.serve_forever()
+
+asyncio.run(main())
+PY
+nohup python3 /tmp/echo_srv.py >/tmp/echo.log 2>&1 </dev/null &
+sleep 0.5
+ss -lnt | grep -q ':8080' && ss -lnt | grep -q ':8443' && ss -lnt | grep -q ':9000'
+""",
+                timeout=120,
+            )
+            if setup.returncode != 0:
+                raise RuntimeError(f"guest net setup failed:\n{setup.stdout}\n{setup.stderr}")
+
+            # 1. Host -> Guest concurrent HTTP over hostfwd
+            timings["net_hostfwd_http"] = stage_hostfwd_http(http_fwd)
+            print(f"  {'net_hostfwd_http':<22} ok ({timings['net_hostfwd_http']:.2f}s)", file=sys.stderr)
+
+            # 2. Host -> Guest concurrent TLS HTTPS over hostfwd
+            timings["net_hostfwd_tls"] = stage_hostfwd_tls(https_fwd)
+            print(f"  {'net_hostfwd_tls':<22} ok ({timings['net_hostfwd_tls']:.2f}s)", file=sys.stderr)
+
+            # 3. Host <-> Guest bidirectional echo + RST churn + half-close
+            timings["net_bidi_churn"] = stage_bidi_churn(echo_fwd)
+            print(f"  {'net_bidi_churn':<22} ok ({timings['net_bidi_churn']:.2f}s)", file=sys.stderr)
+
+            # 4. Guest -> Host outbound NAT 32 MiB bulk + 60 rapid requests
+            t0 = time.monotonic()
+            nat_res = ec.ssh_run(
+                ssh_port, key,
+                f"""
+set -e
+GOT=$(curl -fsS http://10.0.2.2:{host_http_port}/32m | sha256sum | awk '{{print $1}}')
+[ "$GOT" = "{SHA256_32M}" ]
+OK=0
+for i in $(seq 1 60); do
+  [ "$(curl -fsS http://10.0.2.2:{host_http_port}/ok)" = "OK" ] && OK=$((OK+1))
+done
+[ "$OK" -eq 60 ]
+""",
+                timeout=180,
+            )
+            if nat_res.returncode != 0:
+                raise RuntimeError(f"outbound NAT check failed:\n{nat_res.stdout}\n{nat_res.stderr}")
+            timings["net_outbound_nat"] = round(time.monotonic() - t0, 3)
+            print(f"  {'net_outbound_nat':<22} ok ({timings['net_outbound_nat']:.2f}s)", file=sys.stderr)
+
+            # 5. Guest -> Host UDP datagram echo burst (400 packets, verify 100% round-trip)
+            t0 = time.monotonic()
+            udp_res = ec.ssh_run(
+                ssh_port, key,
+                f"""
+python3 - <<'PY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(5.0)
+dst = ("10.0.2.2", {host_udp_port})
+for i in range(400):
+    msg = f"armemu-udp-{{i:04d}}-".encode() + bytes((i + j) & 0xff for j in range(512))
+    s.sendto(msg, dst)
+    got, _ = s.recvfrom(2048)
+    assert got == msg, f"UDP mismatch at {{i}}"
+s.close()
+print("UDP_400_OK")
+PY
+""",
+                timeout=120,
+            )
+            if udp_res.returncode != 0 or "UDP_400_OK" not in udp_res.stdout:
+                raise RuntimeError(f"UDP burst failed:\n{udp_res.stdout}\n{udp_res.stderr}")
+            timings["net_udp_burst"] = round(time.monotonic() - t0, 3)
+            print(f"  {'net_udp_burst':<22} ok ({timings['net_udp_burst']:.2f}s)", file=sys.stderr)
+
+            ec.check_guest_health(ssh_port, key, args.smp)
+            _, peak_mib = ec.poweroff_and_check(vm, ssh_port, key, [os_ov])
+
+        return {
+            "engine": engine,
+            "round": round_idx,
+            "timings": timings,
+            "total_s": round(time.monotonic() - t_total, 3),
+            "peak_rss_mib": peak_mib,
+        }
+    except Exception:
+        failed = True
+        raise
+    finally:
+        os_ov.unlink(missing_ok=True)
+        if not failed:
+            log_path.unlink(missing_ok=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--guest-dir", type=Path, default=ec.DEFAULT_UBUNTU_DIR)
+    parser.add_argument("--armemu", type=Path, default=ec.DEFAULT_ARMEMU)
+    parser.add_argument("--qemu", default=ec.DEFAULT_QEMU)
+    parser.add_argument("--cpu", default="neoverse-n1", choices=["cortex-a57", "neoverse-n1"])
+    parser.add_argument("--smp", type=int, default=4)
+    parser.add_argument("--mem", type=int, default=2048)
+    parser.add_argument("--runs", type=int, default=2)
+    parser.add_argument("--only", choices=["armemu", "qemu"])
+    parser.add_argument("--kvm", action="store_true")
+    parser.add_argument("--small-cache", action="store_true")
+    parser.add_argument("--stats-dir", type=Path)
+    parser.add_argument("--json-out", type=Path)
+    args = parser.parse_args()
+
+    http_port, udp_port, http_srv, stop_udp, t_http, t_udp = start_host_servers()
+    try:
+        engines = [args.only] if args.only else ["armemu", "qemu"]
+        samples: dict[str, list[dict]] = {e: [] for e in engines}
+        order = list(engines)
+        for r in range(1, args.runs + 1):
+            for eng in order:
+                samples[eng].append(run_one(eng, r, args, http_port, udp_port))
+            order.reverse()
+        stages = [
+            "boot_to_ssh",
+            "net_hostfwd_http",
+            "net_hostfwd_tls",
+            "net_bidi_churn",
+            "net_outbound_nat",
+            "net_udp_burst",
+        ]
+        return ec.summarize_ab("bench-net", samples, stages, args.json_out)
+    finally:
+        http_srv.shutdown()
+        http_srv.server_close()
+        stop_udp.set()
+        t_http.join(timeout=2)
+        t_udp.join(timeout=2)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

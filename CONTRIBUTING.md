@@ -62,10 +62,13 @@ the cases whose hashes differ with a disassembly and the differing values.
 Name classes to restrict the run, and pass `--count`, `--seed` or `--list`
 to steer it. Add a class there with every new instruction group.
 
-Prepare Ubuntu boot files as the [user guide](doc/user-guide.md) shows for
-an end-to-end boot. [doc/benchmark.md](doc/benchmark.md) describes the timed
-comparisons with QEMU, including `tools/bench`, `tools/bench-io-net`, and the
-host-to-guest PostgreSQL E2E harness `tools/bench-pg` (requires host
+Prepare guest boot files with `tools/guest-prep` (cached under
+`~/.cache/armemu`, preserved across `cargo clean`) or as the
+[user guide](doc/user-guide.md) shows for an end-to-end boot.
+[doc/benchmark.md](doc/benchmark.md) describes the timed A/B comparisons with
+QEMU: `tools/bench`, `tools/bench-io-net`, `tools/bench-alpine`,
+`tools/bench-storage`, `tools/bench-net`, `tools/bench-fp`, `tools/bench-ci`,
+and the host-to-guest PostgreSQL E2E harness `tools/bench-pg` (requires host
 `postgresql-client` and `qemu-utils`).
 
 `tools/boot-live` is the full-system acceptance test. It boots the Ubuntu

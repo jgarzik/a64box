@@ -101,24 +101,57 @@ A KVM launch alone says little about the fraction of time spent in KVM.
   overlapping gains; apply Amdahl's law to measured cost fractions.
 - Compare physical ARM hardware for context, not as the baseline.
 
-## Host-to-guest PostgreSQL E2E benchmark
+## Elaborate A/B E2E suites (Storage, Net, FP/SIMD, CI, Alpine, PostgreSQL)
 
-`tools/bench-pg` drives real host `psql` and `pgbench` (from
-`postgresql-client`) over rootless UserNet `hostfwd` (`:5432`) into an
-unmodified Ubuntu 26.04 aarch64 guest running PostgreSQL on a disposable QCOW2
-CoW overlay, alternating armemu and QEMU TCG. It exercises SMP CPU, VirtIO-Blk
-(QCOW2 + WAL `fsync`), and VirtIO-Net simultaneously across bulk `COPY`
-round-trip SHA-256 verification, concurrent OLTP read-write and read-only
-transactions, analytical joins/sorts/JSONB queries with cross-engine digest
-checks, and a full reboot durability check followed by `qemu-img check`.
+Provision reusable, SHA-256 verified guest testbeds once under `~/.cache/armemu`
+(preserved across `cargo clean`):
 
 ```bash
-# Prepare a reusable PostgreSQL QCOW2 base overlay once:
-tools/bench-pg target/ubuntu-installed \
-    --prepare-base target/ubuntu-installed/ubuntu-26.04-pg.qcow2
+tools/guest-prep
+```
 
-# Run matched alternating armemu vs QEMU A/B rounds:
-tools/bench-pg target/ubuntu-installed --runs 2 --json-out pg-results.json
+This creates:
+- `~/.cache/armemu/alpine/` — Alpine Linux aarch64 `virt` microVM (`musl`).
+- `~/.cache/armemu/ubuntu-26.04/` — Ubuntu 26.04 LTS arm64 cloud image
+  (`base.qcow2` with `fio`, `gcc`, `numpy`, `ffmpeg`, `nginx`, `git`, `sqlite3`,
+  `zstd`, `openssl`, `postgresql` pre-installed).
+
+All suites below run alternating armemu vs QEMU TCG rounds on disposable CoW
+overlays, verify exact data/oracle digests and `qemu-img check`, and fail
+non-zero if armemu is slower than QEMU on any stage:
+
+- **`tools/bench-alpine`**: Alpine Linux aarch64 (`musl` libc) microVM boot,
+  raw + QCOW2 SHA-256 I/O, UserNet DHCP + 16 MiB HTTP verification, Linux
+  container primitives (`overlayfs` + `unshare` PID/UTS/mount namespaces), and
+  live in-place PSCI `reboot` with persisted disk verification.
+- **`tools/bench-storage`**: Multi-drive raw + compressed-backing QCOW2 CoW
+  `fio` (`crc32c` verified sequential 64K + 4-job random 4K + `fsync` storm),
+  ext4 1,200-file metadata/fsync tree, deliberate unclean `SIGKILL` crash
+  recovery + ext4 journal replay + `fsck.ext4 -fn` + `qemu-img check`.
+- **`tools/bench-net`**: Concurrent `hostfwd` HTTP & TLS HTTPS (`nginx`),
+  24-stream bidirectional echo + half-close + 32× abrupt `RST` churn +
+  slow-reader backpressure, 32 MiB outbound NAT + 60 requests, and 400-packet
+  UDP echo burst.
+- **`tools/bench-fp`**: OpenBLAS/NumPy `f64`/`f32` GEMM, linear solve, SVD,
+  and 2D FFT; compiled AArch64 C N-body, Mandelbrot, 2D Jacobi PDE, and trig
+  kernels; strict IEEE-754 rounding-mode/FMA/subnormal/NaN/`fenv` oracle; and
+  `ffmpeg` NEON encode/decode SHA-256 framehash — all cross-checked bit-exact
+  against QEMU.
+- **`tools/bench-ci`**: Parallel 32-unit `gcc -O2` C project build + pthreads,
+  signals, and `mmap`/`mprotect` test suite; 100-commit `git` + `fsck` +
+  `tar | zstd` round-trip; and OpenSSL + SQLite 40k-row + Python3 stdlib
+  workload with cross-engine digest verification.
+- **`tools/bench-pg`**: Host-to-guest PostgreSQL E2E harness (`psql`/`pgbench`
+  over `hostfwd :5432`) exercising bulk `COPY` SHA-256, concurrent OLTP RW/RO,
+  analytical joins/JSONB queries, and reboot durability + `qemu-img check`.
+
+```bash
+tools/bench-alpine --runs 2
+tools/bench-storage --runs 2
+tools/bench-net --runs 2
+tools/bench-fp --runs 2
+tools/bench-ci --runs 2
+tools/bench-pg ~/.cache/armemu/ubuntu-26.04 --runs 2 --json-out pg-results.json
 ```
 
 ## Planned workloads
