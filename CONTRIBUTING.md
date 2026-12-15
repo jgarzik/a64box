@@ -30,6 +30,7 @@ cargo test --locked
 cargo build --release --locked
 tools/check-entry
 tools/difftest
+ARMEMU_DEBUG=t1-sync tools/difftest --count 50
 ARMEMU_DEBUG=jit-sync tools/difftest --count 50
 tools/risu --count 40
 tools/archtest
