@@ -4736,6 +4736,92 @@ mod tests {
     }
 
     #[test]
+    fn t2_multi_tbl_var_shift_and_addlv_match_t0() {
+        let enc_tbl = |q: bool, extend: bool, tables: u32, rm: u32, rn: u32, rd: u32| -> u32 {
+            0x0e00_0000
+                | ((q as u32) << 30)
+                | (rm << 16)
+                | ((tables - 1) << 13)
+                | ((extend as u32) << 12)
+                | (rn << 5)
+                | rd
+        };
+        let enc_shl =
+            |q: bool, u: bool, scalar: bool, size: u32, rm: u32, rn: u32, rd: u32| -> u32 {
+                0x0e20_4400
+                    | ((q as u32) << 30)
+                    | ((u as u32) << 29)
+                    | ((scalar as u32) << 28)
+                    | (size << 22)
+                    | (rm << 16)
+                    | (rn << 5)
+                    | rd
+            };
+        let enc_addlv = |q: bool, u: bool, size: u32, rn: u32, rd: u32| -> u32 {
+            0x0e30_3800 | ((q as u32) << 30) | ((u as u32) << 29) | (size << 22) | (rn << 5) | rd
+        };
+
+        // 1. Multi-register TBL/TBX (1..=4 tables, including register wrap v30,v31,v0,v1).
+        let idx_vec = 0xff_80_40_3f_30_2f_20_1f_10_0f_00_31_21_11_01_7fu128;
+        let tbl_prog = [
+            enc_tbl(true, false, 2, 5, 30, 10), // tbl v10.16b, {v30,v31}, v5
+            enc_tbl(true, false, 4, 5, 30, 11), // tbl v11.16b, {v30,v31,v0,v1}, v5 (wraps!)
+            enc_tbl(false, true, 3, 5, 30, 12), // tbx v12.8b, {v30,v31,v0}, v5
+            enc_tbl(true, true, 4, 5, 30, 13),  // tbx v13.16b, {v30,v31,v0,v1}, v5
+            enc_addlv(false, false, 0, 1, 14),  // saddlv h14, v1.8b
+            enc_addlv(true, true, 0, 1, 15),    // uaddlv h15, v1.16b
+            enc_addlv(false, false, 1, 1, 16),  // saddlv s16, v1.4h
+            enc_addlv(true, true, 1, 1, 17),    // uaddlv s17, v1.8h
+            enc_addlv(true, false, 2, 1, 18),   // saddlv d18, v1.4s
+            enc_addlv(true, true, 2, 1, 19),    // uaddlv d19, v1.4s
+            enc_shl(true, false, false, 0, 6, 1, 20), // sshl v20.16b, v1.16b, v6.16b
+            enc_shl(false, true, false, 0, 6, 1, 21), // ushl v21.8b, v1.8b, v6.8b
+            enc_shl(true, false, false, 1, 6, 1, 22), // sshl v22.8h, v1.8h, v6.8h
+            enc_shl(true, true, false, 1, 6, 1, 23), // ushl v23.8h, v1.8h, v6.8h
+            enc_shl(true, false, false, 2, 6, 1, 24), // sshl v24.4s, v1.4s, v6.4s
+            enc_shl(true, true, false, 2, 6, 1, 25), // ushl v25.4s, v1.4s, v6.4s
+            enc_shl(true, false, false, 3, 6, 1, 26), // sshl v26.2d, v1.2d, v6.2d
+            enc_shl(true, true, false, 3, 6, 1, 27), // ushl v27.2d, v1.2d, v6.2d
+            enc_shl(true, false, true, 3, 6, 1, 28), // sshl d28, d1, d6
+            enc_shl(true, true, true, 3, 6, 1, 29), // ushl d29, d1, d6
+            0xd2b0_8000,                        // PSCI_SYSTEM_OFF
+            0xf280_0100,
+            0xd400_0002,
+        ];
+        for &w in &tbl_prog[..20] {
+            assert!(
+                simd_lift::decode_lifted(w).is_some(),
+                "expected SIMD word {w:08x} to lift natively in T2"
+            );
+        }
+        let run = |mode: JitMode| -> ([u128; 32], usize) {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.sys.cpacr = 3 << 20;
+            cpu.v[30] = 0x1f1e_1d1c_1b1a_1918_1716_1514_1312_1110;
+            cpu.v[31] = 0x2f2e_2d2c_2b2a_2928_2726_2524_2322_2120;
+            cpu.v[0] = 0x3f3e_3d3c_3b3a_3938_3736_3534_3332_3130;
+            cpu.v[1] = 0x80ff_7f01_fedc_ba98_00ff_807f_9234_5678;
+            cpu.v[5] = idx_vec;
+            // Shift amounts covering +0, +1, +7, +8, +63, +64, -1, -7, -8, -64, -128,
+            // with non-zero high bytes in H/S/D lanes to test low-byte i8 extraction.
+            cpu.v[6] = 0x5580_aa40_12ff_34f8_7708_8807_99f9_bb03;
+            cpu.v[12] = 0xdead_beef_cafe_babe_0123_4567_89ab_cdef;
+            cpu.v[13] = 0xaaaa_bbbb_cccc_dddd_eeee_ffff_1111_2222;
+            write_words(&board, 0x4000_0000, &tbl_prog);
+            cpu.run(&board);
+            (cpu.v, board.jit.compiled_count())
+        };
+        let (t0_v, _) = run(JitMode::Off);
+        let (t2_v, compiled) = run(JitMode::Sync);
+        assert_eq!(
+            t2_v, t0_v,
+            "T2 multi-reg TBL / SSHL / USHL / ADDLV mismatch vs T0"
+        );
+        assert_eq!(compiled, 1);
+    }
+
+    #[test]
     fn t2_patches_non_promotable_t1_rsb_slot_and_preserves_promotable_t1() {
         let (mut cpu, board) = crate::cpu::tests::machine();
         let pfn = board.ram.pfn(0x4000_0000).unwrap();
