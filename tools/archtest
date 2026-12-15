@@ -13,6 +13,7 @@ Verifies every test prints PASS and all engines produce identical output.
 
 import argparse
 import os
+import re
 from pathlib import Path
 import struct
 import subprocess
@@ -56,6 +57,7 @@ def main():
     parser.add_argument("--qemu", default="qemu-system-aarch64")
     parser.add_argument("--armemu", default=str(ROOT / "target/release/armemu"))
     parser.add_argument("--timeout", type=int, default=60)
+    parser.add_argument("--kvm", action="store_true", help="also require real KVM execution")
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -79,10 +81,24 @@ def main():
              {**base_env, "ARMEMU_DEBUG": "jit-sync,small-cache"}),
         ]
 
+        if args.kvm:
+            for label, flags in [("async", ""), ("t1", "t1-sync"), ("t2", "jit-sync"),
+                                 ("reclaim", "jit-sync,small-cache")]:
+                runs.append(("kvm-" + label, [args.armemu, "-accel", "kvm", "-cpu",
+                             "neoverse-n1", "-smp", "4", "-m", "256", "-kernel", str(img)],
+                             {**base_env, "ARMEMU_DEBUG": flags,
+                              "ARMEMU_STATS": str(Path(tmp) / label)}))
+
         failed = False
         for name, cmd, env in runs:
             rc, out, err = run_one(name, cmd, env, args.timeout)
             ok = (rc == 0 and out == EXPECTED)
+            if ok and name.startswith("kvm-"):
+                stats = Path(env["ARMEMU_STATS"]).read_text()
+                tier = "2" if "jit-sync" in env["ARMEMU_DEBUG"] else "1"
+                ok = bool(re.search(r"kvm_t" + tier + r"=[1-9]", stats))
+                if not ok:
+                    err = "no instructions retired inside KVM tier " + tier
             status = "ok" if ok else f"FAIL (rc={rc})"
             print(f"archtest/{name:14} {status}")
             if not ok:

@@ -61,17 +61,20 @@ def main():
     parser.add_argument("--armemu", default="target/release/armemu")
     parser.add_argument("--timeout", type=int, default=5400, help="seconds")
     parser.add_argument("--log", type=Path, default=Path("target/boot-live.log"))
+    parser.add_argument("--kvm", action="store_true", help="run armemu JIT with -accel kvm")
     args = parser.parse_args()
     common = ["-m", "4096", "-kernel", str(args.boot / "Image"),
               "-initrd", str(args.boot / "initrd"), "-append", CMDLINE]
     if args.engine == "qemu":
+        if args.kvm:
+            parser.error("--kvm requires armemu")
         command = [args.qemu, "-accel", "tcg", "-machine", "virt-8.2,gic-version=2",
                    "-cpu", "cortex-a57", "-nodefaults", "-display", "none",
                    "-serial", "stdio",
                    "-drive", f"file={args.iso},format=raw,if=none,id=cd,readonly=on",
                    "-device", "virtio-blk-device,drive=cd"] + common
     else:
-        command = [args.armemu, "-nographic",
+        command = [args.armemu, *(["-accel", "kvm"] if args.kvm else []), "-nographic",
                    "-drive", f"file={args.iso},format=raw,if=virtio,media=cdrom"] + common
     started = time.monotonic()
     args.log.parent.mkdir(parents=True, exist_ok=True)

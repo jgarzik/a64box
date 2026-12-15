@@ -59,6 +59,19 @@
 .equ AP_KERN_RO, (2 << 6)
 .equ AP_NG,      (1 << 11)
 
+// Cross several interrupt polls to exercise in-VM execution. Re-read
+// the same address after ASID changes and local or remote TLBI.
+.macro warm_load
+    ldr x13, [x1]                  // retain the first post-invalidation value
+    mov x14, #32768
+.Lwarm\@:
+    ldr x2, [x1]
+    subs x14, x14, #1
+    b.ne .Lwarm\@
+    cmp x13, x2
+    b.ne fail_tlbi
+.endm
+
 .macro ldar_off reg, base, off
     add x15, \base, #\off
     ldar \reg, [x15]
@@ -247,7 +260,7 @@ test_mmu_pan_tlbi:
     // 1a: With PAN=0, EL1 reads VA_USER cleanly (populates EL1 data TLB).
     msr pan, #0
     ldr x1, =VA_USER
-    ldr x2, [x1]
+    warm_load
     ldr x3, =0x1122334455667788
     cmp x2, x3
     b.ne fail_pan_read0
@@ -372,7 +385,7 @@ test_mmu_pan_tlbi:
     msr ttbr0_el1, x0
     isb
     ldr x1, =VA_USER
-    ldr x2, [x1]
+    warm_load
     ldr x3, =0xdeadbeefcafebabe
     cmp x2, x3
     b.ne fail_asid
@@ -380,7 +393,7 @@ test_mmu_pan_tlbi:
     ldr x0, =((1 << 48) | PT_L1_A1)
     msr ttbr0_el1, x0
     isb
-    ldr x2, [x1]
+    warm_load
     ldr x3, =0x1122334455667788
     cmp x2, x3
     b.ne fail_asid
@@ -395,7 +408,7 @@ test_mmu_pan_tlbi:
     dsb ish
     isb
     ldr x1, =VA_USER
-    ldr x2, [x1]
+    warm_load
     ldr x3, =0xdeadbeefcafebabe
     cmp x2, x3
     b.ne fail_tlbi
@@ -973,13 +986,13 @@ sb_1_loop:
     cmp x0, #4
     b.lo 7b
     ldr x1, =VA_USER
-    ldr x2, [x1]                    // cache VA_USER -> PA_USER_A in vCPU 1's TLB
+    warm_load                       // cache VA_USER -> PA_USER_A in vCPU 1's TLB
     mov x0, #1
     stlr_off x0, x19, 0xb0          // notify vCPU 0
 8:  ldar_off x0, x19, 0xb0          // wait for vCPU 0 to remap + TLBI VMALLE1IS
     cmp x0, #2
     b.ne 8b
-    ldr x2, [x1]                    // MUST see new PA_USER_B value!
+    warm_load                       // MUST see new PA_USER_B value!
     str x2, [x19, #0xb8]
     mov x0, #3
     stlr_off x0, x19, 0xb0

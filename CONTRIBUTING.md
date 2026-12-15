@@ -35,6 +35,11 @@ tools/risu --count 40
 tools/archtest
 ```
 
+On a KVM host, add `--kvm` to `tools/archtest` to exercise both tiers and
+check that the VM retired ARM instructions. The same switch selects KVM
+for the JIT runs in `tools/difftest`, `tools/risu`, `tools/boot-live` and
+`tools/soak`. Short probes may stay entirely on the software path.
+
 The debug-profile test run keeps integer overflow checks on (including the
 structured fuzz tests in `src/fuzz_tests.rs`; run `tools/fuzz` for scaled
 multi-seed fuzzing and `tools/soak target/boot` for end-to-end Linux guest

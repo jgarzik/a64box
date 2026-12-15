@@ -58,6 +58,34 @@ armemu-to-QEMU ratios. Stderr carries the shell transcript as evidence. The
 exit status is non-zero when any armemu median exceeds the QEMU median by
 more than 10%.
 
+## Hardware MMU comparison
+
+Use `--kvm` to include the experimental x86 KVM backend. The AArch64 QEMU
+baseline on this host uses TCG. The three-way harness rotates launch order
+each round. With `--only armemu --kvm` it compares just the two armemu modes.
+
+```bash
+taskset -c 2 tools/bench target/ubuntu --runs 3 --kvm
+taskset -c 0-7 tools/bench target/ubuntu --runs 3 --kvm --smp 4 --cpu neoverse-n1
+taskset -c 2 tools/bench-mmu --runs 3
+```
+
+`tools/bench-mmu` builds a bare-metal image for each pattern and runs
+the same image on all three engines. It times the whole process, including
+startup and construction of a 4,096-page ring in a 1 GiB ARM block.
+The guest follows 33,554,432 dependent pointers, checks its return address
+after each batch, and verifies the sum of all addresses. Sequential visits
+use page stride 1. Permuted visits use stride 2,053. The churn case adds
+a full local TLBI and barriers every 65,536 loads. This tests translation
+invalidation cost with stable descriptors. `tools/archtest --kvm` separately
+checks actual remapping and SMP shootdowns.
+
+The microbenchmark enables counters for both armemu modes and rejects a
+KVM run with no shadow fills or instructions retired in the VM. Compare
+`kvm_t1` and `kvm_t2` with the guest's 134,217,728 inner-loop instructions.
+For Linux workloads take a separate coverage sample with `ARMEMU_STATS`.
+A KVM launch alone says little about the fraction of time spent in KVM.
+
 ## Method
 
 - Compare against contemporary QEMU on equivalent configurations. Label

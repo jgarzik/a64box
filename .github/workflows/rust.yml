@@ -32,4 +32,9 @@ jobs:
       - name: RISU multi-block, fault, and SMC differential tests
         run: tools/risu --count 40
       - name: Bare-metal architectural and SMP litmus tests
-        run: tools/archtest
+        run: |
+          if test -r /dev/kvm && test -w /dev/kvm; then
+            tools/archtest --kvm
+          else
+            tools/archtest
+          fi

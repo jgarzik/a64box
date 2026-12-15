@@ -379,6 +379,8 @@ def run_engine(engine, args, blob, work, expect):
     else:
         env["ARMEMU_DEBUG"] = "jit-sync"
         cmd = [args.armemu, "-cpu", "neoverse-n1", "-m", "256", "-kernel", path]
+        if args.kvm:
+            cmd += ["-accel", "kvm"]
     try:
         res = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL,
                              capture_output=True, timeout=args.timeout)
@@ -429,6 +431,7 @@ def main():
     parser.add_argument("--count", type=int, default=60, help="programs per suite")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--timeout", type=int, default=60)
+    parser.add_argument("--kvm", action="store_true", help="run armemu JIT with -accel kvm")
     args = parser.parse_args()
 
     chosen = args.suites or list(SUITES)
