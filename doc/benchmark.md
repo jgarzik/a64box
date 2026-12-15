@@ -81,7 +81,8 @@ invalidation cost with stable descriptors. `tools/archtest --kvm` separately
 checks actual remapping and SMP shootdowns.
 
 The microbenchmark enables counters for both armemu modes and rejects a
-KVM run with no shadow fills or instructions retired in the VM. Compare
+KVM run with no shadow fills or fewer than 67,108,864 instructions retired
+in the VM. This prevents ring setup alone from passing the check. Compare
 `kvm_t1` and `kvm_t2` with the guest's 134,217,728 inner-loop instructions.
 For Linux workloads take a separate coverage sample with `ARMEMU_STATS`.
 A KVM launch alone says little about the fraction of time spent in KVM.

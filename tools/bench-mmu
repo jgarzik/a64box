@@ -12,6 +12,18 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
+BATCHES = 512
+STEPS = 65536
+
+
+def check_coverage(stats):
+    counters = {k: int(v) for k, v in re.findall(r"(kvm_\w+)=(\d+)", stats)}
+    retired = counters.get("kvm_t1", 0) + counters.get("kvm_t2", 0)
+    # Ring construction alone can warm KVM. Require substantial coverage
+    # of the four-instruction pointer chase even with asynchronous promotion.
+    if not counters.get("kvm_fills") or retired < 4 * BATCHES * STEPS // 2:
+        raise RuntimeError(f"insufficient KVM coverage ({retired} instructions retired)")
+    return counters
 
 
 def main():
@@ -34,8 +46,8 @@ def main():
         for name, stride, churn in [("sequential", 1, 0), ("permuted", 2053, 0),
                                     ("churn", 2053, 1)]:
             subprocess.run(["aarch64-linux-gnu-as", "--defsym", f"STRIDE={stride}",
-                            "--defsym", f"CHURN={churn}", "--defsym", "BATCHES=512",
-                            "--defsym", "STEPS=65536", ROOT / "tests/mmu.S", "-o", obj], check=True)
+                            "--defsym", f"CHURN={churn}", "--defsym", f"BATCHES={BATCHES}",
+                            "--defsym", f"STEPS={STEPS}", ROOT / "tests/mmu.S", "-o", obj], check=True)
             subprocess.run(["aarch64-linux-gnu-objcopy", "-O", "binary", obj, image], check=True)
             order = list(commands)
             times = {engine: [] for engine in order}
@@ -44,6 +56,7 @@ def main():
                     env = os.environ.copy()
                     env.pop("ARMEMU_STATS", None)
                     if engine != "qemu":
+                        stats.unlink(missing_ok=True)
                         env["ARMEMU_STATS"] = str(stats)
                     cmd = commands[engine] + ["-cpu", "cortex-a57", "-m", "256", "-kernel", image]
                     start = time.monotonic()
@@ -55,9 +68,7 @@ def main():
                     times[engine].append(elapsed)
                     counters = {}
                     if engine == "kvm":
-                        counters = {k: int(v) for k, v in re.findall(r"(kvm_\w+)=(\d+)", stats.read_text())}
-                        if not counters.get("kvm_fills") or not (counters["kvm_t1"] + counters["kvm_t2"]):
-                            raise RuntimeError("no KVM work recorded")
+                        counters = check_coverage(stats.read_text())
                     print(json.dumps(dict(case=name, engine=engine, seconds=elapsed, **counters)), flush=True)
                 order.append(order.pop(0))
             print(json.dumps(dict(case=name, median_seconds={k: statistics.median(v)

@@ -63,13 +63,15 @@
 // the same address after ASID changes and local or remote TLBI.
 .macro warm_load
     ldr x13, [x1]                  // retain the first post-invalidation value
+    mov x11, #0
     mov x14, #32768
 .Lwarm\@:
     ldr x2, [x1]
+    eor x10, x2, x13
+    orr x11, x11, x10             // catch stale reads even between matching endpoints
     subs x14, x14, #1
     b.ne .Lwarm\@
-    cmp x13, x2
-    b.ne fail_tlbi
+    cbnz x11, fail_tlbi
 .endm
 
 .macro ldar_off reg, base, off

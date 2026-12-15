@@ -95,10 +95,12 @@ def main():
             ok = (rc == 0 and out == EXPECTED)
             if ok and name.startswith("kvm-"):
                 stats = Path(env["ARMEMU_STATS"]).read_text()
-                tier = "2" if "jit-sync" in env["ARMEMU_DEBUG"] else "1"
-                ok = bool(re.search(r"kvm_t" + tier + r"=[1-9]", stats))
+                tiers = {"kvm-t1": "1", "kvm-async": "12"}.get(name, "2")
+                counts = dict(re.findall(r"kvm_t([12])=(\d+)", stats))
+                retired = sum(int(counts.get(t, 0)) for t in tiers)
+                ok = retired >= 16384  # at least one complete poll interval
                 if not ok:
-                    err = "no instructions retired inside KVM tier " + tier
+                    err = f"only {retired} instructions retired inside {name}"
             status = "ok" if ok else f"FAIL (rc={rc})"
             print(f"archtest/{name:14} {status}")
             if not ok:
