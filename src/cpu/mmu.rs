@@ -43,24 +43,41 @@ struct Entry {
     addend: usize,
 }
 
+const DIRTY_LIST_CAP: usize = 128;
+
 /// Dynamically sized direct-mapped TLB table (power-of-two `MIN_SLOTS..=MAX_SLOTS`
 /// entries per access kind). Starts compact (`24 KiB` at `MIN_SLOTS = 256`) so
 /// short-lived ASIDs and boot flushes stay in L1 cache, and doubles on conflict
 /// pressure up to `MAX_SLOTS = 8192` (`768 KiB`) for large working sets.
+///
+/// Tracks a per-kind dirty bitmask (`dirty_kinds`) and up to [`DIRTY_LIST_CAP`]
+/// populated slot indices (`dirty_idx`) so `clear()`, wide `flush_range()`,
+/// `clear_el1_data()`, and `evict_write_host_page()` run in O(K) instead of
+/// sweeping up to 768 KiB of clean slots.
 struct TlbTable {
     entries: Box<[Entry]>,
     slots: usize,
-    dirty: bool,
+    dirty_idx: Box<[u16; DIRTY_LIST_CAP]>,
     evictions: u32,
+    dirty_kinds: u8,
+    /// Number of recorded slot indices in `dirty_idx`, or `DIRTY_LIST_CAP + 1`
+    /// when the sparse log overflowed and full per-kind scans are required.
+    dirty_len: u8,
 }
+
+const _: () = {
+    assert!(MAX_SLOTS * KINDS <= u16::MAX as usize);
+};
 
 impl TlbTable {
     fn new(slots: usize) -> Self {
         Self {
             entries: vec![EMPTY_ENTRY; slots * KINDS].into_boxed_slice(),
             slots,
-            dirty: false,
+            dirty_idx: Box::new([0; DIRTY_LIST_CAP]),
             evictions: 0,
+            dirty_kinds: 0,
+            dirty_len: 0,
         }
     }
 
@@ -70,10 +87,38 @@ impl TlbTable {
     }
 
     #[inline]
+    fn record_dirty(&mut self, kind: usize, slot_idx: usize, was_empty: bool) {
+        self.dirty_kinds |= 1u8 << kind;
+        if was_empty {
+            let len = self.dirty_len as usize;
+            if len < DIRTY_LIST_CAP {
+                self.dirty_idx[len] = slot_idx as u16;
+                self.dirty_len = (len + 1) as u8;
+            } else {
+                self.dirty_len = (DIRTY_LIST_CAP + 1) as u8;
+            }
+        }
+    }
+
+    #[inline]
     fn clear(&mut self) {
-        if self.dirty {
-            self.entries.fill(EMPTY_ENTRY);
-            self.dirty = false;
+        if self.dirty_kinds != 0 {
+            let len = self.dirty_len as usize;
+            if len <= DIRTY_LIST_CAP {
+                for &idx in &self.dirty_idx[..len] {
+                    self.entries[idx as usize].tag = EMPTY;
+                }
+            } else {
+                let mut kinds = self.dirty_kinds;
+                while kinds != 0 {
+                    let kind = kinds.trailing_zeros() as usize;
+                    kinds &= kinds - 1;
+                    let base = kind * self.slots;
+                    self.entries[base..base + self.slots].fill(EMPTY_ENTRY);
+                }
+            }
+            self.dirty_kinds = 0;
+            self.dirty_len = 0;
         }
         self.evictions = 0;
     }
@@ -88,23 +133,50 @@ impl TlbTable {
         }
         let mut next = vec![EMPTY_ENTRY; new_slots * KINDS].into_boxed_slice();
         let new_mask = new_slots - 1;
-        for kind in 0..KINDS {
+        let mut new_dirty_kinds = 0u8;
+        let mut new_dirty_len = 0usize;
+        let mut kinds = self.dirty_kinds;
+        while kinds != 0 {
+            let kind = kinds.trailing_zeros() as usize;
+            kinds &= kinds - 1;
             let old_base = kind * self.slots;
             let new_base = kind * new_slots;
             for &entry in &self.entries[old_base..old_base + self.slots] {
                 if entry.tag != EMPTY {
-                    let idx = ((entry.tag >> 12) as usize) & new_mask;
-                    next[new_base + idx] = entry;
+                    let dst = new_base + (((entry.tag >> 12) as usize) & new_mask);
+                    let was_empty = next[dst].tag == EMPTY;
+                    next[dst] = entry;
+                    new_dirty_kinds |= 1u8 << kind;
+                    if was_empty {
+                        if new_dirty_len < DIRTY_LIST_CAP {
+                            self.dirty_idx[new_dirty_len] = dst as u16;
+                            new_dirty_len += 1;
+                        } else {
+                            new_dirty_len = DIRTY_LIST_CAP + 1;
+                        }
+                    }
                 }
             }
         }
         self.entries = next;
         self.slots = new_slots;
+        self.dirty_kinds = new_dirty_kinds;
+        self.dirty_len = new_dirty_len as u8;
         self.evictions = 0;
     }
 
     fn flush_range(&mut self, va: u64, shift: u8, mask: u64) {
-        if !self.dirty {
+        if self.dirty_kinds == 0 {
+            return;
+        }
+        let len = self.dirty_len as usize;
+        if shift != 12 && len <= DIRTY_LIST_CAP {
+            for &idx in &self.dirty_idx[..len] {
+                let entry = &mut self.entries[idx as usize];
+                if entry.tag != EMPTY && (entry.tag ^ va) & mask == 0 {
+                    entry.tag = EMPTY;
+                }
+            }
             return;
         }
         let slots = self.slots;
@@ -115,7 +187,10 @@ impl TlbTable {
         };
         let first = (va >> 12) as usize & !(count - 1);
         let slot_mask = slots - 1;
-        for kind in 0..KINDS {
+        let mut kinds = self.dirty_kinds;
+        while kinds != 0 {
+            let kind = kinds.trailing_zeros() as usize;
+            kinds &= kinds - 1;
             let base = kind * slots;
             for offset in 0..count {
                 let entry = &mut self.entries[base + ((first + offset) & slot_mask)];
@@ -127,18 +202,64 @@ impl TlbTable {
     }
 
     fn clear_el1_data(&mut self) {
-        if !self.dirty {
+        let el1_mask = self.dirty_kinds & 0b11;
+        if el1_mask == 0 {
             return;
         }
-        self.entries[..2 * self.slots].fill(EMPTY_ENTRY);
+        let len = self.dirty_len as usize;
+        let el1_end = 2 * self.slots;
+        if len <= DIRTY_LIST_CAP {
+            for &idx in &self.dirty_idx[..len] {
+                if (idx as usize) < el1_end {
+                    self.entries[idx as usize].tag = EMPTY;
+                }
+            }
+        } else {
+            if el1_mask & 1 != 0 {
+                self.entries[..self.slots].fill(EMPTY_ENTRY);
+            }
+            if el1_mask & 2 != 0 {
+                self.entries[self.slots..el1_end].fill(EMPTY_ENTRY);
+            }
+        }
+        self.dirty_kinds &= !0b11;
+        if self.dirty_kinds == 0 {
+            self.dirty_len = 0;
+        }
     }
 
     fn evict_write_host_page(&mut self, host_page: usize) {
-        if !self.dirty {
+        let wr_mask = self.dirty_kinds
+            & ((1u8 << Access::Write as usize) | (1u8 << (Access::Write as usize + 3)));
+        if wr_mask == 0 {
+            return;
+        }
+        let len = self.dirty_len as usize;
+        if len <= DIRTY_LIST_CAP {
+            let slots = self.slots;
+            let k_el1_lo = (Access::Write as usize) * slots;
+            let k_el1_hi = k_el1_lo + slots;
+            let k_el0_lo = (Access::Write as usize + 3) * slots;
+            let k_el0_hi = k_el0_lo + slots;
+            for &idx in &self.dirty_idx[..len] {
+                let i = idx as usize;
+                if (i >= k_el1_lo && i < k_el1_hi) || (i >= k_el0_lo && i < k_el0_hi) {
+                    let entry = &mut self.entries[i];
+                    if entry.tag != EMPTY
+                        && (entry.tag as usize).wrapping_add(entry.addend) == host_page
+                    {
+                        entry.tag = EMPTY;
+                    }
+                }
+            }
             return;
         }
         for user in [false, true] {
-            let base = (Access::Write as usize + 3 * user as usize) * self.slots;
+            let kind = Access::Write as usize + 3 * user as usize;
+            if self.dirty_kinds & (1u8 << kind) == 0 {
+                continue;
+            }
+            let base = kind * self.slots;
             for entry in &mut self.entries[base..base + self.slots] {
                 if entry.tag != EMPTY
                     && (entry.tag as usize).wrapping_add(entry.addend) == host_page
@@ -421,14 +542,15 @@ impl Tlb {
         };
         let slot_idx = kind * table.slots + (((va >> 12) as usize) & (table.slots - 1));
         let slot = &mut table.entries[slot_idx];
-        if slot.tag != EMPTY && slot.tag != page_va {
+        let was_empty = slot.tag == EMPTY;
+        if !was_empty && slot.tag != page_va {
             table.evictions = table.evictions.saturating_add(1);
             if table.slots < MAX_SLOTS && table.evictions >= (table.slots as u32) >> 2 {
                 self.pending_grow |= 1u8 << high;
             }
         }
         *slot = entry;
-        table.dirty = true;
+        table.record_dirty(kind, slot_idx, was_empty);
     }
 
     /// Whether any global (`nG=0`) low-half (`TTBR0`) entry has been cached
@@ -2420,5 +2542,73 @@ mod tests {
         tlb.insert(0x0020_3000, Access::Read, true, base_ptr, 3, 21, true, true);
         assert!(tlb.flush_page(0x0020_0000, Some(SETS as u16)));
         assert_eq!(tlb.lookup(0x0020_3000, Access::Read, true), None);
+    }
+
+    #[test]
+    fn sparse_dirty_tracking_clears_flushes_grows_and_evicts_exact() {
+        let mut tlb = Tlb::new(16384);
+        let mut backing = vec![0u8; 8192];
+        let p0 = backing.as_mut_ptr();
+        let p1 = unsafe { p0.add(4096) };
+
+        // 1. Sparse mode (<= DIRTY_LIST_CAP): populate EL1 Read/Write/Fetch + EL0 Read/Write.
+        for i in 0..8u64 {
+            let va = 0x0001_0000 + (i << 12);
+            tlb.insert(va, Access::Read, false, p0, 0, 12, true, true);
+            tlb.insert(va, Access::Write, false, p0, 0, 12, true, true);
+            tlb.insert(va, Access::Fetch, false, p0, 0, 12, true, false);
+            tlb.insert(va, Access::Read, true, p1, 1, 12, true, true);
+            tlb.insert(va, Access::Write, true, p1, 1, 12, true, true);
+        }
+        // `evict_write_host_page(p0, 0)` must clear EL1 Write(p0) while keeping EL0 Write(p1) & Reads.
+        tlb.evict_write_host_page(p0, 0);
+        assert_eq!(tlb.lookup(0x0001_0000, Access::Write, false), None);
+        assert_eq!(tlb.lookup(0x0001_0000, Access::Read, false), Some(p0));
+        assert_eq!(tlb.lookup(0x0001_0000, Access::Write, true), Some(p1));
+
+        // `flush_el1_data_if_needed()` must clear EL1 Read/Write while keeping EL1 Fetch & EL0 entries.
+        tlb.flush_el1_data_if_needed();
+        assert_eq!(tlb.lookup(0x0001_0000, Access::Read, false), None);
+        assert_eq!(tlb.lookup(0x0001_0000, Access::Fetch, false), Some(p0));
+        assert_eq!(tlb.lookup(0x0001_0000, Access::Read, true), Some(p1));
+
+        // Sparse wide flush (2 MiB) clears target 2 MiB region and leaves distant pages intact.
+        tlb.insert(0x0040_2000, Access::Read, true, p1, 1, 21, true, true);
+        tlb.insert(0x0080_2000, Access::Read, true, p1, 1, 12, true, true);
+        assert!(tlb.flush_page(0x0040_0000, Some(0)));
+        assert_eq!(tlb.lookup(0x0040_2000, Access::Read, true), None);
+        assert_eq!(tlb.lookup(0x0080_2000, Access::Read, true), Some(p1));
+
+        // Sparse `flush_asid(0)` must clear every populated entry via the sparse dirty list.
+        assert!(tlb.flush_asid(0));
+        assert_eq!(tlb.lookup(0x0001_0000, Access::Fetch, false), None);
+        assert_eq!(tlb.lookup(0x0001_0000, Access::Read, true), None);
+        assert_eq!(tlb.lookup(0x0080_2000, Access::Read, true), None);
+
+        // 2. Overflow mode (> DIRTY_LIST_CAP): populate >128 distinct slots, verify
+        //    per-kind fallback in `clear_el1_data`, `evict_write_host_page`, and `clear`.
+        for i in 0..200u64 {
+            let va = 0x0010_0000 + (i << 12);
+            tlb.insert(va, Access::Read, false, p0, 0, 12, true, true);
+            tlb.insert(va, Access::Write, true, p1, 1, 12, true, true);
+        }
+        assert!(
+            tlb.sets[tlb.current].low.as_ref().unwrap().dirty_len as usize > DIRTY_LIST_CAP,
+            "200+ distinct inserts must transition into overflow per-kind mode"
+        );
+        tlb.evict_write_host_page(p1, 1);
+        assert_eq!(tlb.lookup(0x0010_0000, Access::Write, true), None);
+        assert_eq!(tlb.lookup(0x0010_0000, Access::Read, false), Some(p0));
+
+        tlb.flush_el1_data_if_needed();
+        assert_eq!(tlb.lookup(0x0010_0000, Access::Read, false), None);
+
+        // Re-populate and verify full `flush_all` resets `dirty_kinds` and `dirty_len` to 0.
+        tlb.insert(0x0020_0000, Access::Read, true, p1, 1, 12, true, true);
+        tlb.flush();
+        let low = tlb.sets[tlb.current].low.as_ref().unwrap();
+        assert_eq!(low.dirty_kinds, 0);
+        assert_eq!(low.dirty_len, 0);
+        assert_eq!(tlb.lookup(0x0020_0000, Access::Read, true), None);
     }
 }
