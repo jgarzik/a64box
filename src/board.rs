@@ -541,7 +541,7 @@ impl Board {
         let mut spins = 0u32;
         while slot
             .seq
-            .compare_exchange_weak(prev_seq, writing_seq, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange_weak(prev_seq, writing_seq, Ordering::AcqRel, Ordering::Relaxed)
             .is_err()
         {
             if spins < 64 {

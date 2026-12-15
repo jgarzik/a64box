@@ -334,8 +334,14 @@ impl Gic {
                     } else if id < IRQS {
                         let spi = id - 32;
                         assign_u32(&mut self.spi_active[spi / 32], spi % 32, false);
+                        let old_owner = self.spi_owner[spi];
                         self.spi_owner[spi] = u8::MAX;
-                        return self.spi_targets[spi] | self_mask;
+                        let owner_mask = if (old_owner as usize) < self.cpus.len() {
+                            1u8 << old_owner
+                        } else {
+                            0
+                        };
+                        return self.spi_targets[spi] | self_mask | owner_mask;
                     }
                     return 0;
                 }
@@ -718,5 +724,15 @@ mod tests {
         // SPI EOIR reports configured targets union calling vCPU.
         assert_eq!(gic.write(1, CPU + 0x10, 4, 35), 0b1010);
         assert_eq!(gic.write(0, CPU + 0x10, 4, 35), 0b1011);
+        // Cross-CPU EOIR/DIR after SPI affinity migration must also include the
+        // previous active owner so its running priority drop refreshes `irq_pending`.
+        gic.write(0, 0x104, 4, 1 << 3); // enable SPI 35
+        gic.write(0, 0x800 + 35, 1, 0b0001); // route SPI 35 to vCPU 0
+        gic.write(0, CPU, 4, 1);
+        gic.write(0, CPU + 4, 4, 0xff);
+        gic.set_shared(3, true);
+        assert_eq!(gic.read(0, CPU + 0x0c, 4), 35); // vCPU 0 becomes spi_owner[3]
+        gic.write(0, 0x800 + 35, 1, 0b0010); // migrate affinity to vCPU 1
+        assert_eq!(gic.write(1, CPU + 0x10, 4, 35), 0b0011); // includes old owner (0) + target/caller (1)
     }
 }

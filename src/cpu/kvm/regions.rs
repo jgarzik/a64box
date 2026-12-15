@@ -144,7 +144,13 @@ impl Vcpu {
             base,
         })
     }
-    fn run_region(&mut self, cpu: &mut Cpu, region: Region, t2: bool) -> Result<u64> {
+    fn run_region(
+        &mut self,
+        cpu: &mut Cpu,
+        board: &Board,
+        region: Region,
+        t2: bool,
+    ) -> Result<u64> {
         let context = (cpu.regime, cpu.el, cpu.tlb.shadow_epoch);
         if self.regions.context != Some(context) || self.next + 3 * PAGE > SLOT {
             self.reset();
@@ -163,7 +169,7 @@ impl Vcpu {
         for (i, v) in cpu.v.iter().enumerate() {
             self.bytes(state + 288 + i * 16, &v.to_le_bytes())
         }
-        let mut status = self.execute(cpu, region.entry..region.end, t2)?.rax;
+        let mut status = self.execute(cpu, board, region.entry..region.end, t2)?.rax;
         for (i, x) in cpu.x.iter_mut().enumerate() {
             *x = self.get(state + i * 8)
         }
@@ -252,7 +258,7 @@ impl Vcpu {
         }
         let fills = self.fills;
         let before = cpu.countdown;
-        let status = self.run_region(cpu, entry, key.t2)?;
+        let status = self.run_region(cpu, board, entry, key.t2)?;
         // Do not repeatedly pay for short, fault-heavy or device loops.
         if ((cached.is_none() && before - cpu.countdown < 128) || self.fills - fills > 16)
             && cpu.jit.mode == jit::JitMode::Async

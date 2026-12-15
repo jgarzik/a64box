@@ -682,6 +682,10 @@ impl JitCache {
 
     pub fn with_capacity(ram: Arc<Ram>, vcpus: usize, bytes: usize) -> std::io::Result<Self> {
         let len = bytes.max(64 * 1024) & !8191;
+        assert!(
+            len <= (ENTRY_OFF_MASK as usize) + 1,
+            "JIT arena capacity {len} exceeds 1 GiB Entry offset range"
+        );
         let half_len = len / 2;
         let tramp_arena = WxArena::new(4096)?;
         let (tramp_code, offs) = t1::build_shared_trampolines();
