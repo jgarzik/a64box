@@ -1531,12 +1531,12 @@ impl Cpu {
                     return Ok((false, expected));
                 }
                 if let Some((_, want_epoch)) = exclusive {
-                    if !self.ram.excl_lock_if_epoch(pa, want_epoch) {
+                    if self.ram.excl_epoch(pa) != want_epoch {
                         return Ok((false, expected));
                     }
-                    let res = self.store_slow(board, va, bytes, new, user);
-                    self.ram.excl_unlock_bump(pa, want_epoch);
-                    res?;
+                    self.store_slow(board, va, bytes, new, user)?;
+                    let cur = self.ram.excl_lock_any(pa);
+                    self.ram.excl_unlock_bump(pa, cur);
                     Ok((true, expected))
                 } else {
                     let cur = self.load_slow(board, va, bytes, user)?;

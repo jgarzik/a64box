@@ -76,7 +76,7 @@ def wait_for(vm, patterns: tuple[bytes, ...], timeout: float = 180.0) -> bytes:
 
 
 def run_sh(vm, cmd: str, marker: str, timeout: float = 180.0) -> str:
-    full = f"{cmd}\necho __{marker}_RC=$?__\n"
+    full = f"( set -e\n{cmd}\n)\necho __{marker}_RC=$?__\n"
     vm.stdin.write(full.encode())
     vm.stdin.flush()
     pat = re.compile(rf"__{marker}_RC=(\d+)__")
@@ -110,7 +110,7 @@ def run_one(engine: str, round_idx: int, args, http_port: int) -> dict:
         qcow_disk = work / "data.qcow2"
         raw_disk.write_bytes(b"\0" * (16 * 1024 * 1024))
         subprocess.run(
-            ["qemu-img", "create", "-f", "qcow2", str(qcow_disk), "16M"],
+            ["qemu-img", "create", "-f", "qcow2", str(qcow_disk), "20M"],
             check=True,
             stdout=subprocess.DEVNULL,
         )
@@ -174,26 +174,36 @@ def run_one(engine: str, round_idx: int, args, http_port: int) -> dict:
             # 2. Verify musl libc, SMP count, and dmesg cleanliness
             info = run_sh(
                 vm,
-                "ldd --version 2>&1 | head -n1; echo NPROC=$(nproc); "
-                "dmesg | grep -iE 'kernel panic|BUG:|Oops:|Call Trace:|segfault' || true",
+                "ldd --version 2>&1 | head -n1\n"
+                "echo NPROC=$(nproc)\n"
+                "! dmesg | grep -iE 'kernel panic|BUG:|Oops:|Call Trace:|segfault'\n",
                 "INFO",
             )
             if "musl" not in info.lower() or f"NPROC={args.smp}" not in info:
                 raise RuntimeError(f"Alpine env check failed:\n{info}")
 
-            # 3. VirtIO-blk raw + QCOW2 I/O + SHA-256 persistence check
+            # 3. VirtIO-blk raw (16M = 32768 sectors) + QCOW2 (20M = 40960 sectors) I/O + SHA-256
             t0 = time.monotonic()
             blk_out = run_sh(
                 vm,
-                "dd if=/dev/urandom of=/tmp/blob bs=65536 count=64 2>/dev/null; "
-                "S0=$(sha256sum /tmp/blob | awk '{print $1}'); "
-                "dd if=/tmp/blob of=/dev/vdb bs=65536 count=64 2>/dev/null; "
-                "dd if=/tmp/blob of=/dev/vdc bs=65536 count=64 2>/dev/null; "
-                "sync; echo 3 > /proc/sys/vm/drop_caches; "
-                "S1=$(dd if=/dev/vdb bs=65536 count=64 2>/dev/null | sha256sum | awk '{print $1}'); "
-                "S2=$(dd if=/dev/vdc bs=65536 count=64 2>/dev/null | sha256sum | awk '{print $1}'); "
-                "[ \"$S0\" = \"$S1\" ] && [ \"$S0\" = \"$S2\" ]; "
-                "echo -n ALPINE_REBOOT_MARKER > /dev/vdb; sync; echo BLK_SHA=$S0",
+                "RAW_DEV=''; QCOW_DEV=''\n"
+                "for d in /sys/block/vd*; do\n"
+                "  sz=$(cat \"$d/size\")\n"
+                "  [ \"$sz\" = 32768 ] && RAW_DEV=/dev/$(basename \"$d\")\n"
+                "  [ \"$sz\" = 40960 ] && QCOW_DEV=/dev/$(basename \"$d\")\n"
+                "done\n"
+                "[ -n \"$RAW_DEV\" ] && [ -n \"$QCOW_DEV\" ]\n"
+                "dd if=/dev/urandom of=/tmp/blob bs=65536 count=64 2>/dev/null\n"
+                "S0=$(sha256sum /tmp/blob | awk '{print $1}')\n"
+                "dd if=/tmp/blob of=\"$RAW_DEV\" bs=65536 count=64 2>/dev/null\n"
+                "dd if=/tmp/blob of=\"$QCOW_DEV\" bs=65536 count=64 2>/dev/null\n"
+                "sync; echo 3 > /proc/sys/vm/drop_caches\n"
+                "S1=$(dd if=\"$RAW_DEV\" bs=65536 count=64 2>/dev/null | sha256sum | awk '{print $1}')\n"
+                "S2=$(dd if=\"$QCOW_DEV\" bs=65536 count=64 2>/dev/null | sha256sum | awk '{print $1}')\n"
+                "[ \"$S0\" = \"$S1\" ] && [ \"$S0\" = \"$S2\" ]\n"
+                "echo -n ALPINE_REBOOT_MARKER > \"$RAW_DEV\"\n"
+                "sync\n"
+                "echo BLK_SHA=$S0\n",
                 "BLK",
             )
             timings["alpine_blk_io"] = round(time.monotonic() - t0, 3)
@@ -248,8 +258,14 @@ def run_one(engine: str, round_idx: int, args, http_port: int) -> dict:
             vm.stdin.flush()
             rb_out = run_sh(
                 vm,
-                "MARK=$(dd if=/dev/vdb bs=20 count=1 2>/dev/null); echo MARK=$MARK; "
-                "dmesg | grep -iE 'kernel panic|BUG:|Oops:|Call Trace:' || true",
+                "RAW_DEV=''\n"
+                "for d in /sys/block/vd*; do\n"
+                "  [ \"$(cat \"$d/size\")\" = 32768 ] && RAW_DEV=/dev/$(basename \"$d\")\n"
+                "done\n"
+                "[ -n \"$RAW_DEV\" ]\n"
+                "MARK=$(dd if=\"$RAW_DEV\" bs=20 count=1 2>/dev/null)\n"
+                "echo MARK=$MARK\n"
+                "! dmesg | grep -iE 'kernel panic|BUG:|Oops:|Call Trace:|segfault'\n",
                 "POSTRB",
             )
             if "MARK=ALPINE_REBOOT_MARKER" not in rb_out:
