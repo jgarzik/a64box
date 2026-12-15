@@ -1128,10 +1128,10 @@ impl Cpu {
         let tramp = board.jit.t1_trampolines();
         let promote_slot = (self.jit.mode == jit::JitMode::Async)
             .then_some((((pa >> 2) ^ (pa >> 14)) as usize) & (jit::T1_HITS_SLOTS - 1));
-        let Some(code) =
+        let Some((code, promotable)) =
             self.jit
                 .t1_compiler()
-                .compile_block(insns, start_idx, flags, tramp, promote_slot)
+                .compile_block_meta(insns, start_idx, flags, tramp, promote_slot)
         else {
             return JitLookup::Unlifted;
         };
@@ -1144,7 +1144,7 @@ impl Cpu {
         }
         let Some((func, actual_tier)) = board
             .jit
-            .publish_tier(pa, flags, pfn, page_epoch, ic_all, code, 1)
+            .publish_tier_promotable(pa, flags, pfn, page_epoch, ic_all, code, 1, promotable)
         else {
             return JitLookup::Cold;
         };

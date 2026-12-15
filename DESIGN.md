@@ -277,7 +277,8 @@ Current T2 architecture:
   quiescent point (`Cpu::poll`), the retired half is zero-cost reset and
   reused so multi-month runs stay strictly bounded in memory.
 - **Shared sharded cache & async compiler pool (`JitCache`).** A 64-shard
-  `RwLock` map (with per-process OS-seeded hashing) keys compiled regions by
+  cache-line-padded `RwLock` map (with per-process OS-seeded hashing,
+  cache-line-isolated `reclaim_epoch` and per-vCPU quiescence states) keys compiled regions by
   `(phys_addr, context_flags)` where `context_flags` captures EL (`USER`),
   `SCTLR.SA`/`SA0` (`SP_ALIGN`), `CPACR_EL1.FPEN` (`FP_ENABLED`), `SP_SEL`,
   `SCTLR_EL1.DZE` (`DZE`), CPU profile (`LSE`, `CRYPTO`), and

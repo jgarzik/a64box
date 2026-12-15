@@ -145,6 +145,8 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
 
     // 1a. `enter_t1`: single-entry persistent T1 frame (`extern "C" fn(cpu, board, entry) -> u64`).
     //     Saves callee-saved regs ONCE per slice and pins CPU/BOARD/PC/COUNTDOWN/USER_TLB_MASK/SP.
+    let enter_t1_lbl = a.label();
+    a.bind(enter_t1_lbl);
     let enter_t1_off = a.pos();
     a.push(Reg::Rbp);
     a.push(Reg::Rbx);
@@ -201,6 +203,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     //     In: rdi = cpu, rsi = board, rdx = patch_rx_addr, rcx = meta, rsp % 16 == 8.
     let link_direct_off = a.pos();
     let link_ret_lbl = a.label();
+    let link_t1_lbl = a.label();
     a.sub_ri(true, Reg::Rsp, 24);
     a.mov_mr(true, Reg::Rsp, 0, Reg::Rdi);
     a.mov_mr(true, Reg::Rsp, 8, Reg::Rsi);
@@ -211,7 +214,14 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.add_ri(true, Reg::Rsp, 24);
     a.test_rr(true, Reg::Rax, Reg::Rax);
     a.jcc(Cc::E, link_ret_lbl);
+    a.test_ri(false, Reg::Rax, 1);
+    a.jcc(Cc::Ne, link_t1_lbl);
     a.jmp_reg(Reg::Rax);
+    // Bridge (T2 -> T1 zero-prologue): tail-jump into `enter_t1(cpu=rdi, board=rsi, entry=rdx)`.
+    a.bind(link_t1_lbl);
+    a.sub_ri(true, Reg::Rax, 1);
+    a.mov_rr(true, Reg::Rdx, Reg::Rax);
+    a.jmp(enter_t1_lbl);
     a.bind(link_ret_lbl);
     a.ret();
 
@@ -1020,6 +1030,7 @@ enum ColdStub {
 /// Reusable single-pass T1 x86-64-v3 compiler state (one per vCPU).
 pub struct T1Compiler {
     shadow: bool,
+    last_needs_t2: bool,
     asm: Asm,
     stubs: Vec<ColdStub>,
 }
@@ -1028,6 +1039,7 @@ impl Default for T1Compiler {
     fn default() -> Self {
         Self {
             shadow: false,
+            last_needs_t2: false,
             asm: Asm::with_capacity(4096),
             stubs: Vec::with_capacity(32),
         }
@@ -1055,6 +1067,20 @@ impl T1Compiler {
         tramp: T1Trampolines,
         promote_slot: Option<usize>,
     ) -> Option<&[u8]> {
+        self.compile_block_meta(insns, start_idx, flags, tramp, promote_slot)
+            .map(|(code, _)| code)
+    }
+
+    /// Compiles a T1 region and also reports whether it emitted a T1 -> T2
+    /// promotion counter (`promotable`).
+    pub fn compile_block_meta(
+        &mut self,
+        insns: &[Insn; 1024],
+        start_idx: usize,
+        flags: u8,
+        tramp: T1Trampolines,
+        promote_slot: Option<usize>,
+    ) -> Option<(&[u8], bool)> {
         let region = discover_t1_region(insns, start_idx, flags)?;
 
         self.asm.clear();
@@ -1088,6 +1114,7 @@ impl T1Compiler {
         };
 
         let effective_promote = if region.needs_t2 { promote_slot } else { None };
+        self.last_needs_t2 = effective_promote.is_some();
         env.emit_prologue(effective_promote);
         // Jump straight to entry block if `start_idx` is not the lowest-address block.
         if region.blocks[0].start != start_idx {
@@ -1140,7 +1167,7 @@ impl T1Compiler {
         env.emit_epilogue_jump();
         env.emit_rsb_data_slots();
 
-        Some(self.asm.finish())
+        Some((self.asm.finish(), self.last_needs_t2))
     }
 }
 
