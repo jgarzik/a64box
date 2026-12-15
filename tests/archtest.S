@@ -540,8 +540,9 @@ after_el0:
     mov x0, #1                      // ENABLE=1, IMASK=0
     msr cntv_ctl_el0, x0
     isb
-    msr daifclr, #2                 // unmask IRQ
-    wfi
+    wfi                             // wakes on pending PPI 27 even with DAIF.I masked
+    msr daifclr, #2                 // unmask IRQ (no lost-wakeup race if timer already fired)
+    isb
     msr daifset, #2                 // mask IRQ again
 
     adr x0, irq_seen
