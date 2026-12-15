@@ -1172,8 +1172,9 @@ pub(super) struct LiftEnv<'a, 'b> {
     user_tlb_mask: Option<Value>,
     user_tlb_rd: Option<Value>,
     user_tlb_wr: Option<Value>,
-    /// Region-hoisted `FPCR == 0` invariant (`MSR FPCR` is never lifted in T2) and
-    /// sticky `FPCR == 0 && FPSR.IXC != 0` SSA variable (refreshed only on cold FP slow paths).
+    /// Region-hoisted `FPCR == 0` SSA variable (updated on `MSR FPCR`) and
+    /// sticky `FPCR == 0 && FPSR.IXC != 0` SSA variable (refreshed on `MSR FPCR`/`FPSR`
+    /// and cold FP slow paths).
     pub(super) fpcr_ok_var: Option<Variable>,
     pub(super) fp_ctx_ixc_var: Option<Variable>,
     exit_blk: Block,
@@ -4557,10 +4558,16 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         self.b.ins().uextend(I64, lo)
                     }
                     FPCR => {
+                        if self.shadow {
+                            self.needs_host = true;
+                        }
                         let v = self.b.ins().load(I32, mem, self.cpu_ptr, OFF_FPCR);
                         self.b.ins().uextend(I64, v)
                     }
                     FPSR => {
+                        if self.shadow {
+                            self.needs_host = true;
+                        }
                         let v = self.b.ins().load(I32, mem, self.cpu_ptr, OFF_FPSR);
                         self.b.ins().uextend(I64, v)
                     }
@@ -4710,6 +4717,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         self.b.switch_to_block(cont_blk);
                     }
                     FPCR => {
+                        if self.shadow {
+                            self.needs_host = true;
+                        }
                         let val = self.get_reg(rt);
                         let masked = self.b.ins().band_imm_u(val, FPCR_MASK as i64);
                         let v32 = self.b.ins().ireduce(I32, masked);
@@ -4723,6 +4733,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         }
                     }
                     FPSR => {
+                        if self.shadow {
+                            self.needs_host = true;
+                        }
                         let val = self.get_reg(rt);
                         let masked = self.b.ins().band_imm_u(val, FPSR_MASK as i64);
                         let v32 = self.b.ins().ireduce(I32, masked);

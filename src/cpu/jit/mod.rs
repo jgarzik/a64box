@@ -731,6 +731,7 @@ impl JitCache {
             write_ttbr: tramp_base + offs.write_ttbr_off,
             clock_now: tramp_base + offs.clock_now_off,
             sync_tlb: tramp_base + offs.sync_tlb_off,
+            ldar_miss: tramp_base + offs.ldar_miss_off,
             stlr_miss: tramp_base + offs.stlr_miss_off,
             lse_cas_miss: tramp_base + offs.lse_cas_miss_off,
             lse_rmw_miss: tramp_base + offs.lse_rmw_miss_off,
@@ -5822,23 +5823,29 @@ mod tests {
             0xd503_42ff,    // msr daifclr, #2
             0xd518_2001,    // msr ttbr0_el1, x1
             0xd53b_e043,    // mrs x3, cntvct_el0
+            0xd53b_e303,    // mrs x3, cntv_tval_el0
+            0xd53b_e323,    // mrs x3, cntv_ctl_el0
+            0xd53b_e343,    // mrs x3, cntv_cval_el0
+            0xd53b_4403,    // mrs x3, fpcr
+            0xd53b_4423,    // mrs x3, fpsr
+            0xd51b_4403,    // msr fpcr, x3
+            0xd51b_4423,    // msr fpsr, x3
         ];
         let tramp = T1Trampolines::default();
         let mut shadow = t1::T1Compiler::shadow();
         // Baseline 1-insn block: `add x0, x0, #1` followed by `Undefined`.
         let mut base_page = [Insn::Undefined; 1024];
         base_page[0] = decode(0x9100_0400);
+        let flags = FLAG_LSE | FLAG_FP_ENABLED;
         let base_len = shadow
-            .compile_block(&base_page, 0, FLAG_LSE, tramp, None)
+            .compile_block(&base_page, 0, flags, tramp, None)
             .unwrap()
             .len();
         for &w in &banned {
             let mut page = [Insn::Undefined; 1024];
             page[0] = decode(0x9100_0400); // add x0, x0, #1
             page[1] = decode(w);
-            let code = shadow
-                .compile_block(&page, 0, FLAG_LSE, tramp, None)
-                .unwrap();
+            let code = shadow.compile_block(&page, 0, flags, tramp, None).unwrap();
             assert_eq!(
                 code.len(),
                 base_len,
@@ -6118,21 +6125,25 @@ mod tests {
             enc_sys(false, FPSR, 1),  // msr fpsr, x1 (0xffff_ffff -> masked)
             enc_sys(true, FPSR, 3),   // mrs x3, fpsr
             enc_sys(false, FPCR, 4),  // msr fpcr, x4 (RZ = 3 << 22 -> disables hoisted fpcr_ok!)
-            0x1e61_1802,              // fdiv d2, d0, d1 (1.0 / 3.0 under RZ!)
+            0x1e61_1802,              // fdiv d2, d0, d1 (5.0 / 3.0 under RZ!)
             enc_sys(false, FPCR, 31), // msr fpcr, xzr (back to RN)
             enc_sys(false, FPSR, 31), // msr fpsr, xzr (clears IXC -> refreshes fp_ctx_ixc_var!)
-            0x1e61_1803,              // fdiv d3, d0, d1 (1.0 / 3.0 under RN -> must set IXC!)
+            0x1e61_1803,              // fdiv d3, d0, d1 (5.0 / 3.0 under RN -> must set IXC!)
             enc_sys(true, FPSR, 5),   // mrs x5, fpsr (must have IXC bit 4 set!)
             // Virtual timer: park compare = u64::MAX with CTL masked (2), check ISTATUS=0,
-            // then set compare = 0, check ISTATUS=1, then write TVAL = -1000 and check CVAL.
+            // then set compare = 0, check ISTATUS=1, then test positive TVAL (ISTATUS=0)
+            // and negative 32-bit TVAL with dirty upper 32 bits (ISTATUS=1) + MRS CNTV_TVAL_EL0.
             enc_sys(false, CNTV_CTL_EL0, 6), // msr cntv_ctl_el0, x6 (2 = IMASK, ENABLE=0)
             enc_sys(false, CNTV_CVAL_EL0, 1), // msr cntv_cval_el0, x1 (u64::MAX)
             enc_sys(true, CNTV_CVAL_EL0, 7), // mrs x7, cntv_cval_el0 (u64::MAX)
             enc_sys(true, CNTV_CTL_EL0, 8),  // mrs x8, cntv_ctl_el0 (2 -> ISTATUS=0)
             enc_sys(false, CNTV_CVAL_EL0, 31), // msr cntv_cval_el0, xzr (0)
             enc_sys(true, CNTV_CTL_EL0, 9),  // mrs x9, cntv_ctl_el0 (2 | 4 = 6 -> ISTATUS=1)
-            enc_sys(false, CNTV_TVAL_EL0, 10), // msr cntv_tval_el0, x10 (1_000_000)
+            enc_sys(false, CNTV_TVAL_EL0, 10), // msr cntv_tval_el0, x10 (+1e9 ticks)
             enc_sys(true, CNTV_CTL_EL0, 11), // mrs x11, cntv_ctl_el0 (2 -> ISTATUS=0)
+            enc_sys(false, CNTV_TVAL_EL0, 12), // msr cntv_tval_el0, x12 (dirty upper 32b, -1000i32)
+            enc_sys(true, CNTV_CTL_EL0, 13), // mrs x13, cntv_ctl_el0 (6 -> ISTATUS=1)
+            enc_sys(true, CNTV_TVAL_EL0, 14), // mrs x14, cntv_tval_el0 (zero-extended negative i32)
             0xd2b0_8000,                     // PSCI_SYSTEM_OFF
             0xf280_0100,
             0xd400_0002,
@@ -6145,6 +6156,7 @@ mod tests {
             cpu.x[4] = 3 << 22; // FPCR.RMode = RZ
             cpu.x[6] = 2; // CNTV_CTL = IMASK
             cpu.x[10] = 1_000_000_000; // +16s ahead so ISTATUS == 0 deterministically
+            cpu.x[12] = 0xdead_0000_ffff_fc18; // dirty upper 32 bits + (-1000i32 as u32)
             cpu.v[0] = 5.0f64.to_bits() as u128;
             cpu.v[1] = 3.0f64.to_bits() as u128;
             write_words(&board, 0x4000_0000, &prog);
@@ -6159,22 +6171,44 @@ mod tests {
                 cpu.x[8],
                 cpu.x[9],
                 cpu.x[11],
+                cpu.x[13],
+                cpu.x[14],
             )
         };
         let t0 = run(JitMode::Off);
         let t1 = run(JitMode::T1Sync);
         let t2 = run(JitMode::Sync);
-        assert_eq!(t1, t0, "T1 CNTV/FPCR/FPSR must match T0 bit-for-bit");
         assert_eq!(
-            t2, t0,
+            (t1.0, t1.1, t1.2, t1.3, t1.4, t1.5, t1.6, t1.7, t1.8, t1.9),
+            (t0.0, t0.1, t0.2, t0.3, t0.4, t0.5, t0.6, t0.7, t0.8, t0.9),
+            "T1 CNTV/FPCR/FPSR must match T0 bit-for-bit"
+        );
+        assert_eq!(
+            (t2.0, t2.1, t2.2, t2.3, t2.4, t2.5, t2.6, t2.7, t2.8, t2.9),
+            (t0.0, t0.1, t0.2, t0.3, t0.4, t0.5, t0.6, t0.7, t0.8, t0.9),
             "T2 CNTV/FPCR/FPSR + FpCtx coherence must match T0 bit-for-bit"
         );
         assert_eq!(t0.6, 2, "CNTV_CTL with compare=MAX must have ISTATUS=0");
         assert_eq!(t0.7, 6, "CNTV_CTL with compare=0 must have ISTATUS=1");
         assert_eq!(t0.8, 2, "CNTV_CTL after positive TVAL must have ISTATUS=0");
+        assert_eq!(
+            t0.9, 6,
+            "CNTV_CTL after negative 32-bit TVAL with dirty upper 32b must have ISTATUS=1"
+        );
+        for (label, tval) in [("T0", t0.10), ("T1", t1.10), ("T2", t2.10)] {
+            assert_eq!(
+                tval >> 32,
+                0,
+                "{label} MRS CNTV_TVAL_EL0 must zero-extend 32-bit result"
+            );
+            assert!(
+                (tval as u32 as i32) <= -1000,
+                "{label} MRS CNTV_TVAL_EL0 ({tval:#x}) must reflect negative signed 32-bit delta"
+            );
+        }
         assert_ne!(
             t0.2, t0.3,
-            "RZ vs RN 1.0/3.0 must differ (proving FPCR change took effect)"
+            "RZ vs RN 5.0/3.0 must differ (proving FPCR change took effect)"
         );
         assert_ne!(
             t0.4 & (1 << 4),
@@ -6182,12 +6216,21 @@ mod tests {
             "FPSR.IXC must be set after inexact FDIV"
         );
 
-        // 3. Verify `MSR CNTV_CTL_EL0` with compare=0 and DAIF.I=0 delivers PPI 27 immediately!
-        let irq_prog = [
+        // 3. Verify `MSR CNTV_CTL_EL0` AND conditional `MSR CNTV_CVAL_EL0` (when
+        //    CTL is already ENABLE=1, IMASK=0) deliver PPI 27 immediately!
+        let irq_prog_ctl = [
             0xd503_42ff,                       // msr daifclr, #2 (unmask I)
             enc_sys(false, CNTV_CVAL_EL0, 31), // msr cntv_cval_el0, xzr (due immediately)
             enc_sys(false, CNTV_CTL_EL0, 1), // msr cntv_ctl_el0, x1 (1 = ENABLE, unmasked -> EXIT_IRQ_YIELD)
             0x9100_0442,                     // add x2, x2, #1 (must not run before IRQ!)
+            0xd2b0_8000,
+            0xf280_0100,
+            0xd400_0002,
+        ];
+        let irq_prog_cval = [
+            0xd503_42ff,                       // msr daifclr, #2 (unmask I)
+            enc_sys(false, CNTV_CVAL_EL0, 31), // msr cntv_cval_el0, xzr (CTL already 1 -> conditional EXIT_IRQ_YIELD!)
+            0x9100_0442,                       // add x2, x2, #1 (must not run before IRQ!)
             0xd2b0_8000,
             0xf280_0100,
             0xd400_0002,
@@ -6198,28 +6241,32 @@ mod tests {
             0xf280_0100,
             0xd400_0002,
         ];
-        for mode in [JitMode::T1Sync, JitMode::Sync] {
-            let (mut cpu, board) = crate::cpu::tests::machine();
-            cpu.jit.mode = mode;
-            cpu.arch.sp_sel = true;
-            cpu.daif = 0xf;
-            cpu.sys.vbar = 0x4000_2000;
-            cpu.x[1] = 1; // ENABLE=1, IMASK=0
-            write_words(&board, 0x4000_0000, &irq_prog);
-            write_words(&board, 0x4000_2280, &irq_handler);
-            board.write(0, 0x0800_0000, 4, 1); // GICD_CTLR
-            board.write(0, 0x0800_0100, 4, 1 << 27); // GICD_ISENABLER0 |= PPI 27
-            board.write(0, 0x0801_0000, 4, 1); // GICC_CTLR
-            board.write(0, 0x0801_0004, 4, 0xff); // GICC_PMR
-            cpu.run(&board);
-            assert_eq!(
-                cpu.x[3], 99,
-                "MSR CNTV_CTL_EL0 must deliver due PPI 27 in {mode:?}"
-            );
-            assert_eq!(
-                cpu.x[2], 0,
-                "post-CNTV_CTL insn must not run before PPI 27 in {mode:?}"
-            );
+        for (name, prog_slice, init_ctl, init_cmp) in [
+            ("MSR CNTV_CTL_EL0", &irq_prog_ctl[..], 0u64, u64::MAX),
+            ("MSR CNTV_CVAL_EL0", &irq_prog_cval[..], 1u64, u64::MAX),
+        ] {
+            for mode in [JitMode::T1Sync, JitMode::Sync] {
+                let (mut cpu, board) = crate::cpu::tests::machine();
+                cpu.jit.mode = mode;
+                cpu.arch.sp_sel = true;
+                cpu.daif = 0xf;
+                cpu.sys.vbar = 0x4000_2000;
+                cpu.sys.cntv.control = init_ctl;
+                cpu.sys.cntv.compare = init_cmp;
+                cpu.x[1] = 1; // ENABLE=1, IMASK=0
+                write_words(&board, 0x4000_0000, prog_slice);
+                write_words(&board, 0x4000_2280, &irq_handler);
+                board.write(0, 0x0800_0000, 4, 1); // GICD_CTLR
+                board.write(0, 0x0800_0100, 4, 1 << 27); // GICD_ISENABLER0 |= PPI 27
+                board.write(0, 0x0801_0000, 4, 1); // GICC_CTLR
+                board.write(0, 0x0801_0004, 4, 0xff); // GICC_PMR
+                cpu.run(&board);
+                assert_eq!(cpu.x[3], 99, "{name} must deliver due PPI 27 in {mode:?}");
+                assert_eq!(
+                    cpu.x[2], 0,
+                    "post-{name} insn must not run before PPI 27 in {mode:?}"
+                );
+            }
         }
     }
 }

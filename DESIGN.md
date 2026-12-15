@@ -162,7 +162,10 @@ dynamically sized direct-mapped software TLB (`#[repr(C)]`, lazily allocated
 per ASID at 256 entries / 24 KiB and doubling up to 8192 entries on conflict
 evictions, re-hashing live entries between JIT calls so hoisted table/mask
 pointers stay valid, and shrinking oversized inactive sets back to 256 on
-eviction or flush) with dirty-table flush skipping and an exact
+eviction or flush) with sparse dirty-slot tracking (a 128-entry `dirty_idx`
+list plus 6-bit per-kind `dirty_kinds` mask so `clear()`, wide `flush_range()`,
+`clear_el1_data()`, and `evict_write_host_page()` stay O(K) on small tables
+and fall back to per-kind scans on overflow) and an exact
 1-bit-per-PFN `write_pfns` bitmap so code-page Write-TLB evictions suffer
 zero hash-collision false positives. Separate per-kind table pointers and
 pre-shifted byte masks (`(slots - 1) << 4`, packed into a single 64-byte
@@ -269,7 +272,10 @@ Translation architecture:
 
 - **Epoch-quiescent ping-pong W^X code cache (`WxArena`).** A bounded
   384 MiB anonymous `memfd_create` arena (or 2 MiB under
-  `ARMEMU_DEBUG=small-cache`) is split into two equal halves, each
+  `ARMEMU_DEBUG=small-cache`) reserves `[0 .. 4096)` at its base for the
+  permanent shared T1 trampoline page (so every T1 block reaches trampolines
+  via 5-byte PC-relative `call rel32`/`jmp rel32` patched at publish time) and
+  splits the remaining space into two equal halves, each
   mapped twice (`PROT_READ|PROT_WRITE` for publication and
   `PROT_READ|PROT_EXEC` for execution, strictly enforcing W^X with no
   `mprotect` churn). When the active half fills, the arena flips to the
@@ -313,11 +319,15 @@ Translation architecture:
   sysregs (`SPSR_EL1`, `ELR_EL1`, `ESR_EL1`, `FAR_EL1`, `VBAR_EL1`,
   `TTBR0/1_EL1` reads and block-terminating EL1 `MSR TTBR0/1_EL1` via
   `jit_write_ttbr`, `SP_EL0`, `CTR_EL0`, `DAIF` + `DAIFSET`/`DAIFCLR` with
-  `EXIT_IRQ_YIELD`, and `CNTVCT_EL0`/`CNTPCT_EL0` via a compact `clock_now`
-  trampoline), EL1 cache maintenance (`DC CVAC`/`CVAU`/`CIVAC` with inline
-  Read-TLB fast path and `IC IVAU`), `DSB`/`ISB` inline epoch checks, and
-  inline ARMv8.1 scalar LSE atomics (`CAS`, `LDADD`, `SWP`, `LDCLR`, `LDSET`,
-  `LDEOR` and `ST*`), selectively promoting to
+  `EXIT_IRQ_YIELD`, `FPCR`/`FPSR` (when `FP_ENABLED`), and `CNTVCT_EL0`/
+  `CNTPCT_EL0` plus EL1 `CNTV_CTL_EL0`/`CNTV_CVAL_EL0`/`CNTV_TVAL_EL0` via a
+  compact `clock_now` trampoline), EL1 cache maintenance (`DC CVAC`/`CVAU`/
+  `CIVAC` with inline Read-TLB fast path and `IC IVAU`), `DSB`/`ISB` inline
+  epoch checks with a `sync_tlb` slow trampoline, `LDAR`/`STLR` with `ldar_miss`/
+  `stlr_miss` slow trampolines, and inline ARMv8.1 scalar LSE atomics (`CAS`,
+  `LDADD`, `SWP`, `LDCLR`, `LDSET`, `LDEOR` and `ST*`) with `lse_cas_miss`/
+  `lse_rmw_miss` slow trampolines, using PC-relative trampoline calls and
+  auto-`rel8` short branches for compact L1i footprint and selectively promoting to
   Cranelift T2 only when a region reaches T2-only operations (`AdvSIMD`, `FP`,
   `Crypto`, `CASP`/min-max LSE, `LL/SC`, `CLREX`, `DC ZVA`), keeping pure
   scalar kernel and user code in compact zero-prologue T1.
@@ -368,7 +378,8 @@ Translation architecture:
   and vector FP arithmetic, FMA, sqrt, compares, and conversions (including
   vector/scalar `SCVTF`/`UCVTF` and `FCVTZS`/`FCVTZU`) lift via guarded
   native SSE/FMA fast paths that hoist `FPCR == 0` and sticky `FPSR.IXC == 1`
-  checks once per region (refreshed only on cold slow paths) and collapse
+  checks once per region (refreshed on `MSR FPCR`/`FPSR` and cold slow paths)
+  and collapse
   arithmetic guards into a single post-op `min_normal < |res| < Inf` check
   (catching NaN/Inf/zero/overflow/before-rounding underflow), delegating any
   edge case to cold `fp::*`/`simd::execute` helpers without exiting the JIT

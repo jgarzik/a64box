@@ -2610,5 +2610,34 @@ mod tests {
         assert_eq!(low.dirty_kinds, 0);
         assert_eq!(low.dirty_len, 0);
         assert_eq!(tlb.lookup(0x0020_0000, Access::Read, true), None);
+
+        // 3. Resize (`service_pending_grow`) preserves `dirty_idx` and `dirty_kinds`
+        //    so subsequent sparse `flush_asid` clears every re-hashed entry cleanly.
+        for i in 1..=(MIN_SLOTS / 4 + 2) {
+            let va1 = (i as u64) << 12;
+            let va2 = ((i + MIN_SLOTS) as u64) << 12;
+            tlb.insert(va1, Access::Read, true, p1, 1, 12, true, true);
+            tlb.insert(va2, Access::Read, true, p1, 1, 12, true, true);
+        }
+        assert_ne!(
+            tlb.pending_grow & 1,
+            0,
+            "conflict evictions must queue grow"
+        );
+        tlb.service_pending_grow();
+        assert_eq!(tlb.masks[0], (MIN_SLOTS * 2 - 1) << 4);
+        {
+            let low = tlb.sets[tlb.current].low.as_ref().unwrap();
+            assert_eq!(low.dirty_kinds, 1 << (Access::Read as u8 + 3));
+            assert!(
+                low.dirty_len as usize <= DIRTY_LIST_CAP && low.dirty_len > 0,
+                "resized table with <= 128 live entries must retain sparse dirty list"
+            );
+        }
+        assert!(tlb.flush_asid(0));
+        for i in 1..=(MIN_SLOTS / 4 + 2) {
+            let va2 = ((i + MIN_SLOTS) as u64) << 12;
+            assert_eq!(tlb.lookup(va2, Access::Read, true), None);
+        }
     }
 }

@@ -37,7 +37,7 @@ use super::x64_asm::{Asm, Cc, Label, Reg};
 use super::{
     EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_IRQ_YIELD, EXIT_SP_ALIGN, L1_SLOTS, RSB_SLOTS,
     STATUS_SMC, jit_atomic_rmw, jit_cache_maint_slow, jit_cas, jit_clock_now, jit_crc,
-    jit_ldp_slow, jit_link_direct, jit_link_direct_t1, jit_load_slow, jit_patch_rsb_slot,
+    jit_ldp_slow, jit_ldxr, jit_link_direct, jit_link_direct_t1, jit_load_slow, jit_patch_rsb_slot,
     jit_promote_t1, jit_store_slow, jit_stp_slow, jit_stxr, jit_sync_tlb_status, jit_write_ttbr,
 };
 
@@ -87,6 +87,7 @@ pub struct T1Trampolines {
     pub write_ttbr: usize,
     pub clock_now: usize,
     pub sync_tlb: usize,
+    pub ldar_miss: usize,
     pub stlr_miss: usize,
     pub lse_cas_miss: usize,
     pub lse_rmw_miss: usize,
@@ -108,6 +109,7 @@ pub struct T1TrampOffsets {
     pub write_ttbr_off: usize,
     pub clock_now_off: usize,
     pub sync_tlb_off: usize,
+    pub ldar_miss_off: usize,
     pub stlr_miss_off: usize,
     pub lse_cas_miss_off: usize,
     pub lse_rmw_miss_off: usize,
@@ -414,7 +416,21 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     emit_restore_cache_regs(&mut a, 8);
     a.ret();
 
-    // 11. `stlr_miss`: in `rdx=va, rax=val, rcx=size` -> out `rax=status`.
+    // 11a. `ldar_miss`: in `rdx=va, rcx=size` -> out `rax=status, rcx=val`.
+    //      Routes through `jit_ldxr` (`pair=0, exclusive=0`) so RAM loads stay
+    //      single-copy atomic (`SeqCst`) against concurrent SMP writers.
+    let ldar_miss_off = a.pos();
+    emit_save_cache_regs(&mut a, TRAMP_FRAME);
+    a.mov_rr(true, Reg::Rdi, CPU_REG);
+    a.mov_rm(true, Reg::Rsi, CPU_REG, OFF_BOARD_PTR);
+    a.lea(Reg::R8, Reg::Rsp, T_OUT);
+    a.mov_ri64(Reg::Rax, jit_ldxr as *const () as usize as u64);
+    a.call_reg(Reg::Rax);
+    a.mov_rm(true, Reg::Rcx, Reg::Rsp, T_OUT);
+    emit_restore_cache_regs(&mut a, TRAMP_FRAME);
+    a.ret();
+
+    // 11b. `stlr_miss`: in `rdx=va, rax=val, rcx=size` -> out `rax=status`.
     let stlr_miss_off = a.pos();
     emit_save_cache_regs(&mut a, 8);
     a.mov_rr(true, Reg::Rdi, CPU_REG);
@@ -471,6 +487,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
         write_ttbr_off,
         clock_now_off,
         sync_tlb_off,
+        ldar_miss_off,
         stlr_miss_off,
         lse_cas_miss_off,
         lse_rmw_miss_off,
@@ -689,7 +706,9 @@ fn discover_t1_region(
                             | CNTV_TVAL_EL0
                             | CNTV_CTL_EL0
                             | CNTV_CVAL_EL0
-                            | DAIF,
+                            | DAIF
+                            | FPCR
+                            | FPSR,
                         ..
                     }
                     | Insn::System {
@@ -1460,6 +1479,14 @@ enum ColdStub {
         merge: Label,
         idx: usize,
         retired_before: i64,
+        cache: RegCache,
+    },
+    LdarMiss {
+        lbl: Label,
+        merge: Label,
+        idx: usize,
+        retired_before: i64,
+        size: u8,
         cache: RegCache,
     },
     StlrMiss {
@@ -3689,13 +3716,12 @@ impl T1Env<'_> {
                     _ => self.a.mov_rm(true, Reg::Rax, Reg::Rax, 0),
                 }
                 self.a.bind(merge_lbl);
-                self.stubs.push(ColdStub::LoadMiss {
+                self.stubs.push(ColdStub::LdarMiss {
                     lbl: miss_lbl,
                     merge: merge_lbl,
                     idx,
                     retired_before,
-                    bytes: bytes as u32,
-                    user: self.user(),
+                    size,
                     cache: self.cache,
                 });
                 self.write_zr(rt, Reg::Rax);
@@ -4941,6 +4967,13 @@ impl T1Env<'_> {
                         cache,
                         ..
                     }
+                    | ColdStub::LdarMiss {
+                        lbl,
+                        idx,
+                        retired_before,
+                        cache,
+                        ..
+                    }
                     | ColdStub::StlrMiss {
                         lbl,
                         idx,
@@ -5003,6 +5036,29 @@ impl T1Env<'_> {
                     self.emit_insn_pc(Reg::Rax, idx + 1);
                     self.a.mov_ri32(Reg::Rcx, (retired_before + 1) as u32);
                     self.a.mov_ri32(Reg::Rdx, EXIT_CONTINUE as u32);
+                    self.a.jmp(self.exit_lbl);
+                }
+                ColdStub::LdarMiss {
+                    lbl,
+                    merge,
+                    idx,
+                    retired_before,
+                    size,
+                    cache,
+                } => {
+                    self.a.bind(lbl);
+                    cache.emit_flush_snapshot(self.a);
+                    self.a.mov_ri32(Reg::Rcx, size as u32);
+                    self.emit_call_tramp(self.tramp.ldar_miss, Reg::Rax);
+                    let fault_lbl = self.a.label();
+                    self.a.test_rr(true, Reg::Rax, Reg::Rax);
+                    self.a.jcc_short(Cc::Ne, fault_lbl);
+                    self.a.mov_rr(true, Reg::Rax, Reg::Rcx);
+                    self.a.jmp(merge);
+                    self.a.bind(fault_lbl);
+                    self.emit_insn_pc(Reg::Rax, idx);
+                    self.a.mov_ri32(Reg::Rcx, (retired_before + 1) as u32);
+                    self.a.mov_ri32(Reg::Rdx, EXIT_FAULT as u32);
                     self.a.jmp(self.exit_lbl);
                 }
                 ColdStub::StlrMiss {
