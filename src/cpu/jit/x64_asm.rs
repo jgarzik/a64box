@@ -729,6 +729,57 @@ impl Asm {
         self.shift_cl(wide, 1, dst);
     }
 
+    /// Emits a 3-byte VEX prefix (`0xC4`).
+    /// `mmmmm`: `1`=`0F`, `2`=`0F38`, `3`=`0F3A`.
+    /// `pp`: `0`=none, `1`=`66`, `2`=`F3`, `3`=`F2`.
+    #[inline]
+    fn vex3(&mut self, wide: bool, mmmmm: u8, pp: u8, reg: Reg, rm: Reg, vvvv: u8) {
+        let r = (!reg.hi()) & 1;
+        let x = 1u8; // no SIB index
+        let b = (!rm.hi()) & 1;
+        let w = u8::from(wide);
+        let v = (!vvvv) & 0x0f;
+        self.u8(0xc4);
+        self.u8((r << 7) | (x << 6) | (b << 5) | (mmmmm & 0x1f));
+        self.u8((w << 7) | (v << 3) | (pp & 3));
+    }
+
+    /// BMI2 `shlx dst, src, cnt` (`dst = src << (cnt & mask)`, preserves flags).
+    pub fn shlx(&mut self, wide: bool, dst: Reg, src: Reg, cnt: Reg) {
+        self.vex3(wide, 2, 1, dst, src, cnt.code());
+        self.u8(0xf7);
+        self.modrm_rr(dst.code(), src);
+    }
+
+    /// BMI2 `shrx dst, src, cnt` (`dst = src >> (cnt & mask)`, logical, preserves flags).
+    pub fn shrx(&mut self, wide: bool, dst: Reg, src: Reg, cnt: Reg) {
+        self.vex3(wide, 2, 3, dst, src, cnt.code());
+        self.u8(0xf7);
+        self.modrm_rr(dst.code(), src);
+    }
+
+    /// BMI2 `sarx dst, src, cnt` (`dst = src >> (cnt & mask)`, arithmetic, preserves flags).
+    pub fn sarx(&mut self, wide: bool, dst: Reg, src: Reg, cnt: Reg) {
+        self.vex3(wide, 2, 2, dst, src, cnt.code());
+        self.u8(0xf7);
+        self.modrm_rr(dst.code(), src);
+    }
+
+    /// BMI2 `rorx dst, src, imm8` (`dst = src.rotate_right(imm8)`, preserves flags).
+    pub fn rorx(&mut self, wide: bool, dst: Reg, src: Reg, amt: u8) {
+        self.vex3(wide, 3, 3, dst, src, 0);
+        self.u8(0xf0);
+        self.modrm_rr(dst.code(), src);
+        self.u8(amt);
+    }
+
+    /// BMI1 `andn dst, src1, src2` (`dst = (!src1) & src2`).
+    pub fn andn(&mut self, wide: bool, dst: Reg, src1: Reg, src2: Reg) {
+        self.vex3(wide, 2, 0, dst, src2, src1.code());
+        self.u8(0xf2);
+        self.modrm_rr(dst.code(), src2);
+    }
+
     pub fn lzcnt(&mut self, wide: bool, dst: Reg, src: Reg) {
         self.u8(0xf3);
         self.rex_rr(wide, dst, src);
@@ -899,6 +950,31 @@ mod tests {
                 0xf3, 0x0f, 0x7f, 0x04, 0x24, // movdqu [rsp], xmm0
                 0xf3, 0x44, 0x0f, 0x6f, 0x84, 0x24, 0x80, 0x00, 0x00,
                 0x00, // movdqu xmm8, [rsp+0x80]
+            ]
+        );
+    }
+
+    #[test]
+    fn encodes_bmi1_and_bmi2_vex3() {
+        let mut a = Asm::default();
+        // shlx r10, r8, r9  -> c4 42 b1 f7 d0
+        a.shlx(true, Reg::R10, Reg::R8, Reg::R9);
+        // shrx eax, r13d, ecx -> c4 c2 73 f7 c5
+        a.shrx(false, Reg::Rax, Reg::R13, Reg::Rcx);
+        // sarx r8, r9, r10 -> c4 42 aa f7 c1
+        a.sarx(true, Reg::R8, Reg::R9, Reg::R10);
+        // rorx r11, r13, 17 -> c4 43 fb f0 dd 11
+        a.rorx(true, Reg::R11, Reg::R13, 17);
+        // andn r8, r9, r10 -> c4 42 b0 f2 c2
+        a.andn(true, Reg::R8, Reg::R9, Reg::R10);
+        assert_eq!(
+            a.finish(),
+            &[
+                0xc4, 0x42, 0xb1, 0xf7, 0xd0, // shlx r10, r8, r9
+                0xc4, 0xc2, 0x73, 0xf7, 0xc5, // shrx eax, r13d, ecx
+                0xc4, 0x42, 0xaa, 0xf7, 0xc1, // sarx r8, r9, r10
+                0xc4, 0x43, 0xfb, 0xf0, 0xdd, 0x11, // rorx r11, r13, 17
+                0xc4, 0x42, 0xb0, 0xf2, 0xc2, // andn r8, r9, r10
             ]
         );
     }

@@ -858,18 +858,18 @@ impl RegCache {
     }
 
     #[inline]
-    fn has_empty(&self, avoid: Option<usize>) -> bool {
+    fn has_empty(&self, avoid_mask: u8) -> bool {
         self.slots[..self.cap()]
             .iter()
             .enumerate()
-            .any(|(i, s)| s.is_empty() && Some(i) != avoid)
+            .any(|(i, s)| s.is_empty() && (avoid_mask & (1u8 << i)) == 0)
     }
 
     fn alloc_slot(
         &mut self,
         a: &mut Asm,
         guest: u8,
-        avoid: Option<usize>,
+        avoid_mask: u8,
         live_after: u32,
         blk_rw: &[(u32, u32)],
         next_rel: usize,
@@ -883,7 +883,7 @@ impl RegCache {
         let empty = self.slots[..cap]
             .iter()
             .enumerate()
-            .find(|&(i, s)| s.is_empty() && Some(i) != avoid)
+            .find(|&(i, s)| s.is_empty() && (avoid_mask & (1u8 << i)) == 0)
             .map(|(i, _)| i);
         let idx = match empty {
             Some(i) => i,
@@ -894,7 +894,9 @@ impl RegCache {
                 let dead = self.slots[..cap]
                     .iter()
                     .enumerate()
-                    .filter(|&(i, s)| Some(i) != avoid && (live_after & gpr_bit(s.guest)) == 0)
+                    .filter(|&(i, s)| {
+                        (avoid_mask & (1u8 << i)) == 0 && (live_after & gpr_bit(s.guest)) == 0
+                    })
                     .max_by_key(|&(_, s)| (!s.dirty, tick.wrapping_sub(s.age)))
                     .map(|(i, _)| i);
                 match dead {
@@ -908,7 +910,7 @@ impl RegCache {
                         self.slots[..cap]
                             .iter()
                             .enumerate()
-                            .filter(|&(i, _)| Some(i) != avoid)
+                            .filter(|&(i, _)| (avoid_mask & (1u8 << i)) == 0)
                             .max_by_key(|&(i, s)| (dist[i], !s.dirty, tick.wrapping_sub(s.age)))
                             .map(|(i, _)| i)
                             .unwrap()
@@ -933,19 +935,21 @@ impl RegCache {
     /// instruction while every evictable cached slot *is* live, so bypassing
     /// directly to/from `Cpu` avoids evicting a live register.
     #[inline]
-    fn should_bypass(&self, guest: u8, avoid: Option<usize>, live_after: u32) -> bool {
-        if (live_after & gpr_bit(guest)) != 0 || self.has_empty(avoid) {
+    fn should_bypass(&self, guest: u8, avoid_mask: u8, live_after: u32) -> bool {
+        if (live_after & gpr_bit(guest)) != 0 || self.has_empty(avoid_mask) {
             return false;
         }
         let cap = self.cap();
-        (0..cap).all(|i| Some(i) == avoid || (live_after & gpr_bit(self.slots[i].guest)) != 0)
+        (0..cap).all(|i| {
+            (avoid_mask & (1u8 << i)) != 0 || (live_after & gpr_bit(self.slots[i].guest)) != 0
+        })
     }
 
     fn get(
         &mut self,
         a: &mut Asm,
         guest: u8,
-        avoid: Option<usize>,
+        avoid_mask: u8,
         live_after: u32,
         blk_rw: &[(u32, u32)],
         next_rel: usize,
@@ -955,7 +959,7 @@ impl RegCache {
             self.slots[i].age = self.tick;
             return (i, CACHE_REGS[i]);
         }
-        let i = self.alloc_slot(a, guest, avoid, live_after, blk_rw, next_rel);
+        let i = self.alloc_slot(a, guest, avoid_mask, live_after, blk_rw, next_rel);
         a.mov_rm(true, CACHE_REGS[i], CPU_REG, gpr_off(guest));
         (i, CACHE_REGS[i])
     }
@@ -969,11 +973,11 @@ impl RegCache {
         blk_rw: &[(u32, u32)],
         next_rel: usize,
     ) {
-        if self.find(guest).is_none() && self.should_bypass(guest, None, live_after) {
+        if self.find(guest).is_none() && self.should_bypass(guest, 0, live_after) {
             a.mov_mr(true, CPU_REG, gpr_off(guest), src);
             return;
         }
-        let i = self.alloc_slot(a, guest, None, live_after, blk_rw, next_rel);
+        let i = self.alloc_slot(a, guest, 0, live_after, blk_rw, next_rel);
         a.mov_rr(true, CACHE_REGS[i], src);
         self.slots[i].dirty = true;
     }
@@ -1644,28 +1648,87 @@ impl T1Env<'_> {
         (self.live_after[rel], rel + 1)
     }
 
-    fn read_zr_into(&mut self, r: u8, dst: Reg, avoid: Option<usize>) {
+    /// Returns `(slot_mask, host_reg)` for guest GPR `r` (31 = XZR), loading into
+    /// `CACHE_REGS` or `scratch` directly without an extra register-to-register copy.
+    fn read_zr_reg(&mut self, r: u8, scratch: Reg, avoid_mask: u8) -> (u8, Reg) {
         if r == 31 {
-            self.a.mov_ri64(dst, 0);
-        } else if let Some(i) = self.cache.find(r) {
+            self.a.mov_ri64(scratch, 0);
+            return (0, scratch);
+        }
+        if let Some(i) = self.cache.find(r) {
             self.cache.tick = self.cache.tick.wrapping_add(1);
             self.cache.slots[i].age = self.cache.tick;
-            self.a.mov_rr(true, dst, CACHE_REGS[i]);
+            return (1u8 << i, CACHE_REGS[i]);
+        }
+        let (live, next_rel) = self.cur_live_and_next();
+        if self.cache.should_bypass(r, avoid_mask, live) {
+            self.a.mov_rm(true, scratch, CPU_REG, gpr_off(r));
+            (0, scratch)
         } else {
-            let (live, next_rel) = self.cur_live_and_next();
-            if self.cache.should_bypass(r, avoid, live) {
-                self.a.mov_rm(true, dst, CPU_REG, gpr_off(r));
-            } else {
-                let (_, h) = self.cache.get(
-                    self.a,
-                    r,
-                    avoid,
-                    live,
-                    &self.blk_rw[..self.blk_len],
-                    next_rel,
-                );
-                self.a.mov_rr(true, dst, h);
-            }
+            let (i, h) = self.cache.get(
+                self.a,
+                r,
+                avoid_mask,
+                live,
+                &self.blk_rw[..self.blk_len],
+                next_rel,
+            );
+            (1u8 << i, h)
+        }
+    }
+
+    /// Returns `(slot_mask, host_reg)` for guest GPR `r` (31 = SP -> `SP_REG`).
+    fn read_sp_reg(&mut self, r: u8, scratch: Reg, avoid_mask: u8) -> (u8, Reg) {
+        if r == 31 {
+            return (0, SP_REG);
+        }
+        self.read_zr_reg(r, scratch, avoid_mask)
+    }
+
+    /// Allocates a destination host register for `rd < 31` directly in `CACHE_REGS`
+    /// (or returns `(None, scratch)` when bypassing a dead write).
+    fn alloc_dst_zr(&mut self, rd: u8, scratch: Reg, avoid_mask: u8) -> (Option<usize>, Reg) {
+        if rd >= 31 {
+            return (None, scratch);
+        }
+        if let Some(i) = self.cache.find(rd) {
+            self.cache.tick = self.cache.tick.wrapping_add(1);
+            self.cache.slots[i].age = self.cache.tick;
+            return (Some(i), CACHE_REGS[i]);
+        }
+        let (live, next_rel) = self.cur_live_and_next();
+        if self.cache.should_bypass(rd, avoid_mask, live) {
+            (None, scratch)
+        } else {
+            let i = self.cache.alloc_slot(
+                self.a,
+                rd,
+                avoid_mask,
+                live,
+                &self.blk_rw[..self.blk_len],
+                next_rel,
+            );
+            (Some(i), CACHE_REGS[i])
+        }
+    }
+
+    #[inline]
+    fn commit_dst_zr(&mut self, rd: u8, slot: Option<usize>, reg: Reg) {
+        if rd >= 31 {
+            return;
+        }
+        if let Some(i) = slot {
+            self.cache.slots[i].dirty = true;
+        } else {
+            self.a.mov_mr(true, CPU_REG, gpr_off(rd), reg);
+        }
+    }
+
+    fn read_zr_into(&mut self, r: u8, dst: Reg, avoid: Option<usize>) {
+        let avoid_mask = avoid.map_or(0, |i| 1u8 << i);
+        let (_, h) = self.read_zr_reg(r, dst, avoid_mask);
+        if h != dst {
+            self.a.mov_rr(true, dst, h);
         }
     }
 
@@ -1674,26 +1737,7 @@ impl T1Env<'_> {
             self.a.mov_rr(true, dst, SP_REG);
             return;
         }
-        if let Some(i) = self.cache.find(r) {
-            self.cache.tick = self.cache.tick.wrapping_add(1);
-            self.cache.slots[i].age = self.cache.tick;
-            self.a.mov_rr(true, dst, CACHE_REGS[i]);
-        } else {
-            let (live, next_rel) = self.cur_live_and_next();
-            if self.cache.should_bypass(r, avoid, live) {
-                self.a.mov_rm(true, dst, CPU_REG, gpr_off(r));
-            } else {
-                let (_, h) = self.cache.get(
-                    self.a,
-                    r,
-                    avoid,
-                    live,
-                    &self.blk_rw[..self.blk_len],
-                    next_rel,
-                );
-                self.a.mov_rr(true, dst, h);
-            }
-        }
+        self.read_zr_into(r, dst, avoid);
     }
 
     #[inline]
@@ -1909,10 +1953,20 @@ impl T1Env<'_> {
                 imm,
                 ..
             } => {
-                self.read_sp_into(rn, Reg::Rax, None);
                 if rd == 31 && sub {
-                    self.a.cmp_ri(wide, Reg::Rax, imm as i32);
+                    let (_, r_rn) = self.read_sp_reg(rn, Reg::Rax, 0);
+                    self.a.cmp_ri(wide, r_rn, imm as i32);
+                } else if rd < 31 && rd == rn {
+                    let (b_rn, r_rn) = self.read_zr_reg(rn, Reg::Rax, 0);
+                    if sub {
+                        self.a.sub_ri(wide, r_rn, imm as i32);
+                    } else {
+                        self.a.add_ri(wide, r_rn, imm as i32);
+                    }
+                    let slot = (b_rn != 0).then(|| b_rn.trailing_zeros() as usize);
+                    self.commit_dst_zr(rd, slot, r_rn);
                 } else {
+                    self.read_sp_into(rn, Reg::Rax, None);
                     if sub {
                         self.a.sub_ri(wide, Reg::Rax, imm as i32);
                     } else {
@@ -1933,19 +1987,35 @@ impl T1Env<'_> {
                 amount,
                 ..
             } => {
-                self.read_zr_into(rn, Reg::Rax, None);
-                self.read_zr_into(rm, Reg::Rcx, None);
-                self.emit_shift_imm(Reg::Rcx, shift, amount, wide);
-                if rd == 31 && sub {
-                    self.a.cmp_rr(wide, Reg::Rax, Reg::Rcx);
-                } else {
+                if amount == 0 && rd == 31 && sub {
+                    let (b_rn, r_rn) = self.read_zr_reg(rn, Reg::Rax, 0);
+                    let (_, r_rm) = self.read_zr_reg(rm, Reg::Rcx, b_rn);
+                    self.a.cmp_rr(wide, r_rn, r_rm);
+                } else if amount == 0 && rd < 31 && rd == rn {
+                    let (b_rn, r_rn) = self.read_zr_reg(rn, Reg::Rax, 0);
+                    let (_, r_rm) = self.read_zr_reg(rm, Reg::Rcx, b_rn);
                     if sub {
-                        self.a.sub_rr(wide, Reg::Rax, Reg::Rcx);
+                        self.a.sub_rr(wide, r_rn, r_rm);
                     } else {
-                        self.a.add_rr(wide, Reg::Rax, Reg::Rcx);
+                        self.a.add_rr(wide, r_rn, r_rm);
                     }
-                    if rd < 31 {
-                        self.write_zr(rd, Reg::Rax);
+                    let slot = (b_rn != 0).then(|| b_rn.trailing_zeros() as usize);
+                    self.commit_dst_zr(rd, slot, r_rn);
+                } else {
+                    self.read_zr_into(rn, Reg::Rax, None);
+                    self.read_zr_into(rm, Reg::Rcx, None);
+                    self.emit_shift_imm(Reg::Rcx, shift, amount, wide);
+                    if rd == 31 && sub {
+                        self.a.cmp_rr(wide, Reg::Rax, Reg::Rcx);
+                    } else {
+                        if sub {
+                            self.a.sub_rr(wide, Reg::Rax, Reg::Rcx);
+                        } else {
+                            self.a.add_rr(wide, Reg::Rax, Reg::Rcx);
+                        }
+                        if rd < 31 {
+                            self.write_zr(rd, Reg::Rax);
+                        }
                     }
                 }
             }
@@ -2000,22 +2070,34 @@ impl T1Env<'_> {
                 amount,
                 ..
             } => {
-                self.read_zr_into(rn, Reg::Rax, None);
-                self.read_zr_into(rm, Reg::Rcx, None);
-                self.emit_shift_imm(Reg::Rcx, shift, amount, wide);
-                if invert {
-                    self.a.not(wide, Reg::Rcx);
-                }
-                if rd == 31 && op == Logic::And {
-                    self.a.test_rr(wide, Reg::Rax, Reg::Rcx);
+                if amount == 0 && !invert && rd == 31 && op == Logic::And {
+                    let (b_rn, r_rn) = self.read_zr_reg(rn, Reg::Rax, 0);
+                    let (_, r_rm) = self.read_zr_reg(rm, Reg::Rcx, b_rn);
+                    self.a.test_rr(wide, r_rn, r_rm);
+                } else if amount == 0 && invert && op == Logic::And {
+                    let (b_rn, r_rn) = self.read_zr_reg(rn, Reg::Rax, 0);
+                    let (b_rm, r_rm) = self.read_zr_reg(rm, Reg::Rcx, b_rn);
+                    let (s_rd, r_rd) = self.alloc_dst_zr(rd, Reg::Rax, b_rn | b_rm);
+                    self.a.andn(wide, r_rd, r_rm, r_rn);
+                    self.commit_dst_zr(rd, s_rd, r_rd);
                 } else {
-                    match op {
-                        Logic::And => self.a.and_rr(wide, Reg::Rax, Reg::Rcx),
-                        Logic::Orr => self.a.or_rr(wide, Reg::Rax, Reg::Rcx),
-                        Logic::Eor => self.a.xor_rr(wide, Reg::Rax, Reg::Rcx),
+                    self.read_zr_into(rn, Reg::Rax, None);
+                    self.read_zr_into(rm, Reg::Rcx, None);
+                    self.emit_shift_imm(Reg::Rcx, shift, amount, wide);
+                    if invert {
+                        self.a.not(wide, Reg::Rcx);
                     }
-                    if rd < 31 {
-                        self.write_zr(rd, Reg::Rax);
+                    if rd == 31 && op == Logic::And {
+                        self.a.test_rr(wide, Reg::Rax, Reg::Rcx);
+                    } else {
+                        match op {
+                            Logic::And => self.a.and_rr(wide, Reg::Rax, Reg::Rcx),
+                            Logic::Orr => self.a.or_rr(wide, Reg::Rax, Reg::Rcx),
+                            Logic::Eor => self.a.xor_rr(wide, Reg::Rax, Reg::Rcx),
+                        }
+                        if rd < 31 {
+                            self.write_zr(rd, Reg::Rax);
+                        }
                     }
                 }
             }
@@ -2319,14 +2401,14 @@ impl T1Env<'_> {
     ) -> WritebackKind {
         match address {
             Address::Immediate { offset, index } => {
-                if rn == 31
-                    && matches!(index, Index::Offset)
-                    && (!self.sp_align() || self.sp_aligned_known)
+                if matches!(index, Index::Offset)
+                    && (rn < 31 || !self.sp_align() || self.sp_aligned_known)
                 {
+                    let (_, base_reg) = self.read_sp_reg(rn, Reg::Rdx, 0);
                     if offset != 0 {
-                        self.a.lea(Reg::Rdx, SP_REG, offset);
-                    } else {
-                        self.a.mov_rr(true, Reg::Rdx, SP_REG);
+                        self.a.lea(Reg::Rdx, base_reg, offset);
+                    } else if base_reg != Reg::Rdx {
+                        self.a.mov_rr(true, Reg::Rdx, base_reg);
                     }
                     return WritebackKind::None;
                 }
@@ -2399,6 +2481,38 @@ impl T1Env<'_> {
                     }
                     return false;
                 }
+                if !flags && wide && rd < 31 && rd != rn {
+                    let (b_rn, r_rn) = self.read_sp_reg(rn, Reg::Rax, 0);
+                    let (s_rd, r_rd) = self.alloc_dst_zr(rd, Reg::Rax, b_rn);
+                    let disp = if sub { -(imm as i32) } else { imm as i32 };
+                    if disp == 0 {
+                        self.a.mov_rr(true, r_rd, r_rn);
+                    } else {
+                        self.a.lea(r_rd, r_rn, disp);
+                    }
+                    self.commit_dst_zr(rd, s_rd, r_rd);
+                    return false;
+                }
+                if rd < 31 && rd == rn {
+                    let (b_rn, r_rn) = self.read_zr_reg(rn, Reg::Rax, 0);
+                    if sub {
+                        self.a.sub_ri(wide, r_rn, imm as i32);
+                    } else {
+                        self.a.add_ri(wide, r_rn, imm as i32);
+                    }
+                    let slot = (b_rn != 0).then(|| b_rn.trailing_zeros() as usize);
+                    self.commit_dst_zr(rd, slot, r_rn);
+                    if flags {
+                        self.emit_pack_eflags(if sub { FlagsKind::Sub } else { FlagsKind::Add });
+                    }
+                    return false;
+                }
+                if flags && rd == 31 && sub {
+                    let (_, r_rn) = self.read_sp_reg(rn, Reg::Rax, 0);
+                    self.a.cmp_ri(wide, r_rn, imm as i32);
+                    self.emit_pack_eflags(FlagsKind::Sub);
+                    return false;
+                }
                 self.read_sp_into(rn, Reg::Rax, None);
                 if sub {
                     self.a.sub_ri(wide, Reg::Rax, imm as i32);
@@ -2429,6 +2543,44 @@ impl T1Env<'_> {
                 shift,
                 amount,
             } => {
+                if !flags
+                    && wide
+                    && !sub
+                    && shift == Shift::Lsl
+                    && amount <= 3
+                    && rn < 31
+                    && rm < 31
+                    && rd < 31
+                {
+                    let (b_rn, r_rn) = self.read_zr_reg(rn, Reg::Rax, 0);
+                    let (b_rm, r_rm) = self.read_zr_reg(rm, Reg::Rcx, b_rn);
+                    let (s_rd, r_rd) = self.alloc_dst_zr(rd, Reg::Rax, b_rn | b_rm);
+                    self.a.lea_sib(r_rd, r_rn, r_rm, 1u8 << amount, 0);
+                    self.commit_dst_zr(rd, s_rd, r_rd);
+                    return false;
+                }
+                if amount == 0 && rd < 31 && rd == rn {
+                    let (b_rn, r_rn) = self.read_zr_reg(rn, Reg::Rax, 0);
+                    let (_, r_rm) = self.read_zr_reg(rm, Reg::Rcx, b_rn);
+                    if sub {
+                        self.a.sub_rr(wide, r_rn, r_rm);
+                    } else {
+                        self.a.add_rr(wide, r_rn, r_rm);
+                    }
+                    let slot = (b_rn != 0).then(|| b_rn.trailing_zeros() as usize);
+                    self.commit_dst_zr(rd, slot, r_rn);
+                    if flags {
+                        self.emit_pack_eflags(if sub { FlagsKind::Sub } else { FlagsKind::Add });
+                    }
+                    return false;
+                }
+                if flags && amount == 0 && rd == 31 && sub {
+                    let (b_rn, r_rn) = self.read_zr_reg(rn, Reg::Rax, 0);
+                    let (_, r_rm) = self.read_zr_reg(rm, Reg::Rcx, b_rn);
+                    self.a.cmp_rr(wide, r_rn, r_rm);
+                    self.emit_pack_eflags(FlagsKind::Sub);
+                    return false;
+                }
                 self.read_zr_into(rn, Reg::Rax, None);
                 self.read_zr_into(rm, Reg::Rcx, None);
                 self.emit_shift_imm(Reg::Rcx, shift, amount, wide);
@@ -2521,6 +2673,57 @@ impl T1Env<'_> {
                 shift,
                 amount,
             } => {
+                // `MOV rd, rm` alias (`ORR rd, xzr, rm` with zero shift).
+                if op == Logic::Orr && !invert && !flags && rn == 31 && amount == 0 {
+                    if rd == 31 {
+                        return false;
+                    }
+                    if rm == 31 {
+                        let (s_rd, r_rd) = self.alloc_dst_zr(rd, Reg::Rax, 0);
+                        self.a.mov_ri64(r_rd, 0);
+                        self.commit_dst_zr(rd, s_rd, r_rd);
+                        return false;
+                    }
+                    let (b_rm, r_rm) = self.read_zr_reg(rm, Reg::Rax, 0);
+                    let (s_rd, r_rd) = self.alloc_dst_zr(rd, Reg::Rax, b_rm);
+                    self.a.mov_rr(wide, r_rd, r_rm);
+                    self.commit_dst_zr(rd, s_rd, r_rd);
+                    return false;
+                }
+                // BMI1 `ANDN` for `BIC`/`BICS` with zero shift.
+                if op == Logic::And && invert && amount == 0 {
+                    let (b_rn, r_rn) = self.read_zr_reg(rn, Reg::Rax, 0);
+                    let (b_rm, r_rm) = self.read_zr_reg(rm, Reg::Rcx, b_rn);
+                    let (s_rd, r_rd) = self.alloc_dst_zr(rd, Reg::Rax, b_rn | b_rm);
+                    self.a.andn(wide, r_rd, r_rm, r_rn);
+                    self.commit_dst_zr(rd, s_rd, r_rd);
+                    if flags {
+                        self.emit_pack_eflags(FlagsKind::Logic);
+                    }
+                    return false;
+                }
+                if !invert && amount == 0 && rd < 31 && rd == rn {
+                    let (b_rn, r_rn) = self.read_zr_reg(rn, Reg::Rax, 0);
+                    let (_, r_rm) = self.read_zr_reg(rm, Reg::Rcx, b_rn);
+                    match op {
+                        Logic::And => self.a.and_rr(wide, r_rn, r_rm),
+                        Logic::Orr => self.a.or_rr(wide, r_rn, r_rm),
+                        Logic::Eor => self.a.xor_rr(wide, r_rn, r_rm),
+                    }
+                    let slot = (b_rn != 0).then(|| b_rn.trailing_zeros() as usize);
+                    self.commit_dst_zr(rd, slot, r_rn);
+                    if flags {
+                        self.emit_pack_eflags(FlagsKind::Logic);
+                    }
+                    return false;
+                }
+                if flags && !invert && amount == 0 && rd == 31 && op == Logic::And {
+                    let (b_rn, r_rn) = self.read_zr_reg(rn, Reg::Rax, 0);
+                    let (_, r_rm) = self.read_zr_reg(rm, Reg::Rcx, b_rn);
+                    self.a.test_rr(wide, r_rn, r_rm);
+                    self.emit_pack_eflags(FlagsKind::Logic);
+                    return false;
+                }
                 self.read_zr_into(rn, Reg::Rax, None);
                 self.read_zr_into(rm, Reg::Rcx, None);
                 self.emit_shift_imm(Reg::Rcx, shift, amount, wide);
@@ -2544,16 +2747,25 @@ impl T1Env<'_> {
                 imm,
                 shift,
             } => {
+                if rd == 31 {
+                    return false;
+                }
                 let shifted = (imm as u64) << shift;
                 match op {
-                    MoveWide::Zero => self.a.mov_ri64(Reg::Rax, shifted),
+                    MoveWide::Zero => {
+                        let (s_rd, r_rd) = self.alloc_dst_zr(rd, Reg::Rax, 0);
+                        self.a.mov_ri64(r_rd, shifted);
+                        self.commit_dst_zr(rd, s_rd, r_rd);
+                    }
                     MoveWide::Inverted => {
                         let val = if wide {
                             !shifted
                         } else {
                             (!shifted) & 0xffff_ffff
                         };
-                        self.a.mov_ri64(Reg::Rax, val);
+                        let (s_rd, r_rd) = self.alloc_dst_zr(rd, Reg::Rax, 0);
+                        self.a.mov_ri64(r_rd, val);
+                        self.commit_dst_zr(rd, s_rd, r_rd);
                     }
                     MoveWide::Keep => {
                         self.read_zr_into(rd, Reg::Rax, None);
@@ -2565,9 +2777,9 @@ impl T1Env<'_> {
                             self.a.mov_ri64(Reg::Rcx, shifted);
                             self.a.or_rr(true, Reg::Rax, Reg::Rcx);
                         }
+                        self.write_zr(rd, Reg::Rax);
                     }
                 }
-                self.write_zr(rd, Reg::Rax);
             }
             Insn::Adr { rd, page, offset } => {
                 self.emit_insn_pc(Reg::Rax, idx);
@@ -2602,20 +2814,25 @@ impl T1Env<'_> {
                 rm,
                 lsb,
             } => {
+                if rd == 31 {
+                    return false;
+                }
                 if lsb == 0 {
-                    self.read_zr_into(rm, Reg::Rax, None);
-                    if !wide {
-                        self.a.mov_rr(false, Reg::Rax, Reg::Rax);
-                    }
+                    let (b_rm, r_rm) = self.read_zr_reg(rm, Reg::Rax, 0);
+                    let (s_rd, r_rd) = self.alloc_dst_zr(rd, Reg::Rax, b_rm);
+                    self.a.mov_rr(wide, r_rd, r_rm);
+                    self.commit_dst_zr(rd, s_rd, r_rd);
                 } else if rn == rm {
-                    self.read_zr_into(rm, Reg::Rax, None);
-                    self.a.ror_ri(wide, Reg::Rax, lsb);
+                    let (b_rm, r_rm) = self.read_zr_reg(rm, Reg::Rax, 0);
+                    let (s_rd, r_rd) = self.alloc_dst_zr(rd, Reg::Rax, b_rm);
+                    self.a.rorx(wide, r_rd, r_rm, lsb);
+                    self.commit_dst_zr(rd, s_rd, r_rd);
                 } else {
                     self.read_zr_into(rm, Reg::Rax, None);
                     self.read_zr_into(rn, Reg::Rcx, None);
                     self.a.shrd_ri(wide, Reg::Rax, Reg::Rcx, lsb);
+                    self.write_zr(rd, Reg::Rax);
                 }
-                self.write_zr(rd, Reg::Rax);
             }
             Insn::CondSelect {
                 wide,
@@ -2870,10 +3087,10 @@ impl T1Env<'_> {
                 rt,
                 offset,
             } => {
-                self.read_zr_into(rt, Reg::Rax, None);
+                let (_, r_rt) = self.read_zr_reg(rt, Reg::Rax, 0);
                 self.cache.flush_dirty(self.a);
                 let taken_lbl = self.a.label();
-                self.a.test_rr(wide, Reg::Rax, Reg::Rax);
+                self.a.test_rr(wide, r_rt, r_rt);
                 self.a.jcc(if nonzero { Cc::Ne } else { Cc::E }, taken_lbl);
                 let fall = (idx + 1 < 1024).then_some(idx + 1);
                 self.emit_edge_to(idx, fall, idx + 1, block_insns);
@@ -2887,10 +3104,10 @@ impl T1Env<'_> {
                 rt,
                 offset,
             } => {
-                self.read_zr_into(rt, Reg::Rax, None);
+                let (_, r_rt) = self.read_zr_reg(rt, Reg::Rax, 0);
                 self.cache.flush_dirty(self.a);
                 let taken_lbl = self.a.label();
-                self.a.bt_ri(bit >= 32, Reg::Rax, bit);
+                self.a.bt_ri(bit >= 32, r_rt, bit);
                 self.a.jcc(if nonzero { Cc::B } else { Cc::Ae }, taken_lbl);
                 let fall = (idx + 1 < 1024).then_some(idx + 1);
                 self.emit_edge_to(idx, fall, idx + 1, block_insns);
@@ -3177,15 +3394,29 @@ impl T1Env<'_> {
     fn emit_binary(&mut self, wide: bool, op: Binary, rd: u8, rn: u8, rm: u8) {
         match op {
             Binary::Shift(s) => {
-                self.read_zr_into(rn, Reg::Rax, None);
-                self.read_zr_into(rm, Reg::Rcx, None);
-                match s {
-                    Shift::Lsl => self.a.shl_cl(wide, Reg::Rax),
-                    Shift::Lsr => self.a.shr_cl(wide, Reg::Rax),
-                    Shift::Asr => self.a.sar_cl(wide, Reg::Rax),
-                    Shift::Ror => self.a.ror_cl(wide, Reg::Rax),
+                if rd == 31 {
+                    return;
                 }
-                self.write_zr(rd, Reg::Rax);
+                match s {
+                    Shift::Lsl | Shift::Lsr | Shift::Asr => {
+                        let (b_rn, r_rn) = self.read_zr_reg(rn, Reg::Rax, 0);
+                        let (b_rm, r_rm) = self.read_zr_reg(rm, Reg::Rcx, b_rn);
+                        let (s_rd, r_rd) = self.alloc_dst_zr(rd, Reg::Rax, b_rn | b_rm);
+                        match s {
+                            Shift::Lsl => self.a.shlx(wide, r_rd, r_rn, r_rm),
+                            Shift::Lsr => self.a.shrx(wide, r_rd, r_rn, r_rm),
+                            Shift::Asr => self.a.sarx(wide, r_rd, r_rn, r_rm),
+                            Shift::Ror => unreachable!(),
+                        }
+                        self.commit_dst_zr(rd, s_rd, r_rd);
+                    }
+                    Shift::Ror => {
+                        self.read_zr_into(rn, Reg::Rax, None);
+                        self.read_zr_into(rm, Reg::Rcx, None);
+                        self.a.ror_cl(wide, Reg::Rax);
+                        self.write_zr(rd, Reg::Rax);
+                    }
+                }
             }
             Binary::Udiv => {
                 self.read_zr_into(rn, Reg::Rax, None);
@@ -3291,14 +3522,8 @@ impl T1Env<'_> {
             let (live, next_rel) = self.cur_live_and_next();
             for r in sources {
                 if r != 31 {
-                    self.cache.get(
-                        self.a,
-                        r,
-                        None,
-                        live,
-                        &self.blk_rw[..self.blk_len],
-                        next_rel,
-                    );
+                    self.cache
+                        .get(self.a, r, 0, live, &self.blk_rw[..self.blk_len], next_rel);
                 }
             }
         }

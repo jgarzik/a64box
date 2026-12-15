@@ -4579,4 +4579,52 @@ mod tests {
         };
         assert_eq!(run(JitMode::T1Sync), run(JitMode::Off));
     }
+
+    #[test]
+    fn t1_direct_cache_bmi1_bmi2_and_lea_match_t0() {
+        // Exercises direct-in-cache T1 lowering (MOV, LEA for ADD/SUB imm and
+        // ADD+LSL 0..3, in-place ALU, BMI1 ANDN for BIC/BICS, BMI2 SHLX/SHRX/SARX/RORX,
+        // and direct CMP/TST/CBZ/TBZ) for both 64-bit and 32-bit widths against T0.
+        let program = [
+            0xaa01_03e5, // mov x5, x1                 (ORR xzr -> direct mov)
+            0x2a02_03e6, // mov w6, w2                 (32-bit zero-ext mov)
+            0x9100_4427, // add x7, x1, #0x11          (LEA disp > 0)
+            0xd100_1c48, // sub x8, x2, #7             (LEA disp < 0)
+            0x8b02_0c29, // add x9, x1, x2, lsl #3     (LEA SIB scale=8)
+            0x8b03_04e7, // add x7, x7, x3, lsl #1     (LEA SIB scale=2)
+            0x8a23_002a, // bic x10, x1, x3            (BMI1 ANDN 64-bit)
+            0x6a24_004b, // bics w11, w2, w4           (BMI1 ANDN 32-bit + flags)
+            0x9ac3_202c, // lslv x12, x1, x3           (BMI2 SHLX 64-bit)
+            0x1ac4_244d, // lsrv w13, w2, w4           (BMI2 SHRX 32-bit)
+            0x9ac3_282e, // asrv x14, x1, x3           (BMI2 SARX 64-bit)
+            0x93c2_444f, // ror x15, x2, #17           (BMI2 RORX 64-bit)
+            0x1381_2c30, // ror w16, w1, #11           (BMI2 RORX 32-bit)
+            0x8b05_00a5, // add x5, x5, x5             (in-place add)
+            0xca06_00e7, // eor x7, x7, x6             (in-place xor)
+            0xeb08_00ff, // cmp x7, x8                 (direct cmp)
+            0x9a89_b14a, // csel x10, x10, x9, lt      (uses cmp flags)
+            0xea0b_00df, // tst x6, x11                (direct tst)
+            0x5400_0040, // b.eq +8                    (uses tst flags)
+            0x9100_054a, // add x10, x10, #1
+            0x3620_004e, // tbz w14, #4, +8            (direct tbz)
+            0x9100_094a, // add x10, x10, #2
+            0xb500_004c, // cbnz x12, +8               (direct cbnz)
+            0x9100_114a, // add x10, x10, #4
+            0xd2b0_8000, // movz x0, #0x8400, lsl #16 (PSCI_SYSTEM_OFF)
+            0xf280_0100, // movk x0, #8
+            0xd400_0002, // hvc #0
+        ];
+        let run = |mode: JitMode| -> ([u64; 31], u8) {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.x[1] = 0xf0e1_d2c3_b4a5_9687;
+            cpu.x[2] = 0x8765_4321_fedc_ba98;
+            cpu.x[3] = 5;
+            cpu.x[4] = 9;
+            write_words(&board, 0x4000_0000, &program);
+            cpu.run(&board);
+            (cpu.x, cpu.nzcv)
+        };
+        assert_eq!(run(JitMode::T1Sync), run(JitMode::Off));
+    }
 }
