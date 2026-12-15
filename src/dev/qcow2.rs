@@ -1473,4 +1473,183 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn refcount_buf_and_backing_format_pure_unit() {
+        // Test set_refcount_in_buf across every supported refcount width (1..=64 bits).
+        for bits in [1u32, 2, 4, 8, 16, 32, 64] {
+            let mut buf = vec![0u8; 64];
+            let val = if bits == 1 { 1 } else { 3 };
+            set_refcount_in_buf(&mut buf, 0, bits, val);
+            set_refcount_in_buf(&mut buf, 3, bits, val);
+            // Clearing index 0 must leave index 3 intact.
+            set_refcount_in_buf(&mut buf, 0, bits, 0);
+            assert!(buf.iter().any(|&b| b != 0), "width {bits}: idx 3 cleared");
+            set_refcount_in_buf(&mut buf, 3, bits, 0);
+            assert!(buf.iter().all(|&b| b == 0), "width {bits}: residual bits");
+            // Out-of-bounds index must never panic.
+            set_refcount_in_buf(&mut buf, 10_000, bits, 1);
+        }
+
+        // Test parse_backing_format on synthetic QCOW2 header files via IoRing.
+        let dir = temp_dir("ext");
+        let mut ring = IoRing::new(8);
+        let p_empty = dir.join("empty.bin");
+        std::fs::write(&p_empty, vec![0u8; 256]).unwrap();
+        let f_empty = File::open(&p_empty).unwrap();
+        assert_eq!(
+            parse_backing_format(&mut ring, f_empty.as_raw_fd(), 104, 0, 256).unwrap(),
+            None
+        );
+
+        let mut hdr = vec![0u8; 256];
+        // Unknown extension skipped, followed by EXT_BACKING_FORMAT = "qcow2".
+        hdr[104..108].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+        hdr[108..112].copy_from_slice(&3u32.to_be_bytes()); // padded to 8 bytes
+        hdr[120..124].copy_from_slice(&EXT_BACKING_FORMAT.to_be_bytes());
+        hdr[124..128].copy_from_slice(&5u32.to_be_bytes());
+        hdr[128..133].copy_from_slice(b"qcow2");
+        let p_ok = dir.join("ok.bin");
+        std::fs::write(&p_ok, &hdr).unwrap();
+        let f_ok = File::open(&p_ok).unwrap();
+        assert_eq!(
+            parse_backing_format(&mut ring, f_ok.as_raw_fd(), 104, 0, 256)
+                .unwrap()
+                .as_deref(),
+            Some("qcow2")
+        );
+
+        // Truncated extension length beyond end_off must error cleanly.
+        let mut bad = vec![0u8; 128];
+        bad[104..108].copy_from_slice(&EXT_BACKING_FORMAT.to_be_bytes());
+        bad[108..112].copy_from_slice(&64u32.to_be_bytes());
+        let p_bad = dir.join("bad.bin");
+        std::fs::write(&p_bad, &bad).unwrap();
+        let f_bad = File::open(&p_bad).unwrap();
+        assert!(parse_backing_format(&mut ring, f_bad.as_raw_fd(), 104, 0, 128).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn three_level_backing_chain_cow_and_cross_cluster_io_match_qemu_img() {
+        if std::process::Command::new("qemu-img")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = temp_dir("chain3");
+        let base_raw = dir.join("base.raw");
+        let mid_qcow = dir.join("mid.qcow2");
+        let top_qcow = dir.join("top.qcow2");
+
+        // 512 KiB base raw filled with deterministic pattern.
+        let mut base = vec![0u8; 512 * 1024];
+        for (i, b) in base.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(31)) ^ (i >> 8)) as u8;
+        }
+        std::fs::write(&base_raw, &base).unwrap();
+
+        let status = std::process::Command::new("qemu-img")
+            .args([
+                "create",
+                "-f",
+                "qcow2",
+                "-b",
+                "base.raw",
+                "-F",
+                "raw",
+                mid_qcow.to_str().unwrap(),
+            ])
+            .status()
+            .expect("qemu-img required");
+        assert!(status.success());
+
+        // Write cluster 1 (64 KiB..128 KiB) into mid_qcow via armemu's Qcow2Disk.
+        let mid_patch: Vec<u8> = (0..65536).map(|i| ((i * 7 + 3) & 0xff) as u8).collect();
+        {
+            let mut mid = Qcow2Disk::open(&mid_qcow, false).unwrap();
+            let ram = Ram::new(0x4000_0000, 128 * 1024).unwrap();
+            ram.write_bytes(0x4000_0000, &mid_patch).unwrap();
+            assert_eq!(
+                mid.write_segments(&ram, &[(0x4000_0000, 65536, 65536)]),
+                Some(true)
+            );
+            assert!(mid.flush());
+        }
+
+        // Create top_qcow backed by mid_qcow (3-level chain: top -> mid -> base.raw).
+        let status = std::process::Command::new("qemu-img")
+            .args([
+                "create",
+                "-f",
+                "qcow2",
+                "-b",
+                "mid.qcow2",
+                "-F",
+                "qcow2",
+                top_qcow.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // Perform a cross-cluster write straddling cluster 0/1/2 (offset 64 KiB - 512, len 66560)
+        // in top_qcow, then verify both armemu reads and `qemu-img check` + `qemu-img convert`.
+        let mut expected = base.clone();
+        expected[65536..131072].copy_from_slice(&mid_patch);
+        let top_patch: Vec<u8> = (0..66560).map(|i| ((i * 13 + 0xA5) & 0xff) as u8).collect();
+        expected[65024..65024 + 66560].copy_from_slice(&top_patch);
+
+        {
+            let mut top = Qcow2Disk::open(&top_qcow, false).unwrap();
+            let ram = Ram::new(0x4000_0000, 512 * 1024).unwrap();
+            ram.write_bytes(0x4000_0000, &top_patch).unwrap();
+            assert_eq!(
+                top.write_segments(&ram, &[(0x4000_0000, top_patch.len(), 65024)]),
+                Some(true)
+            );
+            assert!(top.flush());
+
+            // Read back full 512 KiB via Qcow2Disk and compare byte-for-byte.
+            assert_eq!(
+                top.read_segments(&ram, &[(0x4000_0000, 512 * 1024, 0)]),
+                Some(true)
+            );
+            let mut got = vec![0u8; 512 * 1024];
+            ram.read_bytes(0x4000_0000, &mut got).unwrap();
+            assert_eq!(got, expected);
+        }
+
+        // Independently validate with `qemu-img check` and flatten with `qemu-img convert`.
+        for img in [&mid_qcow, &top_qcow] {
+            let chk = std::process::Command::new("qemu-img")
+                .args(["check", img.to_str().unwrap()])
+                .output()
+                .unwrap();
+            assert!(
+                chk.status.success(),
+                "qemu-img check failed: {}",
+                String::from_utf8_lossy(&chk.stdout)
+            );
+        }
+        let flat = dir.join("flat.raw");
+        let conv = std::process::Command::new("qemu-img")
+            .args([
+                "convert",
+                "-f",
+                "qcow2",
+                "-O",
+                "raw",
+                top_qcow.to_str().unwrap(),
+                flat.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(conv.success());
+        assert_eq!(std::fs::read(&flat).unwrap(), expected);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

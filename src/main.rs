@@ -606,11 +606,13 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
     // Start the host stdin reader once so it survives PSCI `SYSTEM_RESET` reboots.
     let wake_board: Arc<Mutex<Weak<Board>>> = Arc::new(Mutex::new(Weak::new()));
     let wake_cb = Arc::clone(&wake_board);
-    let mut console = Some(console::start(move || {
+    let initial_console = console::start(move || {
         if let Some(board) = wake_cb.lock().unwrap().upgrade() {
             board.notify_console();
         }
-    }));
+    });
+    let quit_flag = Arc::clone(&initial_console.quit);
+    let mut console_input = Some(initial_console.input);
 
     loop {
         let ram = Arc::new(ram::Ram::new(RAM_BASE, (config.mib << 20) as usize)?);
@@ -647,7 +649,7 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
         let board = Arc::new(Board::with_devices(Arc::clone(&ram), config.smp, devices));
         board.start_io_workers();
         *wake_board.lock().unwrap() = Arc::downgrade(&board);
-        board.attach_console(console.take().expect("console available for boot"));
+        board.attach_console(console_input.take(), Arc::clone(&quit_flag));
         let stats = stats_file
             .as_ref()
             .map(|f| f.try_clone().map(|c| cpu::Stats::new(Box::new(c))))
@@ -655,7 +657,7 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
         let (stop, instructions) =
             cpu::run_machine(&board, entry, tree, config.cpu, stats, accelerators);
         board.poll();
-        console = board.detach_console();
+        console_input = board.detach_console_input();
         *wake_board.lock().unwrap() = Weak::new();
         // Drop `board` (joining I/O workers, flushing QCOW2, closing hostfwd sockets)
         // before deciding whether to reboot.
@@ -664,10 +666,7 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
             Stop::Accelerator(e) => return Err(format!("KVM execution failed: {e}").into()),
             Stop::PowerOff | Stop::CpuOff => return Ok(()),
             Stop::Reset => {
-                let user_quit = console
-                    .as_ref()
-                    .is_some_and(|c| c.quit.load(Ordering::Relaxed));
-                if config.no_reboot || user_quit {
+                if config.no_reboot || quit_flag.load(Ordering::Relaxed) {
                     return Ok(());
                 }
             }

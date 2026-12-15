@@ -9,7 +9,6 @@
 //! strictly acyclic (`device -> gic -> wake.thread`) so device state updates
 //! and GIC SPI line updates execute atomically without races or deadlocks.
 
-use crate::console::Console;
 use crate::cpu::Stop;
 use crate::cpu::jit::JitCache;
 use crate::dev::{
@@ -262,18 +261,20 @@ impl Board {
         }
     }
 
-    /// Attaches the host console input channel and cooperative quit flag.
-    pub fn attach_console(&self, console: Console) {
-        let _ = self.quit.set(console.quit);
-        self.uart.lock().unwrap().input = Some(console.input);
-        self.console_rx_pending.store(true, Ordering::Release);
+    /// Attaches an optional host console input channel (e.g. `None` if piped stdin
+    /// reached EOF on a prior boot) alongside the cooperative quit flag.
+    pub fn attach_console(&self, input: Option<Receiver<u8>>, quit: Arc<AtomicBool>) {
+        let _ = self.quit.set(quit);
+        let has_input = input.is_some();
+        self.uart.lock().unwrap().input = input;
+        if has_input {
+            self.console_rx_pending.store(true, Ordering::Release);
+        }
     }
 
-    /// Detaches the host console so it can be re-attached after a PSCI reset.
-    pub fn detach_console(&self) -> Option<Console> {
-        let input = self.uart.lock().unwrap().input.take()?;
-        let quit = self.quit.get().cloned()?;
-        Some(Console { input, quit })
+    /// Detaches any live host console input channel for reuse across a PSCI reset.
+    pub fn detach_console_input(&self) -> Option<Receiver<u8>> {
+        self.uart.lock().unwrap().input.take()
     }
 
     #[inline]
@@ -682,12 +683,8 @@ mod tests {
     #[test]
     fn console_round_trip_and_interrupt() {
         let (tx, rx) = mpsc::channel();
-        let console = Console {
-            input: rx,
-            quit: Arc::new(AtomicBool::new(false)),
-        };
         let board = Board::new(ram(), 1, None);
-        board.attach_console(console);
+        board.attach_console(Some(rx), Arc::new(AtomicBool::new(false)));
         let captured = Arc::new(Mutex::new(Vec::new()));
         board.set_output(Box::new(Capture(captured.clone())));
         board.write(0, UART_BASE, 1, b'x' as u64).unwrap();

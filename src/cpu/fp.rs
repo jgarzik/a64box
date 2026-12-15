@@ -1272,4 +1272,72 @@ mod tests {
         assert_eq!(expand_immediate(0x60, false), s(0.5));
         assert_eq!(expand_immediate(0x24, true), d(10.0));
     }
+
+    #[test]
+    fn reciprocal_and_rsqrt_estimates_and_fixed_edge_cases() {
+        // Unsigned estimates: values < 0x8000_0000 return u32::MAX (Arm ARM URECPE/URSQRTE).
+        assert_eq!(unsigned_recip_estimate(0), u32::MAX);
+        assert_eq!(unsigned_recip_estimate(0x7fff_ffff), u32::MAX);
+        assert_eq!(unsigned_recip_estimate(0x8000_0000), 0xff80_0000);
+        assert_eq!(unsigned_rsqrt_estimate(0), u32::MAX);
+        assert_eq!(unsigned_rsqrt_estimate(0x3fff_ffff), u32::MAX);
+        assert!(unsigned_rsqrt_estimate(0x4000_0000) >= 0xff00_0000);
+
+        // FP recip_estimate: zero -> +/-Inf with DZC; +/-Inf -> +/-0; NaN -> default/quiet NaN.
+        let mut fpsr = 0;
+        assert_eq!(recip_estimate(d(0.0), true, 0, &mut fpsr), d(f64::INFINITY));
+        assert_ne!(fpsr & DZC, 0);
+        fpsr = 0;
+        assert_eq!(
+            recip_estimate(d(-0.0), true, 0, &mut fpsr),
+            d(f64::NEG_INFINITY)
+        );
+        assert_ne!(fpsr & DZC, 0);
+        fpsr = 0;
+        assert_eq!(recip_estimate(d(f64::INFINITY), true, 0, &mut fpsr), d(0.0));
+        assert_eq!(
+            recip_estimate(d(f64::NEG_INFINITY), true, 0, &mut fpsr),
+            d(-0.0)
+        );
+        // Normal estimate for 2.0 is close to 0.5.
+        let est = f64::from_bits(recip_estimate(d(2.0), true, 0, &mut fpsr));
+        assert!((est - 0.5).abs() < 0.01, "got {est}");
+
+        // FP rsqrt_estimate: negative non-zero -> default NaN + IOC; +0 -> +Inf + DZC; +4.0 -> ~0.5.
+        fpsr = 0;
+        let neg_res = rsqrt_estimate(d(-1.0), true, 0, &mut fpsr);
+        assert_eq!(neg_res, 0x7ff8_0000_0000_0000);
+        assert_ne!(fpsr & IOC, 0);
+        fpsr = 0;
+        assert_eq!(rsqrt_estimate(d(0.0), true, 0, &mut fpsr), d(f64::INFINITY));
+        assert_ne!(fpsr & DZC, 0);
+        fpsr = 0;
+        let r4 = f64::from_bits(rsqrt_estimate(d(4.0), true, 0, &mut fpsr));
+        assert!((r4 - 0.5).abs() < 0.01, "got {r4}");
+
+        // recip_exponent: normal 1.0 -> 2.0, -1.0 -> -2.0, NaN -> quiet NaN.
+        fpsr = 0;
+        assert_eq!(recip_exponent(d(1.0), true, 0, &mut fpsr), d(2.0));
+        assert_eq!(recip_exponent(d(-1.0), true, 0, &mut fpsr), d(-2.0));
+
+        // to_fixed saturation and NaN handling (signed & unsigned).
+        fpsr = 0;
+        assert_eq!(
+            to_fixed(d(f64::NAN), true, true, None, 4, 32, RZ, &mut fpsr),
+            0
+        );
+        assert_ne!(fpsr & IOC, 0);
+        fpsr = 0;
+        assert_eq!(
+            to_fixed(d(f64::INFINITY), true, false, None, 4, 32, RZ, &mut fpsr),
+            u32::MAX as u64
+        );
+        assert_ne!(fpsr & IOC, 0);
+        fpsr = 0;
+        assert_eq!(
+            to_fixed(d(-1.5), true, true, None, 2, 32, RZ, &mut fpsr),
+            ((-6i32) as u32) as u64
+        );
+        assert_eq!(fpsr, 0);
+    }
 }
