@@ -277,7 +277,8 @@ Current T2 architecture:
   quiescent point (`Cpu::poll`), the retired half is zero-cost reset and
   reused so multi-month runs stay strictly bounded in memory.
 - **Shared sharded cache & async compiler pool (`JitCache`).** A 64-shard
-  `RwLock` map (with per-process OS-seeded hashing) keys compiled regions by
+  cache-line-padded `RwLock` map (with per-process OS-seeded hashing,
+  cache-line-isolated `reclaim_epoch` and per-vCPU quiescence states) keys compiled regions by
   `(phys_addr, context_flags)` where `context_flags` captures EL (`USER`),
   `SCTLR.SA`/`SA0` (`SP_ALIGN`), `CPACR_EL1.FPEN` (`FP_ENABLED`), `SP_SEL`,
   `SCTLR_EL1.DZE` (`DZE`), CPU profile (`LSE`, `CRYPTO`), and
@@ -286,8 +287,8 @@ Current T2 architecture:
   stale code immediately. Exact-tagged per-vCPU hotness counters (fixed
   threshold 64 in production `JitMode::Async`) prevent cold-block
   modulo collisions before handing an `Arc` of the decoded page to a
-  lazily-spawned background worker pool (1–8 threads, bounded 512-job queue)
-  without stalling the vCPU.
+  lazily-spawned background worker pool (1–4 threads scaled to spare host cores
+  beyond `vcpus`, bounded 512-job queue) without stalling the vCPU.
 - **Zero-prologue persistent-frame T1 ABI & selective T2 promotion (`t1.rs`).**
   A single `enter_t1(cpu, board, entry)` trampoline saves callee-saved host
   registers once per execution slice and pins `CPU_REG` (`r12`), `BOARD_REG`
@@ -417,14 +418,23 @@ alignment-checked software-TLB fast paths in T1 and T2 (with a store-load
 fence on `STLR*` to preserve ARMv8 RCsc ordering against subsequent `LDAR*`).
 LSE atomics map onto locked x86 instructions (`LOCK CMPXCHG`,
 `LOCK CMPXCHG16B`, `LOCK XADD`, `XCHG`), and LL/SC exclusives validate their
-captured `(pa, value)` with `LOCK CMPXCHG`/`LOCK CMPXCHG16B` (matching QEMU
-MTTCG).
+captured `(pa, value, epoch)` via cache-line-isolated per-16-byte-ERG monitors
+(`Ram::excl_monitors`) so intervening ABA writes invalidate `STXR` with zero
+false sharing across distinct 16-byte ERGs. An asymmetric Dekker fast path
+pairs per-ERG `holders` bitmasks (cleared lazily at `Cpu::poll`) with
+L1-private per-vCPU `lse_slot` indicators so ARMv8.1 LSE atomics execute
+without writing or spinning on `excl_monitors` whenever no vCPU holds an
+`LDXR` reservation on that ERG.
 
 Inner-shareable `TLBI *IS` and `IC IALLUIS`/`IC IVAU` broadcasts push into
-a bounded 64-entry shootdown ring with a monotonic `tlb_epoch`; running
-vCPUs check the epoch lock-free at poll/barrier boundaries, sleeping `WFI`
-vCPUs re-sync on wake, and senders drain incoming shootdowns while waiting
-for acknowledgements so concurrent shootdowns never deadlock.
+a lock-free 256-entry per-slot seqlock shootdown ring with a cache-line-isolated
+monotonic `tlb_epoch`. Per Arm ARM D5.10.2, `TLBI *IS` queues its target epoch
+and defers completion waiting until `DSB` (coalescing Linux's multi-page
+`flush_tlb_range` loops into one wait), filtering low-half ASID-scoped
+shootdowns against each sibling vCPU's Dekker-synchronized `active_asid` and
+`low_has_global` state. Running vCPUs check `tlb_epoch` lock-free at
+poll/barrier boundaries, sleeping `WFI` vCPUs re-sync on wake, and senders
+drain incoming shootdowns while waiting so concurrent shootdowns never deadlock.
 
 ## Board
 

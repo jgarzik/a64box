@@ -21,6 +21,29 @@ const PAGE_EPOCHS: usize = 4096;
 /// atomics detect ABA intervening writes with zero overhead on ordinary stores.
 const EXCL_MONITORS: usize = 4096;
 
+/// Cache-line-isolated `AtomicU64` preventing false sharing on hot epochs.
+#[repr(C, align(64))]
+struct AlignedAtomicU64(AtomicU64);
+
+/// Cache-line-isolated per-16-byte-ERG exclusive monitor:
+/// - `epoch`: `(version << 1) | lock_bit`, updated under `lock_bit` so unlock is a plain `Release` store.
+/// - `holders`: 1 bit per vCPU (`0..8`) with a warm `LDXR` reservation on this ERG bucket;
+///   when `0`, ARMv8.1 LSE atomics bypass `epoch` completely via an asymmetric Dekker fast path.
+#[repr(align(64))]
+struct ExclSlot {
+    epoch: AtomicU64,
+    holders: std::sync::atomic::AtomicU8,
+}
+
+impl ExclSlot {
+    fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(0),
+            holders: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
+}
+
 pub struct Ram {
     /// Kept solely to unmap on drop; never dereferenced after construction.
     _map: MmapMut,
@@ -32,13 +55,12 @@ pub struct Ram {
     /// Per-PFN-bucket monotonic invalidation counters so a page that is
     /// written and immediately re-marked still invalidates older cached code.
     page_epochs: Box<[AtomicU64]>,
-    /// Per-16-byte-ERG `(version << 1) | lock_bit` words for ABA-safe LL/SC
-    /// global exclusive monitors.
-    excl_monitors: Box<[AtomicU64]>,
+    /// Cache-line-padded per-16-byte-ERG monitors for ABA-safe LL/SC and lock-free LSE.
+    excl_monitors: Box<[ExclSlot]>,
     /// Incremented whenever any tracked code page is invalidated.
-    code_epoch: AtomicU64,
+    code_epoch: AlignedAtomicU64,
     /// Incremented on global instruction-cache invalidation (`IC IALLU`).
-    ic_all_epoch: AtomicU64,
+    ic_all_epoch: AlignedAtomicU64,
 }
 
 // SAFETY: `Ram` represents guest physical memory accessed only through
@@ -62,7 +84,7 @@ impl Ram {
         let words = pages.div_ceil(64);
         let code_pages = (0..words).map(|_| AtomicU64::new(0)).collect();
         let page_epochs = (0..PAGE_EPOCHS).map(|_| AtomicU64::new(1)).collect();
-        let excl_monitors = (0..EXCL_MONITORS).map(|_| AtomicU64::new(0)).collect();
+        let excl_monitors = (0..EXCL_MONITORS).map(|_| ExclSlot::new()).collect();
         Ok(Self {
             _map: map,
             ptr,
@@ -71,8 +93,8 @@ impl Ram {
             code_pages,
             page_epochs,
             excl_monitors,
-            code_epoch: AtomicU64::new(1),
-            ic_all_epoch: AtomicU64::new(1),
+            code_epoch: AlignedAtomicU64(AtomicU64::new(1)),
+            ic_all_epoch: AlignedAtomicU64(AtomicU64::new(1)),
         })
     }
 
@@ -172,7 +194,7 @@ impl Ram {
         }
         if word.fetch_and(!mask, Ordering::AcqRel) & mask != 0 {
             self.page_epochs[pfn & (PAGE_EPOCHS - 1)].fetch_add(1, Ordering::Release);
-            self.code_epoch.fetch_add(1, Ordering::Release);
+            self.code_epoch.0.fetch_add(1, Ordering::Release);
             true
         } else {
             false
@@ -203,7 +225,7 @@ impl Ram {
             }
         }
         if invalidated {
-            self.code_epoch.fetch_add(1, Ordering::Release);
+            self.code_epoch.0.fetch_add(1, Ordering::Release);
         }
         invalidated
     }
@@ -215,30 +237,60 @@ impl Ram {
 
     #[inline]
     pub fn code_epoch(&self) -> u64 {
-        self.code_epoch.load(Ordering::Acquire)
+        self.code_epoch.0.load(Ordering::Acquire)
     }
 
     /// Raw pointer to the monotonic global code-invalidation epoch (for JIT barriers).
     #[inline]
     pub fn code_epoch_ptr(&self) -> *const AtomicU64 {
-        &self.code_epoch as *const AtomicU64
+        &self.code_epoch.0 as *const AtomicU64
     }
 
     #[inline]
     pub fn ic_all_epoch(&self) -> u64 {
-        self.ic_all_epoch.load(Ordering::Acquire)
+        self.ic_all_epoch.0.load(Ordering::Acquire)
     }
 
     /// Bumps [`Self::ic_all_epoch`] and [`Self::code_epoch`] (for `IC IALLU`),
     /// returning the new `code_epoch` produced by this bump.
     pub fn bump_ic_all_epoch(&self) -> u64 {
-        self.ic_all_epoch.fetch_add(1, Ordering::Release);
-        self.code_epoch.fetch_add(1, Ordering::Release) + 1
+        self.ic_all_epoch.0.fetch_add(1, Ordering::Release);
+        self.code_epoch.0.fetch_add(1, Ordering::Release) + 1
+    }
+
+    #[inline]
+    pub fn excl_index(pa: u64) -> usize {
+        ((pa >> 4) as usize) & (EXCL_MONITORS - 1)
     }
 
     #[inline]
     fn excl_slot(&self, pa: u64) -> &AtomicU64 {
-        &self.excl_monitors[((pa >> 4) as usize) & (EXCL_MONITORS - 1)]
+        &self.excl_monitors[Self::excl_index(pa)].epoch
+    }
+
+    /// Returns whether any vCPU currently holds a warm `LDXR` reservation on
+    /// `excl_monitors[slot_idx]`. Read-only `Shared` MESI hit on LSE fast paths.
+    #[inline]
+    pub fn excl_has_holders(&self, slot_idx: usize) -> bool {
+        self.excl_monitors[slot_idx].holders.load(Ordering::Acquire) != 0
+    }
+
+    /// Marks `vcpu` as holding a warm `LDXR` reservation on `slot_idx` (`SeqCst`).
+    #[inline]
+    pub fn excl_acquire_holder(&self, slot_idx: usize, vcpu: usize) {
+        let bit = 1u8 << (vcpu & 7);
+        self.excl_monitors[slot_idx]
+            .holders
+            .fetch_or(bit, Ordering::SeqCst);
+    }
+
+    /// Clears `vcpu`'s warm `LDXR` holder bit on `slot_idx`.
+    #[inline]
+    pub fn excl_release_holder(&self, slot_idx: usize, vcpu: usize) {
+        let bit = 1u8 << (vcpu & 7);
+        self.excl_monitors[slot_idx]
+            .holders
+            .fetch_and(!bit, Ordering::Release);
     }
 
     /// Reads the current quiescent (even) exclusive-monitor version for the
@@ -306,8 +358,8 @@ impl Ram {
         }
     }
 
-    /// Releases a locked granule monitor and increments its version so any
-    /// sibling vCPU holding an older exclusive reservation fails its `STXR`.
+    /// Releases a locked granule monitor with a plain `Release` store and
+    /// increments its version so sibling `STXR`s detect intervening writes.
     #[inline]
     pub fn excl_unlock_bump(&self, pa: u64, old_even: u64) {
         debug_assert_eq!(old_even & 1, 0);
@@ -459,5 +511,16 @@ mod tests {
         assert!(ram.excl_lock_if_epoch(other_erg, e_other));
         ram.excl_unlock_unchanged(other_erg, e_other);
         assert_eq!(ram.excl_epoch(other_erg), e_other);
+
+        // Per-vCPU holder bits gate the LSE fast path independently of epoch updates.
+        let other_idx = Ram::excl_index(other_erg);
+        assert!(!ram.excl_has_holders(other_idx));
+        ram.excl_acquire_holder(other_idx, 0);
+        ram.excl_acquire_holder(other_idx, 3);
+        assert!(ram.excl_has_holders(other_idx));
+        ram.excl_release_holder(other_idx, 0);
+        assert!(ram.excl_has_holders(other_idx));
+        ram.excl_release_holder(other_idx, 3);
+        assert!(!ram.excl_has_holders(other_idx));
     }
 }

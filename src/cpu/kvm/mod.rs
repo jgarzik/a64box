@@ -2,7 +2,10 @@
 //! runs here. The ARM address windows never include the monitor or its stack.
 mod regions;
 use super::{Cpu, mmu::Access};
-use crate::{board::RAM_BASE, ram::Ram};
+use crate::{
+    board::{Board, RAM_BASE},
+    ram::Ram,
+};
 use memmap2::{MmapMut, MmapOptions};
 use std::{
     fs::{File, OpenOptions},
@@ -321,7 +324,7 @@ impl Vcpu {
         ioctl(&self.fd, KVM_SET_SREGS, &raw const s as usize)?;
         Ok(())
     }
-    fn fill(&mut self, cpu: &Cpu, addr: u64) -> bool {
+    fn fill(&mut self, cpu: &mut Cpu, board: &Board, addr: u64) -> bool {
         if addr >= 2 * WRITE || self.next + 3 * PAGE > SLOT {
             return false;
         }
@@ -329,12 +332,23 @@ impl Vcpu {
         let va = self.window | (addr & (WRITE - 1));
         let ram = &self.vm.ram;
         let access = if write { Access::Write } else { Access::Read };
-        let Ok(mapping) = cpu
+        let Ok(mut mapping) = cpu
             .regime
             .walk_mapping(|p| ram.read_u64(p), va, access, cpu.el == 0)
         else {
             return false;
         };
+        if (va >> 55 & 1) == 0 && !mapping.non_global && !cpu.tlb.low_has_global() {
+            board.set_low_has_global(cpu.vcpu_index(), true);
+            cpu.tlb.mark_low_has_global();
+            let Ok(rewalk) = cpu
+                .regime
+                .walk_mapping(|p| ram.read_u64(p), va, access, cpu.el == 0)
+            else {
+                return false;
+            };
+            mapping = rewalk;
+        }
         let pa = mapping.pa;
         let Some(pfn) = ram.pfn(pa) else { return false };
         if write && ram.is_code_page(pfn) {
@@ -371,7 +385,13 @@ impl Vcpu {
         self.fills += 1;
         true
     }
-    fn execute(&mut self, cpu: &Cpu, code: std::ops::Range<usize>, t2: bool) -> Result<Regs> {
+    fn execute(
+        &mut self,
+        cpu: &mut Cpu,
+        board: &Board,
+        code: std::ops::Range<usize>,
+        t2: bool,
+    ) -> Result<Regs> {
         let region = BASE + code.start as u64..BASE + code.end as u64;
         let mut r = Regs {
             rip: if self.reload { BASE } else { BASE + CALL },
@@ -438,7 +458,7 @@ impl Vcpu {
                     s.cr2
                 )));
             }
-            if self.fills - initial_fills > 16 || !self.fill(cpu, s.cr2) {
+            if self.fills - initial_fills > 16 || !self.fill(cpu, board, s.cr2) {
                 let recover = if t2 { BASE + FAIL as u64 } else { r.r15 };
                 if !t2 && !region.contains(&recover) {
                     return Err(Error::other("invalid recovery address"));
@@ -460,7 +480,10 @@ fn hardware_fault_and_retry() {
         return;
     }
     let ram = Arc::new(Ram::new(RAM_BASE, M).unwrap());
-    let cpu = Cpu::new(ram.clone(), 0, 0);
+    let board = Board::new(ram.clone(), 2, None);
+    let mut cpu = Cpu::new(ram.clone(), 0, 0);
+    let _ = board.register_vcpu(0);
+    board.set_active_asid(0, 9);
     let mut v = create(ram, 1).unwrap().pop().unwrap();
     // mov eax,[0x40000000]; add eax,42; mov [0x40000000+WRITE],eax; ret
     let code = [
@@ -468,11 +491,24 @@ fn hardware_fault_and_retry() {
     ];
     v.bytes(START, &code);
     let region = START..START + code.len();
-    assert_eq!(v.execute(&cpu, region.clone(), false).unwrap().rax, 42);
+    assert_eq!(
+        v.execute(&mut cpu, &board, region.clone(), false)
+            .unwrap()
+            .rax,
+        42
+    );
     assert_eq!(cpu.ram.read_u64(RAM_BASE), Some(42));
     assert_eq!(v.fills, 2);
+    // Filling a low-half global (MMU-off) shadow PTE must publish `low_has_global`
+    // so an ASID-filtered shootdown from another vCPU cannot skip this vCPU.
+    assert!(cpu.tlb.low_has_global());
+    let epoch = board.broadcast_tlbi(crate::board::TlbOp::Page {
+        va: RAM_BASE,
+        asid: Some(7),
+    });
+    assert!(!board.all_vcpus_acked_for(1, epoch, Some(7)));
     // A fault in T2 code outside the call to PROBE must never return
     // through FAIL, even if the fault address lies in the ARM window.
     v.reset();
-    assert!(v.execute(&cpu, region, true).is_err());
+    assert!(v.execute(&mut cpu, &board, region, true).is_err());
 }

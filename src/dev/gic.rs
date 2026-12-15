@@ -92,10 +92,33 @@ impl Gic {
     }
 
     /// Drives shared peripheral interrupt `spi`, which is ID `32 + spi`.
-    pub fn set_shared(&mut self, spi: usize, level: bool) {
+    /// Returns `true` iff the line level changed.
+    pub fn set_shared(&mut self, spi: usize, level: bool) -> bool {
         if spi < SPIS {
-            assign_u32(&mut self.spi_level[spi / 32], spi % 32, level);
+            let word = &mut self.spi_level[spi / 32];
+            let bit = 1u32 << (spi % 32);
+            let was = (*word & bit) != 0;
+            if was != level {
+                if level {
+                    *word |= bit;
+                } else {
+                    *word &= !bit;
+                }
+                return true;
+            }
         }
+        false
+    }
+
+    /// Returns the vCPU target bitmask configured in `GICD_ITARGETSR` for `spi`.
+    #[inline]
+    pub fn spi_targets(&self, spi: usize) -> u8 {
+        self.spi_targets.get(spi).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    fn all_cpus_mask(&self) -> u8 {
+        ((1u16 << self.cpus.len()) - 1) as u8
     }
 
     fn running_priority(&self, cpu: usize) -> u8 {
@@ -284,80 +307,124 @@ impl Gic {
         }
     }
 
-    pub fn write(&mut self, cpu: usize, offset: u64, size: usize, value: u64) {
+    /// Applies a GIC MMIO write and returns the bitmask of vCPUs whose
+    /// deliverable IRQ state may have changed.
+    pub fn write(&mut self, cpu: usize, offset: u64, size: usize, value: u64) -> u8 {
         let v = value as u32;
+        let self_mask = 1u8 << cpu;
         if offset >= 0x1_0000 {
-            let iface = &mut self.cpus[cpu];
             match offset & 0xffff {
-                0x00 => iface.interface_on = v & 1 != 0,
-                0x04 => iface.priority_mask = v as u8,
-                0x08 => iface.binary_point = v as u8 & 7,
+                0x00 => {
+                    self.cpus[cpu].interface_on = v & 1 != 0;
+                    return self_mask;
+                }
+                0x04 => {
+                    self.cpus[cpu].priority_mask = v as u8;
+                    return self_mask;
+                }
+                0x08 => {
+                    self.cpus[cpu].binary_point = v as u8 & 7;
+                    return self_mask;
+                }
                 0x10 | 0x1000 => {
                     let id = (v & 0x3ff) as usize;
                     if id < 32 {
-                        assign_u32(&mut iface.active, id, false);
+                        assign_u32(&mut self.cpus[cpu].active, id, false);
+                        return self_mask;
                     } else if id < IRQS {
                         let spi = id - 32;
                         assign_u32(&mut self.spi_active[spi / 32], spi % 32, false);
+                        let old_owner = self.spi_owner[spi];
                         self.spi_owner[spi] = u8::MAX;
+                        let owner_mask = if (old_owner as usize) < self.cpus.len() {
+                            1u8 << old_owner
+                        } else {
+                            0
+                        };
+                        return self.spi_targets[spi] | self_mask | owner_mask;
                     }
+                    return 0;
                 }
-                _ => (),
+                _ => return 0,
             }
-            return;
         }
+        let all = self.all_cpus_mask();
         let word = Self::word(offset);
         match offset {
-            0x000 => self.distributor_on = v & 1 != 0,
+            0x000 => {
+                self.distributor_on = v & 1 != 0;
+                all
+            }
             0x100..=0x17f => {
                 if let Some(w) = word {
                     if w == 0 {
                         self.cpus[cpu].enabled |= v;
+                        self_mask
                     } else {
                         self.spi_enabled[w - 1] |= v;
+                        all
                     }
+                } else {
+                    0
                 }
             }
             0x180..=0x1ff => {
                 if let Some(w) = word {
                     if w == 0 {
                         self.cpus[cpu].enabled = (self.cpus[cpu].enabled & !v) | 0xffff;
+                        self_mask
                     } else {
                         self.spi_enabled[w - 1] &= !v;
+                        all
                     }
+                } else {
+                    0
                 }
             }
             0x200..=0x27f => {
                 if let Some(w) = word {
                     if w == 0 {
                         self.cpus[cpu].latched |= v;
+                        self_mask
                     } else {
                         self.spi_latched[w - 1] |= v;
+                        all
                     }
+                } else {
+                    0
                 }
             }
             0x280..=0x2ff => {
                 if let Some(w) = word {
                     if w == 0 {
                         self.cpus[cpu].latched &= !v;
+                        self_mask
                     } else {
                         self.spi_latched[w - 1] &= !v;
+                        all
                     }
+                } else {
+                    0
                 }
             }
             0x300..=0x37f => {
                 if let Some(w) = word {
                     if w == 0 {
                         self.cpus[cpu].active |= v;
+                        self_mask
                     } else {
                         self.spi_active[w - 1] |= v;
+                        all
                     }
+                } else {
+                    0
                 }
             }
             0x380..=0x3ff => {
                 if let Some(w) = word {
                     if w == 0 {
                         self.cpus[cpu].active &= !v;
+                        self_mask
                     } else {
                         let cleared = self.spi_active[w - 1] & v;
                         self.spi_active[w - 1] &= !v;
@@ -367,11 +434,15 @@ impl Gic {
                             self.spi_owner[spi] = u8::MAX;
                             bits &= bits - 1;
                         }
+                        all
                     }
+                } else {
+                    0
                 }
             }
             0x400..=0x7ff => {
                 let first = (offset - 0x400) as usize;
+                let mut touched_spi = false;
                 for i in 0..size {
                     let id = first + i;
                     let byte = (value >> (8 * i)) as u8;
@@ -379,26 +450,35 @@ impl Gic {
                         self.cpus[cpu].priority[id] = byte;
                     } else if id < IRQS {
                         self.spi_priority[id - 32] = byte;
+                        touched_spi = true;
                     }
                 }
+                if touched_spi { all } else { self_mask }
             }
             0x800..=0xbff => {
                 // Only SPI target registers (IDs 32..IRQS) are writable.
                 let first = (offset - 0x800) as usize;
-                let valid_mask = ((1u16 << self.cpus.len()) - 1) as u8;
+                let valid_mask = all;
+                let mut touched = false;
                 for i in 0..size {
                     let id = first + i;
                     if (32..IRQS).contains(&id) {
                         self.spi_targets[id - 32] = ((value >> (8 * i)) as u8) & valid_mask;
+                        touched = true;
                     }
                 }
+                if touched { all } else { 0 }
             }
             0xc00..=0xcff => {
                 let index = (offset as usize - 0xc00) / 4;
                 if index < 2 {
                     self.cpus[cpu].config[index] = v;
+                    self_mask
                 } else if let Some(slot) = self.spi_config.get_mut(index - 2) {
                     *slot = v;
+                    all
+                } else {
+                    0
                 }
             }
             // GICD_SGIR: route to the target CPU set.
@@ -406,6 +486,7 @@ impl Gic {
                 let sgi = (v & 15) as usize;
                 let filter = v >> 24 & 3;
                 let mask = (v >> 16 & 0xff) as u8;
+                let mut delivered = 0u8;
                 for (target, iface) in self.cpus.iter_mut().enumerate() {
                     let deliver = match filter {
                         0 => mask & (1 << target) != 0,
@@ -415,8 +496,10 @@ impl Gic {
                     };
                     if deliver {
                         assign_u32(&mut iface.latched, sgi, true);
+                        delivered |= 1u8 << target;
                     }
                 }
+                delivered
             }
             0xf10..=0xf1f => {
                 let first = (offset - 0xf10) as usize;
@@ -426,6 +509,7 @@ impl Gic {
                         assign_u32(&mut self.cpus[cpu].latched, sgi, false);
                     }
                 }
+                self_mask
             }
             0xf20..=0xf2f => {
                 let first = (offset - 0xf20) as usize;
@@ -435,8 +519,9 @@ impl Gic {
                         assign_u32(&mut self.cpus[cpu].latched, sgi, true);
                     }
                 }
+                self_mask
             }
-            _ => (),
+            _ => 0,
         }
     }
 }
@@ -617,5 +702,37 @@ mod tests {
         assert_eq!(gic.read(0, 0xf14, 1), 0);
         assert_eq!(gic.read(0, 0xf10, 1), 1);
         assert_eq!(gic.read(0, CPU + 0x0c, 4), 0);
+    }
+
+    #[test]
+    fn targeted_refresh_masks_and_shared_edge_detection() {
+        let mut gic = Gic::new(4);
+        assert_eq!(gic.write(0, 0, 4, 1), 0b1111);
+        assert_eq!(gic.write(2, CPU, 4, 1), 1 << 2);
+        assert_eq!(gic.write(2, CPU + 4, 4, 0xff), 1 << 2);
+        // SGI targeted to vCPU 3 only reports bit 3.
+        assert_eq!(gic.write(0, 0xf00, 4, (1 << (16 + 3)) | 2), 1 << 3);
+        // Private EOIR (SGI/PPI < 32) only reports calling vCPU.
+        assert_eq!(gic.write(3, CPU + 0x10, 4, 2), 1 << 3);
+        // SPI target mask & edge detection.
+        gic.write(0, 0x800 + 35, 1, 0b1010);
+        assert_eq!(gic.spi_targets(3), 0b1010);
+        assert!(gic.set_shared(3, true));
+        assert!(!gic.set_shared(3, true));
+        assert!(gic.set_shared(3, false));
+        assert!(!gic.set_shared(3, false));
+        // SPI EOIR reports configured targets union calling vCPU.
+        assert_eq!(gic.write(1, CPU + 0x10, 4, 35), 0b1010);
+        assert_eq!(gic.write(0, CPU + 0x10, 4, 35), 0b1011);
+        // Cross-CPU EOIR/DIR after SPI affinity migration must also include the
+        // previous active owner so its running priority drop refreshes `irq_pending`.
+        gic.write(0, 0x104, 4, 1 << 3); // enable SPI 35
+        gic.write(0, 0x800 + 35, 1, 0b0001); // route SPI 35 to vCPU 0
+        gic.write(0, CPU, 4, 1);
+        gic.write(0, CPU + 4, 4, 0xff);
+        gic.set_shared(3, true);
+        assert_eq!(gic.read(0, CPU + 0x0c, 4), 35); // vCPU 0 becomes spi_owner[3]
+        gic.write(0, 0x800 + 35, 1, 0b0010); // migrate affinity to vCPU 1
+        assert_eq!(gic.write(1, CPU + 0x10, 4, 35), 0b0011); // includes old owner (0) + target/caller (1)
     }
 }

@@ -467,13 +467,17 @@ impl Cpu {
             SCTLR_EL1 => {
                 self.regime.sctlr = value;
                 self.tlb.flush();
+                board.set_low_has_global(self.vcpu_index(), false);
                 self.invalidate_fetch();
             }
             ACTLR_EL1 => self.sys.actlr = value,
             CPACR_EL1 => self.sys.cpacr = value & 3 << 20,
             TTBR0_EL1 | TTBR1_EL1 => {
                 self.regime.ttbr[(k & 1) as usize] = value;
-                let recycled = self.tlb.switch(self.regime.asid());
+                let asid = self.regime.asid();
+                let recycled = self.tlb.switch(asid);
+                board.set_active_asid(self.vcpu_index(), asid);
+                self.sync_tlb(board);
                 self.fetch_page.va = super::EMPTY_FETCH;
                 if recycled {
                     self.jit.l1.invalidate();
@@ -483,7 +487,11 @@ impl Cpu {
             TCR_EL1 => {
                 self.regime.tcr = value;
                 self.tlb.flush();
-                let _ = self.tlb.switch(self.regime.asid());
+                board.set_low_has_global(self.vcpu_index(), false);
+                let asid = self.regime.asid();
+                let _ = self.tlb.switch(asid);
+                board.set_active_asid(self.vcpu_index(), asid);
+                self.sync_tlb(board);
                 self.invalidate_fetch();
                 self.jit.l1.set_asid_slot(self.tlb.current_set());
             }
@@ -590,7 +598,8 @@ impl Cpu {
                     },
                     other => other,
                 };
-                self.probe_write_ram_block(va, user).map_err(map_abort)?;
+                self.probe_write_ram_block(board, va, user)
+                    .map_err(map_abort)?;
                 for offset in (0..ZERO_BLOCK).step_by(16) {
                     self.store(board, va + offset, 16, 0, user)
                         .map_err(map_abort)?;
@@ -671,9 +680,10 @@ impl Cpu {
             }
             (0, 8, 3 | 7, 0) => {
                 self.tlb.flush();
+                board.set_low_has_global(self.vcpu_index(), false);
                 self.invalidate_fetch();
                 if crm == 3 {
-                    self.shootdown_tlb(board, TlbOp::All);
+                    self.queue_tlb_shootdown(board, TlbOp::All);
                 }
             }
             (0, 8, 3 | 7, 2) => {
@@ -682,7 +692,7 @@ impl Cpu {
                     self.invalidate_fetch();
                 }
                 if crm == 3 {
-                    self.shootdown_tlb(board, TlbOp::Asid(asid));
+                    self.queue_tlb_shootdown(board, TlbOp::Asid(asid));
                 }
             }
             // VAE1/VALE1 carry an ASID in bits 63:48; VAAE1/VAALE1 match all ASIDs.
@@ -691,7 +701,7 @@ impl Cpu {
                 let wide = self.tlb.flush_page(page, Some(asid));
                 self.invalidate_fetch_page(page, wide);
                 if crm == 3 {
-                    self.shootdown_tlb(
+                    self.queue_tlb_shootdown(
                         board,
                         TlbOp::Page {
                             va: page,
@@ -704,7 +714,7 @@ impl Cpu {
                 let wide = self.tlb.flush_page(page, None);
                 self.invalidate_fetch_page(page, wide);
                 if crm == 3 {
-                    self.shootdown_tlb(
+                    self.queue_tlb_shootdown(
                         board,
                         TlbOp::Page {
                             va: page,

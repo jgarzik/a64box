@@ -93,6 +93,7 @@ pub(super) const OFF_TLB_TABLES: i32 = OFF_TLB_MASKS + 16;
 pub(super) const OFF_COUNTDOWN: i32 = offset_of!(Cpu, countdown) as i32;
 pub(super) const OFF_BANKED_SP0: i32 = offset_of!(Cpu, banked_sp) as i32;
 const OFF_CPU_TLB_EPOCH: i32 = offset_of!(Cpu, tlb_epoch) as i32;
+const OFF_CPU_PENDING_TLB_ACK: i32 = offset_of!(Cpu, pending_tlb_ack) as i32;
 const OFF_CPU_CODE_EPOCH: i32 =
     (offset_of!(Cpu, jit) + offset_of!(super::JitState, code_epoch)) as i32;
 const OFF_RAM_CODE_EPOCH_PTR: i32 = offset_of!(Cpu, ram_code_epoch) as i32;
@@ -3238,7 +3239,15 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             .load(I64, mem, self.cpu_ptr, OFF_RAM_CODE_EPOCH_PTR);
         let global_code = self.b.ins().load(I64, mem, code_ptr, 0);
         let code_stale = self.b.ins().icmp(IntCC::NotEqual, local_code, global_code);
-        let stale = self.b.ins().bor(tlb_stale, code_stale);
+        let mut stale = self.b.ins().bor(tlb_stale, code_stale);
+        if fence {
+            let pending = self
+                .b
+                .ins()
+                .load(I64, mem, self.cpu_ptr, OFF_CPU_PENDING_TLB_ACK);
+            let has_pending = self.b.ins().icmp_imm_s(IntCC::NotEqual, pending, 0);
+            stale = self.b.ins().bor(stale, has_pending);
+        }
         let sync_blk = self.b.create_block();
         let cont_blk = self.b.create_block();
         self.b.set_cold_block(sync_blk);

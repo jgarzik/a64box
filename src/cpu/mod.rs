@@ -16,7 +16,7 @@ mod simd;
 mod stats;
 mod sysreg;
 
-use crate::board::{Board, TlbOp};
+use crate::board::{Board, TLB_LOG, TlbOp};
 use crate::ram::Ram;
 use cache::DecodeCache;
 use mmu::{Access, Regime, Tlb};
@@ -241,10 +241,17 @@ pub struct Cpu {
     pub(super) ram_code_epoch: *const std::sync::atomic::AtomicU64,
     /// Reservation marked by the last exclusive load.
     pub(super) exclusive: Option<Exclusive>,
+    /// Warm `Ram::excl_monitors` bucket where this vCPU's holder bit is currently set
+    /// (cleared lazily at `poll()`/`wait()`/`run()` exit when `exclusive.is_none()`).
+    pub(super) excl_held_slot: Option<usize>,
     /// Deferred synchronous fault recorded by a JIT slow-memory helper.
     pub(super) pending_fault: Option<Fault>,
     /// Last cross-vCPU TLB/IC shootdown epoch applied to this vCPU.
     pub(super) tlb_epoch: u64,
+    /// Deferred `TLBI *IS` target epoch awaiting `DSB` completion (`0` = none).
+    pub(super) pending_tlb_ack: u64,
+    /// Optional ASID filter for `pending_tlb_ack` (`None` = wait for all vCPUs).
+    pending_tlb_asid: Option<u16>,
     /// An interrupt was pending at the last poll.
     pub(super) irq: bool,
     /// Last virtual/physical timer output levels pushed to the GIC, so steady-state
@@ -312,8 +319,11 @@ impl Cpu {
             ram,
             ram_code_epoch,
             exclusive: None,
+            excl_held_slot: None,
             pending_fault: None,
             tlb_epoch: 0,
+            pending_tlb_ack: 0,
+            pending_tlb_asid: None,
             irq: false,
             timer_state: [false; 2],
             countdown: 0,
@@ -550,11 +560,13 @@ impl Cpu {
 
     #[cold]
     fn sync_tlb_slow(&mut self, board: &Board) {
-        let mut ops = [TlbOp::All; 64];
+        let mut ops = [TlbOp::All; TLB_LOG];
         let (latest, count) = board.collect_tlbi(self.tlb_epoch, &mut ops);
+        let mut flushed_all_tlb = false;
         match count {
             None => {
                 self.tlb.flush();
+                flushed_all_tlb = true;
                 self.invalidate_fetch();
             }
             Some(n) => {
@@ -563,6 +575,7 @@ impl Cpu {
                     match op {
                         TlbOp::All => {
                             self.tlb.flush();
+                            flushed_all_tlb = true;
                             flush_all = true;
                         }
                         TlbOp::Asid(asid) => {
@@ -591,13 +604,76 @@ impl Cpu {
                 }
             }
         }
+        if flushed_all_tlb {
+            board.set_low_has_global(self.vcpu_index(), false);
+        }
         self.tlb_epoch = latest;
         board.ack_tlbi(self.vcpu_index(), latest);
     }
 
+    /// Broadcasts an inner-shareable TLB maintenance op (already applied locally)
+    /// and records it for completion at the next `DSB` (per Arm ARM D5.10.2).
+    pub(super) fn queue_tlb_shootdown(&mut self, board: &Board, op: TlbOp) {
+        if board.vcpus() <= 1 {
+            return;
+        }
+        let me = self.vcpu_index();
+        let target = board.broadcast_tlbi(op);
+        if self.tlb_epoch + 1 == target {
+            self.tlb_epoch = target;
+            board.ack_tlbi(me, target);
+        } else {
+            self.sync_tlb(board);
+        }
+        let op_asid = match op {
+            TlbOp::Asid(a) => Some(a),
+            TlbOp::Page { va, asid: Some(a) } if (va >> 55 & 1) == 0 => Some(a),
+            _ => None,
+        };
+        if self.pending_tlb_ack == 0 {
+            self.pending_tlb_asid = op_asid;
+        } else if self.pending_tlb_asid != op_asid {
+            self.pending_tlb_asid = None;
+        }
+        self.pending_tlb_ack = target;
+    }
+
+    /// Waits for all deferred `TLBI *IS` shootdowns queued by this vCPU to be
+    /// observed by relevant sibling vCPUs, draining incoming shootdowns to
+    /// prevent deadlock.
+    #[inline]
+    pub(super) fn wait_pending_tlbi(&mut self, board: &Board) {
+        if self.pending_tlb_ack != 0 {
+            self.wait_pending_tlbi_slow(board);
+        }
+    }
+
+    #[cold]
+    fn wait_pending_tlbi_slow(&mut self, board: &Board) {
+        let target = self.pending_tlb_ack;
+        let asid_filter = self.pending_tlb_asid;
+        self.pending_tlb_ack = 0;
+        self.pending_tlb_asid = None;
+        self.wait_tlb_ack(board, target, asid_filter);
+    }
+
+    fn wait_tlb_ack(&mut self, board: &Board, target: u64, asid_filter: Option<u16>) {
+        let me = self.vcpu_index();
+        let mut spins = 0u32;
+        while !board.all_vcpus_acked_for(me, target, asid_filter) {
+            self.sync_tlb(board);
+            if spins < 64 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
     /// Broadcasts an inner-shareable TLB/IC maintenance op (already applied
-    /// locally) and waits for all other online, non-sleeping vCPUs to observe
-    /// it while draining any concurrent incoming shootdowns to prevent deadlock.
+    /// locally) and waits synchronously for all other online, non-sleeping
+    /// vCPUs to observe it while draining incoming shootdowns.
     pub(super) fn shootdown_tlb(&mut self, board: &Board, op: TlbOp) {
         if board.vcpus() <= 1 {
             return;
@@ -610,20 +686,28 @@ impl Cpu {
         } else {
             self.sync_tlb(board);
         }
-        let mut spins = 0u32;
-        while !board.all_vcpus_acked(me, target) {
-            self.sync_tlb(board);
-            if spins < 64 {
-                std::hint::spin_loop();
-                spins += 1;
-            } else {
-                std::thread::yield_now();
-            }
+        // Any previously deferred TLBIs have epoch < target, so waiting on
+        // `target` for all vCPUs completes them too.
+        self.pending_tlb_ack = 0;
+        self.pending_tlb_asid = None;
+        self.wait_tlb_ack(board, target, None);
+    }
+
+    /// Releases this vCPU's warm `LDXR` holder bit if no exclusive reservation
+    /// is currently live (called lazily on `poll`, `WFI`, and vCPU exit so hot
+    /// LL/SC loops never bounce holder bits while idle buckets return to fast LSE).
+    #[inline]
+    pub(super) fn release_idle_excl_holder(&mut self) {
+        if self.exclusive.is_none()
+            && let Some(slot) = self.excl_held_slot.take()
+        {
+            self.ram.excl_release_holder(slot, self.vcpu_index());
         }
     }
 
     fn poll(&mut self, board: &Board) {
         self.countdown = POLL_INTERVAL;
+        self.release_idle_excl_holder();
         self.sync_tlb(board);
         let now = board.clock.now();
         let el = self.arch.el;
@@ -721,6 +805,7 @@ impl Cpu {
             diag.waits += 1;
         }
         let vcpu = self.vcpu_index();
+        self.wait_pending_tlbi(board);
         loop {
             self.poll(board);
             if self.irq || board.is_stopped() {
@@ -739,11 +824,10 @@ impl Cpu {
             // Mark sleeping before parking so cross-vCPU TLBI shootdowns and
             // W^X code-cache reclamation do not wait on a parked vCPU; re-sync
             // TLB and JIT reclaim epoch immediately after waking.
+            // (`Board::set_sleeping` also updates `JitCache::set_vcpu_active`.)
             board.set_sleeping(vcpu, true);
-            board.jit.set_vcpu_active(vcpu, false);
             self.sync_tlb(board);
             if board.irq_pending(vcpu) || board.is_stopped() {
-                board.jit.set_vcpu_active(vcpu, true);
                 board.set_sleeping(vcpu, false);
                 self.sync_tlb(board);
                 let reclaim = board.jit.reclaim_epoch();
@@ -759,7 +843,6 @@ impl Cpu {
             board.wait(deadline.map(|ticks| {
                 std::time::Duration::from_nanos(ticks.saturating_mul(1_000_000_000 / TIMER_HZ))
             }));
-            board.jit.set_vcpu_active(vcpu, true);
             board.set_sleeping(vcpu, false);
             self.sync_tlb(board);
             let reclaim = board.jit.reclaim_epoch();
@@ -821,7 +904,11 @@ impl Cpu {
     pub fn run(&mut self, board: &Board) -> Stop {
         let vcpu = self.vcpu_index();
         self.tlb_epoch = board.register_vcpu(vcpu);
+        board.set_active_asid(vcpu, self.regime.asid());
         let stop = self.run_loop(board);
+        self.exclusive = None;
+        self.release_idle_excl_holder();
+        self.wait_pending_tlbi(board);
         self.report_final(board);
         if self.timer_state != [false; 2] {
             self.timer_state = [false; 2];
@@ -927,7 +1014,7 @@ impl Cpu {
         let page = if let Some(host) = self.tlb.lookup(page_va, Access::Fetch, user) {
             host
         } else {
-            match self.resolve(pc, Access::Fetch, user) {
+            match self.resolve(board, pc, Access::Fetch, user) {
                 Ok(Ok(host)) => host.wrapping_sub((pc & 4095) as usize),
                 _ => return JitLookup::Unlifted,
             }
@@ -1039,10 +1126,10 @@ impl Cpu {
         let tramp = board.jit.t1_trampolines();
         let promote_slot = (self.jit.mode == jit::JitMode::Async)
             .then_some((((pa >> 2) ^ (pa >> 14)) as usize) & (jit::T1_HITS_SLOTS - 1));
-        let Some(code) =
+        let Some((code, promotable)) =
             self.jit
                 .t1_compiler()
-                .compile_block(insns, start_idx, flags, tramp, promote_slot)
+                .compile_block_meta(insns, start_idx, flags, tramp, promote_slot)
         else {
             return JitLookup::Unlifted;
         };
@@ -1055,7 +1142,7 @@ impl Cpu {
         }
         let Some((func, actual_tier)) = board
             .jit
-            .publish_tier(pa, flags, pfn, page_epoch, ic_all, code, 1)
+            .publish_tier_promotable(pa, flags, pfn, page_epoch, ic_all, code, 1, promotable)
         else {
             return JitLookup::Cold;
         };
@@ -1947,7 +2034,7 @@ pub mod tests {
         let page_va = 0x4000_1000u64;
         // vCPU 1 resolves a Write-TLB entry while the page is not yet marked as code.
         let host = cpu1
-            .resolve(page_va, Access::Write, false)
+            .resolve(&board, page_va, Access::Write, false)
             .unwrap()
             .unwrap();
         let pfn = ram.pfn_of_host_ptr(host);

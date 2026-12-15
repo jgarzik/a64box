@@ -264,10 +264,12 @@ impl Drop for WxArena {
 }
 
 const ENTRY_TIER2_BIT: u32 = 1 << 31;
+const ENTRY_PROMOTABLE_BIT: u32 = 1 << 30;
+const ENTRY_OFF_MASK: u32 = 0x3fff_ffff;
 
 /// Compact 24-byte `JitCache` shard entry (40% smaller than storing raw
-/// `JitFn` + `usize` + `u8` padding). `rx_off_tier` packs `(rx_off & 0x7fff_ffff)`
-/// with bit 31 set for T2 Cranelift entries.
+/// `JitFn` + `usize` + `u8` padding). `rx_off_tier` packs `(rx_off & 0x3fff_ffff)`
+/// with bit 31 set for T2 Cranelift entries and bit 30 set for promotable T1 entries.
 #[derive(Clone, Copy)]
 struct Entry {
     pfn: u32,
@@ -282,10 +284,23 @@ const _: () = {
 
 impl Entry {
     #[inline]
-    fn new(pfn: usize, rx_off: usize, tier: u8, page_epoch: u64, ic_all_epoch: u64) -> Self {
+    fn new(
+        pfn: usize,
+        rx_off: usize,
+        tier: u8,
+        promotable: bool,
+        page_epoch: u64,
+        ic_all_epoch: u64,
+    ) -> Self {
         debug_assert!(pfn <= u32::MAX as usize);
-        debug_assert!(rx_off < (ENTRY_TIER2_BIT as usize));
-        let flag = if tier >= 2 { ENTRY_TIER2_BIT } else { 0 };
+        debug_assert!(rx_off <= (ENTRY_OFF_MASK as usize));
+        let flag = if tier >= 2 {
+            ENTRY_TIER2_BIT
+        } else if promotable {
+            ENTRY_PROMOTABLE_BIT
+        } else {
+            0
+        };
         Self {
             pfn: pfn as u32,
             rx_off_tier: (rx_off as u32) | flag,
@@ -304,8 +319,13 @@ impl Entry {
     }
 
     #[inline]
+    fn promotable(self) -> bool {
+        (self.rx_off_tier & ENTRY_PROMOTABLE_BIT) != 0
+    }
+
+    #[inline]
     unsafe fn func(self, rx_base: usize) -> JitFn {
-        let off = (self.rx_off_tier & !ENTRY_TIER2_BIT) as usize;
+        let off = (self.rx_off_tier & ENTRY_OFF_MASK) as usize;
         // SAFETY: caller guarantees `rx_base` is the owning `WxArena::rx`.
         unsafe { code_addr_to_fn(rx_base + off) }
     }
@@ -392,6 +412,23 @@ struct ArenaState {
     reclaims: u64,
 }
 
+/// Cache-line-isolated `JitCache` shard preventing false sharing between
+/// adjacent `RwLock` reader counters across vCPUs.
+#[repr(align(64))]
+struct AlignedShard(RwLock<FastMap<u64, Entry>>);
+
+/// Cache-line-isolated per-vCPU quiescence state preventing false sharing on
+/// `WFI` sleep/wake transitions.
+#[repr(align(64))]
+struct VcpuJitState {
+    epoch: AtomicU64,
+    active: AtomicBool,
+}
+
+/// Cache-line-isolated reclaim epoch off the mutable stats cache line.
+#[repr(align(64))]
+struct AlignedEpoch(AtomicU64);
+
 struct JitInner {
     ram: Arc<Ram>,
     arena: WxArena,
@@ -399,12 +436,11 @@ struct JitInner {
     t1_tramp: T1Trampolines,
     half_len: usize,
     arena_state: Mutex<ArenaState>,
-    shards: [RwLock<FastMap<u64, Entry>>; SHARDS],
+    shards: [AlignedShard; SHARDS],
     queue: Mutex<CompileQueue>,
     cvar: Condvar,
-    reclaim_epoch: AtomicU64,
-    vcpu_epochs: Box<[AtomicU64]>,
-    vcpu_active: Box<[AtomicBool]>,
+    reclaim_epoch: AlignedEpoch,
+    vcpu_states: Box<[VcpuJitState]>,
     compiled: AtomicUsize,
     compile_ns: AtomicU64,
     used_bytes: AtomicUsize,
@@ -436,10 +472,8 @@ fn write_perfmap_line(w: &mut impl Write, rx_addr: usize, len: usize, phys_addr:
 impl JitInner {
     fn all_vcpus_quiesced(&self, target: u64) -> bool {
         std::sync::atomic::fence(Ordering::SeqCst);
-        for i in 0..self.vcpu_epochs.len() {
-            if self.vcpu_active[i].load(Ordering::Acquire)
-                && self.vcpu_epochs[i].load(Ordering::Acquire) < target
-            {
+        for st in &self.vcpu_states {
+            if st.active.load(Ordering::Acquire) && st.epoch.load(Ordering::Acquire) < target {
                 return false;
             }
         }
@@ -456,6 +490,7 @@ impl JitInner {
         ic_all_epoch: u64,
         machine_code: &[u8],
         tier: u8,
+        promotable: bool,
     ) -> Option<(JitFn, u8)> {
         if machine_code.is_empty() || machine_code.len() > self.half_len {
             return None;
@@ -465,7 +500,7 @@ impl JitInner {
         // Never allow T1 to downgrade a live, valid T2 Cranelift entry.
         let rx_base = self.arena.rx.as_ptr() as usize;
         if tier < 2 {
-            let shard = self.shards[shard_index(key)].read().unwrap();
+            let shard = self.shards[shard_index(key)].0.read().unwrap();
             if let Some(&existing) = shard.get(&key)
                 && existing.tier() >= 2
                 && existing.pfn as usize == pfn
@@ -481,18 +516,18 @@ impl JitInner {
         let mut end = aligned.checked_add(machine_code.len())?;
         if end > half_end {
             // Attempt epoch-quiescent flip to the inactive half of the W^X arena.
-            let cur_epoch = self.reclaim_epoch.load(Ordering::Acquire);
+            let cur_epoch = self.reclaim_epoch.0.load(Ordering::Acquire);
             if !self.all_vcpus_quiesced(cur_epoch) {
                 return None;
             }
             for shard in &self.shards {
-                shard.write().unwrap().clear();
+                shard.0.write().unwrap().clear();
             }
             st.active_half ^= 1;
             st.reclaims += 1;
             aligned = st.active_half * self.half_len;
             end = aligned + machine_code.len();
-            self.reclaim_epoch.fetch_add(1, Ordering::Release);
+            self.reclaim_epoch.0.fetch_add(1, Ordering::Release);
         }
         // SAFETY: `[aligned .. end)` lies exclusively in the quiescent active half
         // under `self.arena_state`.
@@ -519,10 +554,10 @@ impl JitInner {
         {
             write_perfmap_line(&mut *f, rx_addr, machine_code.len(), phys_addr, flags);
         }
-        let mut shard = self.shards[shard_index(key)].write().unwrap();
+        let mut shard = self.shards[shard_index(key)].0.write().unwrap();
         shard.insert(
             key,
-            Entry::new(pfn, aligned, tier, page_epoch, ic_all_epoch),
+            Entry::new(pfn, aligned, tier, promotable, page_epoch, ic_all_epoch),
         );
         self.compiled.fetch_add(1, Ordering::Relaxed);
         Some((func, tier))
@@ -596,6 +631,7 @@ impl JitInner {
                                 job.ic_all_epoch,
                                 &code_buf,
                                 2,
+                                false,
                             );
                         }
                     }
@@ -646,6 +682,10 @@ impl JitCache {
 
     pub fn with_capacity(ram: Arc<Ram>, vcpus: usize, bytes: usize) -> std::io::Result<Self> {
         let len = bytes.max(64 * 1024) & !8191;
+        assert!(
+            len <= (ENTRY_OFF_MASK as usize) + 1,
+            "JIT arena capacity {len} exceeds 1 GiB Entry offset range"
+        );
         let half_len = len / 2;
         let tramp_arena = WxArena::new(4096)?;
         let (tramp_code, offs) = t1::build_shared_trampolines();
@@ -687,7 +727,10 @@ impl JitCache {
                     reclaims: 0,
                 }),
                 shards: std::array::from_fn(|_| {
-                    RwLock::new(FastMap::with_capacity_and_hasher(64, Default::default()))
+                    AlignedShard(RwLock::new(FastMap::with_capacity_and_hasher(
+                        64,
+                        Default::default(),
+                    )))
                 }),
                 queue: Mutex::new(CompileQueue {
                     jobs: VecDeque::with_capacity(64),
@@ -695,9 +738,13 @@ impl JitCache {
                     shutdown: false,
                 }),
                 cvar: Condvar::new(),
-                reclaim_epoch: AtomicU64::new(0),
-                vcpu_epochs: (0..vcpus).map(|_| AtomicU64::new(0)).collect(),
-                vcpu_active: (0..vcpus).map(|_| AtomicBool::new(false)).collect(),
+                reclaim_epoch: AlignedEpoch(AtomicU64::new(0)),
+                vcpu_states: (0..vcpus)
+                    .map(|_| VcpuJitState {
+                        epoch: AtomicU64::new(0),
+                        active: AtomicBool::new(false),
+                    })
+                    .collect(),
                 compiled: AtomicUsize::new(0),
                 compile_ns: AtomicU64::new(0),
                 used_bytes: AtomicUsize::new(0),
@@ -710,20 +757,20 @@ impl JitCache {
 
     #[inline]
     pub fn reclaim_epoch(&self) -> u64 {
-        self.inner.reclaim_epoch.load(Ordering::Acquire)
+        self.inner.reclaim_epoch.0.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn ack_reclaim(&self, vcpu: usize, epoch: u64) {
-        if let Some(slot) = self.inner.vcpu_epochs.get(vcpu) {
-            slot.store(epoch, Ordering::Release);
+        if let Some(slot) = self.inner.vcpu_states.get(vcpu) {
+            slot.epoch.store(epoch, Ordering::Release);
         }
     }
 
     #[inline]
     pub fn set_vcpu_active(&self, vcpu: usize, active: bool) {
-        if let Some(slot) = self.inner.vcpu_active.get(vcpu) {
-            slot.store(active, Ordering::SeqCst);
+        if let Some(slot) = self.inner.vcpu_states.get(vcpu) {
+            slot.active.store(active, Ordering::SeqCst);
         }
     }
 
@@ -762,12 +809,12 @@ impl JitCache {
     }
 
     /// Looks up a valid compiled region for `(phys_addr, flags)`, returning
-    /// `(fn_ptr, observed_code_epoch, tier)` if present and coherent with `ram`.
-    pub fn lookup_tier(&self, ram: &Ram, phys_addr: u64, flags: u8) -> Option<(JitFn, u64, u8)> {
+    /// `(fn_ptr, observed_code_epoch, tier, promotable)` if present and coherent.
+    fn lookup_entry(&self, ram: &Ram, phys_addr: u64, flags: u8) -> Option<(JitFn, u64, u8, bool)> {
         let key = block_key(phys_addr, flags);
         let cur_code = ram.code_epoch();
         let cur_ic = ram.ic_all_epoch();
-        let shard = self.inner.shards[shard_index(key)].read().unwrap();
+        let shard = self.inner.shards[shard_index(key)].0.read().unwrap();
         let &entry = shard.get(&key)?;
         let pfn = entry.pfn as usize;
         if entry.ic_all_epoch == cur_ic
@@ -776,9 +823,16 @@ impl JitCache {
         {
             // SAFETY: `entry` lives in `self.inner.arena.rx`.
             let func = unsafe { entry.func(self.inner.arena.rx.as_ptr() as usize) };
-            return Some((func, cur_code, entry.tier()));
+            return Some((func, cur_code, entry.tier(), entry.promotable()));
         }
         None
+    }
+
+    /// Looks up a valid compiled region for `(phys_addr, flags)`, returning
+    /// `(fn_ptr, observed_code_epoch, tier)` if present and coherent with `ram`.
+    pub fn lookup_tier(&self, ram: &Ram, phys_addr: u64, flags: u8) -> Option<(JitFn, u64, u8)> {
+        self.lookup_entry(ram, phys_addr, flags)
+            .map(|(f, ep, tier, _)| (f, ep, tier))
     }
 
     #[cfg(test)]
@@ -812,10 +866,11 @@ impl JitCache {
     fn start_workers(&self) {
         let mut workers = self.workers.lock().unwrap();
         if workers.is_empty() {
-            let n = std::thread::available_parallelism()
+            let avail = std::thread::available_parallelism()
                 .map(|n| n.get())
-                .unwrap_or(2)
-                .clamp(1, 8);
+                .unwrap_or(2);
+            let vcpus = self.inner.vcpu_states.len();
+            let n = avail.saturating_sub(vcpus).clamp(1, 4);
             workers.reserve_exact(n);
             for i in 0..n {
                 let inner = Arc::clone(&self.inner);
@@ -838,6 +893,30 @@ impl JitCache {
     /// `(func, actual_tier)` (`actual_tier` is `2` if a live T2 entry already
     /// existed and prevented downgrade).
     #[allow(clippy::too_many_arguments)]
+    pub fn publish_tier_promotable(
+        &self,
+        phys_addr: u64,
+        flags: u8,
+        pfn: usize,
+        page_epoch: u64,
+        ic_all_epoch: u64,
+        machine_code: &[u8],
+        tier: u8,
+        promotable: bool,
+    ) -> Option<(JitFn, u8)> {
+        self.inner.publish(
+            phys_addr,
+            flags,
+            pfn,
+            page_epoch,
+            ic_all_epoch,
+            machine_code,
+            tier,
+            promotable,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn publish_tier(
         &self,
         phys_addr: u64,
@@ -848,7 +927,7 @@ impl JitCache {
         machine_code: &[u8],
         tier: u8,
     ) -> Option<(JitFn, u8)> {
-        self.inner.publish(
+        self.publish_tier_promotable(
             phys_addr,
             flags,
             pfn,
@@ -856,6 +935,7 @@ impl JitCache {
             ic_all_epoch,
             machine_code,
             tier,
+            false,
         )
     }
 
@@ -1272,30 +1352,47 @@ pub(super) unsafe extern "C" fn jit_link_direct(
     unsafe {
         let cpu = &mut *cpu;
         let board = &*board;
-        if cpu.jit.reclaim_epoch != board.jit.reclaim_epoch() {
+        if cpu.jit.reclaim_epoch != board.jit.reclaim_epoch()
+            || cpu.jit.code_epoch != cpu.ram.code_epoch()
+        {
             return 0;
         }
         let flags = (meta & 0xff) as u8;
-        let user = (flags & FLAG_USER) != 0;
         let target_va = cpu.arch.pc;
+        if let Some((func, dst_tier)) = cpu.jit.l1.lookup(target_va, flags) {
+            if dst_tier >= 2 {
+                board
+                    .jit
+                    .try_patch_direct_jump(patch_rx_addr, func as usize);
+                return func as usize;
+            }
+            return (func as usize) | 1;
+        }
+        let user = (flags & FLAG_USER) != 0;
         let page_va = target_va & !4095;
         let page = if let Some(host) = cpu.tlb.lookup(page_va, Access::Fetch, user) {
             host
         } else {
-            match cpu.resolve(target_va, Access::Fetch, user) {
+            match cpu.resolve(board, target_va, Access::Fetch, user) {
                 Ok(Ok(host)) => host.wrapping_sub((target_va & 4095) as usize),
                 _ => return 0,
             }
         };
         let target_pa = cpu.ram.pa_of_host_ptr(page) + (target_va & 4095);
         if let Some((func, epoch, dst_tier)) = board.jit.lookup_tier(&cpu.ram, target_pa, flags) {
-            if cpu.jit.code_epoch != epoch || dst_tier < 2 {
+            if cpu.jit.code_epoch != epoch {
                 return 0;
             }
-            board
-                .jit
-                .try_patch_direct_jump(patch_rx_addr, func as usize);
-            return func as usize;
+            cpu.jit
+                .l1
+                .insert(target_va, flags, board.jit.rx_base(), func, dst_tier);
+            if dst_tier >= 2 {
+                board
+                    .jit
+                    .try_patch_direct_jump(patch_rx_addr, func as usize);
+                return func as usize;
+            }
+            return (func as usize) | 1;
         }
         0
     }
@@ -1303,7 +1400,7 @@ pub(super) unsafe extern "C" fn jit_link_direct(
 
 /// Looks up the same-page target block in `board.jit` for a zero-prologue T1 caller.
 /// - If target is T1 (`dst_tier == 1`): atomically patches `JMP rel32` and returns `func as usize`.
-/// - If target is T2 (`dst_tier >= 2`): leaves stub unpatched and returns `(func as usize) | 1`
+/// - If target is T2 (`dst_tier >= 2`): populates per-vCPU `JitL1` and returns `(func as usize) | 1`
 ///   so `link_direct_t1` tears down the persistent T1 frame and tail-jumps into T2.
 /// - Otherwise returns `0` (`EXIT_CONTINUE`).
 pub(super) unsafe extern "C" fn jit_link_direct_t1(
@@ -1316,17 +1413,28 @@ pub(super) unsafe extern "C" fn jit_link_direct_t1(
     unsafe {
         let cpu = &mut *cpu;
         let board = &*board;
-        if cpu.jit.reclaim_epoch != board.jit.reclaim_epoch() {
+        if cpu.jit.reclaim_epoch != board.jit.reclaim_epoch()
+            || cpu.jit.code_epoch != cpu.ram.code_epoch()
+        {
             return 0;
         }
         let flags = (meta & 0xff) as u8;
-        let user = (flags & FLAG_USER) != 0;
         let target_va = cpu.arch.pc;
+        if let Some((func, dst_tier)) = cpu.jit.l1.lookup(target_va, flags) {
+            if dst_tier == 1 {
+                board
+                    .jit
+                    .try_patch_direct_jump(patch_rx_addr, func as usize);
+                return func as usize;
+            }
+            return (func as usize) | 1;
+        }
+        let user = (flags & FLAG_USER) != 0;
         let page_va = target_va & !4095;
         let page = if let Some(host) = cpu.tlb.lookup(page_va, Access::Fetch, user) {
             host
         } else {
-            match cpu.resolve(target_va, Access::Fetch, user) {
+            match cpu.resolve(board, target_va, Access::Fetch, user) {
                 Ok(Ok(host)) => host.wrapping_sub((target_va & 4095) as usize),
                 _ => return 0,
             }
@@ -1336,6 +1444,9 @@ pub(super) unsafe extern "C" fn jit_link_direct_t1(
             if cpu.jit.code_epoch != epoch {
                 return 0;
             }
+            cpu.jit
+                .l1
+                .insert(target_va, flags, board.jit.rx_base(), func, dst_tier);
             if dst_tier == 1 {
                 board
                     .jit
@@ -1350,7 +1461,8 @@ pub(super) unsafe extern "C" fn jit_link_direct_t1(
 
 /// Cold helper called on the first `BL`/`BLR` execution when its trailing
 /// 4-byte `ret_rx_off` slot is still `u32::MAX`. Resolves the same-page return
-/// continuation `ret_va`, patches the slot when compiled in the same half, and
+/// continuation `ret_va`, patches the slot when compiled in the same half
+/// (including non-promotable pure-scalar T1 targets for T2 callers), and
 /// returns the resolved `rx_off` (or `u32::MAX` if not yet compiled).
 pub(super) unsafe extern "C" fn jit_patch_rsb_slot(
     cpu: *mut Cpu,
@@ -1363,31 +1475,48 @@ pub(super) unsafe extern "C" fn jit_patch_rsb_slot(
     unsafe {
         let cpu = &mut *cpu;
         let board = &*board;
-        if cpu.jit.reclaim_epoch != board.jit.reclaim_epoch() {
+        if cpu.jit.reclaim_epoch != board.jit.reclaim_epoch()
+            || cpu.jit.code_epoch != cpu.ram.code_epoch()
+        {
             return u32::MAX as u64;
         }
         let flags = (meta & 0xff) as u8;
         let src_tier = ((meta >> 8) & 0xff) as u8;
+        if let Some((func, dst_tier)) = cpu.jit.l1.lookup(ret_va, flags)
+            && (src_tier == 1 || dst_tier >= 2)
+        {
+            let mut rx_off = ((func as usize) - board.jit.rx_base()) as u32;
+            if dst_tier >= 2 {
+                rx_off |= ENTRY_TIER2_BIT;
+            }
+            board.jit.try_patch_u32_slot(slot_rx_addr, rx_off);
+            return rx_off as u64;
+        }
         let user = (flags & FLAG_USER) != 0;
         let page_va = ret_va & !4095;
         let page = if let Some(host) = cpu.tlb.lookup(page_va, Access::Fetch, user) {
             host
         } else {
-            match cpu.resolve(ret_va, Access::Fetch, user) {
+            match cpu.resolve(board, ret_va, Access::Fetch, user) {
                 Ok(Ok(host)) => host.wrapping_sub((ret_va & 4095) as usize),
                 _ => return u32::MAX as u64,
             }
         };
         let ret_pa = cpu.ram.pa_of_host_ptr(page) + (ret_va & 4095);
-        if let Some((func, epoch, dst_tier)) = board.jit.lookup_tier(&cpu.ram, ret_pa, flags) {
+        if let Some((func, epoch, dst_tier, promotable)) =
+            board.jit.lookup_entry(&cpu.ram, ret_pa, flags)
+        {
             if cpu.jit.code_epoch != epoch {
                 return u32::MAX as u64;
             }
+            cpu.jit
+                .l1
+                .insert(ret_va, flags, board.jit.rx_base(), func, dst_tier);
             let mut rx_off = ((func as usize) - board.jit.rx_base()) as u32;
             if dst_tier >= 2 {
                 rx_off |= ENTRY_TIER2_BIT;
             }
-            if src_tier == 1 || dst_tier >= 2 {
+            if src_tier == 1 || dst_tier >= 2 || !promotable {
                 board.jit.try_patch_u32_slot(slot_rx_addr, rx_off);
             }
             return rx_off as u64;
@@ -1415,7 +1544,7 @@ pub(super) unsafe extern "C" fn jit_promote_t1(
         let page = if let Some(host) = cpu.tlb.lookup(page_va, Access::Fetch, user) {
             host
         } else {
-            match cpu.resolve(pc, Access::Fetch, user) {
+            match cpu.resolve(board, pc, Access::Fetch, user) {
                 Ok(Ok(host)) => host.wrapping_sub((pc & 4095) as usize),
                 _ => return,
             }
@@ -1749,6 +1878,7 @@ pub(super) unsafe extern "C" fn jit_sync_tlb(cpu: *mut Cpu, board: *const Board)
     // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
     unsafe {
         (*cpu).sync_tlb(&*board);
+        (*cpu).wait_pending_tlbi(&*board);
         (*cpu).sync_code_epoch();
     }
 }
@@ -1791,7 +1921,10 @@ pub(super) unsafe extern "C" fn jit_dc_zva_slow(
         };
         let before_code = cpu.ram.code_epoch();
         let before_l1 = cpu.jit.l1.epoch();
-        if let Err(fault) = cpu.probe_write_ram_block(aligned, u).map_err(map_abort) {
+        if let Err(fault) = cpu
+            .probe_write_ram_block(board, aligned, u)
+            .map_err(map_abort)
+        {
             cpu.pending_fault = Some(fault);
             return STATUS_FAULT;
         }
@@ -4302,5 +4435,64 @@ mod tests {
         let (t2_v, compiled) = run(JitMode::Sync);
         assert_eq!(t2_v, t0_v, "T2 media SIMD mismatch vs T0");
         assert_eq!(compiled, 1, "expected 1 compiled T2 region, got {compiled}");
+    }
+
+    #[test]
+    fn t2_patches_non_promotable_t1_rsb_slot_and_preserves_promotable_t1() {
+        let (mut cpu, board) = crate::cpu::tests::machine();
+        let pfn = board.ram.pfn(0x4000_0000).unwrap();
+        board.ram.mark_code_page(pfn);
+        let pe = board.ram.page_epoch(pfn);
+        let ic = board.ram.ic_all_epoch();
+        cpu.jit.code_epoch = board.ram.code_epoch();
+        cpu.jit.reclaim_epoch = board.jit.reclaim_epoch();
+
+        // Publish a dummy T2 caller block holding two trailing 4-byte RSB slots (`u32::MAX`).
+        let mut caller_code = [0x90u8; 16];
+        caller_code[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        caller_code[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        let (caller_fn, _) = board
+            .jit
+            .publish_tier(0x4000_0000, 0, pfn, pe, ic, &caller_code, 2)
+            .unwrap();
+        let slot_non_promotable = (caller_fn as usize) + 8;
+        let slot_promotable = (caller_fn as usize) + 12;
+
+        // Publish two T1 return continuations: one pure-scalar (non-promotable), one promotable.
+        let (t1_scalar, _) = board
+            .jit
+            .publish_tier_promotable(0x4000_0040, 0, pfn, pe, ic, &[0xc3], 1, false)
+            .unwrap();
+        let (t1_promotable, _) = board
+            .jit
+            .publish_tier_promotable(0x4000_0080, 0, pfn, pe, ic, &[0xc3], 1, true)
+            .unwrap();
+
+        let meta_t2 = 2u64 << 8;
+        // SAFETY: pointers and slot addresses live inside `board.jit`'s active W^X half.
+        unsafe {
+            let off_scalar =
+                jit_patch_rsb_slot(&mut cpu, &board, 0x4000_0040, slot_non_promotable, meta_t2);
+            assert_eq!(
+                off_scalar,
+                ((t1_scalar as usize) - board.jit.rx_base()) as u64
+            );
+            // Non-promotable pure-scalar T1 return slot must be patched permanently!
+            assert_eq!(
+                (slot_non_promotable as *const u32).read(),
+                off_scalar as u32
+            );
+            // And `JitL1` must now hold the resolved target.
+            assert!(cpu.jit.l1.lookup(0x4000_0040, 0).is_some());
+
+            let off_prom =
+                jit_patch_rsb_slot(&mut cpu, &board, 0x4000_0080, slot_promotable, meta_t2);
+            assert_eq!(
+                off_prom,
+                ((t1_promotable as usize) - board.jit.rx_base()) as u64
+            );
+            // Promotable T1 return slot stays unpatched (`u32::MAX`) so later T2 promotion takes effect.
+            assert_eq!((slot_promotable as *const u32).read(), u32::MAX);
+        }
     }
 }

@@ -21,7 +21,7 @@ use crate::dev::{
 };
 use crate::ram::Ram;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::Thread;
@@ -76,7 +76,64 @@ pub enum TlbOp {
     EvictWritePfn(usize),
 }
 
-const TLB_LOG: usize = 64;
+impl TlbOp {
+    #[inline]
+    fn encode(self) -> (u64, u64) {
+        match self {
+            Self::All => (0, 0),
+            Self::Asid(a) => (1, a as u64),
+            Self::Page { va, asid: None } => (2, va),
+            Self::Page { va, asid: Some(a) } => (3 | ((a as u64) << 8), va),
+            Self::CodeSync => (4, 0),
+            Self::EvictWritePfn(pfn) => (5, pfn as u64),
+        }
+    }
+
+    #[inline]
+    fn decode(tag: u64, payload: u64) -> Self {
+        match tag & 0xff {
+            0 => Self::All,
+            1 => Self::Asid(payload as u16),
+            2 => Self::Page {
+                va: payload,
+                asid: None,
+            },
+            3 => Self::Page {
+                va: payload,
+                asid: Some((tag >> 8) as u16),
+            },
+            4 => Self::CodeSync,
+            5 => Self::EvictWritePfn(payload as usize),
+            _ => Self::All,
+        }
+    }
+}
+
+pub const TLB_LOG: usize = 256;
+
+/// Cache-line-isolated `AtomicU64` kept at offset 0 for JIT inline loads.
+#[repr(C, align(64))]
+pub(crate) struct AlignedAtomicU64(pub(crate) AtomicU64);
+
+/// Lock-free per-slot seqlock entry in the TLB shootdown ring buffer.
+#[repr(align(64))]
+struct TlbLogSlot {
+    /// Monotonic seqlock counter: `2 * epoch` once committed, `2 * epoch - 1`
+    /// while a writer is storing `tag`/`payload`. Initialized to `0`.
+    seq: AtomicU64,
+    tag: AtomicU64,
+    payload: AtomicU64,
+}
+
+impl TlbLogSlot {
+    fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            tag: AtomicU64::new(0),
+            payload: AtomicU64::new(0),
+        }
+    }
+}
 
 /// Entry point and context passed by `PSCI_CPU_ON` to a secondary vCPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,14 +149,19 @@ enum CpuPower {
     On,
 }
 
-/// Cache-line-isolated per-vCPU IRQ hint, shootdown ack, PSCI power state
+/// Cache-line-isolated per-vCPU IRQ hint, shootdown ack, active ASID, PSCI power state
 /// and `WFI` wake handle.
 #[repr(align(64))]
 struct VcpuWake {
     irq_pending: AtomicBool,
     online: AtomicBool,
     sleeping: AtomicBool,
+    low_has_global: AtomicBool,
+    active_asid: AtomicU16,
     tlb_seen: AtomicU64,
+    /// `slot_idx + 1` while this vCPU is executing an LSE fast-path atomic on
+    /// `Ram::excl_monitors[slot_idx]`, or `0` otherwise. L1-private in steady state.
+    lse_slot: AtomicU64,
     thread: Mutex<Option<Thread>>,
     power: Mutex<CpuPower>,
     power_cv: Condvar,
@@ -111,7 +173,10 @@ impl VcpuWake {
             irq_pending: AtomicBool::new(false),
             online: AtomicBool::new(false),
             sleeping: AtomicBool::new(false),
+            low_has_global: AtomicBool::new(false),
+            active_asid: AtomicU16::new(0),
             tlb_seen: AtomicU64::new(0),
+            lse_slot: AtomicU64::new(0),
             thread: Mutex::new(None),
             power: Mutex::new(if initially_on {
                 CpuPower::On
@@ -172,11 +237,11 @@ pub struct Board {
     rtc_armed: AtomicBool,
     /// Per-vCPU IRQ-pending flags and thread handles for lock-free polls and wakes.
     wakes: Box<[VcpuWake]>,
-    /// Monotonic counter and bounded ring of inner-shareable TLB/IC broadcasts.
-    pub(crate) tlb_epoch: AtomicU64,
+    /// Monotonic counter and lock-free bounded ring of inner-shareable TLB/IC broadcasts.
+    pub(crate) tlb_epoch: AlignedAtomicU64,
     /// Highest `Ram::code_epoch()` already propagated across all vCPUs via `CodeSync`.
     synced_code_epoch: AtomicU64,
-    tlb_log: Mutex<[TlbOp; TLB_LOG]>,
+    tlb_log: Box<[TlbLogSlot]>,
     quit: OnceLock<Arc<AtomicBool>>,
     stopped: AtomicBool,
     stop_reason: Mutex<Option<Stop>>,
@@ -221,9 +286,9 @@ impl Board {
             console_rx_pending: AtomicBool::new(false),
             rtc_armed: AtomicBool::new(false),
             wakes: (0..vcpus).map(|id| VcpuWake::new(id == 0)).collect(),
-            tlb_epoch: AtomicU64::new(0),
+            tlb_epoch: AlignedAtomicU64(AtomicU64::new(0)),
             synced_code_epoch,
-            tlb_log: Mutex::new([TlbOp::All; TLB_LOG]),
+            tlb_log: (0..TLB_LOG).map(|_| TlbLogSlot::new()).collect(),
             quit: OnceLock::new(),
             stopped: AtomicBool::new(false),
             stop_reason: Mutex::new(None),
@@ -284,16 +349,83 @@ impl Board {
 
     /// Registers the calling thread as the wake target for `vcpu` and marks it online.
     pub fn register_vcpu(&self, vcpu: usize) -> u64 {
-        let epoch = self.tlb_epoch.load(Ordering::Acquire);
+        let epoch = self.tlb_epoch.0.load(Ordering::Acquire);
         if let Some(wake) = self.wakes.get(vcpu) {
             *wake.thread.lock().unwrap() = Some(std::thread::current());
+            wake.active_asid.store(0, Ordering::Release);
+            wake.low_has_global.store(false, Ordering::Release);
             wake.tlb_seen.store(epoch, Ordering::Release);
             wake.sleeping.store(false, Ordering::Release);
-            wake.online.store(true, Ordering::Release);
+            wake.online.store(true, Ordering::SeqCst);
             self.jit.ack_reclaim(vcpu, self.jit.reclaim_epoch());
             self.jit.set_vcpu_active(vcpu, true);
         }
         epoch
+    }
+
+    /// Publishes `vcpu`'s active ASID with `SeqCst` ordering so concurrent
+    /// ASID-filtered TLB shootdowns either wait on this vCPU or are observed
+    /// by the caller's immediately following `sync_tlb`.
+    #[inline]
+    pub fn set_active_asid(&self, vcpu: usize, asid: u16) {
+        if let Some(wake) = self.wakes.get(vcpu) {
+            wake.active_asid.store(asid, Ordering::SeqCst);
+        }
+    }
+
+    /// Publishes whether `vcpu` may hold global (`nG=0`) low-half (`TTBR0`)
+    /// TLB entries that must not be skipped by ASID-filtered shootdowns.
+    #[inline]
+    pub fn set_low_has_global(&self, vcpu: usize, has_global: bool) {
+        if let Some(wake) = self.wakes.get(vcpu) {
+            wake.low_has_global.store(
+                has_global,
+                if has_global {
+                    Ordering::SeqCst
+                } else {
+                    Ordering::Release
+                },
+            );
+        }
+    }
+
+    /// Marks `vcpu` as entering the lock-free LSE fast path on `excl_monitors[slot_idx]`
+    /// with `SeqCst` ordering so concurrent `LDXR` either drains this op or forces slow path.
+    #[inline]
+    pub fn enter_lse(&self, vcpu: usize, slot_idx: usize) {
+        if self.wakes.len() > 1
+            && let Some(wake) = self.wakes.get(vcpu)
+        {
+            wake.lse_slot.swap((slot_idx + 1) as u64, Ordering::SeqCst);
+        }
+    }
+
+    /// Clears `vcpu`'s fast-path LSE indicator after the native atomic completes.
+    #[inline]
+    pub fn exit_lse(&self, vcpu: usize) {
+        if self.wakes.len() > 1
+            && let Some(wake) = self.wakes.get(vcpu)
+        {
+            wake.lse_slot.store(0, Ordering::Release);
+        }
+    }
+
+    /// Waits for any sibling vCPU already in the fast-path LSE window on
+    /// `excl_monitors[slot_idx]` to finish before `LDXR` samples guest RAM.
+    #[inline]
+    pub fn wait_lse_slot(&self, exclude_vcpu: usize, slot_idx: usize) {
+        if self.wakes.len() <= 1 {
+            return;
+        }
+        let target = (slot_idx + 1) as u64;
+        for (i, wake) in self.wakes.iter().enumerate() {
+            if i == exclude_vcpu {
+                continue;
+            }
+            while wake.lse_slot.load(Ordering::Acquire) == target {
+                std::hint::spin_loop();
+            }
+        }
     }
 
     /// Marks `vcpu` offline so active shootdowns do not wait on it.
@@ -375,7 +507,7 @@ impl Board {
 
     #[inline]
     pub fn tlb_epoch(&self) -> u64 {
-        self.tlb_epoch.load(Ordering::Acquire)
+        self.tlb_epoch.0.load(Ordering::Acquire)
     }
 
     /// Returns whether any code-page invalidation since the last completed
@@ -399,20 +531,38 @@ impl Board {
         }
     }
 
-    /// Records an inner-shareable TLB/IC maintenance operation and returns its epoch.
+    /// Records an inner-shareable TLB/IC maintenance operation lock-free and
+    /// returns its monotonic epoch.
     pub fn broadcast_tlbi(&self, op: TlbOp) -> u64 {
-        let mut log = self.tlb_log.lock().unwrap();
-        let next = self.tlb_epoch.load(Ordering::Relaxed) + 1;
-        log[((next - 1) as usize) & (TLB_LOG - 1)] = op;
-        self.tlb_epoch.store(next, Ordering::Release);
+        let next = self.tlb_epoch.0.fetch_add(1, Ordering::AcqRel) + 1;
+        let slot = &self.tlb_log[((next - 1) as usize) & (TLB_LOG - 1)];
+        let prev_seq = next.saturating_sub(TLB_LOG as u64) * 2;
+        let writing_seq = next * 2 - 1;
+        let mut spins = 0u32;
+        while slot
+            .seq
+            .compare_exchange_weak(prev_seq, writing_seq, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            if spins < 64 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        let (tag, payload) = op.encode();
+        slot.tag.store(tag, Ordering::Relaxed);
+        slot.payload.store(payload, Ordering::Relaxed);
+        slot.seq.store(next * 2, Ordering::Release);
         next
     }
 
-    /// Copies shootdown operations after `since` into `out`. Returns `(latest, None)`
-    /// if more than `TLB_LOG` operations occurred, telling the caller to flush all.
+    /// Copies shootdown operations after `since` into `out` lock-free. Returns
+    /// `(latest, None)` if more than `TLB_LOG` operations occurred (or a slot
+    /// wrapped while reading), telling the caller to flush all.
     pub fn collect_tlbi(&self, since: u64, out: &mut [TlbOp; TLB_LOG]) -> (u64, Option<usize>) {
-        let log = self.tlb_log.lock().unwrap();
-        let latest = self.tlb_epoch.load(Ordering::Acquire);
+        let latest = self.tlb_epoch.0.load(Ordering::Acquire);
         let count = latest.saturating_sub(since) as usize;
         if count == 0 {
             return (latest, Some(0));
@@ -421,13 +571,45 @@ impl Board {
             return (latest, None);
         }
         for (i, dst) in out.iter_mut().take(count).enumerate() {
-            *dst = log[((since as usize) + i) & (TLB_LOG - 1)];
+            let epoch = since + 1 + i as u64;
+            let want = epoch * 2;
+            let slot = &self.tlb_log[((epoch - 1) as usize) & (TLB_LOG - 1)];
+            let mut spins = 0u32;
+            loop {
+                let s1 = slot.seq.load(Ordering::Acquire);
+                if s1 < want {
+                    if spins < 64 {
+                        std::hint::spin_loop();
+                        spins += 1;
+                    } else {
+                        std::thread::yield_now();
+                    }
+                    continue;
+                }
+                if s1 > want {
+                    return (latest, None);
+                }
+                let tag = slot.tag.load(Ordering::Relaxed);
+                let payload = slot.payload.load(Ordering::Relaxed);
+                std::sync::atomic::fence(Ordering::Acquire);
+                if slot.seq.load(Ordering::Relaxed) != want {
+                    return (latest, None);
+                }
+                *dst = TlbOp::decode(tag, payload);
+                break;
+            }
         }
         (latest, Some(count))
     }
 
-    /// Returns true once every other online, non-sleeping vCPU has observed `target`.
-    pub fn all_vcpus_acked(&self, sender: usize, target: u64) -> bool {
+    /// Returns true once every other online, non-sleeping vCPU matching
+    /// `asid_filter` (or any global low-half mapping) has observed `target`.
+    pub fn all_vcpus_acked_for(
+        &self,
+        sender: usize,
+        target: u64,
+        asid_filter: Option<u16>,
+    ) -> bool {
         if self.wakes.len() <= 1 || self.is_stopped() {
             return true;
         }
@@ -436,10 +618,16 @@ impl Board {
             if i == sender {
                 continue;
             }
-            if wake.online.load(Ordering::Acquire)
-                && !wake.sleeping.load(Ordering::Acquire)
-                && wake.tlb_seen.load(Ordering::Acquire) < target
+            if !wake.online.load(Ordering::Acquire) || wake.sleeping.load(Ordering::Acquire) {
+                continue;
+            }
+            if let Some(asid) = asid_filter
+                && wake.active_asid.load(Ordering::Acquire) != asid
+                && !wake.low_has_global.load(Ordering::Acquire)
             {
+                continue;
+            }
+            if wake.tlb_seen.load(Ordering::Acquire) < target {
                 return false;
             }
         }
@@ -508,15 +696,26 @@ impl Board {
     fn refresh_vcpu_irq(&self, gic: &Gic, vcpu: usize) {
         let pending = gic.pending(vcpu);
         let wake = &self.wakes[vcpu];
-        let prev = wake.irq_pending.swap(pending, Ordering::AcqRel);
-        if pending && !prev {
+        // Avoid dirtying sibling cache lines with `LOCK XCHG` when unchanged.
+        if wake.irq_pending.load(Ordering::Relaxed) == pending {
+            return;
+        }
+        // Dekker pair with `Cpu::wait` (`sleeping.store(true, SeqCst)` -> `irq_pending.load`):
+        // only acquire `wake.thread` + `unpark()` when the target vCPU is actually sleeping.
+        let prev = wake.irq_pending.swap(pending, Ordering::SeqCst);
+        if pending && !prev && wake.sleeping.load(Ordering::SeqCst) {
             wake.unpark();
         }
     }
 
-    fn refresh_all_irqs(&self, gic: &Gic) {
-        for vcpu in 0..self.wakes.len() {
-            self.refresh_vcpu_irq(gic, vcpu);
+    fn refresh_irq_mask(&self, gic: &Gic, mut mask: u8) {
+        let max_vcpus = self.wakes.len();
+        while mask != 0 {
+            let vcpu = mask.trailing_zeros() as usize;
+            if vcpu < max_vcpus {
+                self.refresh_vcpu_irq(gic, vcpu);
+            }
+            mask &= mask - 1;
         }
     }
 
@@ -530,8 +729,9 @@ impl Board {
 
     fn set_shared_irq(&self, spi: usize, level: bool) {
         let mut gic = self.gic.lock().unwrap();
-        gic.set_shared(spi, level);
-        self.refresh_all_irqs(&gic);
+        if gic.set_shared(spi, level) {
+            self.refresh_irq_mask(&gic, gic.spi_targets(spi));
+        }
     }
 
     /// Redirects console output.
@@ -565,25 +765,34 @@ impl Board {
             let offset = pa - GIC_BASE;
             let value = gic.read(vcpu, offset, size);
             // Acknowledging an SPI via GICC_IAR marks it active globally, so refresh
-            // all vCPUs' IRQ hints to avoid leaving sibling targets with stale pending state.
+            // all targeted vCPUs' IRQ hints to avoid leaving siblings with stale state.
             if offset == 0x1_000c && (32..1023).contains(&value) {
-                self.refresh_all_irqs(&gic);
+                let mask = gic.spi_targets(value as usize - 32) | (1u8 << vcpu);
+                self.refresh_irq_mask(&gic, mask);
             } else {
                 self.refresh_vcpu_irq(&gic, vcpu);
             }
             Some(value)
         } else if pa.wrapping_sub(UART_BASE) < UART_SIZE {
             let mut uart = self.uart.lock().unwrap();
+            let before = uart.dev.interrupt();
             let value = uart.dev.read(pa - UART_BASE);
             if uart.drain_input() {
                 self.console_rx_pending.store(true, Ordering::Release);
             }
-            self.set_shared_irq(UART_SPI, uart.dev.interrupt());
+            let after = uart.dev.interrupt();
+            if after != before {
+                self.set_shared_irq(UART_SPI, after);
+            }
             Some(value)
         } else if pa.wrapping_sub(RTC_BASE) < RTC_SIZE {
             let mut rtc = self.rtc.lock().unwrap();
+            let before = rtc.interrupt();
             let value = rtc.read(pa - RTC_BASE, wall_seconds());
-            self.set_shared_irq(RTC_SPI, rtc.interrupt());
+            let after = rtc.interrupt();
+            if after != before {
+                self.set_shared_irq(RTC_SPI, after);
+            }
             Some(value)
         } else if let Some((slot, offset)) = self.virtio_slot(pa) {
             Some(self.virtio[slot].lock().unwrap().read(offset, size))
@@ -595,24 +804,36 @@ impl Board {
     pub fn write(&self, vcpu: usize, pa: u64, size: usize, value: u64) -> Option<()> {
         if pa.wrapping_sub(GIC_BASE) < GIC_SIZE {
             let mut gic = self.gic.lock().unwrap();
-            gic.write(vcpu, pa - GIC_BASE, size, value);
-            self.refresh_all_irqs(&gic);
+            let mask = gic.write(vcpu, pa - GIC_BASE, size, value);
+            self.refresh_irq_mask(&gic, mask);
         } else if pa.wrapping_sub(UART_BASE) < UART_SIZE {
             let mut uart = self.uart.lock().unwrap();
+            let before = uart.dev.interrupt();
             uart.dev.write(pa - UART_BASE, value);
             if !uart.dev.output().is_empty() {
                 self.uart_dirty.store(true, Ordering::Release);
             }
-            self.set_shared_irq(UART_SPI, uart.dev.interrupt());
+            let after = uart.dev.interrupt();
+            if after != before {
+                self.set_shared_irq(UART_SPI, after);
+            }
         } else if pa.wrapping_sub(RTC_BASE) < RTC_SIZE {
             let mut rtc = self.rtc.lock().unwrap();
+            let before = rtc.interrupt();
             rtc.write(pa - RTC_BASE, value, wall_seconds());
             self.rtc_armed.store(rtc.is_armed(), Ordering::Release);
-            self.set_shared_irq(RTC_SPI, rtc.interrupt());
+            let after = rtc.interrupt();
+            if after != before {
+                self.set_shared_irq(RTC_SPI, after);
+            }
         } else if let Some((slot, offset)) = self.virtio_slot(pa) {
             let mut dev = self.virtio[slot].lock().unwrap();
+            let before = dev.interrupt();
             dev.write(offset, value, &self.ram);
-            self.set_shared_irq(VIRTIO_SPI + slot, dev.interrupt());
+            let after = dev.interrupt();
+            if after != before {
+                self.set_shared_irq(VIRTIO_SPI + slot, after);
+            }
         } else {
             return None;
         }
@@ -620,11 +841,13 @@ impl Board {
     }
 
     /// Moves console data and refreshes device interrupt lines when dirty.
-    /// Acquires zero mutexes on the steady-state hot path.
+    /// Acquires zero mutexes and performs zero atomic writes on the steady-state hot path.
     pub fn poll(&self) {
-        if self.uart_dirty.swap(false, Ordering::AcqRel)
-            | self.console_rx_pending.swap(false, Ordering::AcqRel)
-        {
+        let uart_dirty = self.uart_dirty.load(Ordering::Relaxed)
+            && self.uart_dirty.swap(false, Ordering::AcqRel);
+        let rx_dirty = self.console_rx_pending.load(Ordering::Relaxed)
+            && self.console_rx_pending.swap(false, Ordering::AcqRel);
+        if uart_dirty | rx_dirty {
             let uart = &mut *self.uart.lock().unwrap();
             if !uart.dev.output().is_empty() {
                 let _ = uart.output.write_all(uart.dev.output());
@@ -798,8 +1021,14 @@ mod tests {
         let handle = std::thread::spawn(move || {
             b1.register_vcpu(1);
             r1.store(true, Ordering::Release);
-            while !b1.irq_pending(1) {
+            loop {
+                b1.set_sleeping(1, true);
+                if b1.irq_pending(1) {
+                    b1.set_sleeping(1, false);
+                    break;
+                }
                 b1.wait(Some(Duration::from_secs(5)));
+                b1.set_sleeping(1, false);
             }
             b1.read(1, GIC_BASE + 0x1_000c, 4)
         });
@@ -833,5 +1062,130 @@ mod tests {
         assert_eq!(board.read(0, GIC_BASE + 0x1_000c, 4), Some(33));
         assert!(!board.irq_pending(0));
         assert!(!board.irq_pending(1));
+    }
+
+    #[test]
+    fn lockfree_tlb_log_roundtrips_and_handles_concurrent_wrap() {
+        let board = Arc::new(Board::new(ram(), 4, None));
+        let expected = [
+            TlbOp::All,
+            TlbOp::Asid(0x1234),
+            TlbOp::Page {
+                va: 0x0000_ffff_1234_5000,
+                asid: None,
+            },
+            TlbOp::Page {
+                va: 0x0000_0000_0040_1000,
+                asid: Some(0xabcd),
+            },
+            TlbOp::CodeSync,
+            TlbOp::EvictWritePfn(42),
+        ];
+        for op in expected {
+            board.broadcast_tlbi(op);
+        }
+        let mut buf = [TlbOp::All; TLB_LOG];
+        let (latest, count) = board.collect_tlbi(0, &mut buf);
+        assert_eq!(latest, expected.len() as u64);
+        assert_eq!(count, Some(expected.len()));
+        assert!(matches!(buf[0], TlbOp::All));
+        assert!(matches!(buf[1], TlbOp::Asid(0x1234)));
+        assert!(matches!(
+            buf[2],
+            TlbOp::Page {
+                va: 0x0000_ffff_1234_5000,
+                asid: None
+            }
+        ));
+        assert!(matches!(
+            buf[3],
+            TlbOp::Page {
+                va: 0x0000_0000_0040_1000,
+                asid: Some(0xabcd)
+            }
+        ));
+        assert!(matches!(buf[4], TlbOp::CodeSync));
+        assert!(matches!(buf[5], TlbOp::EvictWritePfn(42)));
+
+        // Hammer the lock-free ring across multiple full wraps with 4 writers + 2 readers.
+        let done = Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = (0..4usize)
+            .map(|id| {
+                let b = Arc::clone(&board);
+                std::thread::spawn(move || {
+                    for i in 0..400u64 {
+                        let va = ((id as u64 + 1) << 20) | ((i & 0xff) << 12);
+                        b.broadcast_tlbi(TlbOp::Page {
+                            va,
+                            asid: Some((id as u16) + 1),
+                        });
+                    }
+                })
+            })
+            .collect();
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let b = Arc::clone(&board);
+                let d = Arc::clone(&done);
+                std::thread::spawn(move || {
+                    let mut out = [TlbOp::All; TLB_LOG];
+                    let mut since = latest;
+                    while !d.load(Ordering::Acquire) || b.tlb_epoch() != since {
+                        let (cur, cnt) = b.collect_tlbi(since, &mut out);
+                        assert!(cur >= since);
+                        if let Some(n) = cnt {
+                            for op in &out[..n] {
+                                match *op {
+                                    TlbOp::Page { va, asid: Some(a) } => {
+                                        assert!((1..=4).contains(&a));
+                                        assert_eq!(va >> 20, a as u64);
+                                    }
+                                    other => panic!("unexpected torn TlbOp: {other:?}"),
+                                }
+                            }
+                        }
+                        since = cur;
+                    }
+                    since
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        let final_epoch = latest + 4 * 400;
+        assert_eq!(board.tlb_epoch(), final_epoch);
+        for r in readers {
+            assert_eq!(r.join().unwrap(), final_epoch);
+        }
+    }
+
+    #[test]
+    fn asid_filtered_tlbi_ack_respects_active_asid_and_low_global() {
+        let board = Board::new(ram(), 3, None);
+        board.register_vcpu(0);
+        board.register_vcpu(1);
+        board.register_vcpu(2);
+        board.set_active_asid(1, 7);
+        board.set_active_asid(2, 9);
+
+        let ep = board.broadcast_tlbi(TlbOp::Page {
+            va: 0x1000,
+            asid: Some(7),
+        });
+        // Sibling 1 matches ASID 7, so sender 0 must wait for it.
+        assert!(!board.all_vcpus_acked_for(0, ep, Some(7)));
+        // Sibling 1 acks; sibling 2 is on ASID 9 without low_has_global -> complete!
+        board.ack_tlbi(1, ep);
+        assert!(board.all_vcpus_acked_for(0, ep, Some(7)));
+        // Unfiltered shootdown still waits for sibling 2.
+        assert!(!board.all_vcpus_acked_for(0, ep, None));
+        // If sibling 2 has a global low-half mapping, ASID-filtered shootdown must also wait.
+        board.set_low_has_global(2, true);
+        assert!(!board.all_vcpus_acked_for(0, ep, Some(7)));
+        board.ack_tlbi(2, ep);
+        assert!(board.all_vcpus_acked_for(0, ep, Some(7)));
+        assert!(board.all_vcpus_acked_for(0, ep, None));
     }
 }

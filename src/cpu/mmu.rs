@@ -431,6 +431,19 @@ impl Tlb {
         table.dirty = true;
     }
 
+    /// Whether any global (`nG=0`) low-half (`TTBR0`) entry has been cached
+    /// since the last full TLB flush.
+    #[inline]
+    pub fn low_has_global(&self) -> bool {
+        self.low_has_global
+    }
+
+    /// Marks `low_has_global` before caching a global low-half translation.
+    #[inline]
+    pub fn mark_low_has_global(&mut self) {
+        self.low_has_global = true;
+    }
+
     /// Index (`0..SETS`) of the currently active per-ASID TLB set.
     #[inline]
     pub fn current_set(&self) -> u8 {
@@ -1084,6 +1097,7 @@ impl Cpu {
     #[cold]
     pub(super) fn resolve(
         &mut self,
+        board: &Board,
         va: u64,
         access: Access,
         user: bool,
@@ -1096,10 +1110,19 @@ impl Cpu {
         Ok(match self.ram.page_ptr(mapping.pa) {
             Some(page) => {
                 let pfn = self.ram.pfn_of_host_ptr(page);
-                // Never clear `code_pages[pfn]` or insert into the Write-TLB BEFORE the
-                // write lands in RAM (which would race with a concurrent vCPU decoding
-                // stale bytes). Callers invoke `post_ram_write_invalidate` after writing.
+                // If this is the first global (`nG=0`) low-half translation since
+                // the last full flush, publish `low_has_global` (`SeqCst`) and
+                // re-walk once so we never cache a pre-publish PTE while a
+                // concurrent ASID-filtered TLBI could skip this vCPU (Dekker-safe).
+                if (va >> 55 & 1) == 0 && !mapping.non_global && !self.tlb.low_has_global() {
+                    board.set_low_has_global(self.vcpu_index(), true);
+                    self.tlb.mark_low_has_global();
+                    return self.resolve(board, va, access, user);
+                }
                 if access != Access::Write || !self.ram.is_code_page(pfn) {
+                    // Never clear `code_pages[pfn]` or insert into the Write-TLB BEFORE the
+                    // write lands in RAM (which would race with a concurrent vCPU decoding
+                    // stale bytes). Callers invoke `post_ram_write_invalidate` after writing.
                     self.tlb.insert(
                         va,
                         access,
@@ -1143,7 +1166,7 @@ impl Cpu {
             let high = self.load_slow(board, va.wrapping_add(room as u64), size - room, user)?;
             return Ok(low | high << (8 * room));
         }
-        match self.resolve(va, Access::Read, user)? {
+        match self.resolve(board, va, Access::Read, user)? {
             Ok(host) => {
                 let mut bytes = [0; 16];
                 // SAFETY: `host` points into a RAM page with `size` bytes left.
@@ -1196,7 +1219,7 @@ impl Cpu {
                 user,
             );
         }
-        match self.resolve(va, Access::Write, user)? {
+        match self.resolve(board, va, Access::Write, user)? {
             Ok(host) => {
                 // SAFETY: `host` points into a RAM page with `size` bytes left.
                 unsafe { std::ptr::copy_nonoverlapping(value.to_le_bytes().as_ptr(), host, size) };
@@ -1238,7 +1261,7 @@ impl Cpu {
         if self.tlb.lookup(va, Access::Read, user).is_some() {
             return Ok(());
         }
-        match self.resolve(va, Access::Read, user)? {
+        match self.resolve(board, va, Access::Read, user)? {
             Ok(_) => Ok(()),
             Err(pa)
                 if (0..size)
@@ -1284,7 +1307,7 @@ impl Cpu {
         if self.tlb.lookup(va, Access::Write, user).is_some() {
             return Ok(());
         }
-        match self.resolve(va, Access::Write, user)? {
+        match self.resolve(board, va, Access::Write, user)? {
             Ok(_) => Ok(()),
             Err(pa)
                 if (0..size)
@@ -1300,11 +1323,16 @@ impl Cpu {
 
     /// Checks that a single aligned block `[va, va + size)` targets writable RAM
     /// (for `DC ZVA`, which raises an Alignment Fault on Device memory).
-    pub(super) fn probe_write_ram_block(&mut self, va: u64, user: bool) -> Result<(), Fault> {
+    pub(super) fn probe_write_ram_block(
+        &mut self,
+        board: &Board,
+        va: u64,
+        user: bool,
+    ) -> Result<(), Fault> {
         if self.tlb.lookup(va, Access::Write, user).is_some() {
             return Ok(());
         }
-        match self.resolve(va, Access::Write, user)? {
+        match self.resolve(board, va, Access::Write, user)? {
             Ok(_) => Ok(()),
             Err(_) => Err(Self::abort(va, 0x21, Access::Write)),
         }
@@ -1395,7 +1423,7 @@ impl Cpu {
             let value = unsafe { atomic_load_ram(host, bytes) };
             return Ok((value, self.ram.pa_of_host_ptr(host)));
         }
-        match self.resolve(va, Access::Read, user)? {
+        match self.resolve(board, va, Access::Read, user)? {
             Ok(host) => {
                 // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
                 let value = unsafe { atomic_load_ram(host, bytes) };
@@ -1406,6 +1434,26 @@ impl Cpu {
                 Ok((value, pa))
             }
         }
+    }
+
+    /// Ensures this vCPU's warm `LDXR` holder bit is published on `slot_idx`
+    /// and any pre-existing fast-path LSE on `slot_idx` has drained (Dekker-safe).
+    /// Zero overhead on repeated `LDXR`s to the same 16-byte ERG.
+    #[inline]
+    fn ensure_excl_holder(&mut self, board: &Board, slot_idx: usize) {
+        if self.excl_held_slot != Some(slot_idx) {
+            self.switch_excl_holder(board, slot_idx);
+        }
+    }
+
+    #[cold]
+    fn switch_excl_holder(&mut self, board: &Board, slot_idx: usize) {
+        let vcpu = self.vcpu_index();
+        if let Some(old) = self.excl_held_slot.replace(slot_idx) {
+            self.ram.excl_release_holder(old, vcpu);
+        }
+        self.ram.excl_acquire_holder(slot_idx, vcpu);
+        board.wait_lse_slot(vcpu, slot_idx);
     }
 
     /// Aligned exclusive load (`LDXR`/`LDAXR`/`LDXP`/`LDAXP`), returning
@@ -1423,11 +1471,12 @@ impl Cpu {
         let host = if let Some(host) = self.tlb.lookup(va, Access::Read, user) {
             Ok(host)
         } else {
-            self.resolve(va, Access::Read, user)?
+            self.resolve(board, va, Access::Read, user)?
         };
         match host {
             Ok(host) => {
                 let pa = self.ram.pa_of_host_ptr(host);
+                self.ensure_excl_holder(board, crate::ram::Ram::excl_index(pa));
                 loop {
                     let epoch = self.ram.excl_epoch(pa);
                     // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
@@ -1438,6 +1487,7 @@ impl Cpu {
                 }
             }
             Err(pa) => {
+                self.ensure_excl_holder(board, crate::ram::Ram::excl_index(pa));
                 let epoch = self.ram.excl_epoch(pa);
                 let value = self.load_slow(board, va, bytes, user)?;
                 Ok((value, pa, epoch))
@@ -1456,22 +1506,31 @@ impl Cpu {
         user: bool,
     ) -> Result<(), Fault> {
         debug_assert!(matches!(bytes, 1 | 2 | 4 | 8) && va.is_multiple_of(bytes as u64));
-        if let Some(host) = self.tlb.lookup(va, Access::Write, user) {
-            let pa = self.ram.pa_of_host_ptr(host);
-            let old_epoch = self.ram.excl_lock_any(pa);
-            // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
-            unsafe { atomic_store_ram(host, bytes, value) };
-            self.ram.excl_unlock_bump(pa, old_epoch);
-            return Ok(());
-        }
-        match self.resolve(va, Access::Write, user)? {
+        let (host, tlb_hit) = if let Some(host) = self.tlb.lookup(va, Access::Write, user) {
+            (Ok(host), true)
+        } else {
+            (self.resolve(board, va, Access::Write, user)?, false)
+        };
+        match host {
             Ok(host) => {
                 let pa = self.ram.pa_of_host_ptr(host);
-                let old_epoch = self.ram.excl_lock_any(pa);
-                // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
-                unsafe { atomic_store_ram(host, bytes, value) };
-                self.ram.excl_unlock_bump(pa, old_epoch);
-                self.post_ram_write_invalidate(host);
+                let slot_idx = crate::ram::Ram::excl_index(pa);
+                let vcpu = self.vcpu_index();
+                board.enter_lse(vcpu, slot_idx);
+                if !self.ram.excl_has_holders(slot_idx) {
+                    // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
+                    unsafe { atomic_store_ram(host, bytes, value) };
+                    board.exit_lse(vcpu);
+                } else {
+                    board.exit_lse(vcpu);
+                    let old_epoch = self.ram.excl_lock_any(pa);
+                    // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
+                    unsafe { atomic_store_ram(host, bytes, value) };
+                    self.ram.excl_unlock_bump(pa, old_epoch);
+                }
+                if !tlb_hit {
+                    self.post_ram_write_invalidate(host);
+                }
                 Ok(())
             }
             Err(_) => self.store_slow(board, va, bytes, value, user),
@@ -1494,10 +1553,10 @@ impl Cpu {
     ) -> Result<(bool, u128), Fault> {
         debug_assert!(matches!(bytes, 1 | 2 | 4 | 8 | 16) && va.is_multiple_of(bytes as u64));
         let user = self.el == 0;
-        let host = if let Some(host) = self.tlb.lookup(va, Access::Write, user) {
-            Ok(host)
+        let (host, tlb_hit) = if let Some(host) = self.tlb.lookup(va, Access::Write, user) {
+            (Ok(host), true)
         } else {
-            self.resolve(va, Access::Write, user)?
+            (self.resolve(board, va, Access::Write, user)?, false)
         };
         match host {
             Ok(host) => {
@@ -1508,18 +1567,37 @@ impl Cpu {
                     }
                     // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
                     let res = unsafe { atomic_cas_ram(host, bytes, expected, new) };
-                    self.ram.excl_unlock_bump(pa, want_epoch);
                     if res.0 {
-                        self.post_ram_write_invalidate(host);
+                        self.ram.excl_unlock_bump(pa, want_epoch);
+                        if !tlb_hit {
+                            self.post_ram_write_invalidate(host);
+                        }
+                    } else {
+                        self.ram.excl_unlock_unchanged(pa, want_epoch);
                     }
                     Ok(res)
                 } else {
+                    let slot_idx = crate::ram::Ram::excl_index(pa);
+                    let vcpu = self.vcpu_index();
+                    board.enter_lse(vcpu, slot_idx);
+                    if !self.ram.excl_has_holders(slot_idx) {
+                        // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
+                        let res = unsafe { atomic_cas_ram(host, bytes, expected, new) };
+                        board.exit_lse(vcpu);
+                        if res.0 && !tlb_hit {
+                            self.post_ram_write_invalidate(host);
+                        }
+                        return Ok(res);
+                    }
+                    board.exit_lse(vcpu);
                     let old_epoch = self.ram.excl_lock_any(pa);
                     // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
                     let res = unsafe { atomic_cas_ram(host, bytes, expected, new) };
                     if res.0 {
                         self.ram.excl_unlock_bump(pa, old_epoch);
-                        self.post_ram_write_invalidate(host);
+                        if !tlb_hit {
+                            self.post_ram_write_invalidate(host);
+                        }
                     } else {
                         self.ram.excl_unlock_unchanged(pa, old_epoch);
                     }
@@ -1564,19 +1642,34 @@ impl Cpu {
     ) -> Result<u64, Fault> {
         debug_assert!(matches!(bytes, 1 | 2 | 4 | 8) && va.is_multiple_of(bytes as u64));
         let user = self.el == 0;
-        let host = if let Some(host) = self.tlb.lookup(va, Access::Write, user) {
-            Ok(host)
+        let (host, tlb_hit) = if let Some(host) = self.tlb.lookup(va, Access::Write, user) {
+            (Ok(host), true)
         } else {
-            self.resolve(va, Access::Write, user)?
+            (self.resolve(board, va, Access::Write, user)?, false)
         };
         match host {
             Ok(host) => {
                 let pa = self.ram.pa_of_host_ptr(host);
+                let slot_idx = crate::ram::Ram::excl_index(pa);
+                let vcpu = self.vcpu_index();
+                board.enter_lse(vcpu, slot_idx);
+                if !self.ram.excl_has_holders(slot_idx) {
+                    // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
+                    let old = unsafe { atomic_rmw_ram(host, bytes, op, operand) };
+                    board.exit_lse(vcpu);
+                    if !tlb_hit {
+                        self.post_ram_write_invalidate(host);
+                    }
+                    return Ok(old);
+                }
+                board.exit_lse(vcpu);
                 let old_epoch = self.ram.excl_lock_any(pa);
                 // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
                 let old = unsafe { atomic_rmw_ram(host, bytes, op, operand) };
                 self.ram.excl_unlock_bump(pa, old_epoch);
-                self.post_ram_write_invalidate(host);
+                if !tlb_hit {
+                    self.post_ram_write_invalidate(host);
+                }
                 Ok(old)
             }
             Err(_) => {
@@ -1597,7 +1690,7 @@ impl Cpu {
             // SAFETY: the PC is 4-byte aligned, so the word lies in the page.
             return Ok(unsafe { host.cast::<u32>().read_unaligned() });
         }
-        match self.resolve(pc, Access::Fetch, user)? {
+        match self.resolve(board, pc, Access::Fetch, user)? {
             // SAFETY: as above.
             Ok(host) => Ok(unsafe { host.cast::<u32>().read_unaligned() }),
             Err(pa) => board
@@ -1617,7 +1710,7 @@ impl Cpu {
         let host_page = if let Some(host) = self.tlb.lookup(page_va, Access::Fetch, user) {
             Ok(host)
         } else {
-            match self.resolve(pc, Access::Fetch, user)? {
+            match self.resolve(board, pc, Access::Fetch, user)? {
                 Ok(host) => Ok(host.wrapping_sub((pc & 4095) as usize)),
                 Err(pa) => Err(pa),
             }
@@ -2240,7 +2333,7 @@ mod tests {
         );
         // DC ZVA targeting Device MMIO must raise Alignment Fault (0x21).
         assert_eq!(
-            cpu.probe_write_ram_block(0x0a00_0000, false),
+            cpu.probe_write_ram_block(&board, 0x0a00_0000, false),
             Err(Fault::Abort {
                 va: 0x0a00_0000,
                 code: 0x21,
