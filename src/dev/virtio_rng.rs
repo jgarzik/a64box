@@ -55,6 +55,7 @@ impl VirtioRng {
 
     fn drain(&mut self, ram: &Ram) -> Option<()> {
         let mut buf = [0u8; CHUNK_LEN];
+        let old_used = self.mmio.queues[0].used_index;
         let limit = self.mmio.queues[0].size as usize;
         let mut count = 0usize;
         while count < limit {
@@ -81,8 +82,10 @@ impl VirtioRng {
             }
             let total = u32::try_from(written).ok()?;
             self.mmio.queues[0].push_used(ram, head, total)?;
-            self.mmio.interrupts |= 1;
             count += 1;
+        }
+        if self.mmio.queues[0].should_notify_guest(ram, old_used)? {
+            self.mmio.interrupts |= 1;
         }
         Some(())
     }

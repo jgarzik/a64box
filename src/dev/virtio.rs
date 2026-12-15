@@ -23,6 +23,8 @@ const FEATURE_READ_ONLY: u64 = 1 << 5;
 const FEATURE_FLUSH: u64 = 1 << 9;
 pub const FEATURE_VERSION_1: u64 = 1 << 32;
 
+const AVAIL_NO_INTERRUPT: u16 = 1;
+
 pub const STATUS_DRIVER_OK: u32 = 4;
 pub const STATUS_FEATURES_OK: u32 = 8;
 pub const STATUS_NEEDS_RESET: u32 = 0x40;
@@ -139,9 +141,28 @@ impl Virtqueue {
         entry[..4].copy_from_slice(&(head as u32).to_le_bytes());
         entry[4..].copy_from_slice(&written.to_le_bytes());
         ram.write_bytes(element, &entry)?;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         self.used_index = self.used_index.wrapping_add(1);
         ram.write_bytes(self.used.checked_add(2)?, &self.used_index.to_le_bytes())?;
         Some(())
+    }
+
+    /// Returns `Some(true)` if the guest requests a used-buffer interrupt for
+    /// entries published from `old_used` to `self.used_index`, `Some(false)`
+    /// when suppressed via `VRING_AVAIL_F_NO_INTERRUPT`, or `None` on an
+    /// invalid guest ring address.
+    pub fn should_notify_guest(&self, ram: &Ram, old_used: u16) -> Option<bool> {
+        if !self.ready || self.size == 0 {
+            return None;
+        }
+        if old_used == self.used_index {
+            return Some(false);
+        }
+        // VirtIO 1.2 §2.7.7.2: full barrier between publishing `used.idx` and
+        // reading `avail.flags` so neither side misses the other's update.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        let flags = u16_at(ram, self.available)?;
+        Some(flags & AVAIL_NO_INTERRUPT == 0)
     }
 }
 
@@ -658,6 +679,7 @@ impl VirtioBlock {
 
     fn drain_sync(&mut self, ram: &Ram, backend: &mut dyn BlockBackend) -> Option<()> {
         let mut io_reqs = Vec::with_capacity(16);
+        let old_used = self.mmio.queues[0].used_index;
         while let Some(req) = self.pop_request(ram)? {
             let written = execute_request(
                 &req,
@@ -668,6 +690,8 @@ impl VirtioBlock {
                 &mut io_reqs,
             )?;
             self.mmio.queues[0].push_used(ram, req.head, written)?;
+        }
+        if self.mmio.queues[0].should_notify_guest(ram, old_used)? {
             self.mmio.interrupts |= 1;
         }
         Some(())
@@ -869,10 +893,21 @@ fn block_worker_loop(
             if blk.mmio.generation != req.generation || !blk.mmio.queues[0].ready {
                 continue;
             }
+            let old_used = blk.mmio.queues[0].used_index;
             match written {
                 Some(n) if blk.mmio.queues[0].push_used(&ram, req.head, n).is_some() => {
-                    blk.mmio.interrupts |= 1;
-                    irq_cb(true);
+                    match blk.mmio.queues[0].should_notify_guest(&ram, old_used) {
+                        Some(true) => {
+                            blk.mmio.interrupts |= 1;
+                            irq_cb(true);
+                        }
+                        Some(false) => {}
+                        None => {
+                            blk.mmio.fail();
+                            irq_cb(blk.mmio.interrupt());
+                            break;
+                        }
+                    }
                 }
                 _ => {
                     blk.mmio.fail();
@@ -1223,5 +1258,37 @@ mod tests {
         // Queues other than the first do not exist.
         device.write(0x30, 1, &ram);
         assert_eq!(device.read(0x34, 4), 0);
+    }
+
+    #[test]
+    fn avail_no_interrupt_flag_suppresses_used_irq() {
+        let ram = Ram::new(BASE, 1 << 16).unwrap();
+        let mut device = VirtioBlock::new(disk("noirqs", 4), false).unwrap();
+        start(&mut device, &ram);
+
+        let mut header = [0u8; 16];
+        header[..4].copy_from_slice(&REQUEST_IN.to_le_bytes());
+        ram.write_bytes(HEADER, &header).unwrap();
+        descriptor(&ram, 0, HEADER, 16, DESC_NEXT, 1);
+        descriptor(&ram, 1, DATA, 512, DESC_NEXT | DESC_WRITE, 2);
+        descriptor(&ram, 2, STATUS, 1, DESC_WRITE, 0);
+
+        // Set VRING_AVAIL_F_NO_INTERRUPT (bit 0 of avail.flags): request completes,
+        // used.idx advances, and interrupt stays de-asserted.
+        ram.write_bytes(AVAIL, &AVAIL_NO_INTERRUPT.to_le_bytes())
+            .unwrap();
+        ram.write_bytes(AVAIL + 4, &0u16.to_le_bytes()).unwrap();
+        ram.write_bytes(AVAIL + 2, &1u16.to_le_bytes()).unwrap();
+        device.write(0x50, 0, &ram);
+        assert_eq!(u16_at(&ram, USED + 2), Some(1));
+        assert!(!device.interrupt());
+
+        // Clear VRING_AVAIL_F_NO_INTERRUPT: next completion raises interrupt normally.
+        ram.write_bytes(AVAIL, &0u16.to_le_bytes()).unwrap();
+        ram.write_bytes(AVAIL + 6, &0u16.to_le_bytes()).unwrap();
+        ram.write_bytes(AVAIL + 2, &2u16.to_le_bytes()).unwrap();
+        device.write(0x50, 0, &ram);
+        assert_eq!(u16_at(&ram, USED + 2), Some(2));
+        assert!(device.interrupt());
     }
 }
