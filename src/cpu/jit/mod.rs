@@ -4199,7 +4199,7 @@ mod tests {
             // SVC #0 exits EL0 into the EL1 handler which powers off via PSCI.
             cpu.sys.vbar = 0x4000_2000;
             let psci_off = [
-                0xd2b0_8000, // movz x0, #0x8400, lsl #16 (preserve x0? move to x1 first!)
+                0xd2b0_8000, // movz x0, #0x8400, lsl #16
                 0xf280_0100, // movk x0, #8
                 0xd400_0002, // hvc #0
             ];
