@@ -189,6 +189,12 @@ the whole region. Elsewhere it stays a single-slot operation.
 
 ### Hardware-assisted translation
 
+The Rust KVM monitor uses the Linux x86 API v12. Each vCPU has an 8 MiB
+private slot with RX code, RW non-executable state and stack, and bounded
+page tables outside the virtual address windows. Separate read and write
+aliases cache only RAM accesses authorized by the stage-one walker. A
+monitor page fault exits to the host for refill or precise recovery.
+
 QEMU pays a software TLB check on every guest access. Letting the x86 MMU
 do that work for stable mappings is armemu's main structural opportunity.
 The design keeps several modes and selects per address space:

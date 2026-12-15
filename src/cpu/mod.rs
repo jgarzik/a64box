@@ -10,6 +10,8 @@ pub mod decode;
 mod exec;
 mod fp;
 pub mod jit;
+#[cfg(test)]
+mod kvm;
 pub mod mmu;
 mod simd;
 mod stats;
