@@ -16,11 +16,11 @@ use super::super::decode::{
 };
 use super::super::mmu::Access;
 use super::super::sysreg::{
-    CNTFRQ_EL0, CTR, CTR_EL0, CURRENT_EL, DCZID, DCZID_EL0, ELR_EL1, ESR_EL1, FAR_EL1, NZCV,
-    SP_EL0, SPSR_EL1, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0, TTBR0_EL1, TTBR1_EL1, VBAR_EL1,
+    CNTFRQ_EL0, CTR, CTR_EL0, CURRENT_EL, DCZID_EL0, ELR_EL1, ESR_EL1, FAR_EL1, NZCV, SP_EL0,
+    SPSR_EL1, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0, TTBR0_EL1, TTBR1_EL1, VBAR_EL1, dczid_value,
 };
 use super::lift::{
-    FLAG_EL0_VCT, FLAG_FP_ENABLED, FLAG_SP_ALIGN, FLAG_SP_SEL, FLAG_USER, OFF_BANKED_SP0,
+    FLAG_DZE, FLAG_EL0_VCT, FLAG_FP_ENABLED, FLAG_SP_ALIGN, FLAG_SP_SEL, FLAG_USER, OFF_BANKED_SP0,
     OFF_COUNTDOWN, OFF_ELR, OFF_ESR, OFF_FAR, OFF_L1_EPOCH, OFF_L1_PTR, OFF_L1_RX_BASE, OFF_NZCV,
     OFF_PC, OFF_RSB, OFF_RSB_TOP, OFF_SP, OFF_SPSR, OFF_T1_HITS, OFF_TLB_MASKS, OFF_TLB_TABLES,
     OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0, OFF_TTBR0, OFF_TTBR1, OFF_V0, OFF_VBAR, OFF_X0,
@@ -3321,7 +3321,8 @@ impl T1Env<'_> {
                 self.write_zr(rt, Reg::Rax);
             }
             DCZID_EL0 => {
-                self.a.mov_ri64(Reg::Rax, DCZID);
+                let dczid = dczid_value(self.user(), self.flags & FLAG_DZE != 0);
+                self.a.mov_ri64(Reg::Rax, dczid);
                 self.write_zr(rt, Reg::Rax);
             }
             NZCV => {
