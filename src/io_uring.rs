@@ -943,11 +943,6 @@ impl IoRing {
         Self { kernel: None }
     }
 
-    #[allow(dead_code)]
-    pub fn is_uring(&self) -> bool {
-        self.kernel.is_some()
-    }
-
     pub fn fdatasync(&mut self, fd: RawFd) -> io::Result<()> {
         if let Some(ring) = &mut self.kernel {
             match ring.fdatasync(fd) {
