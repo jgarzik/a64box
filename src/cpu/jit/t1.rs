@@ -22,11 +22,11 @@ use super::super::sysreg::{
     TTBR1_EL1, VBAR_EL1, dczid_value,
 };
 use super::lift::{
-    FLAG_DZE, FLAG_EL0_VCT, FLAG_FP_ENABLED, FLAG_SP_ALIGN, FLAG_SP_SEL, FLAG_USER, OFF_BANKED_SP0,
-    OFF_BOARD_PTR, OFF_COUNTDOWN, OFF_ELR, OFF_ESR, OFF_FAR, OFF_L1_EPOCH, OFF_L1_PTR,
-    OFF_L1_RX_BASE, OFF_NZCV, OFF_PC, OFF_RSB, OFF_RSB_TOP, OFF_SP, OFF_SPSR, OFF_T1_HITS,
-    OFF_TLB_MASKS, OFF_TLB_TABLES, OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0, OFF_TTBR0,
-    OFF_TTBR1, OFF_V0, OFF_VBAR, OFF_X0,
+    ConstAdrFusion, FLAG_DZE, FLAG_EL0_VCT, FLAG_FP_ENABLED, FLAG_SP_ALIGN, FLAG_SP_SEL, FLAG_USER,
+    OFF_BANKED_SP0, OFF_BOARD_PTR, OFF_COUNTDOWN, OFF_ELR, OFF_ESR, OFF_FAR, OFF_L1_EPOCH,
+    OFF_L1_PTR, OFF_L1_RX_BASE, OFF_NZCV, OFF_PC, OFF_RSB, OFF_RSB_TOP, OFF_SP, OFF_SPSR,
+    OFF_T1_HITS, OFF_TLB_MASKS, OFF_TLB_TABLES, OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0,
+    OFF_TTBR0, OFF_TTBR1, OFF_V0, OFF_VBAR, OFF_X0, detect_const_or_adr_fusion,
 };
 use super::x64_asm::{Asm, Cc, Label, Reg};
 use super::{
@@ -1527,6 +1527,23 @@ impl T1Compiler {
                     idx += run.len;
                     continue;
                 }
+                if let Some(fused) = detect_const_or_adr_fusion(insns, idx, blk.end) {
+                    match fused {
+                        ConstAdrFusion::MoveConst { rd, val, consumed } => {
+                            env.cur_idx = idx + consumed - 1;
+                            let (s_rd, r_rd) = env.alloc_dst_zr(rd, Reg::Rax, 0);
+                            env.a.mov_ri64(r_rd, val);
+                            env.commit_dst_zr(rd, s_rd, r_rd);
+                            idx += consumed;
+                        }
+                        ConstAdrFusion::AdrAdd { rd, page, add } => {
+                            env.cur_idx = idx + 1;
+                            env.emit_adr_with_add(idx, rd, page, add);
+                            idx += 2;
+                        }
+                    }
+                    continue;
+                }
                 if let Some(consumed) =
                     env.try_emit_fused_flag_pair(insns, idx, blk.end, block_insns, next)
                 {
@@ -2885,22 +2902,12 @@ impl T1Env<'_> {
                 }
             }
             Insn::Adr { rd, page, offset } => {
-                self.emit_insn_pc(Reg::Rax, idx);
                 let add = if page {
-                    self.a.and_ri(true, Reg::Rax, !4095);
-                    (offset as i64) << 12
+                    (offset as i64).wrapping_shl(12)
                 } else {
                     offset as i64
                 };
-                if add != 0 {
-                    if add >= i32::MIN as i64 && add <= i32::MAX as i64 {
-                        self.a.add_ri(true, Reg::Rax, add as i32);
-                    } else {
-                        self.a.mov_ri64(Reg::Rcx, add as u64);
-                        self.a.add_rr(true, Reg::Rax, Reg::Rcx);
-                    }
-                }
-                self.write_zr(rd, Reg::Rax);
+                self.emit_adr_with_add(idx, rd, page, add);
             }
             Insn::Bitfield {
                 wide,
@@ -3367,6 +3374,37 @@ impl T1Env<'_> {
             _ => unreachable!("non-T1-lifted instruction reached T1 emitter"),
         }
         false
+    }
+
+    fn emit_adr_with_add(&mut self, idx: usize, rd: u8, page: bool, add: i64) {
+        if rd == 31 {
+            return;
+        }
+        let (s_rd, r_rd) = self.alloc_dst_zr(rd, Reg::Rax, 0);
+        if page {
+            // All instructions in this T1 region share the same 4 KiB page as `ENTRY_PC_REG`.
+            self.a.mov_rr(true, r_rd, ENTRY_PC_REG);
+            self.a.and_ri(true, r_rd, !4095);
+            if add != 0 {
+                if add >= i32::MIN as i64 && add <= i32::MAX as i64 {
+                    self.a.lea(r_rd, r_rd, add as i32);
+                } else {
+                    self.a.mov_ri64(Reg::Rcx, add as u64);
+                    self.a.add_rr(true, r_rd, Reg::Rcx);
+                }
+            }
+        } else {
+            let delta = ((idx as i64) - (self.start_idx as i64)) * 4 + add;
+            if delta == 0 {
+                self.a.mov_rr(true, r_rd, ENTRY_PC_REG);
+            } else if delta >= i32::MIN as i64 && delta <= i32::MAX as i64 {
+                self.a.lea(r_rd, ENTRY_PC_REG, delta as i32);
+            } else {
+                self.a.mov_ri64(Reg::Rcx, delta as u64);
+                self.a.lea_sib(r_rd, ENTRY_PC_REG, Reg::Rcx, 1, 0);
+            }
+        }
+        self.commit_dst_zr(rd, s_rd, r_rd);
     }
 
     fn emit_bitfield(&mut self, wide: bool, op: Bitfield, rd: u8, rn: u8, immr: u32, imms: u32) {

@@ -261,6 +261,104 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
     }
 }
 
+/// Fused constant-materialization (`MOVZ`/`MOVN` + `MOVK+`) or PC-relative
+/// address (`ADRP`/`ADR` + `ADD`/`SUB imm`) sequence within one basic block.
+#[derive(Clone, Copy)]
+pub(super) enum ConstAdrFusion {
+    MoveConst { rd: u8, val: u64, consumed: usize },
+    AdrAdd { rd: u8, page: bool, add: i64 },
+}
+
+/// Detects `MOVZ`/`MOVN` + 1..=3 `MOVK` (same `rd < 31`) or `ADRP`/`ADR` + `ADD`/`SUB imm`
+/// (`wide`, `flags: false`, `rd2 == rd == rn < 31`) at `insns[idx..blk_end]`.
+#[inline]
+pub(super) fn detect_const_or_adr_fusion(
+    insns: &[Insn; 1024],
+    idx: usize,
+    blk_end: usize,
+) -> Option<ConstAdrFusion> {
+    if idx + 1 >= blk_end {
+        return None;
+    }
+    match insns[idx] {
+        Insn::MoveWide {
+            wide,
+            op: op @ (MoveWide::Zero | MoveWide::Inverted),
+            rd,
+            imm,
+            shift,
+        } if rd < 31 => {
+            let shifted = (imm as u64) << shift;
+            let mut val = match op {
+                MoveWide::Zero => {
+                    if wide {
+                        shifted
+                    } else {
+                        shifted & 0xffff_ffff
+                    }
+                }
+                MoveWide::Inverted => {
+                    if wide {
+                        !shifted
+                    } else {
+                        (!shifted) & 0xffff_ffff
+                    }
+                }
+                MoveWide::Keep => unreachable!(),
+            };
+            let mut consumed = 1usize;
+            while idx + consumed < blk_end {
+                if let Insn::MoveWide {
+                    wide: w2,
+                    op: MoveWide::Keep,
+                    rd: rd2,
+                    imm: imm2,
+                    shift: s2,
+                } = insns[idx + consumed]
+                    && rd2 == rd
+                {
+                    val = (val & !(0xffffu64 << s2)) | ((imm2 as u64) << s2);
+                    if !w2 {
+                        val &= 0xffff_ffff;
+                    }
+                    consumed += 1;
+                } else {
+                    break;
+                }
+            }
+            (consumed >= 2).then_some(ConstAdrFusion::MoveConst { rd, val, consumed })
+        }
+        Insn::Adr { rd, page, offset } if rd < 31 => {
+            if let Insn::AddSubImm {
+                wide: true,
+                sub,
+                flags: false,
+                rd: rd2,
+                rn: rn2,
+                imm,
+            } = insns[idx + 1]
+                && rd2 == rd
+                && rn2 == rd
+            {
+                let base = if page {
+                    (offset as i64).wrapping_shl(12)
+                } else {
+                    offset as i64
+                };
+                let delta = if sub { -(imm as i64) } else { imm as i64 };
+                Some(ConstAdrFusion::AdrAdd {
+                    rd,
+                    page,
+                    add: base.wrapping_add(delta),
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Intra-page target instruction index (`0..1024`) if `idx + offset/4` stays on
 /// the same 4 KiB page.
 #[inline]
@@ -5465,6 +5563,38 @@ impl Compiler {
                         env.emit_helper_void(HelperSig::V2, stub, &[vd, vn]);
                         env.reload_vec(rd);
                         idx += 2;
+                        continue;
+                    }
+                    if let Some(fused) = detect_const_or_adr_fusion(insns, idx, blk.end) {
+                        match fused {
+                            ConstAdrFusion::MoveConst { rd, val, consumed } => {
+                                let res = env.b.ins().iconst(I64, val as i64);
+                                env.set_reg(rd, res);
+                                idx += consumed;
+                            }
+                            ConstAdrFusion::AdrAdd { rd, page, add } => {
+                                let res = if page {
+                                    let page_mask = env.b.ins().iconst(I64, !4095i64);
+                                    let base_page = env.b.ins().band(env.entry_pc, page_mask);
+                                    if add == 0 {
+                                        base_page
+                                    } else {
+                                        let c = env.b.ins().iconst(I64, add);
+                                        env.b.ins().iadd(base_page, c)
+                                    }
+                                } else {
+                                    let delta = ((idx as i64) - (env.start_idx as i64)) * 4 + add;
+                                    if delta == 0 {
+                                        env.entry_pc
+                                    } else {
+                                        let c = env.b.ins().iconst(I64, delta);
+                                        env.b.ins().iadd(env.entry_pc, c)
+                                    }
+                                };
+                                env.set_reg(rd, res);
+                                idx += 2;
+                            }
+                        }
                         continue;
                     }
                     let pos = InsnPos {

@@ -4884,6 +4884,56 @@ mod tests {
     }
 
     #[test]
+    fn t1_and_t2_fused_move_const_and_adr_add_match_t0() {
+        let prog = [
+            // 1. 64-bit MOVZ + 3x MOVK -> 0xdead_beef_cafe_babe
+            0xd297_57c1, // movz x1, #0xbabe
+            0xf2b9_5fc1, // movk x1, #0xcafe, lsl #16
+            0xf2d7_dde1, // movk x1, #0xbeef, lsl #32
+            0xf2fb_d5a1, // movk x1, #0xdead, lsl #48
+            // 2. 64-bit MOVN + MOVK -> !0x1234 with bits 31..16 = 0x5678
+            0x9282_4682, // movn x2, #0x1234
+            0xf2aa_cf02, // movk x2, #0x5678, lsl #16
+            // 3. Mixed 64-bit MOVZ + 32-bit MOVK (must zero upper 32 bits)
+            0xd2c0_0023, // movz x3, #1, lsl #32
+            0x728a_aa63, // movk w3, #0x5553
+            // 4. ADRP + ADD (same rd: immhi=1, immlo=0 -> +4 pages = +0x4000)
+            0x9000_0024, // adrp x4, +0x4000
+            0x9109_5084, // add x4, x4, #0x254
+            // 5. ADRP + SUB (negative page offset, same rd)
+            0xb0ff_ffe5, // adrp x5, -0x3000 (immlo=1, immhi=-1 -> -3 pages? exact vs T0)
+            0xd101_00a5, // sub x5, x5, #0x40
+            // 6. ADR + ADD (same rd)
+            0x1000_0106, // adr x6, +0x20
+            0x9100_40c6, // add x6, x6, #0x10
+            // 7. Non-fused ADRP x7 + ADD x8, x7, #0x80 (x7 must keep page base)
+            0x9000_0047, // adrp x7, +0x2000
+            0x9102_00e8, // add x8, x7, #0x80
+            0xd2b0_8000, // PSCI_SYSTEM_OFF
+            0xf280_0100,
+            0xd400_0002,
+        ];
+        let run = |mode: JitMode| -> [u64; 9] {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            write_words(&board, 0x4000_0000, &prog);
+            cpu.run(&board);
+            let mut out = [0u64; 9];
+            out.copy_from_slice(&cpu.x[..9]);
+            out
+        };
+        let t0 = run(JitMode::Off);
+        let t1 = run(JitMode::T1Sync);
+        let t2 = run(JitMode::Sync);
+        assert_eq!(t1, t0, "T1 fused MOVZ+MOVK / ADRP+ADD mismatch vs T0");
+        assert_eq!(t2, t0, "T2 fused MOVZ+MOVK / ADRP+ADD mismatch vs T0");
+        assert_eq!(t0[1], 0xdead_beef_cafe_babe);
+        assert_eq!(t0[3], 0x0000_0000_0000_5553);
+        assert_eq!(t0[4], 0x4000_4254);
+        assert_eq!(t0[8], t0[7] + 0x80);
+    }
+
+    #[test]
     fn t2_patches_non_promotable_t1_rsb_slot_and_preserves_promotable_t1() {
         let (mut cpu, board) = crate::cpu::tests::machine();
         let pfn = board.ram.pfn(0x4000_0000).unwrap();
