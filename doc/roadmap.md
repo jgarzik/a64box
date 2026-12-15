@@ -1,8 +1,8 @@
 # Roadmap
 
 Remaining work, nearest first. Completed architecture, translation, SMP, and
-device details live in [DESIGN.md](../DESIGN.md); measured results live in
-[benchmark.md](benchmark.md).
+device details live in [DESIGN.md](../DESIGN.md); benchmark harnesses and
+methodology live in [benchmark.md](benchmark.md).
 
 ## Guest boot and hardware expansion
 
