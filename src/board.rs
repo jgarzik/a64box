@@ -269,6 +269,13 @@ impl Board {
         self.console_rx_pending.store(true, Ordering::Release);
     }
 
+    /// Detaches the host console so it can be re-attached after a PSCI reset.
+    pub fn detach_console(&self) -> Option<Console> {
+        let input = self.uart.lock().unwrap().input.take()?;
+        let quit = self.quit.get().cloned()?;
+        Some(Console { input, quit })
+    }
+
     #[inline]
     pub fn vcpus(&self) -> usize {
         self.wakes.len()

@@ -25,17 +25,20 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, Weak};
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 compile_error!("armemu requires x86-64 Linux");
 
 const VERSION: &str = concat!("armemu ", env!("CARGO_PKG_VERSION"));
-const USAGE: &str = "armemu -kernel Image [-initrd FILE] [-append CMDLINE] [-m MiB] \
+const USAGE: &str = "armemu -kernel Image [-initrd FILE] [-append CMDLINE] [-m MiB|N[M|G]] \
 [-drive file=FILE,format=raw|qcow2,if=virtio|none[,id=ID][,readonly=on]] \
 [-netdev user,id=ID[,hostfwd=tcp|udp::H-:G] | tap,id=ID,ifname=NAME|fd=N] \
 [-device virtio-blk-device,drive=ID | virtio-net-device,netdev=ID[,mac=..] | virtio-rng-device] \
-[-machine virt] [-accel tcg|kvm] [-enable-kvm] [-cpu cortex-a57|neoverse-n1] [-smp 1..=8] [-nographic] [--version] [--help]";
+[-M|-machine virt[,gic-version=2][,accel=tcg|kvm]] [-accel tcg[,thread=multi]|kvm] [-enable-kvm] \
+[-cpu cortex-a57|neoverse-n1] [-smp 1..=8] [-nographic] [-nodefaults] [-display none] \
+[-serial stdio|mon:stdio] [-monitor none] [-no-reboot] [--version] [--help]";
 const MAX_MIB: u64 = 64 << 10;
 const MAX_SMP: usize = 8;
 
@@ -63,6 +66,7 @@ struct NetDeviceSpec {
 #[derive(Debug, PartialEq, Eq)]
 struct Config {
     kvm: bool,
+    no_reboot: bool,
     kernel: PathBuf,
     initrd: Option<PathBuf>,
     cmdline: String,
@@ -73,6 +77,144 @@ struct Config {
     netdevs: Vec<NetdevSpec>,
     net_devices: Vec<NetDeviceSpec>,
     rng_count: usize,
+}
+
+/// Parses a QEMU `-m` memory size (`2048`, `2048M`, `2G`, `size=4G`) into MiB.
+fn parse_mem_mib(text: &str) -> Result<u64, String> {
+    let raw = text.strip_prefix("size=").unwrap_or(text);
+    if raw.is_empty() {
+        return Err(format!("invalid memory size {text:?}"));
+    }
+    let (digits, shift) = if let Some(n) = raw
+        .strip_suffix("GiB")
+        .or_else(|| raw.strip_suffix("GB"))
+        .or_else(|| raw.strip_suffix('G'))
+        .or_else(|| raw.strip_suffix('g'))
+    {
+        (n, 10u32)
+    } else if let Some(n) = raw
+        .strip_suffix("MiB")
+        .or_else(|| raw.strip_suffix("MB"))
+        .or_else(|| raw.strip_suffix('M'))
+        .or_else(|| raw.strip_suffix('m'))
+    {
+        (n, 0u32)
+    } else {
+        (raw, 0u32)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid memory size {text:?}"));
+    }
+    let val: u64 = digits
+        .parse()
+        .map_err(|_| format!("invalid memory size {text:?}"))?;
+    val.checked_mul(1u64 << shift)
+        .ok_or_else(|| format!("memory size overflows: {text:?}"))
+}
+
+/// Parses a QEMU `-accel` option (`tcg`, `tcg,thread=multi`, `kvm`).
+fn parse_accel(text: &str) -> Result<bool, String> {
+    let mut parts = text.split(',');
+    let kind = parts.next().unwrap_or("");
+    match kind {
+        "tcg" => {
+            for item in parts {
+                match item {
+                    "thread=multi" | "thread=single" => (),
+                    _ => return Err(format!("unsupported -accel option {item:?}")),
+                }
+            }
+            Ok(false)
+        }
+        "kvm" => {
+            if let Some(extra) = parts.next() {
+                return Err(format!("unsupported -accel option {extra:?}"));
+            }
+            Ok(true)
+        }
+        _ => Err("expected -accel tcg or kvm".into()),
+    }
+}
+
+/// Parses a QEMU `-machine` / `-M` option (`virt`, `virt-8.2`, `virt,gic-version=2,accel=...`).
+/// Returns `Ok(Some(kvm))` when `accel=` is specified inside `-machine`.
+fn parse_machine(text: &str) -> Result<Option<bool>, String> {
+    let mut parts = text.split(',');
+    let kind = parts.next().unwrap_or("");
+    let is_virt = kind == "virt"
+        || kind
+            .strip_prefix("virt-")
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+    if !is_virt {
+        return Err(format!("unsupported machine {text:?}"));
+    }
+    let mut accel = None;
+    for item in parts {
+        match item.split_once('=') {
+            Some(("gic-version", "2")) => (),
+            Some(("accel", a)) => {
+                let enable = parse_accel(a)?;
+                if accel.replace(enable).is_some() {
+                    return Err("duplicate accelerator selection".into());
+                }
+            }
+            _ => return Err(format!("unsupported machine option {item:?}")),
+        }
+    }
+    Ok(accel)
+}
+
+/// Parses a QEMU `-smp` option (`4`, `cpus=4`, `4,cores=4,threads=1,sockets=1`).
+fn parse_smp(text: &str) -> Result<usize, String> {
+    let mut cpus = None;
+    let mut cores = None;
+    let mut threads = None;
+    let mut sockets = None;
+    for (idx, item) in text.split(',').enumerate() {
+        if let Some((k, v)) = item.split_once('=') {
+            let n = v
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| format!("invalid -smp value {item:?}"))?;
+            match k {
+                "cpus" => cpus = Some(n),
+                "cores" => cores = Some(n),
+                "threads" => threads = Some(n),
+                "sockets" => sockets = Some(n),
+                _ => return Err(format!("unsupported -smp option {item:?}")),
+            }
+        } else if idx == 0 {
+            let n = item
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| format!("expected -smp 1..={MAX_SMP}"))?;
+            cpus = Some(n);
+        } else {
+            return Err(format!("unsupported -smp option {item:?}"));
+        }
+    }
+    let topology = match (sockets, cores, threads) {
+        (None, None, None) => None,
+        (s, c, t) => Some(
+            s.unwrap_or(1)
+                .checked_mul(c.unwrap_or(1))
+                .and_then(|v| v.checked_mul(t.unwrap_or(1)))
+                .ok_or_else(|| format!("invalid -smp topology {text:?}"))?,
+        ),
+    };
+    let count = match (cpus, topology) {
+        (Some(n), Some(t)) if n != t => {
+            return Err(format!("-smp cpus={n} disagrees with topology {t}"));
+        }
+        (Some(n), _) | (None, Some(n)) => n,
+        (None, None) => return Err(format!("expected -smp 1..={MAX_SMP}")),
+    };
+    if !(1..=MAX_SMP).contains(&count) {
+        return Err(format!("expected -smp 1..={MAX_SMP}"));
+    }
+    Ok(count)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +345,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
     let mut args = args.into_iter();
     let mut kernel = None;
     let mut kvm = None;
+    let mut no_reboot = false;
     let mut initrd = None;
     let mut mib = 2048;
     let mut smp = 1;
@@ -223,11 +366,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
                 let enable = if option == "-enable-kvm" {
                     true
                 } else {
-                    match value()?.to_str() {
-                        Some("tcg") => false,
-                        Some("kvm") => true,
-                        _ => return Err("expected -accel tcg or kvm".into()),
-                    }
+                    parse_accel(value()?.to_str().ok_or_else(usage)?)?
                 };
                 if kvm.replace(enable).is_some() {
                     return Err("duplicate accelerator selection".into());
@@ -237,10 +376,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
             Some("-initrd") => initrd = Some(PathBuf::from(value()?)),
             Some("-append") => cmdline = value()?.into_string().map_err(|_| usage())?,
             Some("-m") => {
-                mib = value()?
-                    .to_str()
-                    .and_then(|v| v.parse().ok())
-                    .ok_or_else(usage)?
+                mib = parse_mem_mib(value()?.to_str().ok_or_else(usage)?)?;
             }
             Some("-drive") => {
                 drives.push(parse_drive(value()?.to_str().ok_or_else(usage)?)?);
@@ -291,7 +427,13 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
                     return Err(format!("unsupported device {text:?}"));
                 }
             }
-            Some("-machine") if value()? == "virt" => (),
+            Some("-machine" | "-M") => {
+                if let Some(enable) = parse_machine(value()?.to_str().ok_or_else(usage)?)?
+                    && kvm.replace(enable).is_some()
+                {
+                    return Err("duplicate accelerator selection".into());
+                }
+            }
             Some("-cpu") => {
                 let model = value()?;
                 cpu = match model.to_str() {
@@ -301,13 +443,34 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
                 };
             }
             Some("-smp") => {
-                smp = value()?
-                    .to_str()
-                    .and_then(|v| v.parse().ok())
-                    .filter(|&n| (1..=MAX_SMP).contains(&n))
-                    .ok_or_else(|| format!("expected -smp 1..={MAX_SMP}"))?
+                smp = parse_smp(value()?.to_str().ok_or_else(usage)?)?;
             }
-            Some("-nographic") => (),
+            Some("-nographic" | "-nodefaults") => (),
+            Some("-display") => {
+                let val = value()?;
+                if val != "none" {
+                    return Err(format!(
+                        "unsupported -display {val:?} (only 'none' is supported)"
+                    ));
+                }
+            }
+            Some("-serial") => {
+                let val = value()?;
+                if val != "stdio" && val != "mon:stdio" {
+                    return Err(format!(
+                        "unsupported -serial {val:?} (only 'stdio' and 'mon:stdio' are supported)"
+                    ));
+                }
+            }
+            Some("-monitor") => {
+                let val = value()?;
+                if val != "none" {
+                    return Err(format!(
+                        "unsupported -monitor {val:?} (only 'none' is supported)"
+                    ));
+                }
+            }
+            Some("-no-reboot") => no_reboot = true,
             Some("--help") => show_help = true,
             Some("--version" | "-version") => show_version = true,
             _ => return Err(format!("unsupported argument {option:?}\n{USAGE}")),
@@ -381,6 +544,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
     }
     Ok(Action::Run(Box::new(Config {
         kvm: kvm.unwrap_or(false),
+        no_reboot,
         kernel: kernel.ok_or_else(usage)?,
         initrd,
         cmdline,
@@ -428,65 +592,92 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
     if !cpu::host_supported() {
         return Err("this host lacks x86-64-v3 CPU features required by armemu".into());
     }
-    let ram = Arc::new(ram::Ram::new(RAM_BASE, (config.mib << 20) as usize)?);
-    let accelerators = if config.kvm {
-        if cpu::jit::debug_flags().jit_mode == cpu::jit::JitMode::Off {
-            return Err("-accel kvm requires the JIT".into());
-        }
-        cpu::kvm::create(ram.clone(), config.smp)
-            .map_err(|e| format!("KVM initialization (/dev/kvm): {e}"))?
-    } else {
-        Vec::new()
-    };
-    let mut devices =
-        Vec::with_capacity(config.drives.len() + config.net_devices.len() + config.rng_count);
-    for drive in &config.drives {
-        devices.push(VirtioDev::Block(open_drive(drive)?));
+    if config.kvm && cpu::jit::debug_flags().jit_mode == cpu::jit::JitMode::Off {
+        return Err("-accel kvm requires the JIT".into());
     }
-    for net_dev in &config.net_devices {
-        let spec = config
-            .netdevs
-            .iter()
-            .find(|n| n.id() == net_dev.netdev)
-            .expect("validated netdev id");
-        devices.push(VirtioDev::Net(open_net(spec, net_dev.mac)?));
-    }
-    for _ in 0..config.rng_count {
-        devices.push(VirtioDev::Rng(VirtioRng::default()));
-    }
-    let (entry, tree) = loader::load(
-        &ram,
-        &config.kernel,
-        config.initrd.as_deref(),
-        &config.cmdline,
-        devices.len(),
-        config.smp,
-    )?;
-    let board = Arc::new(Board::with_devices(Arc::clone(&ram), config.smp, devices));
-    board.start_io_workers();
-    let wake = Arc::downgrade(&board);
-    board.attach_console(console::start(move || {
-        if let Some(board) = wake.upgrade() {
-            board.notify_console();
-        }
-    }));
-    let stats = if let Some(path) = std::env::var_os("ARMEMU_STATS") {
+    let stats_file = if let Some(path) = std::env::var_os("ARMEMU_STATS") {
         let log = std::fs::File::create(&path)
             .map_err(|error| format!("{}: {error}", std::path::Path::new(&path).display()))?;
-        Some(cpu::Stats::new(Box::new(log)))
+        Some(log)
     } else {
         None
     };
-    let (stop, instructions) =
-        cpu::run_machine(&board, entry, tree, config.cpu, stats, accelerators);
-    board.poll();
-    match stop {
-        Stop::Accelerator(e) => Err(format!("KVM execution failed: {e}").into()),
-        Stop::PowerOff | Stop::Reset | Stop::CpuOff => Ok(()),
-        Stop::Unimplemented { word, pc } => Err(format!(
-            "unimplemented instruction {word:08x} at {pc:x} after {instructions} instructions",
-        )
-        .into()),
+
+    // Start the host stdin reader once so it survives PSCI `SYSTEM_RESET` reboots.
+    let wake_board: Arc<Mutex<Weak<Board>>> = Arc::new(Mutex::new(Weak::new()));
+    let wake_cb = Arc::clone(&wake_board);
+    let mut console = Some(console::start(move || {
+        if let Some(board) = wake_cb.lock().unwrap().upgrade() {
+            board.notify_console();
+        }
+    }));
+
+    loop {
+        let ram = Arc::new(ram::Ram::new(RAM_BASE, (config.mib << 20) as usize)?);
+        let accelerators = if config.kvm {
+            cpu::kvm::create(ram.clone(), config.smp)
+                .map_err(|e| format!("KVM initialization (/dev/kvm): {e}"))?
+        } else {
+            Vec::new()
+        };
+        let mut devices =
+            Vec::with_capacity(config.drives.len() + config.net_devices.len() + config.rng_count);
+        for drive in &config.drives {
+            devices.push(VirtioDev::Block(open_drive(drive)?));
+        }
+        for net_dev in &config.net_devices {
+            let spec = config
+                .netdevs
+                .iter()
+                .find(|n| n.id() == net_dev.netdev)
+                .expect("validated netdev id");
+            devices.push(VirtioDev::Net(open_net(spec, net_dev.mac)?));
+        }
+        for _ in 0..config.rng_count {
+            devices.push(VirtioDev::Rng(VirtioRng::default()));
+        }
+        let (entry, tree) = loader::load(
+            &ram,
+            &config.kernel,
+            config.initrd.as_deref(),
+            &config.cmdline,
+            devices.len(),
+            config.smp,
+        )?;
+        let board = Arc::new(Board::with_devices(Arc::clone(&ram), config.smp, devices));
+        board.start_io_workers();
+        *wake_board.lock().unwrap() = Arc::downgrade(&board);
+        board.attach_console(console.take().expect("console available for boot"));
+        let stats = stats_file
+            .as_ref()
+            .map(|f| f.try_clone().map(|c| cpu::Stats::new(Box::new(c))))
+            .transpose()?;
+        let (stop, instructions) =
+            cpu::run_machine(&board, entry, tree, config.cpu, stats, accelerators);
+        board.poll();
+        console = board.detach_console();
+        *wake_board.lock().unwrap() = Weak::new();
+        // Drop `board` (joining I/O workers, flushing QCOW2, closing hostfwd sockets)
+        // before deciding whether to reboot.
+        drop(board);
+        match stop {
+            Stop::Accelerator(e) => return Err(format!("KVM execution failed: {e}").into()),
+            Stop::PowerOff | Stop::CpuOff => return Ok(()),
+            Stop::Reset => {
+                let user_quit = console
+                    .as_ref()
+                    .is_some_and(|c| c.quit.load(Ordering::Relaxed));
+                if config.no_reboot || user_quit {
+                    return Ok(());
+                }
+            }
+            Stop::Unimplemented { word, pc } => {
+                return Err(format!(
+                    "unimplemented instruction {word:08x} at {pc:x} after {instructions} instructions",
+                )
+                .into());
+            }
+        }
     }
 }
 
@@ -550,6 +741,7 @@ mod tests {
             config,
             Config {
                 kvm: false,
+                no_reboot: false,
                 kernel: "Image".into(),
                 initrd: Some("rd".into()),
                 cmdline: "quiet".into(),
@@ -564,22 +756,101 @@ mod tests {
         );
         let minimal = run_config(&["-kernel", "Image"]);
         assert_eq!(
-            (minimal.initrd, minimal.mib, minimal.smp, minimal.cpu),
-            (None, 2048, 1, Profile::CortexA57)
+            (
+                minimal.initrd,
+                minimal.mib,
+                minimal.smp,
+                minimal.cpu,
+                minimal.no_reboot
+            ),
+            (None, 2048, 1, Profile::CortexA57, false)
         );
+        let qemu_dropin = run_config(&[
+            "-M",
+            "virt-8.2,gic-version=2",
+            "-accel",
+            "tcg,thread=multi",
+            "-nodefaults",
+            "-display",
+            "none",
+            "-serial",
+            "mon:stdio",
+            "-monitor",
+            "none",
+            "-m",
+            "4G",
+            "-smp",
+            "cpus=4,cores=4,threads=1,sockets=1",
+            "-no-reboot",
+            "-kernel",
+            "Image",
+        ]);
+        assert_eq!(qemu_dropin.mib, 4096);
+        assert_eq!(qemu_dropin.smp, 4);
+        assert!(!qemu_dropin.kvm);
+        assert!(qemu_dropin.no_reboot);
+        assert!(run_config(&["-M", "virt,gic-version=2,accel=kvm", "-kernel", "Image"]).kvm);
         assert_eq!(args(&["--help"]), Ok(Action::Help));
         assert_eq!(args(&["--version"]), Ok(Action::Version));
         assert_eq!(args(&["-version"]), Ok(Action::Version));
     }
 
     #[test]
+    fn parse_mem_and_topology_pure_unit() {
+        assert_eq!(parse_mem_mib("128"), Ok(128));
+        assert_eq!(parse_mem_mib("512M"), Ok(512));
+        assert_eq!(parse_mem_mib("512m"), Ok(512));
+        assert_eq!(parse_mem_mib("512MiB"), Ok(512));
+        assert_eq!(parse_mem_mib("2G"), Ok(2048));
+        assert_eq!(parse_mem_mib("2g"), Ok(2048));
+        assert_eq!(parse_mem_mib("2GiB"), Ok(2048));
+        assert_eq!(parse_mem_mib("size=4G"), Ok(4096));
+        assert!(parse_mem_mib("").is_err());
+        assert!(parse_mem_mib("G").is_err());
+        assert!(parse_mem_mib("-512").is_err());
+        assert!(parse_mem_mib("1024K").is_err());
+        assert!(parse_mem_mib("18446744073709551615G").is_err());
+
+        assert_eq!(parse_machine("virt"), Ok(None));
+        assert_eq!(parse_machine("virt-8.2,gic-version=2"), Ok(None));
+        assert_eq!(parse_machine("virt,accel=tcg"), Ok(Some(false)));
+        assert_eq!(parse_machine("virt,accel=kvm"), Ok(Some(true)));
+        assert!(parse_machine("virt,gic-version=3").is_err());
+        assert!(parse_machine("virt-").is_err());
+        assert!(parse_machine("virt-abc").is_err());
+        assert!(parse_machine("virt,virtualization=on").is_err());
+        assert!(parse_machine("virt,accel=tcg,accel=kvm").is_err());
+
+        assert_eq!(parse_smp("1"), Ok(1));
+        assert_eq!(parse_smp("8"), Ok(8));
+        assert_eq!(parse_smp("cpus=4"), Ok(4));
+        assert_eq!(parse_smp("cores=4,threads=1,sockets=1"), Ok(4));
+        assert_eq!(parse_smp("4,cores=2,sockets=2"), Ok(4));
+        assert!(parse_smp("0").is_err());
+        assert!(parse_smp("9").is_err());
+        assert!(parse_smp("4,cores=2,sockets=1").is_err());
+        assert!(parse_smp("cpus=0").is_err());
+        assert!(parse_smp("4,maxcpus=8").is_err());
+
+        assert_eq!(parse_accel("tcg"), Ok(false));
+        assert_eq!(parse_accel("tcg,thread=multi"), Ok(false));
+        assert_eq!(parse_accel("tcg,thread=single"), Ok(false));
+        assert_eq!(parse_accel("kvm"), Ok(true));
+        assert!(parse_accel("tcg,tb-size=64").is_err());
+        assert!(parse_accel("kvm,kernel-irqchip=off").is_err());
+        assert!(parse_accel("hvf").is_err());
+    }
+
+    #[test]
     fn accelerator_options() {
         assert!(!run_config(&["-kernel", "Image"]).kvm);
         assert!(!run_config(&["-kernel", "Image", "-accel", "tcg"]).kvm);
+        assert!(!run_config(&["-kernel", "Image", "-accel", "tcg,thread=multi"]).kvm);
         assert!(run_config(&["-kernel", "Image", "-accel", "kvm"]).kvm);
         assert!(run_config(&["-kernel", "Image", "-enable-kvm"]).kvm);
         assert!(args(&["-kernel", "Image", "-accel", "hvf"]).is_err());
         assert!(args(&["-kernel", "Image", "-enable-kvm", "-accel", "tcg"]).is_err());
+        assert!(args(&["-kernel", "Image", "-M", "virt,accel=kvm", "-accel", "tcg"]).is_err());
     }
 
     #[test]
@@ -673,6 +944,10 @@ mod tests {
         assert!(args(&["-kernel", "Image", "-smp", "0"]).is_err());
         assert!(args(&["-kernel", "Image", "-smp", "9"]).is_err());
         assert!(args(&["-kernel", "Image", "-machine", "raspi3b"]).is_err());
+        assert!(args(&["-kernel", "Image", "-M", "virt,gic-version=3"]).is_err());
+        assert!(args(&["-kernel", "Image", "-display", "gtk"]).is_err());
+        assert!(args(&["-kernel", "Image", "-serial", "file:out.log"]).is_err());
+        assert!(args(&["-kernel", "Image", "-monitor", "stdio"]).is_err());
         assert!(args(&["-kernel", "Image", "-m", "64"]).is_err());
         assert!(args(&["-kernel", "Image", "-m", "lots"]).is_err());
         assert!(args(&["-kernel", "Image", "-cpu", "max"]).is_err());
