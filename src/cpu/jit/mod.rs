@@ -5149,4 +5149,102 @@ mod tests {
         assert_eq!(t1, t0);
         assert_eq!(t1[1], 5_000 * 5_001 / 2);
     }
+
+    #[test]
+    fn jit_lifts_rounding_shifts_sat_narrow_and_vec_fp_cvt_exact() {
+        // Verify SRSHR/URSHR/SRSRA/URSRA (incl. right==width), SQXTUN/SQXTN/UQXTN,
+        // SQSHRUN/SQRSHRUN/SQSHRN/UQRSHRN (vector + scalar + FPSR.QC), and guarded
+        // vector/scalar SCVTF/UCVTF/FCVTZS/FCVTZU match T0 bit-for-bit across fast
+        // and slow paths (FPSR.IXC=0, NaN, out-of-range, -0.5 unsigned).
+        let int_prog = [
+            0x4f18_2401u32, // srshr  v1.8h, v0.8h, #8
+            0x6f10_2402,    // urshr  v2.8h, v0.8h, #16   (right == width!)
+            0x4f10_2403,    // srshr  v3.8h, v0.8h, #16   (right == width -> 0!)
+            0x4f1c_3401,    // srsra  v1.8h, v0.8h, #4
+            0x6f1c_3402,    // ursra  v2.8h, v0.8h, #4
+            0x2e21_2804,    // sqxtun v4.8b, v0.8h
+            0x6e21_2804,    // sqxtun2 v4.16b, v0.8h
+            0x0e61_4805,    // sqxtn  v5.4h, v0.4s
+            0x2e61_4806,    // uqxtn  v6.4h, v0.4s
+            0x7e21_2807,    // sqxtun b7, h0              (scalar)
+            0x2f08_8408,    // sqshrun v8.8b, v0.8h, #8
+            0x6f08_8c08,    // sqrshrun2 v8.16b, v0.8h, #8
+            0x0f0f_9409,    // sqshrn v9.8b, v0.8h, #1
+            0x2f0f_9c0a,    // uqrshrn v10.8b, v0.8h, #1  (0xffff + round overflow check!)
+            0x7f08_9c0b,    // uqrshrn b11, h0, #8        (scalar)
+            0xd2b0_8000,    // movz x0, #0x8400, lsl #16
+            0xf280_0100,    // movk x0, #8
+            0xd400_0002,    // hvc #0
+        ];
+        let run_int = |mode: JitMode, v0: u128| -> ([u128; 32], u32) {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.sys.cpacr = 3 << 20;
+            cpu.v[0] = v0;
+            cpu.v[4] = 0xdead_beef_cafe_babe_1234_5678_9abc_def0;
+            cpu.v[8] = 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00;
+            write_words(&board, 0x4000_0000, &int_prog);
+            cpu.run(&board);
+            (cpu.v, cpu.fpsr)
+        };
+        // Case 1: saturating inputs (0xffff, 0x8000, 0x7fff, -1, etc.)
+        let sat_in = 0xffff_8000_7fff_01ff_fffe_0080_0001_8001u128;
+        assert_eq!(
+            run_int(JitMode::Sync, sat_in),
+            run_int(JitMode::Off, sat_in)
+        );
+        // Case 2: non-saturating small positive inputs -> FPSR.QC must remain 0!
+        let nosat_in = 0x0000_0010_0000_0020_0000_0004_0000_0008u128;
+        let (v_t2, fpsr_t2) = run_int(JitMode::Sync, nosat_in);
+        let (v_t0, fpsr_t0) = run_int(JitMode::Off, nosat_in);
+        assert_eq!((v_t2, fpsr_t2), (v_t0, fpsr_t0));
+        assert_eq!(
+            fpsr_t2 & (1 << 27),
+            0,
+            "FPSR.QC must stay clear when no lane saturates"
+        );
+
+        // Vector + scalar SCVTF/UCVTF and FCVTZS/FCVTZU across fast and slow paths.
+        let fp_prog = [
+            0x4e21_d801u32, // scvtf  v1.4s, v0.4s
+            0x6e21_d802,    // ucvtf  v2.4s, v0.4s
+            0x4e61_d803,    // scvtf  v3.2d, v0.2d
+            0x6e61_d804,    // ucvtf  v4.2d, v0.2d
+            0x5e61_d805,    // scvtf  d5, d0              (scalar)
+            0x4ea1_b826,    // fcvtzs v6.4s, v1.4s
+            0x6ea1_b847,    // fcvtzu v7.4s, v2.4s
+            0x4ee1_b868,    // fcvtzs v8.2d, v3.2d
+            0x6ee1_b889,    // fcvtzu v9.2d, v4.2d
+            0x5ee1_b8aa,    // fcvtzs d10, d5             (scalar)
+            0x6ea1_b96b,    // fcvtzu v11.4s, v11.4s      (edge cases: -0.5, NaN, Inf, -0.0)
+            0x4ee1_b98c,    // fcvtzs v12.2d, v12.2d      (edge cases: -2^63, +2^63)
+            0xd2b0_8000,    // movz x0, #0x8400, lsl #16
+            0xf280_0100,    // movk x0, #8
+            0xd400_0002,    // hvc #0
+        ];
+        let run_fp = |mode: JitMode, init_fpsr: u32| -> ([u128; 32], u32) {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.sys.cpacr = 3 << 20;
+            cpu.fpsr = init_fpsr;
+            cpu.v[0] = 0xffff_fffe_8000_0000_7fff_ffff_0000_002au128;
+            let f32_edges = [
+                (-0.5f32).to_bits(),
+                f32::NAN.to_bits(),
+                (-0.0f32).to_bits(),
+                42.75f32.to_bits(),
+            ];
+            cpu.v[11] = (f32_edges[0] as u128)
+                | ((f32_edges[1] as u128) << 32)
+                | ((f32_edges[2] as u128) << 64)
+                | ((f32_edges[3] as u128) << 96);
+            cpu.v[12] = ((-9223372036854775808.0f64).to_bits() as u128)
+                | ((9223372036854775808.0f64.to_bits() as u128) << 64);
+            write_words(&board, 0x4000_0000, &fp_prog);
+            cpu.run(&board);
+            (cpu.v, cpu.fpsr)
+        };
+        assert_eq!(run_fp(JitMode::Sync, 0), run_fp(JitMode::Off, 0));
+        assert_eq!(run_fp(JitMode::Sync, 1 << 4), run_fp(JitMode::Off, 1 << 4));
+    }
 }

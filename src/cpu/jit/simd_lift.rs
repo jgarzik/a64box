@@ -200,10 +200,12 @@ pub(super) enum SimdOp {
         rn: u8,
         rm: u8,
     },
-    /// Vector `FABS` / `FNEG` (bit-exact) or `FSQRT` (guarded native SSE/AVX).
+    /// Vector/scalar FP 2-reg: `FABS`/`FNEG` (bit-exact), `FSQRT`, `SCVTF`/`UCVTF`,
+    /// and `FCVTZS`/`FCVTZU` (guarded native SSE/AVX).
     VecFp2Reg {
         word: u32,
         q: bool,
+        scalar: bool,
         double: bool,
         kind: VecFpUnaryKind,
         rd: u8,
@@ -237,6 +239,10 @@ pub(super) enum VecFpUnaryKind {
     Abs,
     Neg,
     Sqrt,
+    Scvtf,
+    Ucvtf,
+    Fcvtzs,
+    Fcvtzu,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -262,7 +268,11 @@ pub(super) fn uses_fp_ctx(word: u32) -> bool {
         decode_lifted(word),
         Some(
             SimdOp::VecFp2Reg {
-                kind: VecFpUnaryKind::Sqrt,
+                kind: VecFpUnaryKind::Sqrt
+                    | VecFpUnaryKind::Scvtf
+                    | VecFpUnaryKind::Ucvtf
+                    | VecFpUnaryKind::Fcvtzs
+                    | VecFpUnaryKind::Fcvtzu,
                 ..
             } | SimdOp::VecFp3Same { .. }
                 | SimdOp::VecFpIndexed { .. }
@@ -488,14 +498,14 @@ pub(super) fn decode_lifted(word: u32) -> Option<SimdOp> {
             let size = (31 - immh.leading_zeros()) as u8;
             let same_width = if scalar { size == 3 } else { size < 3 || q };
             let ok = match opcode {
-                // SSHR, USHR, SSRA, USRA
-                0b00000 | 0b00010 => same_width,
+                // SSHR, USHR, SSRA, USRA, SRSHR, URSHR, SRSRA, URSRA
+                0b00000 | 0b00010 | 0b00100 | 0b00110 => same_width,
                 // SRI
                 0b01000 => same_width && u,
                 // SHL, SLI
                 0b01010 => same_width,
-                // SHRN / RSHRN (non-saturating)
-                0b10000 | 0b10001 => !scalar && !u && size < 3,
+                // SHRN, RSHRN, SQSHRUN, SQRSHRUN, SQSHRN, UQSHRN, SQRSHRN, UQRSHRN
+                0b10000..=0b10011 => size < 3 && (!scalar || u || opcode >= 0b10010),
                 // SSHLL, USHLL
                 0b10100 => !scalar && size < 3,
                 _ => false,
@@ -574,8 +584,8 @@ pub(super) fn decode_lifted(word: u32) -> Option<SimdOp> {
                     // CMGT/CMGE/CMEQ/CMLE/CMLT #0, ABS, NEG
                     0b01000 | 0b01001 | 0b01011 => compare_form,
                     0b01010 => compare_form && !u,
-                    // XTN / XTN2
-                    0b10010 => !scalar && !u && size < 3,
+                    // XTN, SQXTUN, SQXTN, UQXTN (scalar and vector)
+                    0b10010 | 0b10100 => size < 3 && (!scalar || u || opcode == 0b10100),
                     // SHLL
                     0b10011 => !scalar && u && size < 3,
                     _ => false,
@@ -591,20 +601,26 @@ pub(super) fn decode_lifted(word: u32) -> Option<SimdOp> {
                         rn,
                     });
                 }
-                // Vector FP 2-reg: FABS / FNEG (high=1, opcode=01111) and FSQRT (high=1, opcode=11111, u=1).
+                // Vector/scalar FP 2-reg: FABS/FNEG, FSQRT, SCVTF/UCVTF, FCVTZS/FCVTZU.
                 let high = bit(word, 23);
                 let double = bit(word, 22);
-                if !scalar && high && (q || !double) {
-                    let kind = match (opcode, u) {
-                        (0b01111, false) => Some(VecFpUnaryKind::Abs),
-                        (0b01111, true) => Some(VecFpUnaryKind::Neg),
-                        (0b11111, true) => Some(VecFpUnaryKind::Sqrt),
+                let fp_fits = scalar || q || !double;
+                if fp_fits {
+                    let kind = match (high, opcode, u) {
+                        (true, 0b01111, false) if !scalar => Some(VecFpUnaryKind::Abs),
+                        (true, 0b01111, true) if !scalar => Some(VecFpUnaryKind::Neg),
+                        (true, 0b11111, true) if !scalar => Some(VecFpUnaryKind::Sqrt),
+                        (false, 0b11101, false) => Some(VecFpUnaryKind::Scvtf),
+                        (false, 0b11101, true) => Some(VecFpUnaryKind::Ucvtf),
+                        (true, 0b11011, false) => Some(VecFpUnaryKind::Fcvtzs),
+                        (true, 0b11011, true) => Some(VecFpUnaryKind::Fcvtzu),
                         _ => None,
                     };
                     if let Some(kind) = kind {
                         return Some(SimdOp::VecFp2Reg {
                             word,
                             q,
+                            scalar,
                             double,
                             kind,
                             rd,
@@ -848,11 +864,16 @@ pub(super) fn scan_simd_regs(op: SimdOp, read: &mut RegMask, write: &mut RegMask
             write.add_vec(rd);
         }
         SimdOp::Int2Reg {
-            q, opcode, rd, rn, ..
+            q,
+            scalar,
+            opcode,
+            rd,
+            rn,
+            ..
         } => {
             read.add_vec(rn);
-            if opcode == 0b00110 || (opcode == 0b10010 && q) {
-                // SADALP/UADALP accumulate into rd; XTN2 preserves low 64 bits of rd.
+            if opcode == 0b00110 || (matches!(opcode, 0b10010 | 0b10100) && !scalar && q) {
+                // SADALP/UADALP accumulate into rd; *XTN2/*XTUN2 preserve low 64 bits of rd.
                 read.add_vec(rd);
             }
             write.add_vec(rd);
@@ -905,15 +926,16 @@ pub(super) fn scan_simd_regs(op: SimdOp, read: &mut RegMask, write: &mut RegMask
         SimdOp::ShiftImm {
             q,
             u,
+            scalar,
             opcode,
             rd,
             rn,
             ..
         } => {
             read.add_vec(rn);
-            let reads_rd = matches!(opcode, 0b00010 | 0b01000)
+            let reads_rd = matches!(opcode, 0b00010 | 0b00110 | 0b01000)
                 || (opcode == 0b01010 && u)
-                || (matches!(opcode, 0b10000 | 0b10001) && q);
+                || (matches!(opcode, 0b10000..=0b10011) && !scalar && q);
             if reads_rd {
                 read.add_vec(rd);
             }
@@ -1562,11 +1584,18 @@ impl LiftEnv<'_, '_> {
                         };
                         self.finish_q(r, q && !scalar)
                     }
-                    // XTN / XTN2
-                    0b10010 => {
-                        let mask = xtn_mask(size);
-                        let narrow = self.vshuffle(a, a, mask);
-                        self.emit_narrowed(rd, narrow, q)
+                    // XTN / SQXTUN / SQXTN / UQXTN (and *2 / scalar forms)
+                    0b10010 | 0b10100 => {
+                        if opcode == 0b10010 && !u {
+                            let mask = xtn_mask(size);
+                            let narrow = self.vshuffle(a, a, mask);
+                            self.emit_narrowed(rd, narrow, q)
+                        } else {
+                            let wide_ty = vec_type(size + 1);
+                            let av = self.vcast(a, wide_ty);
+                            let src_unsigned = u && opcode == 0b10100;
+                            self.emit_sat_narrow(rd, size, q, scalar, src_unsigned, u, av)
+                        }
                     }
                     // SHLL: widen half(a, q) and shift left by lane width (8 << size).
                     0b10011 => {
@@ -1719,11 +1748,15 @@ impl LiftEnv<'_, '_> {
                 let a = self.get_vec(rn);
                 let ty = vec_type(size);
                 let out = match opcode {
-                    // SSHR, USHR, SSRA, USRA
-                    0b00000 | 0b00010 => {
+                    // SSHR, USHR, SSRA, USRA, SRSHR, URSHR, SRSRA, URSRA
+                    0b00000 | 0b00010 | 0b00100 | 0b00110 => {
                         let av = self.vcast(a, ty);
-                        let shifted = self.emit_vec_shr(av, ty, width, right, u);
-                        let r = if opcode == 0b00010 {
+                        let shifted = if opcode & 4 != 0 {
+                            self.emit_vec_rshr(av, ty, size, width, right, u)
+                        } else {
+                            self.emit_vec_shr(av, ty, width, right, u)
+                        };
+                        let r = if opcode & 2 != 0 {
                             let d = self.get_vec(rd);
                             let dv = self.vcast(d, ty);
                             self.b.ins().iadd(dv, shifted)
@@ -1768,22 +1801,32 @@ impl LiftEnv<'_, '_> {
                         };
                         self.finish_q(r, q && !scalar)
                     }
-                    // SHRN / SHRN2 (10000) and RSHRN / RSHRN2 (10001)
-                    0b10000 | 0b10001 => {
-                        let wide_ty = vec_type(size + 1);
-                        let mut av = self.vcast(a, wide_ty);
-                        if opcode == 0b10001 {
-                            let round = self.vconst_u128(
+                    // SHRN, RSHRN, SQSHRUN, SQRSHRUN, SQSHRN, UQSHRN, SQRSHRN, UQRSHRN
+                    0b10000..=0b10011 => {
+                        let wide_size = size + 1;
+                        let wide_ty = vec_type(wide_size);
+                        let av = self.vcast(a, wide_ty);
+                        let saturate = u || opcode >= 0b10010;
+                        let src_unsigned = !saturate || (u && opcode >= 0b10010);
+                        let shifted = if opcode & 1 != 0 {
+                            self.emit_vec_rshr(
+                                av,
                                 wide_ty,
-                                splat_lane_mask(size + 1, 1u64 << (right - 1)),
-                            );
-                            av = self.b.ins().iadd(av, round);
+                                wide_size,
+                                2 * width,
+                                right,
+                                src_unsigned,
+                            )
+                        } else {
+                            self.emit_vec_shr(av, wide_ty, 2 * width, right, src_unsigned)
+                        };
+                        if !saturate {
+                            let mask = xtn_mask(size);
+                            let narrow = self.vshuffle(shifted, shifted, mask);
+                            self.emit_narrowed(rd, narrow, q)
+                        } else {
+                            self.emit_sat_narrow(rd, size, q, scalar, src_unsigned, u, shifted)
                         }
-                        let sh = self.b.ins().iconst(I32, right as i64);
-                        let shifted = self.b.ins().ushr(av, sh);
-                        let mask = xtn_mask(size);
-                        let narrow = self.vshuffle(shifted, shifted, mask);
-                        self.emit_narrowed(rd, narrow, q)
                     }
                     // SSHLL / USHLL
                     0b10100 => {
@@ -2361,6 +2404,7 @@ impl LiftEnv<'_, '_> {
             SimdOp::VecFp2Reg {
                 word,
                 q,
+                scalar,
                 double,
                 kind,
                 rd,
@@ -2384,6 +2428,28 @@ impl LiftEnv<'_, '_> {
                 }
                 VecFpUnaryKind::Sqrt => {
                     self.lift_vec_fp_sqrt(word, q, double, rd, rn);
+                }
+                VecFpUnaryKind::Scvtf | VecFpUnaryKind::Ucvtf => {
+                    self.lift_vec_int_to_fp(
+                        word,
+                        q,
+                        scalar,
+                        double,
+                        kind == VecFpUnaryKind::Scvtf,
+                        rd,
+                        rn,
+                    );
+                }
+                VecFpUnaryKind::Fcvtzs | VecFpUnaryKind::Fcvtzu => {
+                    self.lift_vec_fp_to_int(
+                        word,
+                        q,
+                        scalar,
+                        double,
+                        kind == VecFpUnaryKind::Fcvtzs,
+                        rd,
+                        rn,
+                    );
                 }
             },
             SimdOp::VecFp3Same {
@@ -3121,6 +3187,224 @@ impl LiftEnv<'_, '_> {
         self.set_vec(rd, res);
     }
 
+    /// Guarded native vector/scalar `SCVTF` / `UCVTF` (`2S` / `4S` / `2D` / `S` / `D`).
+    #[allow(clippy::too_many_arguments)]
+    fn lift_vec_int_to_fp(
+        &mut self,
+        word: u32,
+        q: bool,
+        scalar: bool,
+        double: bool,
+        signed: bool,
+        rd: u8,
+        rn: u8,
+    ) {
+        let a = self.get_vec(rn);
+        let ctx_ok = self.fp_ctx_ok(true);
+
+        let fast_blk = self.b.create_block();
+        let slow_blk = self.b.create_block();
+        let merge_blk = self.b.create_block();
+        self.b.append_block_param(merge_blk, I8X16);
+        self.b.set_cold_block(slow_blk);
+
+        self.b.ins().brif(ctx_ok, fast_blk, &[], slow_blk, &[]);
+
+        self.b.switch_to_block(fast_blk);
+        let fast_out = if scalar {
+            let a64 = self.vcast(a, I64X2);
+            let raw = self.b.ins().extractlane(a64, 0);
+            let src = if double {
+                raw
+            } else {
+                self.b.ins().ireduce(I32, raw)
+            };
+            let fp_ty = if double { F64 } else { F32 };
+            let fpv = if signed {
+                self.b.ins().fcvt_from_sint(fp_ty, src)
+            } else {
+                self.b.ins().fcvt_from_uint(fp_ty, src)
+            };
+            let bits = self.fp_to_bits(fpv, double);
+            let v64 = self.b.ins().scalar_to_vector(I64X2, bits);
+            self.vcast(v64, I8X16)
+        } else if !double {
+            let av = self.vcast(a, I32X4);
+            let fpv = if signed {
+                self.b.ins().fcvt_from_sint(F32X4, av)
+            } else {
+                self.b.ins().fcvt_from_uint(F32X4, av)
+            };
+            self.finish_q(fpv, q)
+        } else {
+            // x86-64-v3 has no 2x i64->f64 vector instruction; convert the two lanes natively.
+            let av = self.vcast(a, I64X2);
+            let x0 = self.b.ins().extractlane(av, 0);
+            let x1 = self.b.ins().extractlane(av, 1);
+            let f0 = if signed {
+                self.b.ins().fcvt_from_sint(F64, x0)
+            } else {
+                self.b.ins().fcvt_from_uint(F64, x0)
+            };
+            let f1 = if signed {
+                self.b.ins().fcvt_from_sint(F64, x1)
+            } else {
+                self.b.ins().fcvt_from_uint(F64, x1)
+            };
+            let v = self.b.ins().scalar_to_vector(F64X2, f0);
+            let v = self.b.ins().insertlane(v, f1, 1);
+            self.vcast(v, I8X16)
+        };
+        self.b.ins().jump(merge_blk, &[fast_out.into()]);
+
+        self.b.switch_to_block(slow_blk);
+        self.flush_vec(rn);
+        let word_v = self.b.ins().iconst(I64, word as i64);
+        self.emit_helper_void(
+            HelperSig::V3,
+            jit_simd_fp_slow as *const () as usize,
+            &[self.cpu_ptr, self.board_ptr, word_v],
+        );
+        self.refresh_fp_ctx_ixc();
+        self.reload_vec(rd);
+        let slow_out = self.get_vec(rd);
+        self.b.ins().jump(merge_blk, &[slow_out.into()]);
+
+        self.b.switch_to_block(merge_blk);
+        let res = self.b.block_params(merge_blk)[0];
+        self.set_vec(rd, res);
+    }
+
+    /// Guarded native vector/scalar `FCVTZS` / `FCVTZU` (`2S` / `4S` / `2D` / `S` / `D`).
+    #[allow(clippy::too_many_arguments)]
+    fn lift_vec_fp_to_int(
+        &mut self,
+        word: u32,
+        q: bool,
+        scalar: bool,
+        double: bool,
+        signed: bool,
+        rd: u8,
+        rn: u8,
+    ) {
+        let a = self.get_vec(rn);
+        let ctx_ok = self.fp_ctx_ok(true);
+        let (ity, fty, sz, lo_bits, hi_bits) = match (double, signed) {
+            (false, true) => (
+                I32X4,
+                F32X4,
+                2u8,
+                (-2147483648.0f32).to_bits() as u64,
+                2147483648.0f32.to_bits() as u64,
+            ),
+            (false, false) => (
+                I32X4,
+                F32X4,
+                2u8,
+                0.0f32.to_bits() as u64,
+                4294967296.0f32.to_bits() as u64,
+            ),
+            (true, true) => (
+                I64X2,
+                F64X2,
+                3u8,
+                (-9223372036854775808.0f64).to_bits(),
+                9223372036854775808.0f64.to_bits(),
+            ),
+            (true, false) => (
+                I64X2,
+                F64X2,
+                3u8,
+                0.0f64.to_bits(),
+                18446744073709551616.0f64.to_bits(),
+            ),
+        };
+        let lo_v = self.vconst_u128(fty, splat_lane_mask(sz, lo_bits));
+        let hi_v = self.vconst_u128(fty, splat_lane_mask(sz, hi_bits));
+        let af = self.vcast(a, fty);
+        let ge_lo = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, af, lo_v);
+        let lt_hi = self.b.ins().fcmp(FloatCC::LessThan, af, hi_v);
+        let in_range = self.b.ins().band(ge_lo, lt_hi);
+        let mut bad = self.b.ins().bnot(in_range);
+        if scalar && !double {
+            let mask = self.vconst_u128(ity, u32::MAX as u128);
+            bad = self.b.ins().band(bad, mask);
+        } else if scalar || !q {
+            let mask = self.vconst_u128(ity, u64::MAX as u128);
+            bad = self.b.ins().band(bad, mask);
+        }
+        let any_bad = self.b.ins().vany_true(bad);
+        let lanes_ok = self.b.ins().icmp_imm_s(IntCC::Equal, any_bad, 0);
+        let fast_ok = self.b.ins().band(ctx_ok, lanes_ok);
+
+        let fast_blk = self.b.create_block();
+        let slow_blk = self.b.create_block();
+        let merge_blk = self.b.create_block();
+        self.b.append_block_param(merge_blk, I8X16);
+        self.b.set_cold_block(slow_blk);
+
+        self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+
+        self.b.switch_to_block(fast_blk);
+        let fast_out = if scalar {
+            let lane0 = self.b.ins().extractlane(af, 0);
+            let int_ty = if double { I64 } else { I32 };
+            let cvt = if signed {
+                self.b.ins().fcvt_to_sint_sat(int_ty, lane0)
+            } else {
+                self.b.ins().fcvt_to_uint_sat(int_ty, lane0)
+            };
+            let cvt64 = if double {
+                cvt
+            } else {
+                self.b.ins().uextend(I64, cvt)
+            };
+            let v64 = self.b.ins().scalar_to_vector(I64X2, cvt64);
+            self.vcast(v64, I8X16)
+        } else if !double {
+            let cvt = if signed {
+                self.b.ins().fcvt_to_sint_sat(I32X4, af)
+            } else {
+                self.b.ins().fcvt_to_uint_sat(I32X4, af)
+            };
+            self.finish_q(cvt, q)
+        } else {
+            let f0 = self.b.ins().extractlane(af, 0);
+            let f1 = self.b.ins().extractlane(af, 1);
+            let c0 = if signed {
+                self.b.ins().fcvt_to_sint_sat(I64, f0)
+            } else {
+                self.b.ins().fcvt_to_uint_sat(I64, f0)
+            };
+            let c1 = if signed {
+                self.b.ins().fcvt_to_sint_sat(I64, f1)
+            } else {
+                self.b.ins().fcvt_to_uint_sat(I64, f1)
+            };
+            let v = self.b.ins().scalar_to_vector(I64X2, c0);
+            let v = self.b.ins().insertlane(v, c1, 1);
+            self.vcast(v, I8X16)
+        };
+        self.b.ins().jump(merge_blk, &[fast_out.into()]);
+
+        self.b.switch_to_block(slow_blk);
+        self.flush_vec(rn);
+        let word_v = self.b.ins().iconst(I64, word as i64);
+        self.emit_helper_void(
+            HelperSig::V3,
+            jit_simd_fp_slow as *const () as usize,
+            &[self.cpu_ptr, self.board_ptr, word_v],
+        );
+        self.refresh_fp_ctx_ixc();
+        self.reload_vec(rd);
+        let slow_out = self.get_vec(rd);
+        self.b.ins().jump(merge_blk, &[slow_out.into()]);
+
+        self.b.switch_to_block(merge_blk);
+        let res = self.b.block_params(merge_blk)[0];
+        self.set_vec(rd, res);
+    }
+
     fn emit_vec_shr(
         &mut self,
         av: Value,
@@ -3143,6 +3427,112 @@ impl LiftEnv<'_, '_> {
             } else {
                 self.b.ins().sshr(av, sh)
             }
+        }
+    }
+
+    /// Overflow-free rounding shift right: `((a + 2^(right-1)) >> right)` for `1 <= right <= width`.
+    fn emit_vec_rshr(
+        &mut self,
+        av: Value,
+        ty: Type,
+        size: u8,
+        width: u32,
+        right: u32,
+        unsigned: bool,
+    ) -> Value {
+        if right >= width {
+            if !unsigned {
+                // Signed `(a + 2^(w-1)) >> w == 0` for all `a in [-2^(w-1), 2^(w-1)-1]`.
+                return self.vzero(ty);
+            }
+            let sh = self.b.ins().iconst(I32, (width - 1) as i64);
+            return self.b.ins().ushr(av, sh);
+        }
+        let shifted = self.emit_vec_shr(av, ty, width, right, unsigned);
+        let bit_src = if right == 1 {
+            av
+        } else {
+            let sh = self.b.ins().iconst(I32, (right - 1) as i64);
+            self.b.ins().ushr(av, sh)
+        };
+        let ones = self.vconst_u128(ty, splat_lane_mask(size, 1));
+        let round_bit = self.b.ins().band(bit_src, ones);
+        self.b.ins().iadd(shifted, round_bit)
+    }
+
+    /// Saturates double-width lanes (`wide_ty = vec_type(size + 1)`) to narrow
+    /// width `W = 8 << size` (signed or unsigned), sets `FPSR.QC` branchlessly,
+    /// and returns the scalar or vector-narrowed `I8X16` result.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_sat_narrow(
+        &mut self,
+        rd: u8,
+        size: u8,
+        q: bool,
+        scalar: bool,
+        src_unsigned: bool,
+        dst_unsigned: bool,
+        val: Value,
+    ) -> Value {
+        let wide_size = size + 1;
+        let wide_ty = vec_type(wide_size);
+        let width = 8u32 << size;
+        let (clamped, sat_mask) = match (src_unsigned, dst_unsigned) {
+            (true, true) => {
+                let max_v =
+                    self.vconst_u128(wide_ty, splat_lane_mask(wide_size, (1u64 << width) - 1));
+                let hi = self.b.ins().icmp(IntCC::UnsignedGreaterThan, val, max_v);
+                (self.b.ins().bitselect(hi, max_v, val), hi)
+            }
+            (false, true) => {
+                let z = self.vzero(wide_ty);
+                let max_v =
+                    self.vconst_u128(wide_ty, splat_lane_mask(wide_size, (1u64 << width) - 1));
+                let lo = self.b.ins().icmp(IntCC::SignedLessThan, val, z);
+                let hi = self.b.ins().icmp(IntCC::SignedGreaterThan, val, max_v);
+                let c1 = self.b.ins().band_not(val, lo);
+                let clamped = self.b.ins().bitselect(hi, max_v, c1);
+                let sat = self.b.ins().bor(lo, hi);
+                (clamped, sat)
+            }
+            (false, false) => {
+                let min_v = self.vconst_u128(
+                    wide_ty,
+                    splat_lane_mask(wide_size, (-(1i64 << (width - 1))) as u64),
+                );
+                let max_v = self.vconst_u128(
+                    wide_ty,
+                    splat_lane_mask(wide_size, (1u64 << (width - 1)) - 1),
+                );
+                let lo = self.b.ins().icmp(IntCC::SignedLessThan, val, min_v);
+                let hi = self.b.ins().icmp(IntCC::SignedGreaterThan, val, max_v);
+                let c1 = self.b.ins().bitselect(lo, min_v, val);
+                let clamped = self.b.ins().bitselect(hi, max_v, c1);
+                let sat = self.b.ins().bor(lo, hi);
+                (clamped, sat)
+            }
+            (true, false) => unreachable!("no unsigned-to-signed saturating narrow"),
+        };
+
+        if scalar {
+            let sat0 = self.b.ins().extractlane(sat_mask, 0);
+            let sat = self.b.ins().icmp_imm_s(IntCC::NotEqual, sat0, 0);
+            self.set_fpsr_qc_if(sat);
+            let lane0 = self.b.ins().extractlane(clamped, 0);
+            let narrow = match size {
+                0 => self.b.ins().ireduce(I8, lane0),
+                1 => self.b.ins().ireduce(I16, lane0),
+                _ => self.b.ins().ireduce(I32, lane0),
+            };
+            let lane64 = self.b.ins().uextend(I64, narrow);
+            let out64 = self.b.ins().scalar_to_vector(I64X2, lane64);
+            self.vcast(out64, I8X16)
+        } else {
+            let any_sat = self.b.ins().vany_true(sat_mask);
+            self.set_fpsr_qc_if(any_sat);
+            let mask = xtn_mask(size);
+            let narrow = self.vshuffle(clamped, clamped, mask);
+            self.emit_narrowed(rd, narrow, q)
         }
     }
 
