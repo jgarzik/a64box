@@ -632,6 +632,176 @@ fn discover_t1_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Opti
     })
 }
 
+#[inline]
+fn gpr_bit(r: u8) -> u32 {
+    if r < 31 { 1u32 << r } else { 0 }
+}
+
+/// Returns `(reads, writes)` 31-bit GPR masks for `insn` (bit `r` = `Xr`, `r < 31`).
+fn insn_gpr_rw(insn: Insn) -> (u32, u32) {
+    match insn {
+        Insn::AddSubImm { rd, rn, .. }
+        | Insn::LogicImm { rd, rn, .. }
+        | Insn::Unary { rd, rn, .. } => (gpr_bit(rn), gpr_bit(rd)),
+        Insn::AddSubShift { rd, rn, rm, .. }
+        | Insn::AddSubExtend { rd, rn, rm, .. }
+        | Insn::AddSubCarry { rd, rn, rm, .. }
+        | Insn::LogicReg { rd, rn, rm, .. }
+        | Insn::Extract { rd, rn, rm, .. }
+        | Insn::CondSelect { rd, rn, rm, .. }
+        | Insn::Binary { rd, rn, rm, .. } => (gpr_bit(rn) | gpr_bit(rm), gpr_bit(rd)),
+        Insn::Bitfield { op, rd, rn, .. } => {
+            let rd_read = if op == Bitfield::Insert {
+                gpr_bit(rd)
+            } else {
+                0
+            };
+            (gpr_bit(rn) | rd_read, gpr_bit(rd))
+        }
+        Insn::MoveWide { op, rd, .. } => {
+            let rd_read = if op == MoveWide::Keep { gpr_bit(rd) } else { 0 };
+            (rd_read, gpr_bit(rd))
+        }
+        Insn::Adr { rd, .. } => (0, gpr_bit(rd)),
+        Insn::CondCompare {
+            rn, imm, operand, ..
+        } => {
+            let rm_read = if !imm { gpr_bit(operand) } else { 0 };
+            (gpr_bit(rn) | rm_read, 0)
+        }
+        Insn::Multiply { rd, rn, rm, ra, .. } => {
+            (gpr_bit(rn) | gpr_bit(rm) | gpr_bit(ra), gpr_bit(rd))
+        }
+        Insn::Branch { link, .. } => (0, if link { 1u32 << 30 } else { 0 }),
+        Insn::BranchReg { link, rn } => (gpr_bit(rn), if link { 1u32 << 30 } else { 0 }),
+        Insn::CompareBranch { rt, .. } | Insn::TestBranch { rt, .. } => (gpr_bit(rt), 0),
+        Insn::Load {
+            data,
+            rt,
+            rn,
+            address,
+            ..
+        } => {
+            let (rm_read, wb) = match address {
+                Address::Register { rm, .. } => (gpr_bit(rm), 0),
+                Address::Immediate {
+                    index: Index::Pre | Index::Post,
+                    ..
+                } => (0, gpr_bit(rn)),
+                Address::Immediate { .. } => (0, 0),
+                Address::Literal { .. } => {
+                    return (0, if data != Data::Vector { gpr_bit(rt) } else { 0 });
+                }
+            };
+            let rt_w = if data != Data::Vector { gpr_bit(rt) } else { 0 };
+            (gpr_bit(rn) | rm_read, rt_w | wb)
+        }
+        Insn::Store {
+            vector,
+            rt,
+            rn,
+            address,
+            ..
+        } => {
+            let (rm_read, wb) = match address {
+                Address::Register { rm, .. } => (gpr_bit(rm), 0),
+                Address::Immediate {
+                    index: Index::Pre | Index::Post,
+                    ..
+                } => (0, gpr_bit(rn)),
+                _ => (0, 0),
+            };
+            let rt_r = if !vector { gpr_bit(rt) } else { 0 };
+            (gpr_bit(rn) | rt_r | rm_read, wb)
+        }
+        Insn::LoadPair {
+            data,
+            rt,
+            rt2,
+            rn,
+            index,
+            ..
+        } => {
+            let rt_w = if data != Data::Vector {
+                gpr_bit(rt) | gpr_bit(rt2)
+            } else {
+                0
+            };
+            let wb = if index != Index::Offset {
+                gpr_bit(rn)
+            } else {
+                0
+            };
+            (gpr_bit(rn), rt_w | wb)
+        }
+        Insn::StorePair {
+            vector,
+            rt,
+            rt2,
+            rn,
+            index,
+            ..
+        } => {
+            let rt_r = if !vector {
+                gpr_bit(rt) | gpr_bit(rt2)
+            } else {
+                0
+            };
+            let wb = if index != Index::Offset {
+                gpr_bit(rn)
+            } else {
+                0
+            };
+            (gpr_bit(rn) | rt_r, wb)
+        }
+        Insn::LoadExclusive { rt, rn, .. } => (gpr_bit(rn), gpr_bit(rt)),
+        Insn::StoreExclusive { rt, rn, .. } => (gpr_bit(rn) | gpr_bit(rt), 0),
+        Insn::System { read, rt, .. } => {
+            if read {
+                (0, gpr_bit(rt))
+            } else {
+                (gpr_bit(rt), 0)
+            }
+        }
+        _ => (0, 0),
+    }
+}
+
+/// Computes next-read distance in `blk_rw[from..blk_len]` for `guests` (all known
+/// live in `live_after`). Uses precomputed `(reads, writes)` bitmasks so there is
+/// zero instruction re-decoding during eviction.
+fn next_read_distances(
+    blk_rw: &[(u32, u32)],
+    from: usize,
+    guests: &[u8],
+) -> [u16; MAX_CACHE_SLOTS] {
+    let mut dist = [u16::MAX; MAX_CACHE_SLOTS];
+    let mut remaining = 0u32;
+    for &g in guests {
+        remaining |= gpr_bit(g);
+    }
+    if remaining == 0 || from >= blk_rw.len() {
+        return dist;
+    }
+    for (step, &(r, w)) in blk_rw[from..].iter().enumerate() {
+        let hit_r = remaining & r;
+        if hit_r != 0 {
+            let d = (step + 1) as u16;
+            for (i, &g) in guests.iter().enumerate() {
+                if (hit_r & gpr_bit(g)) != 0 {
+                    dist[i] = d;
+                }
+            }
+            remaining &= !hit_r;
+        }
+        remaining &= !w;
+        if remaining == 0 {
+            break;
+        }
+    }
+    dist
+}
+
 const EMPTY_SLOT: u8 = u8::MAX;
 
 #[derive(Clone, Copy)]
@@ -687,7 +857,23 @@ impl RegCache {
             .position(|s| s.guest == guest)
     }
 
-    fn alloc_slot(&mut self, a: &mut Asm, guest: u8, avoid: Option<usize>) -> usize {
+    #[inline]
+    fn has_empty(&self, avoid: Option<usize>) -> bool {
+        self.slots[..self.cap()]
+            .iter()
+            .enumerate()
+            .any(|(i, s)| s.is_empty() && Some(i) != avoid)
+    }
+
+    fn alloc_slot(
+        &mut self,
+        a: &mut Asm,
+        guest: u8,
+        avoid: Option<usize>,
+        live_after: u32,
+        blk_rw: &[(u32, u32)],
+        next_rel: usize,
+    ) -> usize {
         if let Some(i) = self.find(guest) {
             self.tick = self.tick.wrapping_add(1);
             self.slots[i].age = self.tick;
@@ -701,13 +887,34 @@ impl RegCache {
             .map(|(i, _)| i);
         let idx = match empty {
             Some(i) => i,
-            None => self.slots[..cap]
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| Some(i) != avoid)
-                .min_by_key(|&(_, s)| s.age)
-                .map(|(i, _)| i)
-                .unwrap(),
+            None => {
+                // O(1) fast path: evict any slot not live after this instruction
+                // (prefer clean dead over dirty dead, then oldest).
+                let tick = self.tick;
+                let dead = self.slots[..cap]
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, s)| Some(i) != avoid && (live_after & gpr_bit(s.guest)) == 0)
+                    .max_by_key(|&(_, s)| (!s.dirty, tick.wrapping_sub(s.age)))
+                    .map(|(i, _)| i);
+                match dead {
+                    Some(i) => i,
+                    None => {
+                        let mut guests = [EMPTY_SLOT; MAX_CACHE_SLOTS];
+                        for (i, s) in self.slots[..cap].iter().enumerate() {
+                            guests[i] = s.guest;
+                        }
+                        let dist = next_read_distances(blk_rw, next_rel, &guests[..cap]);
+                        self.slots[..cap]
+                            .iter()
+                            .enumerate()
+                            .filter(|&(i, _)| Some(i) != avoid)
+                            .max_by_key(|&(i, s)| (dist[i], !s.dirty, tick.wrapping_sub(s.age)))
+                            .map(|(i, _)| i)
+                            .unwrap()
+                    }
+                }
+            }
         };
         let old = self.slots[idx];
         if !old.is_empty() && old.dirty {
@@ -722,19 +929,51 @@ impl RegCache {
         idx
     }
 
-    fn get(&mut self, a: &mut Asm, guest: u8, avoid: Option<usize>) -> (usize, Reg) {
+    /// O(1) check: returns `true` when `guest` (not cached) is dead after this
+    /// instruction while every evictable cached slot *is* live, so bypassing
+    /// directly to/from `Cpu` avoids evicting a live register.
+    #[inline]
+    fn should_bypass(&self, guest: u8, avoid: Option<usize>, live_after: u32) -> bool {
+        if (live_after & gpr_bit(guest)) != 0 || self.has_empty(avoid) {
+            return false;
+        }
+        let cap = self.cap();
+        (0..cap).all(|i| Some(i) == avoid || (live_after & gpr_bit(self.slots[i].guest)) != 0)
+    }
+
+    fn get(
+        &mut self,
+        a: &mut Asm,
+        guest: u8,
+        avoid: Option<usize>,
+        live_after: u32,
+        blk_rw: &[(u32, u32)],
+        next_rel: usize,
+    ) -> (usize, Reg) {
         if let Some(i) = self.find(guest) {
             self.tick = self.tick.wrapping_add(1);
             self.slots[i].age = self.tick;
             return (i, CACHE_REGS[i]);
         }
-        let i = self.alloc_slot(a, guest, avoid);
+        let i = self.alloc_slot(a, guest, avoid, live_after, blk_rw, next_rel);
         a.mov_rm(true, CACHE_REGS[i], CPU_REG, gpr_off(guest));
         (i, CACHE_REGS[i])
     }
 
-    fn set(&mut self, a: &mut Asm, guest: u8, src: Reg) {
-        let i = self.alloc_slot(a, guest, None);
+    fn set(
+        &mut self,
+        a: &mut Asm,
+        guest: u8,
+        src: Reg,
+        live_after: u32,
+        blk_rw: &[(u32, u32)],
+        next_rel: usize,
+    ) {
+        if self.find(guest).is_none() && self.should_bypass(guest, None, live_after) {
+            a.mov_mr(true, CPU_REG, gpr_off(guest), src);
+            return;
+        }
+        let i = self.alloc_slot(a, guest, None, live_after, blk_rw, next_rel);
         a.mov_rr(true, CACHE_REGS[i], src);
         self.slots[i].dirty = true;
     }
@@ -1065,6 +1304,8 @@ pub struct T1Compiler {
     last_needs_t2: bool,
     asm: Asm,
     stubs: Vec<ColdStub>,
+    live_after: [u32; T1_MAX_INSNS],
+    blk_rw: [(u32, u32); T1_MAX_INSNS],
 }
 
 impl Default for T1Compiler {
@@ -1074,6 +1315,8 @@ impl Default for T1Compiler {
             last_needs_t2: false,
             asm: Asm::with_capacity(4096),
             stubs: Vec::with_capacity(32),
+            live_after: [0; T1_MAX_INSNS],
+            blk_rw: [(0, 0); T1_MAX_INSNS],
         }
     }
 }
@@ -1131,6 +1374,12 @@ impl T1Compiler {
             stubs: &mut self.stubs,
             insns,
             cache: RegCache::with_cap(if self.shadow { 4 } else { MAX_CACHE_SLOTS }),
+            blk_start: start_idx,
+            blk_len: 0,
+            has_liveness: false,
+            cur_idx: start_idx,
+            live_after: &mut self.live_after,
+            blk_rw: &mut self.blk_rw,
             start_idx,
             flags,
             sp_aligned_known: false,
@@ -1160,11 +1409,27 @@ impl T1Compiler {
             env.a.bind(lbl);
             env.cache.clear();
             env.sp_aligned_known = false;
+            env.blk_start = blk.start;
+            let blk_len = blk.end - blk.start;
+            env.blk_len = blk_len;
+            // Short blocks (`<= 3` insns) rarely fill all 5 GPR cache slots;
+            // only pay for the O(blk_len) reverse liveness pass on longer blocks.
+            env.has_liveness = blk_len > 3;
+            if env.has_liveness {
+                let mut live = 0u32;
+                for rel in (0..blk_len).rev() {
+                    env.live_after[rel] = live;
+                    let rw = insn_gpr_rw(insns[blk.start + rel]);
+                    env.blk_rw[rel] = rw;
+                    live = (live & !rw.1) | rw.0;
+                }
+            }
 
-            let block_insns = (blk.end - blk.start) as i64;
+            let block_insns = blk_len as i64;
             let mut idx = blk.start;
             let mut terminated = false;
             while idx < blk.end {
+                env.cur_idx = idx;
                 let next = (idx + 1 < blk.end).then(|| insns[idx + 1]);
                 let retired_before = (idx - blk.start) as i64;
                 if let Some(run) = detect_t1_mem_run(insns, idx, blk.end) {
@@ -1209,6 +1474,12 @@ struct T1Env<'a> {
     stubs: &'a mut Vec<ColdStub>,
     insns: &'a [Insn; 1024],
     cache: RegCache,
+    blk_start: usize,
+    blk_len: usize,
+    has_liveness: bool,
+    cur_idx: usize,
+    live_after: &'a mut [u32; T1_MAX_INSNS],
+    blk_rw: &'a mut [(u32, u32); T1_MAX_INSNS],
     start_idx: usize,
     flags: u8,
     sp_aligned_known: bool,
@@ -1363,12 +1634,38 @@ impl T1Env<'_> {
         }
     }
 
+    #[inline]
+    fn cur_live_and_next(&self) -> (u32, usize) {
+        if !self.has_liveness {
+            // Treat all registers as live with empty lookahead slice -> falls back to LRU.
+            return (u32::MAX, self.blk_len);
+        }
+        let rel = self.cur_idx - self.blk_start;
+        (self.live_after[rel], rel + 1)
+    }
+
     fn read_zr_into(&mut self, r: u8, dst: Reg, avoid: Option<usize>) {
         if r == 31 {
             self.a.mov_ri64(dst, 0);
+        } else if let Some(i) = self.cache.find(r) {
+            self.cache.tick = self.cache.tick.wrapping_add(1);
+            self.cache.slots[i].age = self.cache.tick;
+            self.a.mov_rr(true, dst, CACHE_REGS[i]);
         } else {
-            let (_, h) = self.cache.get(self.a, r, avoid);
-            self.a.mov_rr(true, dst, h);
+            let (live, next_rel) = self.cur_live_and_next();
+            if self.cache.should_bypass(r, avoid, live) {
+                self.a.mov_rm(true, dst, CPU_REG, gpr_off(r));
+            } else {
+                let (_, h) = self.cache.get(
+                    self.a,
+                    r,
+                    avoid,
+                    live,
+                    &self.blk_rw[..self.blk_len],
+                    next_rel,
+                );
+                self.a.mov_rr(true, dst, h);
+            }
         }
     }
 
@@ -1377,14 +1674,40 @@ impl T1Env<'_> {
             self.a.mov_rr(true, dst, SP_REG);
             return;
         }
-        let (_, h) = self.cache.get(self.a, r, avoid);
-        self.a.mov_rr(true, dst, h);
+        if let Some(i) = self.cache.find(r) {
+            self.cache.tick = self.cache.tick.wrapping_add(1);
+            self.cache.slots[i].age = self.cache.tick;
+            self.a.mov_rr(true, dst, CACHE_REGS[i]);
+        } else {
+            let (live, next_rel) = self.cur_live_and_next();
+            if self.cache.should_bypass(r, avoid, live) {
+                self.a.mov_rm(true, dst, CPU_REG, gpr_off(r));
+            } else {
+                let (_, h) = self.cache.get(
+                    self.a,
+                    r,
+                    avoid,
+                    live,
+                    &self.blk_rw[..self.blk_len],
+                    next_rel,
+                );
+                self.a.mov_rr(true, dst, h);
+            }
+        }
     }
 
     #[inline]
     fn write_zr(&mut self, rd: u8, src: Reg) {
         if rd < 31 {
-            self.cache.set(self.a, rd, src);
+            let (live, next_rel) = self.cur_live_and_next();
+            self.cache.set(
+                self.a,
+                rd,
+                src,
+                live,
+                &self.blk_rw[..self.blk_len],
+                next_rel,
+            );
         }
     }
 
@@ -1395,7 +1718,15 @@ impl T1Env<'_> {
             self.a.mov_rr(true, SP_REG, src);
             return;
         }
-        self.cache.set(self.a, rd, src);
+        let (live, next_rel) = self.cur_live_and_next();
+        self.cache.set(
+            self.a,
+            rd,
+            src,
+            live,
+            &self.blk_rw[..self.blk_len],
+            next_rel,
+        );
     }
 
     fn push_cold_exit(&mut self, idx: usize, extra_retired: i64, code: u64) -> Label {
@@ -2957,9 +3288,17 @@ impl T1Env<'_> {
                 T1MemRunOp::StorePair { rt, rt2, .. } => [rt, rt2],
                 _ => unreachable!(),
             };
+            let (live, next_rel) = self.cur_live_and_next();
             for r in sources {
                 if r != 31 {
-                    self.cache.get(self.a, r, None);
+                    self.cache.get(
+                        self.a,
+                        r,
+                        None,
+                        live,
+                        &self.blk_rw[..self.blk_len],
+                        next_rel,
+                    );
                 }
             }
         }
@@ -2975,7 +3314,8 @@ impl T1Env<'_> {
         self.emit_tlb_probe(Reg::Rax, Reg::Rsi, run.span, access, user, miss_lbl);
 
         // Fast path: all `run.len` accesses hit one verified host RAM page.
-        for item in &run.items[..run.len] {
+        for (item_i, item) in run.items[..run.len].iter().enumerate() {
+            self.cur_idx = idx + item_i;
             let d = (item.off - run.min_off) as i32;
             match item.op {
                 T1MemRunOp::Load { size, data, rt } => {

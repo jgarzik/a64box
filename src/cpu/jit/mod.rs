@@ -4541,4 +4541,42 @@ mod tests {
         let t1 = run(JitMode::T1Sync);
         assert_eq!(t1, t0);
     }
+
+    #[test]
+    fn t1_future_aware_reg_cache_bypass_and_eviction_matches_t0() {
+        // Exercises Belady next-use eviction and dead-register bypass across >5 live
+        // GPRs, including partial-write read-modify-write ops (`movk`, `bfi`),
+        // dead one-shot reads/writes while all 5 cache slots are live, and
+        // overwrite-before-read kills.
+        let program = [
+            0x9100_0421, // add x1, x1, #1
+            0x9100_0842, // add x2, x2, #2
+            0x9100_0c63, // add x3, x3, #3
+            0x9100_1084, // add x4, x4, #4
+            0x9100_14a5, // add x5, x5, #5      (all 5 slots live: x1..x5)
+            0x8b06_00e8, // add x8, x7, x6      (x6,x7 dead reads + x8 dead write -> bypasses)
+            0xf2a1_2349, // movk x9, #0x91a, lsl #16 (reads+writes x9)
+            0xb350_3c2a, // bfi x10, x1, #48, #16    (reads x1 and x10, writes x10)
+            0x8b02_0021, // add x1, x1, x2      (uses live x1, x2)
+            0x8b04_0063, // add x3, x3, x4      (uses live x3, x4)
+            0x8b05_0021, // add x1, x1, x5      (uses live x5)
+            0xd280_0542, // movz x2, #0x2a      (pure overwrite of x2)
+            0x8b0a_0129, // add x9, x9, x10     (reads x9, x10)
+            0x8b02_0063, // add x3, x3, x2
+            0xd2b0_8000, // movz x0, #0x8400, lsl #16 (PSCI_SYSTEM_OFF)
+            0xf280_0100, // movk x0, #8
+            0xd400_0002, // hvc #0
+        ];
+        let run = |mode: JitMode| -> [u64; 31] {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            for (i, slot) in cpu.x[1..=10].iter_mut().enumerate() {
+                *slot = 0x1000_0000_0000_0000u64.wrapping_mul((i + 1) as u64) ^ 0xdead_beef;
+            }
+            write_words(&board, 0x4000_0000, &program);
+            cpu.run(&board);
+            cpu.x
+        };
+        assert_eq!(run(JitMode::T1Sync), run(JitMode::Off));
+    }
 }
