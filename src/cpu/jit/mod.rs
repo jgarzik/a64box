@@ -6269,4 +6269,78 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn t1_branch_layout_fallthrough_self_loop_exit_and_multiblock_backedge_match_t0() {
+        // Exercises all T1 control-flow layout paths in one region:
+        // 1. Exact-fit self-loop with fused `subs + b.ne` exiting via `ColdStub::SelfLoopExit`
+        //    to an adjacent intra-region block while preserving `NZCV` (read via `mrs nzcv`)!
+        // 2. Adjacent forward intra-region `cmp + b.eq` / `cbz` / `tbz` fall-through (zero `jmp`).
+        // 3. Multi-block backward loop backedge (`jcc_short` inverted loop-exit + `sub ebx; jg rel8`
+        //    + cold countdown yield across >4096 instructions).
+        // 4. General two-arm `subs + b.ne` where `fall_idx == next_blk_start` so the first arm
+        //    must NOT fall through into `taken_lbl`.
+        let prog = [
+            // 0x00 (idx 0): Exact-fit self-loop (`x0` = 3000 -> crosses countdown yield, exits to idx 2)
+            0xf100_0400u32, // 0: subs x0, x0, #1
+            0x54ff_ffe1,    // 1: b.ne -4 (idx 0) -> SelfLoopExit with pack_flags = Some(Sub)
+            // 0x08 (idx 2): Preserve NZCV from SelfLoopExit (Z must be 1!)
+            0xd53b_4202, // 2: mrs x2, nzcv
+            // 0x0c (idx 3): Multi-block loop (`x1` = 1200 -> >4096 insns -> cold backedge yield!)
+            0x9100_0463, // 3: add x3, x3, #1 (header = idx 3)
+            0x3600_0041, // 4: tbz w1, #0, +8 (idx 6 -> skip odd add, falls through to idx 5!)
+            0x9100_0884, // 5: add x4, x4, #2 (falls through into idx 6!)
+            0xd100_0421, // 6: sub x1, x1, #1 (idx 6)
+            0xf100_003f, // 7: cmp x1, #0
+            0x54ff_ff61, // 8: b.ne -20 (idx 3 -> multi-block backward edge, falls through to idx 9!)
+            // 0x24 (idx 9): Forward `cbz` over idx 10 into idx 11 (shared `sub ebx` + fall-through)
+            0xb400_0045, // 9: cbz x5, +8 (idx 11)
+            0x9100_1ce6, // 10: add x6, x6, #7 (skipped when x5 == 0)
+            // 0x2c (idx 11): Non-self-loop `subs + b.ne` general two-arm path (falls through to idx 13!)
+            0xf100_04e7, // 11: subs x7, x7, #1
+            0x5400_0061, // 12: b.ne +12 (idx 15)
+            // 0x34 (idx 13): fall-through arm when x7 reaches 0
+            0x9100_2d08, // 13: add x8, x8, #11
+            0x1400_0002, // 14: b +8 (idx 16)
+            // 0x3c (idx 15): taken arm when x7 != 0
+            0x9100_4d08, // 15: add x8, x8, #19
+            // 0x40 (idx 16): PSCI_SYSTEM_OFF
+            0xd2b0_8000, // 16: movz x0, #0x8400, lsl #16
+            0xf280_0100, // 17: movk x0, #0x0008
+            0xd400_0002, // 18: hvc #0
+        ];
+        for (init_x5, init_x7) in [(0u64, 1u64), (1u64, 3u64)] {
+            let run = |mode: JitMode| {
+                let (mut cpu, board) = crate::cpu::tests::machine();
+                cpu.jit.mode = mode;
+                cpu.x[0] = 3000;
+                cpu.x[1] = 1200;
+                cpu.x[5] = init_x5;
+                cpu.x[7] = init_x7;
+                write_words(&board, 0x4000_0000, &prog);
+                cpu.run(&board);
+                (
+                    cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[4], cpu.x[6], cpu.x[7], cpu.x[8],
+                )
+            };
+            let t0 = run(JitMode::Off);
+            let t1 = run(JitMode::T1Sync);
+            let t2 = run(JitMode::Sync);
+            assert_eq!(
+                t1, t0,
+                "T1 branch layout must match T0 for x5={init_x5}, x7={init_x7}"
+            );
+            assert_eq!(
+                t2, t0,
+                "T2 branch layout must match T0 for x5={init_x5}, x7={init_x7}"
+            );
+            assert_eq!(
+                t0.2 & (1 << 30),
+                1 << 30,
+                "SelfLoopExit must preserve Z=1 in NZCV"
+            );
+            assert_eq!(t0.3, 1200);
+            assert_eq!(t0.4, 1200);
+        }
+    }
 }

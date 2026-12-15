@@ -1580,6 +1580,15 @@ enum ColdStub {
         target_idx: usize,
         block_insns: i64,
     },
+    SelfLoopExit {
+        lbl: Label,
+        next_pc_idx: usize,
+        block_insns: i64,
+        cache: RegCache,
+        pack_flags: Option<FlagsKind>,
+        intra_lbl: Option<Label>,
+        direct_lbl: Option<Label>,
+    },
     RsbPatch {
         lbl: Label,
         merge: Label,
@@ -1693,6 +1702,7 @@ impl T1Compiler {
             n_rsb_slots: 0,
             blk_labels,
             n_blks: region.len,
+            next_blk_start: None,
             self_loop_lbl: None,
             tramp,
         };
@@ -1708,6 +1718,7 @@ impl T1Compiler {
 
         for i in 0..region.len {
             let blk = region.blocks[i];
+            env.next_blk_start = (i + 1 < region.len).then(|| region.blocks[i + 1].start);
             let lbl = env.blk_labels[i].1;
             env.a.bind(lbl);
             env.cache.clear();
@@ -1820,6 +1831,7 @@ impl T1Compiler {
             }
         }
 
+        env.next_blk_start = None;
         env.emit_cold_stubs();
         env.emit_epilogue_jump();
         env.emit_rsb_data_slots();
@@ -1853,6 +1865,7 @@ struct T1Env<'a> {
     n_rsb_slots: usize,
     blk_labels: [(usize, Label); T1_MAX_BLOCKS],
     n_blks: usize,
+    next_blk_start: Option<usize>,
     self_loop_lbl: Option<Label>,
     tramp: T1Trampolines,
 }
@@ -2397,18 +2410,62 @@ impl T1Env<'_> {
         };
         let cc = Self::direct_cc(kind, cond)?;
 
-        self.emit_flag_producer_raw(insns[idx]);
-
         let br_idx = idx + 1;
         let taken_idx = page_target_idx(br_idx, offset);
         let fall_idx = (blk_end < 1024).then_some(blk_end);
         let taken_kills = taken_idx.is_some_and(|t| target_kills_nzcv(insns, t));
         let fall_kills = fall_idx.is_some_and(|f| target_kills_nzcv(insns, f));
 
+        // Exact-fit self-loop: invert loop-exit branch into an out-of-line
+        // `SelfLoopExit` stub so the hot backedge falls straight through into
+        // `sub ebx, N; jg self_lbl` (single taken branch per iteration!).
+        if let Some(self_lbl) = self.self_loop_lbl
+            && taken_idx == Some(self.blk_start)
+        {
+            self.emit_flag_producer_raw(insns[idx]);
+            let exit_lbl = self.push_self_loop_exit(
+                fall_idx,
+                blk_end,
+                block_insns,
+                (!fall_kills).then_some(kind),
+            );
+            self.a.jcc(cc.invert(), exit_lbl);
+            if !taken_kills {
+                self.emit_pack_eflags(kind);
+            }
+            self.emit_self_loop_backedge(self_lbl, block_insns);
+            return Some(2);
+        }
+
+        // Pure flag-setter (`CMP`/`CMN`/`TST`, `rd == 31`) with both targets
+        // killing `NZCV`: flush dirty regs before the compare so `emit_cond_branch_layout`
+        // can share `sub ebx, N`, keep `cmp+jcc` macro-fused, and fall straight
+        // through into `next_blk_start` with zero unconditional `jmp`!
+        let rd_is_zr = match insns[idx] {
+            Insn::AddSubImm { rd, .. }
+            | Insn::AddSubShift { rd, .. }
+            | Insn::AddSubExtend { rd, .. }
+            | Insn::LogicImm { rd, .. }
+            | Insn::LogicReg { rd, .. } => rd == 31,
+            _ => false,
+        };
+        if rd_is_zr && taken_kills && fall_kills {
+            self.cache.flush_dirty(self.a);
+            let producer = insns[idx];
+            self.emit_cond_branch_layout(br_idx, offset, block_insns, |env| {
+                env.emit_flag_producer_raw(producer);
+                cc
+            });
+            return Some(2);
+        }
+
+        self.emit_flag_producer_raw(insns[idx]);
+
         let taken_lbl = self.a.label();
         self.a.jcc(cc, taken_lbl);
 
-        // Not-taken (fallthrough) edge.
+        // Not-taken (fallthrough) edge (not adjacent to `next_blk_start` because `taken_lbl` follows!).
+        let saved_next = self.next_blk_start.take();
         let saved_cache = self.cache;
         if !fall_kills {
             self.emit_pack_eflags(kind);
@@ -2416,20 +2473,15 @@ impl T1Env<'_> {
         self.cache.flush_dirty(self.a);
         self.emit_edge_to(br_idx, fall_idx, blk_end, block_insns);
 
-        // Taken edge.
+        // Taken edge (now at the very end of the block, so may fall through to `next_blk_start`).
         self.a.bind(taken_lbl);
+        self.next_blk_start = saved_next;
         self.cache = saved_cache;
         if !taken_kills {
             self.emit_pack_eflags(kind);
         }
-        if let Some(self_lbl) = self.self_loop_lbl
-            && page_target_idx(br_idx, offset) == Some(self.blk_start)
-        {
-            self.emit_self_loop_backedge(self_lbl, block_insns);
-        } else {
-            self.cache.flush_dirty(self.a);
-            self.emit_branch_edge(br_idx, offset, block_insns);
-        }
+        self.cache.flush_dirty(self.a);
+        self.emit_branch_edge(br_idx, offset, block_insns);
 
         Some(2)
     }
@@ -2726,34 +2778,132 @@ impl T1Env<'_> {
         }
     }
 
-    /// Emits an edge from `src_idx` to an intra-page target `target_idx` (or
-    /// region exit to `next_pc_idx` if `target_idx` is outside the region).
-    fn try_emit_direct_exit(&mut self, target_idx: usize, block_insns: i64) -> bool {
+    /// Allocates a `ColdStub::DirectExit` targeting `target_idx`, returning its
+    /// label without emitting a jump.
+    fn try_alloc_direct_exit(&mut self, target_idx: usize, block_insns: i64) -> Option<Label> {
         if self.tramp.link_direct_t1 == 0
             || self.direct_exits >= T1_MAX_DIRECT_EXITS
             || !super::is_lifted(self.insns[target_idx], self.flags)
         {
-            return false;
+            return None;
         }
         self.direct_exits += 1;
         let lbl = self.a.label();
-        self.a.jmp(lbl);
         self.stubs.push(ColdStub::DirectExit {
             lbl,
             target_idx,
             block_insns,
         });
-        true
+        Some(lbl)
+    }
+
+    /// Emits an edge from `src_idx` to an intra-page target `target_idx` (or
+    /// region exit to `next_pc_idx` if `target_idx` is outside the region).
+    fn try_emit_direct_exit(&mut self, target_idx: usize, block_insns: i64) -> bool {
+        if let Some(lbl) = self.try_alloc_direct_exit(target_idx, block_insns) {
+            self.a.jmp(lbl);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Pushes an out-of-line `ColdStub::SelfLoopExit` for a conditional self-loop
+    /// exit edge, keeping dirty-register flushes completely out of the hot loop.
+    fn push_self_loop_exit(
+        &mut self,
+        fall_idx: Option<usize>,
+        next_pc_idx: usize,
+        block_insns: i64,
+        pack_flags: Option<FlagsKind>,
+    ) -> Label {
+        let intra_lbl = fall_idx.and_then(|t| self.find_block_label(t));
+        let direct_lbl = if intra_lbl.is_none() {
+            fall_idx.and_then(|t| self.try_alloc_direct_exit(t, block_insns))
+        } else {
+            None
+        };
+        let lbl = self.a.label();
+        self.stubs.push(ColdStub::SelfLoopExit {
+            lbl,
+            next_pc_idx,
+            block_insns,
+            cache: self.cache,
+            pack_flags,
+            intra_lbl,
+            direct_lbl,
+        });
+        lbl
+    }
+
+    /// Emits an already-flushed conditional branch with BTB/L1i-friendly layout:
+    /// when fall-through (`br_idx + 1`) is the immediately following block
+    /// (`self.next_blk_start`) and the taken edge is a forward intra-region
+    /// block, shares `sub ebx, block_insns` across both edges, preserves
+    /// `cmp`/`test` + `jcc` macro-fusion, and falls straight through into
+    /// `next_blk_start` with zero unconditional `jmp`.
+    fn emit_cond_branch_layout(
+        &mut self,
+        br_idx: usize,
+        offset: i32,
+        block_insns: i64,
+        emit_test: impl FnOnce(&mut Self) -> Cc,
+    ) {
+        let fall_idx = (br_idx + 1 < 1024).then_some(br_idx + 1);
+        let taken_idx = page_target_idx(br_idx, offset);
+        if fall_idx.is_some()
+            && fall_idx == self.next_blk_start
+            && let Some(t) = taken_idx
+            && let Some(taken_lbl) = self.find_block_label(t)
+        {
+            if t > br_idx {
+                self.a.sub_ri(false, COUNTDOWN_REG, block_insns as i32);
+                let cc = emit_test(self);
+                self.a.jcc(cc, taken_lbl);
+            } else {
+                // Multi-block loop backedge: invert loop-exit with a 2-byte
+                // `jcc_short` so the hot backedge falls straight into
+                // `sub ebx, N; jg rel8` (single taken branch, zero extra test)
+                // and loop exit falls straight through into `next_blk_start`.
+                let exit_lbl = self.a.label();
+                let cc = emit_test(self);
+                self.a.jcc_short(cc.invert(), exit_lbl);
+                let yield_lbl = self.push_clean_cold_exit(t, 0, EXIT_CONTINUE);
+                self.a.sub_ri(false, COUNTDOWN_REG, block_insns as i32);
+                self.a.jcc(Cc::G, taken_lbl);
+                self.a.jmp(yield_lbl);
+                self.a.bind(exit_lbl);
+                self.a.sub_ri(false, COUNTDOWN_REG, block_insns as i32);
+            }
+            return;
+        }
+        let cc = emit_test(self);
+        let taken_lbl = self.a.label();
+        self.a.jcc(cc, taken_lbl);
+        let saved_next = self.next_blk_start.take();
+        self.emit_edge_to(br_idx, fall_idx, br_idx + 1, block_insns);
+        self.a.bind(taken_lbl);
+        self.next_blk_start = saved_next;
+        self.emit_branch_edge(br_idx, offset, block_insns);
+    }
+
+    fn push_clean_cold_exit(&mut self, idx: usize, extra_retired: i64, code: u64) -> Label {
+        let lbl = self.a.label();
+        self.stubs.push(ColdStub::Exit {
+            lbl,
+            idx,
+            extra_retired,
+            code,
+            cache: RegCache::with_cap(self.cache.cap()),
+        });
+        lbl
     }
 
     fn emit_self_loop_backedge(&mut self, self_lbl: Label, block_insns: i64) {
+        let yield_lbl = self.push_cold_exit(self.blk_start, 0, EXIT_CONTINUE);
         self.a.sub_ri(false, COUNTDOWN_REG, block_insns as i32);
         self.a.jcc(Cc::G, self_lbl);
-        self.cache.emit_flush_snapshot(self.a);
-        self.emit_insn_pc(Reg::Rax, self.blk_start);
-        self.a.mov_ri64(Reg::Rcx, 0);
-        self.a.mov_ri64(Reg::Rdx, EXIT_CONTINUE);
-        self.a.jmp(self.exit_lbl);
+        self.a.jmp(yield_lbl);
     }
 
     fn emit_edge_to(
@@ -2796,7 +2946,8 @@ impl T1Env<'_> {
     }
 
     /// Decrements `countdown` and jumps to intra-region `lbl`, yielding to the
-    /// epilogue when `countdown <= 0` on any backward edge.
+    /// epilogue via an out-of-line cold stub when `countdown <= 0` on a backward
+    /// edge, or falling straight through when `target_idx == self.next_blk_start`.
     fn emit_intra_region_jump(
         &mut self,
         src_idx: usize,
@@ -2806,12 +2957,10 @@ impl T1Env<'_> {
     ) {
         self.a.sub_ri(false, COUNTDOWN_REG, block_insns as i32);
         if target_idx <= src_idx {
+            let yield_lbl = self.push_clean_cold_exit(target_idx, 0, EXIT_CONTINUE);
             self.a.jcc(Cc::G, lbl);
-            self.emit_insn_pc(Reg::Rax, target_idx);
-            self.a.mov_ri64(Reg::Rcx, 0);
-            self.a.mov_ri64(Reg::Rdx, EXIT_CONTINUE);
-            self.a.jmp(self.exit_lbl);
-        } else {
+            self.a.jmp(yield_lbl);
+        } else if Some(target_idx) != self.next_blk_start {
             self.a.jmp(lbl);
         }
     }
@@ -3575,23 +3724,15 @@ impl T1Env<'_> {
                 } else if let Some(self_lbl) = self.self_loop_lbl
                     && page_target_idx(idx, offset) == Some(self.blk_start)
                 {
-                    let taken_lbl = self.a.label();
-                    self.emit_nzcv_jcc(cond, false, taken_lbl);
-                    let saved_cache = self.cache;
-                    self.cache.flush_dirty(self.a);
                     let fall = (idx + 1 < 1024).then_some(idx + 1);
-                    self.emit_edge_to(idx, fall, idx + 1, block_insns);
-                    self.a.bind(taken_lbl);
-                    self.cache = saved_cache;
+                    let exit_lbl = self.push_self_loop_exit(fall, idx + 1, block_insns, None);
+                    self.emit_nzcv_jcc(cond, true, exit_lbl);
                     self.emit_self_loop_backedge(self_lbl, block_insns);
                 } else {
                     self.cache.flush_dirty(self.a);
-                    let taken_lbl = self.a.label();
-                    self.emit_nzcv_jcc(cond, false, taken_lbl);
-                    let fall = (idx + 1 < 1024).then_some(idx + 1);
-                    self.emit_edge_to(idx, fall, idx + 1, block_insns);
-                    self.a.bind(taken_lbl);
-                    self.emit_branch_edge(idx, offset, block_insns);
+                    self.emit_cond_branch_layout(idx, offset, block_insns, |env| {
+                        env.emit_nzcv_test(cond)
+                    });
                 }
                 return true;
             }
@@ -3601,29 +3742,23 @@ impl T1Env<'_> {
                 rt,
                 offset,
             } => {
-                let (_, r_rt) = self.read_zr_reg(rt, Reg::Rax, 0);
+                let cc = if nonzero { Cc::Ne } else { Cc::E };
                 if let Some(self_lbl) = self.self_loop_lbl
                     && page_target_idx(idx, offset) == Some(self.blk_start)
                 {
-                    let taken_lbl = self.a.label();
-                    self.a.test_rr(wide, r_rt, r_rt);
-                    self.a.jcc(if nonzero { Cc::Ne } else { Cc::E }, taken_lbl);
-                    let saved_cache = self.cache;
-                    self.cache.flush_dirty(self.a);
+                    let (_, r_rt) = self.read_zr_reg(rt, Reg::Rax, 0);
                     let fall = (idx + 1 < 1024).then_some(idx + 1);
-                    self.emit_edge_to(idx, fall, idx + 1, block_insns);
-                    self.a.bind(taken_lbl);
-                    self.cache = saved_cache;
+                    let exit_lbl = self.push_self_loop_exit(fall, idx + 1, block_insns, None);
+                    self.a.test_rr(wide, r_rt, r_rt);
+                    self.a.jcc(cc.invert(), exit_lbl);
                     self.emit_self_loop_backedge(self_lbl, block_insns);
                 } else {
+                    let (_, r_rt) = self.read_zr_reg(rt, Reg::Rax, 0);
                     self.cache.flush_dirty(self.a);
-                    let taken_lbl = self.a.label();
-                    self.a.test_rr(wide, r_rt, r_rt);
-                    self.a.jcc(if nonzero { Cc::Ne } else { Cc::E }, taken_lbl);
-                    let fall = (idx + 1 < 1024).then_some(idx + 1);
-                    self.emit_edge_to(idx, fall, idx + 1, block_insns);
-                    self.a.bind(taken_lbl);
-                    self.emit_branch_edge(idx, offset, block_insns);
+                    self.emit_cond_branch_layout(idx, offset, block_insns, |env| {
+                        env.a.test_rr(wide, r_rt, r_rt);
+                        cc
+                    });
                 }
                 return true;
             }
@@ -3633,29 +3768,23 @@ impl T1Env<'_> {
                 rt,
                 offset,
             } => {
-                let (_, r_rt) = self.read_zr_reg(rt, Reg::Rax, 0);
+                let cc = if nonzero { Cc::B } else { Cc::Ae };
                 if let Some(self_lbl) = self.self_loop_lbl
                     && page_target_idx(idx, offset) == Some(self.blk_start)
                 {
-                    let taken_lbl = self.a.label();
-                    self.a.bt_ri(bit >= 32, r_rt, bit);
-                    self.a.jcc(if nonzero { Cc::B } else { Cc::Ae }, taken_lbl);
-                    let saved_cache = self.cache;
-                    self.cache.flush_dirty(self.a);
+                    let (_, r_rt) = self.read_zr_reg(rt, Reg::Rax, 0);
                     let fall = (idx + 1 < 1024).then_some(idx + 1);
-                    self.emit_edge_to(idx, fall, idx + 1, block_insns);
-                    self.a.bind(taken_lbl);
-                    self.cache = saved_cache;
+                    let exit_lbl = self.push_self_loop_exit(fall, idx + 1, block_insns, None);
+                    self.a.bt_ri(bit >= 32, r_rt, bit);
+                    self.a.jcc(cc.invert(), exit_lbl);
                     self.emit_self_loop_backedge(self_lbl, block_insns);
                 } else {
+                    let (_, r_rt) = self.read_zr_reg(rt, Reg::Rax, 0);
                     self.cache.flush_dirty(self.a);
-                    let taken_lbl = self.a.label();
-                    self.a.bt_ri(bit >= 32, r_rt, bit);
-                    self.a.jcc(if nonzero { Cc::B } else { Cc::Ae }, taken_lbl);
-                    let fall = (idx + 1 < 1024).then_some(idx + 1);
-                    self.emit_edge_to(idx, fall, idx + 1, block_insns);
-                    self.a.bind(taken_lbl);
-                    self.emit_branch_edge(idx, offset, block_insns);
+                    self.emit_cond_branch_layout(idx, offset, block_insns, |env| {
+                        env.a.bt_ri(bit >= 32, r_rt, bit);
+                        cc
+                    });
                 }
                 return true;
             }
@@ -5307,6 +5436,32 @@ impl T1Env<'_> {
                         .mov_ri32(Reg::Rcx, (size as u32) | ((user as u32) << 8));
                     self.emit_call_tramp(self.tramp.stp_miss, Reg::Rdi);
                     self.emit_store_tramp_epilogue(merge, idx, retired_before, wb);
+                }
+                ColdStub::SelfLoopExit {
+                    lbl,
+                    next_pc_idx,
+                    block_insns,
+                    cache,
+                    pack_flags,
+                    intra_lbl,
+                    direct_lbl,
+                } => {
+                    self.a.bind(lbl);
+                    if let Some(kind) = pack_flags {
+                        self.emit_pack_eflags(kind);
+                    }
+                    cache.emit_flush_snapshot(self.a);
+                    if let Some(target_lbl) = intra_lbl {
+                        self.a.sub_ri(false, COUNTDOWN_REG, block_insns as i32);
+                        self.a.jmp(target_lbl);
+                    } else if let Some(d_lbl) = direct_lbl {
+                        self.a.jmp(d_lbl);
+                    } else {
+                        self.emit_insn_pc(Reg::Rax, next_pc_idx);
+                        self.a.mov_ri64(Reg::Rcx, block_insns as u64);
+                        self.a.mov_ri64(Reg::Rdx, EXIT_CONTINUE);
+                        self.a.jmp(self.exit_lbl);
+                    }
                 }
                 ColdStub::DirectExit {
                     lbl,
