@@ -16,7 +16,7 @@ mod simd;
 mod stats;
 mod sysreg;
 
-use crate::board::{Board, TlbOp};
+use crate::board::{Board, TLB_LOG, TlbOp};
 use crate::ram::Ram;
 use cache::DecodeCache;
 use mmu::{Access, Regime, Tlb};
@@ -245,6 +245,10 @@ pub struct Cpu {
     pub(super) pending_fault: Option<Fault>,
     /// Last cross-vCPU TLB/IC shootdown epoch applied to this vCPU.
     pub(super) tlb_epoch: u64,
+    /// Deferred `TLBI *IS` target epoch awaiting `DSB` completion (`0` = none).
+    pub(super) pending_tlb_ack: u64,
+    /// Optional ASID filter for `pending_tlb_ack` (`None` = wait for all vCPUs).
+    pending_tlb_asid: Option<u16>,
     /// An interrupt was pending at the last poll.
     pub(super) irq: bool,
     /// Last virtual/physical timer output levels pushed to the GIC, so steady-state
@@ -314,6 +318,8 @@ impl Cpu {
             exclusive: None,
             pending_fault: None,
             tlb_epoch: 0,
+            pending_tlb_ack: 0,
+            pending_tlb_asid: None,
             irq: false,
             timer_state: [false; 2],
             countdown: 0,
@@ -550,11 +556,13 @@ impl Cpu {
 
     #[cold]
     fn sync_tlb_slow(&mut self, board: &Board) {
-        let mut ops = [TlbOp::All; 64];
+        let mut ops = [TlbOp::All; TLB_LOG];
         let (latest, count) = board.collect_tlbi(self.tlb_epoch, &mut ops);
+        let mut flushed_all_tlb = false;
         match count {
             None => {
                 self.tlb.flush();
+                flushed_all_tlb = true;
                 self.invalidate_fetch();
             }
             Some(n) => {
@@ -563,6 +571,7 @@ impl Cpu {
                     match op {
                         TlbOp::All => {
                             self.tlb.flush();
+                            flushed_all_tlb = true;
                             flush_all = true;
                         }
                         TlbOp::Asid(asid) => {
@@ -591,13 +600,76 @@ impl Cpu {
                 }
             }
         }
+        if flushed_all_tlb {
+            board.set_low_has_global(self.vcpu_index(), false);
+        }
         self.tlb_epoch = latest;
         board.ack_tlbi(self.vcpu_index(), latest);
     }
 
+    /// Broadcasts an inner-shareable TLB maintenance op (already applied locally)
+    /// and records it for completion at the next `DSB` (per Arm ARM D5.10.2).
+    pub(super) fn queue_tlb_shootdown(&mut self, board: &Board, op: TlbOp) {
+        if board.vcpus() <= 1 {
+            return;
+        }
+        let me = self.vcpu_index();
+        let target = board.broadcast_tlbi(op);
+        if self.tlb_epoch + 1 == target {
+            self.tlb_epoch = target;
+            board.ack_tlbi(me, target);
+        } else {
+            self.sync_tlb(board);
+        }
+        let op_asid = match op {
+            TlbOp::Asid(a) => Some(a),
+            TlbOp::Page { va, asid: Some(a) } if (va >> 55 & 1) == 0 => Some(a),
+            _ => None,
+        };
+        if self.pending_tlb_ack == 0 {
+            self.pending_tlb_asid = op_asid;
+        } else if self.pending_tlb_asid != op_asid {
+            self.pending_tlb_asid = None;
+        }
+        self.pending_tlb_ack = target;
+    }
+
+    /// Waits for all deferred `TLBI *IS` shootdowns queued by this vCPU to be
+    /// observed by relevant sibling vCPUs, draining incoming shootdowns to
+    /// prevent deadlock.
+    #[inline]
+    pub(super) fn wait_pending_tlbi(&mut self, board: &Board) {
+        if self.pending_tlb_ack != 0 {
+            self.wait_pending_tlbi_slow(board);
+        }
+    }
+
+    #[cold]
+    fn wait_pending_tlbi_slow(&mut self, board: &Board) {
+        let target = self.pending_tlb_ack;
+        let asid_filter = self.pending_tlb_asid;
+        self.pending_tlb_ack = 0;
+        self.pending_tlb_asid = None;
+        self.wait_tlb_ack(board, target, asid_filter);
+    }
+
+    fn wait_tlb_ack(&mut self, board: &Board, target: u64, asid_filter: Option<u16>) {
+        let me = self.vcpu_index();
+        let mut spins = 0u32;
+        while !board.all_vcpus_acked_for(me, target, asid_filter) {
+            self.sync_tlb(board);
+            if spins < 64 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
     /// Broadcasts an inner-shareable TLB/IC maintenance op (already applied
-    /// locally) and waits for all other online, non-sleeping vCPUs to observe
-    /// it while draining any concurrent incoming shootdowns to prevent deadlock.
+    /// locally) and waits synchronously for all other online, non-sleeping
+    /// vCPUs to observe it while draining incoming shootdowns.
     pub(super) fn shootdown_tlb(&mut self, board: &Board, op: TlbOp) {
         if board.vcpus() <= 1 {
             return;
@@ -610,16 +682,11 @@ impl Cpu {
         } else {
             self.sync_tlb(board);
         }
-        let mut spins = 0u32;
-        while !board.all_vcpus_acked(me, target) {
-            self.sync_tlb(board);
-            if spins < 64 {
-                std::hint::spin_loop();
-                spins += 1;
-            } else {
-                std::thread::yield_now();
-            }
-        }
+        // Any previously deferred TLBIs have epoch < target, so waiting on
+        // `target` for all vCPUs completes them too.
+        self.pending_tlb_ack = 0;
+        self.pending_tlb_asid = None;
+        self.wait_tlb_ack(board, target, None);
     }
 
     fn poll(&mut self, board: &Board) {
@@ -721,6 +788,7 @@ impl Cpu {
             diag.waits += 1;
         }
         let vcpu = self.vcpu_index();
+        self.wait_pending_tlbi(board);
         loop {
             self.poll(board);
             if self.irq || board.is_stopped() {
@@ -821,7 +889,9 @@ impl Cpu {
     pub fn run(&mut self, board: &Board) -> Stop {
         let vcpu = self.vcpu_index();
         self.tlb_epoch = board.register_vcpu(vcpu);
+        board.set_active_asid(vcpu, self.regime.asid());
         let stop = self.run_loop(board);
+        self.wait_pending_tlbi(board);
         self.report_final(board);
         if self.timer_state != [false; 2] {
             self.timer_state = [false; 2];
@@ -927,7 +997,7 @@ impl Cpu {
         let page = if let Some(host) = self.tlb.lookup(page_va, Access::Fetch, user) {
             host
         } else {
-            match self.resolve(pc, Access::Fetch, user) {
+            match self.resolve(board, pc, Access::Fetch, user) {
                 Ok(Ok(host)) => host.wrapping_sub((pc & 4095) as usize),
                 _ => return JitLookup::Unlifted,
             }
@@ -1947,7 +2017,7 @@ pub mod tests {
         let page_va = 0x4000_1000u64;
         // vCPU 1 resolves a Write-TLB entry while the page is not yet marked as code.
         let host = cpu1
-            .resolve(page_va, Access::Write, false)
+            .resolve(&board, page_va, Access::Write, false)
             .unwrap()
             .unwrap();
         let pfn = ram.pfn_of_host_ptr(host);

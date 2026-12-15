@@ -678,6 +678,7 @@ impl Cpu {
                 if self.el == 0 {
                     return Err(Fault::Undefined);
                 }
+                self.wait_pending_tlbi(board);
                 self.exception_return();
                 return Ok(());
             }
@@ -704,6 +705,7 @@ impl Cpu {
                 super::decode::BarrierKind::Dsb => {
                     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                     self.sync_tlb(board);
+                    self.wait_pending_tlbi(board);
                     self.sync_code_epoch();
                 }
                 super::decode::BarrierKind::Isb => {

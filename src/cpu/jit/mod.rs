@@ -812,10 +812,11 @@ impl JitCache {
     fn start_workers(&self) {
         let mut workers = self.workers.lock().unwrap();
         if workers.is_empty() {
-            let n = std::thread::available_parallelism()
+            let avail = std::thread::available_parallelism()
                 .map(|n| n.get())
-                .unwrap_or(2)
-                .clamp(1, 8);
+                .unwrap_or(2);
+            let vcpus = self.inner.vcpu_epochs.len();
+            let n = avail.saturating_sub(vcpus).clamp(1, 4);
             workers.reserve_exact(n);
             for i in 0..n {
                 let inner = Arc::clone(&self.inner);
@@ -1282,7 +1283,7 @@ pub(super) unsafe extern "C" fn jit_link_direct(
         let page = if let Some(host) = cpu.tlb.lookup(page_va, Access::Fetch, user) {
             host
         } else {
-            match cpu.resolve(target_va, Access::Fetch, user) {
+            match cpu.resolve(board, target_va, Access::Fetch, user) {
                 Ok(Ok(host)) => host.wrapping_sub((target_va & 4095) as usize),
                 _ => return 0,
             }
@@ -1326,7 +1327,7 @@ pub(super) unsafe extern "C" fn jit_link_direct_t1(
         let page = if let Some(host) = cpu.tlb.lookup(page_va, Access::Fetch, user) {
             host
         } else {
-            match cpu.resolve(target_va, Access::Fetch, user) {
+            match cpu.resolve(board, target_va, Access::Fetch, user) {
                 Ok(Ok(host)) => host.wrapping_sub((target_va & 4095) as usize),
                 _ => return 0,
             }
@@ -1373,7 +1374,7 @@ pub(super) unsafe extern "C" fn jit_patch_rsb_slot(
         let page = if let Some(host) = cpu.tlb.lookup(page_va, Access::Fetch, user) {
             host
         } else {
-            match cpu.resolve(ret_va, Access::Fetch, user) {
+            match cpu.resolve(board, ret_va, Access::Fetch, user) {
                 Ok(Ok(host)) => host.wrapping_sub((ret_va & 4095) as usize),
                 _ => return u32::MAX as u64,
             }
@@ -1415,7 +1416,7 @@ pub(super) unsafe extern "C" fn jit_promote_t1(
         let page = if let Some(host) = cpu.tlb.lookup(page_va, Access::Fetch, user) {
             host
         } else {
-            match cpu.resolve(pc, Access::Fetch, user) {
+            match cpu.resolve(board, pc, Access::Fetch, user) {
                 Ok(Ok(host)) => host.wrapping_sub((pc & 4095) as usize),
                 _ => return,
             }
@@ -1749,6 +1750,7 @@ pub(super) unsafe extern "C" fn jit_sync_tlb(cpu: *mut Cpu, board: *const Board)
     // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
     unsafe {
         (*cpu).sync_tlb(&*board);
+        (*cpu).wait_pending_tlbi(&*board);
         (*cpu).sync_code_epoch();
     }
 }
@@ -1791,7 +1793,10 @@ pub(super) unsafe extern "C" fn jit_dc_zva_slow(
         };
         let before_code = cpu.ram.code_epoch();
         let before_l1 = cpu.jit.l1.epoch();
-        if let Err(fault) = cpu.probe_write_ram_block(aligned, u).map_err(map_abort) {
+        if let Err(fault) = cpu
+            .probe_write_ram_block(board, aligned, u)
+            .map_err(map_abort)
+        {
             cpu.pending_fault = Some(fault);
             return STATUS_FAULT;
         }

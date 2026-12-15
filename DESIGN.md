@@ -286,8 +286,8 @@ Current T2 architecture:
   stale code immediately. Exact-tagged per-vCPU hotness counters (fixed
   threshold 64 in production `JitMode::Async`) prevent cold-block
   modulo collisions before handing an `Arc` of the decoded page to a
-  lazily-spawned background worker pool (1–8 threads, bounded 512-job queue)
-  without stalling the vCPU.
+  lazily-spawned background worker pool (1–4 threads scaled to spare host cores
+  beyond `vcpus`, bounded 512-job queue) without stalling the vCPU.
 - **Zero-prologue persistent-frame T1 ABI & selective T2 promotion (`t1.rs`).**
   A single `enter_t1(cpu, board, entry)` trampoline saves callee-saved host
   registers once per execution slice and pins `CPU_REG` (`r12`), `BOARD_REG`
@@ -421,10 +421,14 @@ captured `(pa, value)` with `LOCK CMPXCHG`/`LOCK CMPXCHG16B` (matching QEMU
 MTTCG).
 
 Inner-shareable `TLBI *IS` and `IC IALLUIS`/`IC IVAU` broadcasts push into
-a bounded 64-entry shootdown ring with a monotonic `tlb_epoch`; running
-vCPUs check the epoch lock-free at poll/barrier boundaries, sleeping `WFI`
-vCPUs re-sync on wake, and senders drain incoming shootdowns while waiting
-for acknowledgements so concurrent shootdowns never deadlock.
+a lock-free 256-entry per-slot seqlock shootdown ring with a cache-line-isolated
+monotonic `tlb_epoch`. Per Arm ARM D5.10.2, `TLBI *IS` queues its target epoch
+and defers completion waiting until `DSB` (coalescing Linux's multi-page
+`flush_tlb_range` loops into one wait), filtering low-half ASID-scoped
+shootdowns against each sibling vCPU's Dekker-synchronized `active_asid` and
+`low_has_global` state. Running vCPUs check `tlb_epoch` lock-free at
+poll/barrier boundaries, sleeping `WFI` vCPUs re-sync on wake, and senders
+drain incoming shootdowns while waiting so concurrent shootdowns never deadlock.
 
 ## Board
 
