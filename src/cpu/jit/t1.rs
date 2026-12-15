@@ -34,9 +34,9 @@ use super::lift::{
 use super::x64_asm::{Asm, Cc, Label, Reg};
 use super::{
     EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_IRQ_YIELD, EXIT_SP_ALIGN, L1_SLOTS, RSB_SLOTS,
-    STATUS_SMC, jit_cache_maint_slow, jit_clock_now, jit_crc, jit_ldp_slow, jit_link_direct,
-    jit_link_direct_t1, jit_load_slow, jit_patch_rsb_slot, jit_promote_t1, jit_store_slow,
-    jit_stp_slow, jit_write_ttbr,
+    STATUS_SMC, jit_atomic_rmw, jit_cache_maint_slow, jit_cas, jit_clock_now, jit_crc,
+    jit_ldp_slow, jit_link_direct, jit_link_direct_t1, jit_load_slow, jit_patch_rsb_slot,
+    jit_promote_t1, jit_store_slow, jit_stp_slow, jit_stxr, jit_sync_tlb_status, jit_write_ttbr,
 };
 
 const T1_MAX_BLOCKS: usize = 16;
@@ -81,6 +81,10 @@ pub struct T1Trampolines {
     pub cache_maint: usize,
     pub write_ttbr: usize,
     pub clock_now: usize,
+    pub sync_tlb: usize,
+    pub stlr_miss: usize,
+    pub lse_cas_miss: usize,
+    pub lse_rmw_miss: usize,
 }
 
 /// Offsets inside the permanent 4 KiB T1 trampoline buffer.
@@ -98,6 +102,10 @@ pub struct T1TrampOffsets {
     pub cache_maint_off: usize,
     pub write_ttbr_off: usize,
     pub clock_now_off: usize,
+    pub sync_tlb_off: usize,
+    pub stlr_miss_off: usize,
+    pub lse_cas_miss_off: usize,
+    pub lse_rmw_miss_off: usize,
 }
 
 /// Generates all shared permanent T1/T2 trampolines into one compact buffer (<1.5 KiB).
@@ -389,6 +397,60 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     emit_restore_cache_regs(&mut a, 8);
     a.ret();
 
+    // 10. `sync_tlb`: calls `jit_sync_tlb_status(cpu, board)` preserving `r8..r11`
+    //     and reloading `USER_TLB_REG`; returns `rax=0` if epochs/L1 unchanged.
+    let sync_tlb_off = a.pos();
+    emit_save_cache_regs(&mut a, 8);
+    a.mov_rr(true, Reg::Rdi, CPU_REG);
+    a.mov_rm(true, Reg::Rsi, CPU_REG, OFF_BOARD_PTR);
+    a.mov_ri64(Reg::Rax, jit_sync_tlb_status as *const () as usize as u64);
+    a.call_reg(Reg::Rax);
+    a.mov_rm(true, USER_TLB_REG, CPU_REG, OFF_TLB_MASKS);
+    emit_restore_cache_regs(&mut a, 8);
+    a.ret();
+
+    // 11. `stlr_miss`: in `rdx=va, rax=val, rcx=size` -> out `rax=status`.
+    let stlr_miss_off = a.pos();
+    emit_save_cache_regs(&mut a, 8);
+    a.mov_rr(true, Reg::Rdi, CPU_REG);
+    a.mov_rm(true, Reg::Rsi, CPU_REG, OFF_BOARD_PTR);
+    a.mov_rr(true, Reg::R8, Reg::Rax);
+    a.xor_rr(false, Reg::R9, Reg::R9);
+    a.mov_ri64(Reg::Rax, jit_stxr as *const () as usize as u64);
+    a.call_reg(Reg::Rax);
+    emit_restore_cache_regs(&mut a, 8);
+    a.ret();
+
+    // 12. `lse_cas_miss`: in `rdx=va, rax=exp, rsi=new, rcx=size` -> out `rax=status, rcx=old`.
+    let lse_cas_miss_off = a.pos();
+    emit_save_cache_regs(&mut a, TRAMP_FRAME);
+    a.mov_mr(true, Reg::Rsp, 0, Reg::Rax);
+    a.mov_mi64_zero(Reg::Rsp, 8);
+    a.mov_mr(true, Reg::Rsp, 16, Reg::Rsi);
+    a.mov_mi64_zero(Reg::Rsp, 24);
+    a.mov_rr(true, Reg::Rdi, CPU_REG);
+    a.mov_rm(true, Reg::Rsi, CPU_REG, OFF_BOARD_PTR);
+    a.mov_rr(true, Reg::R8, Reg::Rsp);
+    a.lea(Reg::R9, Reg::Rsp, 16);
+    a.mov_ri64(Reg::Rax, jit_cas as *const () as usize as u64);
+    a.call_reg(Reg::Rax);
+    a.mov_rm(true, Reg::Rcx, Reg::Rsp, 0);
+    emit_restore_cache_regs(&mut a, TRAMP_FRAME);
+    a.ret();
+
+    // 13. `lse_rmw_miss`: in `rdx=va, rax=operand, rcx=packed` -> out `rax=status, rcx=old`.
+    let lse_rmw_miss_off = a.pos();
+    emit_save_cache_regs(&mut a, 24);
+    a.mov_rr(true, Reg::Rdi, CPU_REG);
+    a.mov_rm(true, Reg::Rsi, CPU_REG, OFF_BOARD_PTR);
+    a.mov_rr(true, Reg::R8, Reg::Rax);
+    a.mov_rr(true, Reg::R9, Reg::Rsp);
+    a.mov_ri64(Reg::Rax, jit_atomic_rmw as *const () as usize as u64);
+    a.call_reg(Reg::Rax);
+    a.mov_rm(true, Reg::Rcx, Reg::Rsp, 0);
+    emit_restore_cache_regs(&mut a, 24);
+    a.ret();
+
     let offsets = T1TrampOffsets {
         enter_t1_off,
         ret_off,
@@ -403,6 +465,10 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
         cache_maint_off,
         write_ttbr_off,
         clock_now_off,
+        sync_tlb_off,
+        stlr_miss_off,
+        lse_cas_miss_off,
+        lse_rmw_miss_off,
     };
     (a.finish().to_vec(), offsets)
 }
@@ -1375,10 +1441,41 @@ enum ColdStub {
         code: u64,
         cache: RegCache,
     },
-    ExitClearLse {
+    SyncEpochsMiss {
         lbl: Label,
+        merge: Label,
         idx: usize,
-        extra_retired: i64,
+        retired_before: i64,
+        cache: RegCache,
+    },
+    StlrMiss {
+        lbl: Label,
+        merge: Label,
+        idx: usize,
+        retired_before: i64,
+        size: u8,
+        cache: RegCache,
+    },
+    LseCasMiss {
+        clear_lbl: Label,
+        miss_lbl: Label,
+        merge: Label,
+        idx: usize,
+        retired_before: i64,
+        size: u8,
+        rs: u8,
+        rt: u8,
+        cache: RegCache,
+    },
+    LseRmwMiss {
+        clear_lbl: Label,
+        miss_lbl: Label,
+        merge: Label,
+        idx: usize,
+        retired_before: i64,
+        packed: u32,
+        rs: u8,
+        rt: u8,
         cache: RegCache,
     },
     Promote {
@@ -1992,6 +2089,19 @@ impl T1Env<'_> {
         );
     }
 
+    /// Loads guest GPR `r` (31 = XZR -> 0) into `dst` without allocating or
+    /// mutating `self.cache`, keeping `self.cache` identical across cold-miss
+    /// and fast-path merge points.
+    fn load_gpr_no_alloc(&mut self, r: u8, dst: Reg) {
+        if r == 31 {
+            self.a.mov_ri64(dst, 0);
+        } else if let Some(i) = self.cache.find(r) {
+            self.a.mov_rr(true, dst, CACHE_REGS[i]);
+        } else {
+            self.a.mov_rm(true, dst, CPU_REG, gpr_off(r));
+        }
+    }
+
     fn push_cold_exit(&mut self, idx: usize, extra_retired: i64, code: u64) -> Label {
         let lbl = self.a.label();
         self.stubs.push(ColdStub::Exit {
@@ -2004,21 +2114,13 @@ impl T1Env<'_> {
         lbl
     }
 
-    fn push_cold_exit_clear_lse(&mut self, idx: usize, extra_retired: i64) -> Label {
-        let lbl = self.a.label();
-        self.stubs.push(ColdStub::ExitClearLse {
-            lbl,
-            idx,
-            extra_retired,
-            cache: self.cache,
-        });
-        lbl
-    }
-
     /// Emits an inline TLB/code-epoch (and optional `pending_tlb_ack`) staleness
-    /// check for T1 `DSB`/`ISB`, exiting to T0 (`EXIT_FALLBACK`) on mismatch.
+    /// check for T1 `DSB`/`ISB`. On mismatch, calls `sync_tlb` out-of-line and
+    /// merges back inline if only `pending_tlb_ack` drained (or chains `JitL1`
+    /// at `idx + 1` on local invalidation).
     fn emit_sync_epochs(&mut self, idx: usize, retired_before: i64, check_pending: bool) {
-        let stale_lbl = self.push_cold_exit(idx, retired_before, EXIT_FALLBACK);
+        let stale_lbl = self.a.label();
+        let merge_lbl = self.a.label();
         self.a.mov_rm(true, Reg::Rax, CPU_REG, OFF_CPU_TLB_EPOCH);
         self.a.mov_rm(true, Reg::Rdx, CPU_REG, OFF_BOARD_PTR);
         self.a.cmp_rm(true, Reg::Rax, Reg::Rdx, OFF_BOARD_TLB_EPOCH);
@@ -2034,6 +2136,14 @@ impl T1Env<'_> {
             self.a.test_rr(true, Reg::Rax, Reg::Rax);
             self.a.jcc(Cc::Ne, stale_lbl);
         }
+        self.a.bind(merge_lbl);
+        self.stubs.push(ColdStub::SyncEpochsMiss {
+            lbl: stale_lbl,
+            merge: merge_lbl,
+            idx,
+            retired_before,
+            cache: self.cache,
+        });
     }
 
     /// Exits immediately at `idx + 1` with `EXIT_IRQ_YIELD` if `new_daif_reg`
@@ -2050,16 +2160,24 @@ impl T1Env<'_> {
     }
 
     /// Emits alignment check, inline write-TLB probe (`host` -> `Reg::Rsi`),
-    /// and asymmetric Dekker LSE entry (`lse_slot` -> `Reg::Rdi`), falling back
-    /// to T0 on unaligned/TLB miss or any active `LDXR` holder.
-    fn emit_lse_enter(&mut self, rn: u8, size: u8, idx: usize, retired_before: i64) {
+    /// and asymmetric Dekker LSE entry (`lse_slot` -> `Reg::Rdi`), returning
+    /// `(miss_lbl, clear_miss_lbl)` with `Reg::Rdx = va` intact for cold-stub
+    /// slow-path completion.
+    fn emit_lse_enter(
+        &mut self,
+        rn: u8,
+        size: u8,
+        idx: usize,
+        retired_before: i64,
+    ) -> (Label, Label) {
         self.emit_base(rn, Reg::Rdx, idx, retired_before);
         let bytes = 1i64 << size;
-        let miss_lbl = self.push_cold_exit(idx, retired_before, EXIT_FALLBACK);
         if size >= 1 {
+            let unalign_lbl = self.push_cold_exit(idx, retired_before, EXIT_FALLBACK);
             self.a.test_ri(false, Reg::Rdx, (bytes - 1) as i32);
-            self.a.jcc(Cc::Ne, miss_lbl);
+            self.a.jcc(Cc::Ne, unalign_lbl);
         }
+        let miss_lbl = self.a.label();
         self.emit_tlb_probe(Reg::Rdx, Reg::Rsi, 1, Access::Write, self.user(), miss_lbl);
         self.a.mov_rm(true, Reg::Rdi, CPU_REG, OFF_LSE_SLOT);
         let skip_enter = self.a.label();
@@ -2068,11 +2186,12 @@ impl T1Env<'_> {
         self.a.mov_ri64(Reg::Rax, u64::MAX);
         self.a.xchg_mr_size(3, Reg::Rdi, 0, Reg::Rax);
         self.a.bind(skip_enter);
-        let clear_miss = self.push_cold_exit_clear_lse(idx, retired_before);
+        let clear_miss = self.a.label();
         self.a.mov_rm(true, Reg::Rax, CPU_REG, OFF_EXCL_ACTIVE_PTR);
         self.a.mov_rm(true, Reg::Rax, Reg::Rax, 0);
         self.a.test_rr(true, Reg::Rax, Reg::Rax);
         self.a.jcc(Cc::Ne, clear_miss);
+        (miss_lbl, clear_miss)
     }
 
     /// Clears `lse_slot` (in `Reg::Rdi`) on exit from an inline LSE fast path.
@@ -3515,11 +3634,13 @@ impl T1Env<'_> {
             } => {
                 self.emit_base(rn, Reg::Rdx, idx, retired_before);
                 let bytes = 1i64 << size;
-                let miss_lbl = self.push_cold_exit(idx, retired_before, EXIT_FALLBACK);
                 if size >= 1 {
+                    let unalign_lbl = self.push_cold_exit(idx, retired_before, EXIT_FALLBACK);
                     self.a.test_ri(false, Reg::Rdx, (bytes - 1) as i32);
-                    self.a.jcc(Cc::Ne, miss_lbl);
+                    self.a.jcc(Cc::Ne, unalign_lbl);
                 }
+                let miss_lbl = self.a.label();
+                let merge_lbl = self.a.label();
                 self.emit_tlb_probe(Reg::Rdx, Reg::Rax, 1, Access::Read, self.user(), miss_lbl);
                 match size {
                     0 => self.a.movzx_rm8(Reg::Rax, Reg::Rax, 0),
@@ -3527,6 +3648,16 @@ impl T1Env<'_> {
                     2 => self.a.mov_rm(false, Reg::Rax, Reg::Rax, 0),
                     _ => self.a.mov_rm(true, Reg::Rax, Reg::Rax, 0),
                 }
+                self.a.bind(merge_lbl);
+                self.stubs.push(ColdStub::LoadMiss {
+                    lbl: miss_lbl,
+                    merge: merge_lbl,
+                    idx,
+                    retired_before,
+                    bytes: bytes as u32,
+                    user: self.user(),
+                    cache: self.cache,
+                });
                 self.write_zr(rt, Reg::Rax);
             }
             Insn::StoreExclusive {
@@ -3538,13 +3669,15 @@ impl T1Env<'_> {
                 ..
             } => {
                 self.emit_base(rn, Reg::Rdx, idx, retired_before);
-                self.read_zr_into(rt, Reg::Rax, None);
+                self.load_gpr_no_alloc(rt, Reg::Rax);
                 let bytes = 1i64 << size;
-                let miss_lbl = self.push_cold_exit(idx, retired_before, EXIT_FALLBACK);
                 if size >= 1 {
+                    let unalign_lbl = self.push_cold_exit(idx, retired_before, EXIT_FALLBACK);
                     self.a.test_ri(false, Reg::Rdx, (bytes - 1) as i32);
-                    self.a.jcc(Cc::Ne, miss_lbl);
+                    self.a.jcc(Cc::Ne, unalign_lbl);
                 }
+                let miss_lbl = self.a.label();
+                let merge_lbl = self.a.label();
                 self.emit_tlb_probe(Reg::Rdx, Reg::Rsi, 1, Access::Write, self.user(), miss_lbl);
                 match size {
                     0 => self.a.mov_mr8(Reg::Rsi, 0, Reg::Rax),
@@ -3557,6 +3690,15 @@ impl T1Env<'_> {
                 if !absorbed {
                     self.a.lock_add_rsp0();
                 }
+                self.a.bind(merge_lbl);
+                self.stubs.push(ColdStub::StlrMiss {
+                    lbl: miss_lbl,
+                    merge: merge_lbl,
+                    idx,
+                    retired_before,
+                    size,
+                    cache: self.cache,
+                });
                 self.store_buf_clean = !absorbed;
             }
             Insn::Cas {
@@ -3566,9 +3708,10 @@ impl T1Env<'_> {
                 rt,
                 rn,
             } => {
-                self.emit_lse_enter(rn, size, idx, retired_before);
-                self.read_zr_into(rs, Reg::Rax, None);
-                self.read_zr_into(rt, Reg::Rcx, None);
+                let (miss_lbl, clear_lbl) = self.emit_lse_enter(rn, size, idx, retired_before);
+                let merge_lbl = self.a.label();
+                self.load_gpr_no_alloc(rs, Reg::Rax);
+                self.load_gpr_no_alloc(rt, Reg::Rcx);
                 self.a.lock_cmpxchg_mr(size, Reg::Rsi, 0, Reg::Rcx);
                 match size {
                     0 => self.a.movzx_rr8(Reg::Rax, Reg::Rax),
@@ -3577,6 +3720,18 @@ impl T1Env<'_> {
                     _ => {}
                 }
                 self.emit_lse_exit();
+                self.a.bind(merge_lbl);
+                self.stubs.push(ColdStub::LseCasMiss {
+                    clear_lbl,
+                    miss_lbl,
+                    merge: merge_lbl,
+                    idx,
+                    retired_before,
+                    size,
+                    rs,
+                    rt,
+                    cache: self.cache,
+                });
                 self.write_zr(rs, Reg::Rax);
             }
             Insn::Atomic {
@@ -3586,10 +3741,11 @@ impl T1Env<'_> {
                 rt,
                 rn,
             } => {
-                self.emit_lse_enter(rn, size, idx, retired_before);
+                let (miss_lbl, clear_lbl) = self.emit_lse_enter(rn, size, idx, retired_before);
+                let merge_lbl = self.a.label();
                 match op {
                     AtomicOp::Add => {
-                        self.read_zr_into(rs, Reg::Rax, None);
+                        self.load_gpr_no_alloc(rs, Reg::Rax);
                         self.a.lock_xadd_mr(size, Reg::Rsi, 0, Reg::Rax);
                         if rt < 31 {
                             match size {
@@ -3600,7 +3756,7 @@ impl T1Env<'_> {
                         }
                     }
                     AtomicOp::Swp => {
-                        self.read_zr_into(rs, Reg::Rax, None);
+                        self.load_gpr_no_alloc(rs, Reg::Rax);
                         self.a.xchg_mr_size(size, Reg::Rsi, 0, Reg::Rax);
                         if rt < 31 {
                             match size {
@@ -3611,7 +3767,7 @@ impl T1Env<'_> {
                         }
                     }
                     AtomicOp::Clr | AtomicOp::Set | AtomicOp::Eor if rt == 31 => {
-                        self.read_zr_into(rs, Reg::Rax, None);
+                        self.load_gpr_no_alloc(rs, Reg::Rax);
                         match op {
                             AtomicOp::Clr => {
                                 self.a.not(size == 3, Reg::Rax);
@@ -3623,7 +3779,7 @@ impl T1Env<'_> {
                         }
                     }
                     AtomicOp::Clr | AtomicOp::Set | AtomicOp::Eor => {
-                        self.read_zr_into(rs, Reg::Rdx, None);
+                        self.load_gpr_no_alloc(rs, Reg::Rdx);
                         if matches!(op, AtomicOp::Clr) {
                             self.a.not(true, Reg::Rdx);
                         }
@@ -3654,6 +3810,26 @@ impl T1Env<'_> {
                     _ => unreachable!(),
                 }
                 self.emit_lse_exit();
+                self.a.bind(merge_lbl);
+                let op_code: u32 = match op {
+                    AtomicOp::Add => 0,
+                    AtomicOp::Clr => 1,
+                    AtomicOp::Eor => 2,
+                    AtomicOp::Set => 3,
+                    AtomicOp::Swp => 8,
+                    _ => unreachable!(),
+                };
+                self.stubs.push(ColdStub::LseRmwMiss {
+                    clear_lbl,
+                    miss_lbl,
+                    merge: merge_lbl,
+                    idx,
+                    retired_before,
+                    packed: (size as u32) | (op_code << 8),
+                    rs,
+                    rt,
+                    cache: self.cache,
+                });
                 if rt < 31 {
                     self.write_zr(rt, Reg::Rax);
                 }
@@ -4654,6 +4830,20 @@ impl T1Env<'_> {
                         cache,
                         ..
                     }
+                    | ColdStub::StlrMiss {
+                        lbl,
+                        idx,
+                        retired_before,
+                        cache,
+                        ..
+                    }
+                    | ColdStub::SyncEpochsMiss {
+                        lbl,
+                        idx,
+                        retired_before,
+                        cache,
+                        ..
+                    }
                     | ColdStub::MemRunMiss {
                         lbl,
                         idx,
@@ -4687,22 +4877,140 @@ impl T1Env<'_> {
                     self.a.mov_ri32(Reg::Rdx, code as u32);
                     self.a.jmp(self.exit_lbl);
                 }
-                ColdStub::ExitClearLse {
+                ColdStub::SyncEpochsMiss {
                     lbl,
+                    merge,
                     idx,
-                    extra_retired,
+                    retired_before,
                     cache,
                 } => {
                     self.a.bind(lbl);
+                    self.a.mov_ri64(Reg::Rax, self.tramp.sync_tlb as u64);
+                    self.a.call_reg(Reg::Rax);
+                    self.a.test_rr(true, Reg::Rax, Reg::Rax);
+                    self.a.jcc(Cc::E, merge);
+                    cache.emit_flush_snapshot(self.a);
+                    self.emit_insn_pc(Reg::Rax, idx + 1);
+                    self.a.mov_ri32(Reg::Rcx, (retired_before + 1) as u32);
+                    self.a.mov_ri32(Reg::Rdx, EXIT_CONTINUE as u32);
+                    self.a.jmp(self.exit_lbl);
+                }
+                ColdStub::StlrMiss {
+                    lbl,
+                    merge,
+                    idx,
+                    retired_before,
+                    size,
+                    cache,
+                } => {
+                    self.a.bind(lbl);
+                    cache.emit_flush_snapshot(self.a);
+                    self.a.mov_ri32(Reg::Rcx, size as u32);
+                    self.a.mov_ri64(Reg::Rdi, self.tramp.stlr_miss as u64);
+                    self.a.call_reg(Reg::Rdi);
+                    self.emit_store_tramp_epilogue(merge, idx, retired_before, WritebackKind::None);
+                }
+                ColdStub::LseCasMiss {
+                    clear_lbl,
+                    miss_lbl,
+                    merge,
+                    idx,
+                    retired_before,
+                    size,
+                    rs,
+                    rt,
+                    cache,
+                } => {
+                    self.a.bind(clear_lbl);
                     let skip = self.a.label();
                     self.a.test_rr(true, Reg::Rdi, Reg::Rdi);
                     self.a.jcc(Cc::E, skip);
                     self.a.mov_mi64_zero(Reg::Rdi, 0);
                     self.a.bind(skip);
+                    self.a.bind(miss_lbl);
                     cache.emit_flush_snapshot(self.a);
+                    if rs == 31 {
+                        self.a.mov_ri64(Reg::Rax, 0);
+                    } else {
+                        self.a.mov_rm(true, Reg::Rax, CPU_REG, gpr_off(rs));
+                    }
+                    if rt == 31 {
+                        self.a.mov_ri64(Reg::Rsi, 0);
+                    } else {
+                        self.a.mov_rm(true, Reg::Rsi, CPU_REG, gpr_off(rt));
+                    }
+                    self.a.mov_ri32(Reg::Rcx, size as u32);
+                    self.a.mov_ri64(Reg::Rdi, self.tramp.lse_cas_miss as u64);
+                    self.a.call_reg(Reg::Rdi);
+                    let non_ok = self.a.label();
+                    self.a.test_rr(true, Reg::Rax, Reg::Rax);
+                    self.a.jcc(Cc::Ne, non_ok);
+                    self.a.mov_rr(true, Reg::Rax, Reg::Rcx);
+                    self.a.jmp(merge);
+                    self.a.bind(non_ok);
+                    let smc_lbl = self.a.label();
+                    self.a.cmp_ri(false, Reg::Rax, STATUS_SMC as i32);
+                    self.a.jcc(Cc::E, smc_lbl);
                     self.emit_insn_pc(Reg::Rax, idx);
-                    self.a.mov_ri32(Reg::Rcx, extra_retired as u32);
-                    self.a.mov_ri32(Reg::Rdx, EXIT_FALLBACK as u32);
+                    self.a.mov_ri32(Reg::Rcx, (retired_before + 1) as u32);
+                    self.a.mov_ri32(Reg::Rdx, EXIT_FAULT as u32);
+                    self.a.jmp(self.exit_lbl);
+                    self.a.bind(smc_lbl);
+                    if rs < 31 {
+                        self.a.mov_mr(true, CPU_REG, gpr_off(rs), Reg::Rcx);
+                    }
+                    self.emit_insn_pc(Reg::Rax, idx + 1);
+                    self.a.mov_ri32(Reg::Rcx, (retired_before + 1) as u32);
+                    self.a.mov_ri32(Reg::Rdx, EXIT_CONTINUE as u32);
+                    self.a.jmp(self.exit_lbl);
+                }
+                ColdStub::LseRmwMiss {
+                    clear_lbl,
+                    miss_lbl,
+                    merge,
+                    idx,
+                    retired_before,
+                    packed,
+                    rs,
+                    rt,
+                    cache,
+                } => {
+                    self.a.bind(clear_lbl);
+                    let skip = self.a.label();
+                    self.a.test_rr(true, Reg::Rdi, Reg::Rdi);
+                    self.a.jcc(Cc::E, skip);
+                    self.a.mov_mi64_zero(Reg::Rdi, 0);
+                    self.a.bind(skip);
+                    self.a.bind(miss_lbl);
+                    cache.emit_flush_snapshot(self.a);
+                    if rs == 31 {
+                        self.a.mov_ri64(Reg::Rax, 0);
+                    } else {
+                        self.a.mov_rm(true, Reg::Rax, CPU_REG, gpr_off(rs));
+                    }
+                    self.a.mov_ri32(Reg::Rcx, packed);
+                    self.a.mov_ri64(Reg::Rdi, self.tramp.lse_rmw_miss as u64);
+                    self.a.call_reg(Reg::Rdi);
+                    let non_ok = self.a.label();
+                    self.a.test_rr(true, Reg::Rax, Reg::Rax);
+                    self.a.jcc(Cc::Ne, non_ok);
+                    self.a.mov_rr(true, Reg::Rax, Reg::Rcx);
+                    self.a.jmp(merge);
+                    self.a.bind(non_ok);
+                    let smc_lbl = self.a.label();
+                    self.a.cmp_ri(false, Reg::Rax, STATUS_SMC as i32);
+                    self.a.jcc(Cc::E, smc_lbl);
+                    self.emit_insn_pc(Reg::Rax, idx);
+                    self.a.mov_ri32(Reg::Rcx, (retired_before + 1) as u32);
+                    self.a.mov_ri32(Reg::Rdx, EXIT_FAULT as u32);
+                    self.a.jmp(self.exit_lbl);
+                    self.a.bind(smc_lbl);
+                    if rt < 31 {
+                        self.a.mov_mr(true, CPU_REG, gpr_off(rt), Reg::Rcx);
+                    }
+                    self.emit_insn_pc(Reg::Rax, idx + 1);
+                    self.a.mov_ri32(Reg::Rcx, (retired_before + 1) as u32);
+                    self.a.mov_ri32(Reg::Rdx, EXIT_CONTINUE as u32);
                     self.a.jmp(self.exit_lbl);
                 }
                 ColdStub::Promote { lbl, ret_lbl } => {

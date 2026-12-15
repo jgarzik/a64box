@@ -716,6 +716,10 @@ impl JitCache {
             cache_maint: tramp_base + offs.cache_maint_off,
             write_ttbr: tramp_base + offs.write_ttbr_off,
             clock_now: tramp_base + offs.clock_now_off,
+            sync_tlb: tramp_base + offs.sync_tlb_off,
+            stlr_miss: tramp_base + offs.stlr_miss_off,
+            lse_cas_miss: tramp_base + offs.lse_cas_miss_off,
+            lse_rmw_miss: tramp_base + offs.lse_rmw_miss_off,
         };
         Ok(Self {
             inner: Arc::new(JitInner {
@@ -1887,6 +1891,28 @@ pub(super) unsafe extern "C" fn jit_sync_tlb(cpu: *mut Cpu, board: *const Board)
         (*cpu).sync_tlb(&*board);
         (*cpu).wait_pending_tlbi(&*board);
         (*cpu).sync_code_epoch();
+    }
+}
+
+/// Cold helper for T1 `DSB`/`ISB`: drains pending shootdowns and code epochs,
+/// returning `0` iff `tlb_epoch`, `code_epoch`, and `JitL1` are all unchanged
+/// so T1 can continue inline without re-entering `JitL1`.
+pub(super) unsafe extern "C" fn jit_sync_tlb_status(cpu: *mut Cpu, board: *const Board) -> u64 {
+    // SAFETY: `cpu` and `board` are valid pointers passed from T1 trampoline.
+    unsafe {
+        let cpu = &mut *cpu;
+        let board = &*board;
+        let before_tlb = cpu.tlb_epoch;
+        let before_code = cpu.jit.code_epoch;
+        let before_l1 = cpu.jit.l1.epoch();
+        cpu.sync_tlb(board);
+        cpu.wait_pending_tlbi(board);
+        cpu.sync_code_epoch();
+        u64::from(
+            cpu.tlb_epoch != before_tlb
+                || cpu.jit.code_epoch != before_code
+                || cpu.jit.l1.epoch() != before_l1,
+        )
     }
 }
 
@@ -5795,5 +5821,123 @@ mod tests {
                 "shadow T1 must reject entry at host-only insn {w:#010x}"
             );
         }
+    }
+
+    #[test]
+    fn t1_slow_trampolines_handle_cold_tlb_sync_and_smc_without_fallback() {
+        use crate::cpu::{Diagnostics, Profile, Stats};
+
+        // Program exercises every T1 slow-path trampoline:
+        // 1. DSB SY & ISB with stale `code_epoch` -> `sync_tlb` trampoline
+        // 2. Cold-TLB STLR -> `stlr_miss` trampoline
+        // 3. Cold-TLB LDAR -> `load_miss` trampoline
+        // 4. Cold-TLB + active-excl-holder CASAL (64-bit match, 32-bit mismatch)
+        //    -> `lse_cas_miss` trampoline
+        // 5. Cold-TLB + active-excl-holder LDADDAL & SWPAL -> `lse_rmw_miss` trampoline
+        // 6. STLR overwriting a previously compiled target page -> `stlr_miss` SMC exit
+        // All with live cached GPRs (`x10`, `x11`) preserved across every slow call,
+        // zero `EXIT_FALLBACK`s except the final `HVC #0` (PSCI_SYSTEM_OFF).
+        let target_page_prog = [
+            0xd280_002c_u32, // movz x12, #1 (patched to #2 via STLR on 2nd call)
+            0xd65f_03c0,     // ret
+        ];
+        let prog = [
+            0x9100_054a_u32, // add x10, x10, #1 (populate T1 GPR cache)
+            0x9100_096b,     // add x11, x11, #2
+            0xd503_3f9f,     // dsb sy -> sync_tlb trampoline (stale code_epoch)
+            0xd503_3fdf,     // isb
+            0xd63f_0100,     // blr x8 (calls 0x4000_2000 -> compiles code page, x12 = 1)
+            0xc89f_fc22,     // stlr x2, [x1] (cold page 0x4001_0000 -> stlr_miss)
+            0xc8df_fc23,     // ldar x3, [x1] (reads x2 back)
+            0xc8df_fd24,     // ldar x4, [x9] (cold page 0x4001_1000 -> load_miss)
+            0xc8e3_fc25,     // casal x3, x5, [x1] (64-bit match -> *x1 = x5, x3 = old)
+            0x88e6_fc27,     // casal w6, w7, [x1] (32-bit mismatch -> w6 = old_lo)
+            0xf8e5_002d,     // ldaddal x5, x13, [x1] (x13 = old, *x1 += x5)
+            0xb8e7_802e,     // swpal w7, w14, [x1] (w14 = old_lo, *(u32*)x1 = w7)
+            0xc8df_fc2f,     // ldar x15, [x1] (final memory value)
+            // SMC via STLR to compiled code page at x8 (0x4000_2000): patch movz x12, #1 -> #2
+            0x889f_fd10, // stlr w16, [x8]
+            0xd503_3f9f, // dsb sy
+            0xd503_3fdf, // isb
+            0xd63f_0100, // blr x8 (re-executes patched page -> x12 = 2)
+            0x8b0b_0151, // add x17, x10, x11 (verify cached GPRs survived all trampolines)
+            0xd2b0_8000, // movz x0, #0x8400, lsl #16 (PSCI_SYSTEM_OFF)
+            0xf280_0100, // movk x0, #8
+            0xd400_0002, // hvc #0
+        ];
+
+        let run = |mode: JitMode, force_excl: bool| {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.profile = Profile::NeoverseN1;
+            cpu.jit.mode = mode;
+            cpu.diag = Some(Box::new(Diagnostics::new(Stats::new(Box::new(
+                std::io::sink(),
+            )))));
+            cpu.jit.code_epoch = u64::MAX; // force DSB/ISB `sync_tlb` slow trampoline
+            cpu.x[1] = 0x4001_0000; // cold data page 1
+            cpu.x[2] = 0x1122_3344_5566_7788;
+            cpu.x[5] = 0x0000_0001_0000_0010;
+            cpu.x[6] = 0xdead_beef; // mismatch expected for 32-bit CASAL
+            cpu.x[7] = 0xCAFE_BABE;
+            cpu.x[8] = 0x4000_2000; // target code page
+            cpu.x[9] = 0x4001_1000; // cold data page 2 for LDAR `load_miss`
+            cpu.x[10] = 100;
+            cpu.x[11] = 200;
+            cpu.x[16] = 0xd280_004c; // movz x12, #2 (SMC patch)
+            write_words(&board, 0x4000_0000, &prog);
+            write_words(&board, 0x4000_2000, &target_page_prog);
+            write_words(&board, 0x4001_1000, &[0x1234_5678, 0x9abc_def0]);
+            if force_excl {
+                // Force LSE fast path to bail to `lse_cas_miss` / `lse_rmw_miss` even on hot TLB.
+                board.ram.excl_acquire_holder(0, 1);
+            }
+            cpu.run(&board);
+            if force_excl {
+                board.ram.excl_release_holder(0, 1);
+            }
+            let fallbacks = cpu.diag.as_ref().unwrap().jit_fallbacks;
+            (
+                cpu.x[3], cpu.x[4], cpu.x[6], cpu.x[12], cpu.x[13], cpu.x[14], cpu.x[15],
+                cpu.x[17], fallbacks,
+            )
+        };
+
+        let t0 = run(JitMode::Off, false);
+        let t1_cold = run(JitMode::T1Sync, false);
+        let t1_excl = run(JitMode::T1Sync, true);
+        assert_eq!(
+            (
+                t1_cold.0, t1_cold.1, t1_cold.2, t1_cold.3, t1_cold.4, t1_cold.5, t1_cold.6,
+                t1_cold.7
+            ),
+            (t0.0, t0.1, t0.2, t0.3, t0.4, t0.5, t0.6, t0.7),
+            "T1 slow trampolines must match T0 on cold TLB, sync_tlb, and SMC"
+        );
+        assert_eq!(
+            (
+                t1_excl.0, t1_excl.1, t1_excl.2, t1_excl.3, t1_excl.4, t1_excl.5, t1_excl.6,
+                t1_excl.7
+            ),
+            (t0.0, t0.1, t0.2, t0.3, t0.4, t0.5, t0.6, t0.7),
+            "T1 LSE slow trampolines must match T0 when excl_active_vcpus != 0"
+        );
+        assert_eq!(
+            t1_cold.3, 2,
+            "SMC via STLR must execute patched target page"
+        );
+        assert_eq!(
+            t1_cold.7, 303,
+            "cached GPRs must survive all T1 slow trampolines"
+        );
+        // Zero `EXIT_FALLBACK`s: `HVC #0` exits via `EXIT_CONTINUE` -> `Unlifted`,
+        // and all slow-path trampolines handle cold TLB, sync_tlb, and SMC inline.
+        assert_eq!(
+            t1_cold.8, 0,
+            "cold TLB, sync_tlb, and SMC in T1 must not trigger EXIT_FALLBACK"
+        );
+        assert_eq!(
+            t1_excl.8, 0,
+            "LSE slow trampolines with active excl holder must not trigger EXIT_FALLBACK"
+        );
     }
 }
