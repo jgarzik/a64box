@@ -384,8 +384,7 @@ Remaining translation work:
   multi-register `TBL`, saturating shifts, `FMIN`/`FMAX`) only if `fb_top`
   profiling shows material guest time spent in them.
 - **Optional persistent cache.** Only if profiling on cold-heavy workloads
-  warrants it; `experiments/` compares direct x86-64 emission against Cranelift
-  on register-only blocks.
+  warrants it.
 
 Host features change performance, never guest-visible behaviour. Detect
 them at run time and test each fallback on Intel and AMD. BMI2, LZCNT,

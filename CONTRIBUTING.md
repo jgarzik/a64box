@@ -85,12 +85,6 @@ Pass `--engine qemu` to run the same boot on the reference emulator. A unit
 that fails on armemu and not on QEMU is an emulation bug, however much it
 looks like a timeout.
 
-The translation experiment lives in its own crate with its own lock file.
-
-```bash
-cargo run --release --locked --manifest-path experiments/Cargo.toml
-```
-
 ## Debugging
 
 - **Unimplemented instructions.** armemu always exits with the encoding,
