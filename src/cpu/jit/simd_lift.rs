@@ -256,6 +256,20 @@ pub(super) enum ImmKind {
     Bic,
 }
 
+/// Returns `true` when `word` decodes to a guarded vector FP op that queries `fp_ctx_ok`.
+pub(super) fn uses_fp_ctx(word: u32) -> bool {
+    matches!(
+        decode_lifted(word),
+        Some(
+            SimdOp::VecFp2Reg {
+                kind: VecFpUnaryKind::Sqrt,
+                ..
+            } | SimdOp::VecFp3Same { .. }
+                | SimdOp::VecFpIndexed { .. }
+        )
+    )
+}
+
 /// Decodes `word` if it is a valid AdvSIMD instruction supported by this lifter.
 /// Any unallocated or unsupported encoding returns `None` so T0 handles it.
 pub(super) fn decode_lifted(word: u32) -> Option<SimdOp> {
@@ -2425,18 +2439,33 @@ impl LiftEnv<'_, '_> {
     }
 
     /// Returns `I8` boolean: `cpu.fpcr == 0` (RN, FZ=0, DN=0) and, if `need_ixc`,
-    /// `cpu.fpsr & IXC != 0` so native SSE/FMA cannot alter any cumulative `FPSR` bit.
+    /// `cpu.fpsr & IXC != 0`, hoisted once at region entry (and refreshed only on
+    /// cold FP slow paths).
     fn fp_ctx_ok(&mut self, need_ixc: bool) -> Value {
-        let mem = MemFlagsData::trusted();
-        let fpcr = self.b.ins().load(I32, mem, self.cpu_ptr, OFF_FPCR);
-        let fpcr_ok = self.b.ins().icmp_imm_s(IntCC::Equal, fpcr, 0);
         if !need_ixc {
-            return fpcr_ok;
+            return self.fpcr_ok.expect("fpcr_ok hoisted for guarded FP region");
         }
+        let var = self
+            .fp_ctx_ixc_var
+            .expect("fp_ctx_ixc_var hoisted for guarded FP region");
+        self.b.use_var(var)
+    }
+
+    /// Refreshes the cached `FPCR == 0 && FPSR.IXC != 0` SSA variable after a cold
+    /// FP slow helper returns (in case `FPSR.IXC` transitioned `0 -> 1`). Reloads
+    /// `OFF_FPCR` on this cold path when `fpcr_ok` is not otherwise live in the region.
+    fn refresh_fp_ctx_ixc(&mut self) {
+        let var = self.fp_ctx_ixc_var.expect("fp_ctx_ixc_var hoisted");
+        let mem = MemFlagsData::trusted();
+        let fpcr_ok = self.fpcr_ok.unwrap_or_else(|| {
+            let fpcr = self.b.ins().load(I32, mem, self.cpu_ptr, OFF_FPCR);
+            self.b.ins().icmp_imm_s(IntCC::Equal, fpcr, 0)
+        });
         let fpsr = self.b.ins().load(I32, mem, self.cpu_ptr, OFF_FPSR);
         let ixc = self.b.ins().band_imm_u(fpsr, fp::IXC as i64);
         let ixc_ok = self.b.ins().icmp_imm_s(IntCC::NotEqual, ixc, 0);
-        self.b.ins().band(fpcr_ok, ixc_ok)
+        let updated = self.b.ins().band(fpcr_ok, ixc_ok);
+        self.b.def_var(var, updated);
     }
 
     /// Returns `I8` boolean: scalar `bits` (`I64`) is finite (not Inf/NaN).
@@ -2492,38 +2521,25 @@ impl LiftEnv<'_, '_> {
         }
     }
 
-    /// Guarded native scalar `FSQRT`.
+    /// Guarded native scalar `FSQRT` (single-guard post-op check: any negative/zero/Inf/NaN
+    /// input produces a zero/Inf/NaN result caught by `fp_is_strictly_normal`).
     pub(super) fn lift_fp_sqrt(&mut self, double: bool, rd: u8, rn: u8) {
         let a_bits = self.get_fp_bits(rn, double);
         let ctx_ok = self.fp_ctx_ok(true);
-        // `a >= +0.0 && finite` iff unsigned `a_bits < exp_max` (sign bit 0 and exp < exp_max).
-        let exp_max = self.b.ins().iconst(
-            I64,
-            if double {
-                0x7ff0_0000_0000_0000u64 as i64
-            } else {
-                0x7f80_0000
-            },
-        );
-        let in_ok = self.b.ins().icmp(IntCC::UnsignedLessThan, a_bits, exp_max);
-        let pre_ok = self.b.ins().band(ctx_ok, in_ok);
+        let af = self.bits_to_fp(a_bits, double);
+        let rf = self.b.ins().sqrt(af);
+        let r_bits = self.fp_to_bits(rf, double);
+        let out_ok = self.fp_is_strictly_normal(r_bits, double);
+        let fast_ok = self.b.ins().band(ctx_ok, out_ok);
 
-        let fast_blk = self.b.create_block();
         let slow_blk = self.b.create_block();
         let merge_blk = self.b.create_block();
         self.b.append_block_param(merge_blk, I64);
         self.b.set_cold_block(slow_blk);
 
-        self.b.ins().brif(pre_ok, fast_blk, &[], slow_blk, &[]);
-
-        self.b.switch_to_block(fast_blk);
-        let af = self.bits_to_fp(a_bits, double);
-        let rf = self.b.ins().sqrt(af);
-        let r_bits = self.fp_to_bits(rf, double);
-        let out_ok = self.fp_is_strictly_normal(r_bits, double);
         self.b
             .ins()
-            .brif(out_ok, merge_blk, &[r_bits.into()], slow_blk, &[]);
+            .brif(fast_ok, merge_blk, &[r_bits.into()], slow_blk, &[]);
 
         self.b.switch_to_block(slow_blk);
         let dbl_v = self.b.ins().iconst(I64, double as i64);
@@ -2532,6 +2548,7 @@ impl LiftEnv<'_, '_> {
             jit_fp_sqrt_slow as *const () as usize,
             &[self.cpu_ptr, dbl_v, a_bits],
         );
+        self.refresh_fp_ctx_ixc();
         self.b.ins().jump(merge_blk, &[slow_res.into()]);
 
         self.b.switch_to_block(merge_blk);
@@ -2539,44 +2556,12 @@ impl LiftEnv<'_, '_> {
         self.set_fp_bits(rd, res, double);
     }
 
-    /// Guarded native scalar `FADD`, `FSUB`, `FMUL`, `FNMUL`, `FDIV`.
+    /// Guarded native scalar `FADD`, `FSUB`, `FMUL`, `FNMUL`, `FDIV` (single-guard post-op
+    /// check: any NaN/Inf/div-by-zero/overflow/underflow/zero result fails `fp_is_strictly_normal`).
     pub(super) fn lift_fp_binary(&mut self, double: bool, op: FpBinary, rd: u8, rn: u8, rm: u8) {
         let a_bits = self.get_fp_bits(rn, double);
         let b_bits = self.get_fp_bits(rm, double);
         let ctx_ok = self.fp_ctx_ok(true);
-        let a_ok = self.fp_is_finite(a_bits, double);
-        let b_ok = if op == FpBinary::Div {
-            // Finite and non-zero: `0 < |b| < exp_max` iff `(b_abs - 1) < (exp_max - 1)`.
-            if double {
-                let abs_m = self.b.ins().iconst(I64, 0x7fff_ffff_ffff_ffffu64 as i64);
-                let b_abs = self.b.ins().band(b_bits, abs_m);
-                let b_m1 = self.b.ins().iadd_imm_s(b_abs, -1);
-                let lim = self
-                    .b
-                    .ins()
-                    .iconst(I64, (0x7ff0_0000_0000_0000u64 - 1) as i64);
-                self.b.ins().icmp(IntCC::UnsignedLessThan, b_m1, lim)
-            } else {
-                let b_abs = self.b.ins().band_imm_u(b_bits, 0x7fff_ffff);
-                let b_m1 = self.b.ins().iadd_imm_s(b_abs, -1);
-                let lim = self.b.ins().iconst(I64, 0x7f80_0000 - 1);
-                self.b.ins().icmp(IntCC::UnsignedLessThan, b_m1, lim)
-            }
-        } else {
-            self.fp_is_finite(b_bits, double)
-        };
-        let ab_ok = self.b.ins().band(a_ok, b_ok);
-        let pre_ok = self.b.ins().band(ctx_ok, ab_ok);
-
-        let fast_blk = self.b.create_block();
-        let slow_blk = self.b.create_block();
-        let merge_blk = self.b.create_block();
-        self.b.append_block_param(merge_blk, I64);
-        self.b.set_cold_block(slow_blk);
-
-        self.b.ins().brif(pre_ok, fast_blk, &[], slow_blk, &[]);
-
-        self.b.switch_to_block(fast_blk);
         let af = self.bits_to_fp(a_bits, double);
         let bf = self.bits_to_fp(b_bits, double);
         let rf = match op {
@@ -2592,9 +2577,16 @@ impl LiftEnv<'_, '_> {
         };
         let r_bits = self.fp_to_bits(rf, double);
         let out_ok = self.fp_is_strictly_normal(r_bits, double);
+        let fast_ok = self.b.ins().band(ctx_ok, out_ok);
+
+        let slow_blk = self.b.create_block();
+        let merge_blk = self.b.create_block();
+        self.b.append_block_param(merge_blk, I64);
+        self.b.set_cold_block(slow_blk);
+
         self.b
             .ins()
-            .brif(out_ok, merge_blk, &[r_bits.into()], slow_blk, &[]);
+            .brif(fast_ok, merge_blk, &[r_bits.into()], slow_blk, &[]);
 
         self.b.switch_to_block(slow_blk);
         let op_code: i64 = match op {
@@ -2611,6 +2603,7 @@ impl LiftEnv<'_, '_> {
             jit_fp_binary_slow as *const () as usize,
             &[self.cpu_ptr, packed, a_bits, b_bits],
         );
+        self.refresh_fp_ctx_ixc();
         self.b.ins().jump(merge_blk, &[slow_res.into()]);
 
         self.b.switch_to_block(merge_blk);
@@ -2618,7 +2611,7 @@ impl LiftEnv<'_, '_> {
         self.set_fp_bits(rd, res, double);
     }
 
-    /// Guarded native scalar `FMADD`, `FMSUB`, `FNMADD`, `FNMSUB`.
+    /// Guarded native scalar `FMADD`, `FMSUB`, `FNMADD`, `FNMSUB` (single-guard post-op check).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn lift_fp_fma(
         &mut self,
@@ -2634,22 +2627,6 @@ impl LiftEnv<'_, '_> {
         let b_bits = self.get_fp_bits(rm, double);
         let c_bits = self.get_fp_bits(ra, double);
         let ctx_ok = self.fp_ctx_ok(true);
-        let a_ok = self.fp_is_finite(a_bits, double);
-        let b_ok = self.fp_is_finite(b_bits, double);
-        let c_ok = self.fp_is_finite(c_bits, double);
-        let ab_ok = self.b.ins().band(a_ok, b_ok);
-        let abc_ok = self.b.ins().band(ab_ok, c_ok);
-        let pre_ok = self.b.ins().band(ctx_ok, abc_ok);
-
-        let fast_blk = self.b.create_block();
-        let slow_blk = self.b.create_block();
-        let merge_blk = self.b.create_block();
-        self.b.append_block_param(merge_blk, I64);
-        self.b.set_cold_block(slow_blk);
-
-        self.b.ins().brif(pre_ok, fast_blk, &[], slow_blk, &[]);
-
-        self.b.switch_to_block(fast_blk);
         let mut af = self.bits_to_fp(a_bits, double);
         let bf = self.bits_to_fp(b_bits, double);
         let mut cf = self.bits_to_fp(c_bits, double);
@@ -2662,9 +2639,16 @@ impl LiftEnv<'_, '_> {
         let rf = self.b.ins().fma(af, bf, cf);
         let r_bits = self.fp_to_bits(rf, double);
         let out_ok = self.fp_is_strictly_normal(r_bits, double);
+        let fast_ok = self.b.ins().band(ctx_ok, out_ok);
+
+        let slow_blk = self.b.create_block();
+        let merge_blk = self.b.create_block();
+        self.b.append_block_param(merge_blk, I64);
+        self.b.set_cold_block(slow_blk);
+
         self.b
             .ins()
-            .brif(out_ok, merge_blk, &[r_bits.into()], slow_blk, &[]);
+            .brif(fast_ok, merge_blk, &[r_bits.into()], slow_blk, &[]);
 
         self.b.switch_to_block(slow_blk);
         let packed_imm = (double as i64) | ((neg_product as i64) << 1) | ((neg_addend as i64) << 2);
@@ -2674,6 +2658,7 @@ impl LiftEnv<'_, '_> {
             jit_fp_fma_slow as *const () as usize,
             &[self.cpu_ptr, packed, a_bits, b_bits, c_bits],
         );
+        self.refresh_fp_ctx_ixc();
         self.b.ins().jump(merge_blk, &[slow_res.into()]);
 
         self.b.switch_to_block(merge_blk);
@@ -2765,18 +2750,6 @@ impl LiftEnv<'_, '_> {
         // Widening f32 -> f64 is exact for every finite input (no IXC needed).
         let widening = !from_dbl && to_dbl;
         let ctx_ok = self.fp_ctx_ok(!widening);
-        let in_ok = self.fp_is_finite(a_bits, from_dbl);
-        let pre_ok = self.b.ins().band(ctx_ok, in_ok);
-
-        let fast_blk = self.b.create_block();
-        let slow_blk = self.b.create_block();
-        let merge_blk = self.b.create_block();
-        self.b.append_block_param(merge_blk, I64);
-        self.b.set_cold_block(slow_blk);
-
-        self.b.ins().brif(pre_ok, fast_blk, &[], slow_blk, &[]);
-
-        self.b.switch_to_block(fast_blk);
         let af = self.bits_to_fp(a_bits, from_dbl);
         let rf = if widening {
             self.b.ins().fpromote(F64, af)
@@ -2784,14 +2757,21 @@ impl LiftEnv<'_, '_> {
             self.b.ins().fdemote(F32, af)
         };
         let r_bits = self.fp_to_bits(rf, to_dbl);
-        if widening {
-            self.b.ins().jump(merge_blk, &[r_bits.into()]);
+        let guard_ok = if widening {
+            self.fp_is_finite(a_bits, false)
         } else {
-            let out_ok = self.fp_is_strictly_normal(r_bits, false);
-            self.b
-                .ins()
-                .brif(out_ok, merge_blk, &[r_bits.into()], slow_blk, &[]);
-        }
+            self.fp_is_strictly_normal(r_bits, false)
+        };
+        let fast_ok = self.b.ins().band(ctx_ok, guard_ok);
+
+        let slow_blk = self.b.create_block();
+        let merge_blk = self.b.create_block();
+        self.b.append_block_param(merge_blk, I64);
+        self.b.set_cold_block(slow_blk);
+
+        self.b
+            .ins()
+            .brif(fast_ok, merge_blk, &[r_bits.into()], slow_blk, &[]);
 
         self.b.switch_to_block(slow_blk);
         let packed = self
@@ -2803,6 +2783,9 @@ impl LiftEnv<'_, '_> {
             jit_fp_cvt_slow as *const () as usize,
             &[self.cpu_ptr, packed, a_bits],
         );
+        if !widening {
+            self.refresh_fp_ctx_ixc();
+        }
         self.b.ins().jump(merge_blk, &[slow_res.into()]);
 
         self.b.switch_to_block(merge_blk);
@@ -2867,6 +2850,7 @@ impl LiftEnv<'_, '_> {
             jit_fp_cvt_slow as *const () as usize,
             &[self.cpu_ptr, packed, raw],
         );
+        self.refresh_fp_ctx_ixc();
         self.b.ins().jump(merge_blk, &[slow_res.into()]);
 
         self.b.switch_to_block(merge_blk);
@@ -2958,24 +2942,12 @@ impl LiftEnv<'_, '_> {
             jit_fp_cvt_slow as *const () as usize,
             &[self.cpu_ptr, packed, a_bits],
         );
+        self.refresh_fp_ctx_ixc();
         self.b.ins().jump(merge_blk, &[slow_res.into()]);
 
         self.b.switch_to_block(merge_blk);
         let res = self.b.block_params(merge_blk)[0];
         self.set_reg(rd, res);
-    }
-
-    /// Returns a vector mask of lanes that are NOT finite (`exp == exp_max`).
-    fn vec_fp_not_finite(&mut self, v: Value, double: bool) -> Value {
-        let (ity, em_lane) = if double {
-            (I64X2, 0x7ff0_0000_0000_0000u64)
-        } else {
-            (I32X4, 0x7f80_0000u64)
-        };
-        let em = self.vconst_u128(ity, splat_lane_mask(2 + double as u8, em_lane));
-        let iv = self.vcast(v, ity);
-        let e = self.b.ins().band(iv, em);
-        self.b.ins().icmp(IntCC::Equal, e, em)
     }
 
     /// Returns a vector mask of lanes that are NOT strictly normal (`!(min_normal < |x| < Inf)`).
@@ -3008,36 +2980,15 @@ impl LiftEnv<'_, '_> {
             .icmp(IntCC::UnsignedGreaterThanOrEqual, shifted, span)
     }
 
-    /// Guarded native vector `FSQRT` (`F32X4` / `F32X2` / `F64X2`).
+    /// Guarded native vector `FSQRT` (`F32X4` / `F32X2` / `F64X2`, single-guard post-op check).
     fn lift_vec_fp_sqrt(&mut self, word: u32, q: bool, double: bool, rd: u8, rn: u8) {
         let a = self.get_vec(rn);
         let ctx_ok = self.fp_ctx_ok(true);
-        let (ity, fty, exp_max_lane) = if double {
-            (I64X2, F64X2, 0x7ff0_0000_0000_0000u64)
+        let (ity, fty) = if double {
+            (I64X2, F64X2)
         } else {
-            (I32X4, F32X4, 0x7f80_0000u64)
+            (I32X4, F32X4)
         };
-        // Bad input lane: `a_u >= exp_max` (negative, Inf, or NaN).
-        let em = self.vconst_u128(ity, splat_lane_mask(2 + double as u8, exp_max_lane));
-        let av = self.vcast(a, ity);
-        let mut in_bad = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, av, em);
-        if !q {
-            let lo_mask = self.vconst_u128(ity, u64::MAX as u128);
-            in_bad = self.b.ins().band(in_bad, lo_mask);
-        }
-        let any_in_bad = self.b.ins().vany_true(in_bad);
-        let in_ok = self.b.ins().icmp_imm_s(IntCC::Equal, any_in_bad, 0);
-        let pre_ok = self.b.ins().band(ctx_ok, in_ok);
-
-        let fast_blk = self.b.create_block();
-        let slow_blk = self.b.create_block();
-        let merge_blk = self.b.create_block();
-        self.b.append_block_param(merge_blk, I8X16);
-        self.b.set_cold_block(slow_blk);
-
-        self.b.ins().brif(pre_ok, fast_blk, &[], slow_blk, &[]);
-
-        self.b.switch_to_block(fast_blk);
         let af = self.vcast(a, fty);
         let rf = self.b.ins().sqrt(af);
         let mut out_bad = self.vec_fp_not_strictly_normal(rf, double);
@@ -3047,10 +2998,17 @@ impl LiftEnv<'_, '_> {
         }
         let any_out_bad = self.b.ins().vany_true(out_bad);
         let out_ok = self.b.ins().icmp_imm_s(IntCC::Equal, any_out_bad, 0);
+        let fast_ok = self.b.ins().band(ctx_ok, out_ok);
         let fast_out = self.finish_q(rf, q);
+
+        let slow_blk = self.b.create_block();
+        let merge_blk = self.b.create_block();
+        self.b.append_block_param(merge_blk, I8X16);
+        self.b.set_cold_block(slow_blk);
+
         self.b
             .ins()
-            .brif(out_ok, merge_blk, &[fast_out.into()], slow_blk, &[]);
+            .brif(fast_ok, merge_blk, &[fast_out.into()], slow_blk, &[]);
 
         self.b.switch_to_block(slow_blk);
         self.flush_vec(rn);
@@ -3060,6 +3018,7 @@ impl LiftEnv<'_, '_> {
             jit_simd_fp_slow as *const () as usize,
             &[self.cpu_ptr, self.board_ptr, word_v],
         );
+        self.refresh_fp_ctx_ixc();
         self.reload_vec(rd);
         let slow_out = self.get_vec(rd);
         self.b.ins().jump(merge_blk, &[slow_out.into()]);
@@ -3069,7 +3028,8 @@ impl LiftEnv<'_, '_> {
         self.set_vec(rd, res);
     }
 
-    /// Guarded native vector `FADD`/`FSUB`/`FMUL`/`FDIV`/`FMLA`/`FMLS` (3-same or indexed).
+    /// Guarded native vector `FADD`/`FSUB`/`FMUL`/`FDIV`/`FMLA`/`FMLS` (3-same or indexed,
+    /// single-guard post-op check with region-hoisted `FPCR`/`FPSR.IXC`).
     #[allow(clippy::too_many_arguments)]
     fn lift_vec_fp_bin(
         &mut self,
@@ -3101,51 +3061,6 @@ impl LiftEnv<'_, '_> {
         let d = is_fma.then(|| self.get_vec(rd));
 
         let ctx_ok = self.fp_ctx_ok(true);
-        let bad_a = self.vec_fp_not_finite(a, double);
-        let bad_b = if kind == VecFpBinKind::Div {
-            // Divisor must be finite AND non-zero.
-            let abs_m = self.vconst_u128(
-                ity,
-                splat_lane_mask(
-                    2 + double as u8,
-                    if double {
-                        0x7fff_ffff_ffff_ffffu64
-                    } else {
-                        0x7fff_ffffu64
-                    },
-                ),
-            );
-            let bv = self.vcast(b, ity);
-            let b_abs = self.b.ins().band(bv, abs_m);
-            let z = self.vzero(ity);
-            let is_z = self.b.ins().icmp(IntCC::Equal, b_abs, z);
-            let not_fin = self.vec_fp_not_finite(b, double);
-            self.b.ins().bor(not_fin, is_z)
-        } else {
-            self.vec_fp_not_finite(b, double)
-        };
-        let mut in_bad = self.b.ins().bor(bad_a, bad_b);
-        if let Some(dv) = d {
-            let bad_d = self.vec_fp_not_finite(dv, double);
-            in_bad = self.b.ins().bor(in_bad, bad_d);
-        }
-        if !q {
-            let lo_mask = self.vconst_u128(ity, u64::MAX as u128);
-            in_bad = self.b.ins().band(in_bad, lo_mask);
-        }
-        let any_in_bad = self.b.ins().vany_true(in_bad);
-        let in_ok = self.b.ins().icmp_imm_s(IntCC::Equal, any_in_bad, 0);
-        let pre_ok = self.b.ins().band(ctx_ok, in_ok);
-
-        let fast_blk = self.b.create_block();
-        let slow_blk = self.b.create_block();
-        let merge_blk = self.b.create_block();
-        self.b.append_block_param(merge_blk, I8X16);
-        self.b.set_cold_block(slow_blk);
-
-        self.b.ins().brif(pre_ok, fast_blk, &[], slow_blk, &[]);
-
-        self.b.switch_to_block(fast_blk);
         let af = self.vcast(a, fty);
         let bf = self.vcast(b, fty);
         let rf = match kind {
@@ -3170,10 +3085,17 @@ impl LiftEnv<'_, '_> {
         }
         let any_out_bad = self.b.ins().vany_true(out_bad);
         let out_ok = self.b.ins().icmp_imm_s(IntCC::Equal, any_out_bad, 0);
+        let fast_ok = self.b.ins().band(ctx_ok, out_ok);
         let fast_out = self.finish_q(rf, q);
+
+        let slow_blk = self.b.create_block();
+        let merge_blk = self.b.create_block();
+        self.b.append_block_param(merge_blk, I8X16);
+        self.b.set_cold_block(slow_blk);
+
         self.b
             .ins()
-            .brif(out_ok, merge_blk, &[fast_out.into()], slow_blk, &[]);
+            .brif(fast_ok, merge_blk, &[fast_out.into()], slow_blk, &[]);
 
         self.b.switch_to_block(slow_blk);
         self.flush_vec(rn);
@@ -3189,6 +3111,7 @@ impl LiftEnv<'_, '_> {
             jit_simd_fp_slow as *const () as usize,
             &[self.cpu_ptr, self.board_ptr, word_v],
         );
+        self.refresh_fp_ctx_ixc();
         self.reload_vec(rd);
         let slow_out = self.get_vec(rd);
         self.b.ins().jump(merge_blk, &[slow_out.into()]);

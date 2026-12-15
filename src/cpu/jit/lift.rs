@@ -971,6 +971,10 @@ pub(super) struct LiftEnv<'a, 'b> {
     user_tlb_mask: Option<Value>,
     user_tlb_rd: Option<Value>,
     user_tlb_wr: Option<Value>,
+    /// Region-hoisted `FPCR == 0` invariant (`MSR FPCR` is never lifted in T2) and
+    /// sticky `FPCR == 0 && FPSR.IXC != 0` SSA variable (refreshed only on cold FP slow paths).
+    pub(super) fpcr_ok: Option<Value>,
+    pub(super) fp_ctx_ixc_var: Option<Variable>,
     exit_blk: Block,
     sig_tail: SigRef,
     helper_cc: CallConv,
@@ -5298,21 +5302,44 @@ impl Compiler {
             let cd_init = b.ins().load(I32, mem, cpu_ptr, OFF_COUNTDOWN);
             b.def_var(countdown_var, cd_init);
 
-            let (mut has_rd, mut has_wr) = (false, false);
-            if flags & FLAG_USER != 0 {
+            let (mut has_rd, mut has_wr, mut has_fp_no_ixc, mut has_fp_ixc) =
+                (false, false, false, false);
+            let check_user_tlb = flags & FLAG_USER != 0;
+            let check_fp = flags & FLAG_FP_ENABLED != 0;
+            if check_user_tlb || check_fp {
                 for blk in region.as_slice() {
                     for &insn in &insns[blk.start..blk.end] {
-                        match insn {
-                            Insn::Load { .. } | Insn::LoadPair { .. } => has_rd = true,
-                            Insn::Store { .. } | Insn::StorePair { .. } => has_wr = true,
-                            Insn::Simd(w) if w & 0xbe00_0000 == 0x0c00_0000 => {
-                                if (w >> 22) & 1 != 0 {
-                                    has_rd = true;
-                                } else {
-                                    has_wr = true;
+                        if check_user_tlb {
+                            match insn {
+                                Insn::Load { .. } | Insn::LoadPair { .. } => has_rd = true,
+                                Insn::Store { .. } | Insn::StorePair { .. } => has_wr = true,
+                                Insn::Simd(w) if w & 0xbe00_0000 == 0x0c00_0000 => {
+                                    if (w >> 22) & 1 != 0 {
+                                        has_rd = true;
+                                    } else {
+                                        has_wr = true;
+                                    }
                                 }
+                                _ => {}
                             }
-                            _ => {}
+                        }
+                        if check_fp {
+                            match insn {
+                                Insn::FpCompare { .. } => has_fp_no_ixc = true,
+                                Insn::FpConvert { from, to, .. } if from != 3 && to == 3 => {
+                                    has_fp_no_ixc = true;
+                                }
+                                Insn::FpUnary {
+                                    op: FpUnary::Sqrt, ..
+                                }
+                                | Insn::FpBinary { .. }
+                                | Insn::FpMulAdd { .. }
+                                | Insn::FpConvert { .. }
+                                | Insn::IntToFp { .. }
+                                | Insn::FpToInt { .. } => has_fp_ixc = true,
+                                Insn::Simd(w) if simd_lift::uses_fp_ctx(w) => has_fp_ixc = true,
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -5323,6 +5350,20 @@ impl Compiler {
                 has_rd.then(|| b.ins().load(I64, mem, cpu_ptr, OFF_TLB_TABLES + 3 * 8));
             let user_tlb_wr =
                 has_wr.then(|| b.ins().load(I64, mem, cpu_ptr, OFF_TLB_TABLES + 4 * 8));
+            let fpcr_ok_tmp = (has_fp_no_ixc || has_fp_ixc).then(|| {
+                let fpcr = b.ins().load(I32, mem, cpu_ptr, OFF_FPCR);
+                b.ins().icmp_imm_s(IntCC::Equal, fpcr, 0)
+            });
+            let fpcr_ok = if has_fp_no_ixc { fpcr_ok_tmp } else { None };
+            let fp_ctx_ixc_var = has_fp_ixc.then(|| {
+                let fpsr = b.ins().load(I32, mem, cpu_ptr, OFF_FPSR);
+                let ixc = b.ins().band_imm_u(fpsr, super::super::fp::IXC as i64);
+                let ixc_ok = b.ins().icmp_imm_s(IntCC::NotEqual, ixc, 0);
+                let ctx_ixc = b.ins().band(fpcr_ok_tmp.unwrap(), ixc_ok);
+                let var = b.declare_var(I8);
+                b.def_var(var, ctx_ixc);
+                var
+            });
 
             // Create a single shared exit epilogue block `(next_pc, extra_retired, code)`
             // so register and counter flushes are emitted once per region.
@@ -5378,6 +5419,8 @@ impl Compiler {
                 user_tlb_mask,
                 user_tlb_rd,
                 user_tlb_wr,
+                fpcr_ok,
+                fp_ctx_ixc_var,
                 exit_blk,
                 sig_tail,
                 helper_cc,

@@ -4822,6 +4822,68 @@ mod tests {
     }
 
     #[test]
+    fn t2_hoisted_fp_ctx_refreshes_ixc_and_catches_single_guard_edges() {
+        // Exercises hoisted `FPCR == 0` + sticky `FPSR.IXC` refresh across a T2
+        // loop starting with `FPSR = 0`, plus single-guard edge cases (NaN, Inf,
+        // div-by-zero, negative sqrt, FMLS, and non-default FPCR rounding).
+        let prog = [
+            0x1e61_2800, // fadd d0, d0, d1 (iter 1 sets IXC=1 via slow path + refreshes var)
+            0x1f41_0802, // fmadd d2, d0, d1, d2
+            0x1e63_1804, // fdiv d4, d0, d3
+            0x1e61_c0a5, // fsqrt d5, d5
+            0x4e66_cc07, // fmla v7.2d, v0.2d, v6.2d
+            0x4ee6_cc08, // fmls v8.2d, v0.2d, v6.2d
+            0x1e62_4009, // fcvt s9, d0 (narrowing)
+            0x1e22_c12a, // fcvt d10, s9 (widening)
+            0x7100_054a, // subs w10, w10, #1
+            0x54ff_fee1, // b.ne -36 (loop back to fadd)
+            0xd2b0_8000, // PSCI_SYSTEM_OFF
+            0xf280_0100,
+            0xd400_0002,
+        ];
+        let cases: &[(u32, f64, f64, f64, f64)] = &[
+            // 1. Default FPCR=0, FPSR=0, inexact normal loop (1.0 + 1/3 transitions IXC 0->1).
+            (0, 1.0, 1.0 / 3.0, 3.0, 2.0),
+            // 2. Non-default FPCR (round toward +Inf -> bit 22 = 1): must stay slow & bit-exact.
+            (1 << 22, 1.0, 1.0 / 3.0, 3.0, 2.0),
+            // 3. Edge inputs: div-by-zero, negative sqrt, Inf, signaling NaN.
+            (0, f64::INFINITY, 0.0, 0.0, -4.0),
+            (0, f64::from_bits(0x7ff0_0000_0000_0001), 1.0, 1.0, -0.0),
+        ];
+        for &(fpcr, d0, d1, d3, d5) in cases {
+            let run = |mode: JitMode| -> ([u128; 11], u32, usize) {
+                let (mut cpu, board) = crate::cpu::tests::machine();
+                cpu.jit.mode = mode;
+                cpu.sys.cpacr = 3 << 20;
+                cpu.fpcr = fpcr;
+                cpu.fpsr = 0;
+                cpu.x[10] = 4;
+                cpu.v[0] = (d0.to_bits() as u128) | ((d1.to_bits() as u128) << 64);
+                cpu.v[1] = d1.to_bits() as u128;
+                cpu.v[2] = 0.5f64.to_bits() as u128;
+                cpu.v[3] = d3.to_bits() as u128;
+                cpu.v[5] = d5.to_bits() as u128;
+                cpu.v[6] = (1.5f64.to_bits() as u128) | ((2.25f64.to_bits() as u128) << 64);
+                cpu.v[7] = (0.25f64.to_bits() as u128) | ((0.75f64.to_bits() as u128) << 64);
+                cpu.v[8] = (4.0f64.to_bits() as u128) | ((5.0f64.to_bits() as u128) << 64);
+                write_words(&board, 0x4000_0000, &prog);
+                cpu.run(&board);
+                let mut out = [0u128; 11];
+                out.copy_from_slice(&cpu.v[..11]);
+                (out, cpu.fpsr, board.jit.compiled_count())
+            };
+            let (t0_v, t0_fpsr, _) = run(JitMode::Off);
+            let (t2_v, t2_fpsr, compiled) = run(JitMode::Sync);
+            assert_eq!(
+                (t2_v, t2_fpsr),
+                (t0_v, t0_fpsr),
+                "hoisted FP ctx mismatch for fpcr={fpcr:#x} d0={d0} d3={d3} d5={d5}"
+            );
+            assert_eq!(compiled, 1);
+        }
+    }
+
+    #[test]
     fn t2_patches_non_promotable_t1_rsb_slot_and_preserves_promotable_t1() {
         let (mut cpu, board) = crate::cpu::tests::machine();
         let pfn = board.ram.pfn(0x4000_0000).unwrap();
