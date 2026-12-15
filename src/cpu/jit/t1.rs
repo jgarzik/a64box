@@ -12,8 +12,8 @@
 
 use super::super::TIMER_HZ;
 use super::super::decode::{
-    Address, BarrierKind, Binary, Bitfield, Data, Index, Insn, Logic, MoveWide, Multiply, Select,
-    Shift, Unary,
+    Address, AtomicOp, BarrierKind, Binary, Bitfield, Data, Index, Insn, Logic, MoveWide, Multiply,
+    Select, Shift, Unary,
 };
 use super::super::mmu::Access;
 use super::super::sysreg::{
@@ -22,12 +22,12 @@ use super::super::sysreg::{
     TTBR1_EL1, VBAR_EL1, dczid_value,
 };
 use super::lift::{
-    ConstAdrFusion, FLAG_DZE, FLAG_EL0_VCT, FLAG_FP_ENABLED, FLAG_SP_ALIGN, FLAG_SP_SEL, FLAG_USER,
-    OFF_BANKED_SP0, OFF_BOARD_PTR, OFF_COUNTDOWN, OFF_ELR, OFF_ESR, OFF_FAR, OFF_L1_EPOCH,
-    OFF_L1_PTR, OFF_L1_RX_BASE, OFF_NZCV, OFF_PC, OFF_RSB, OFF_RSB_TOP, OFF_SP, OFF_SPSR,
-    OFF_T1_HITS, OFF_TLB_MASKS, OFF_TLB_TABLES, OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0,
-    OFF_TTBR0, OFF_TTBR1, OFF_V0, OFF_VBAR, OFF_X0, detect_const_or_adr_fusion,
-    fence_absorbed_ahead, insn_preserves_clean_store_buf,
+    ConstAdrFusion, FLAG_DZE, FLAG_EL0_VCT, FLAG_FP_ENABLED, FLAG_LSE, FLAG_SP_ALIGN, FLAG_SP_SEL,
+    FLAG_USER, OFF_BANKED_SP0, OFF_BOARD_PTR, OFF_COUNTDOWN, OFF_ELR, OFF_ESR, OFF_EXCL_ACTIVE_PTR,
+    OFF_FAR, OFF_L1_EPOCH, OFF_L1_PTR, OFF_L1_RX_BASE, OFF_LSE_SLOT, OFF_NZCV, OFF_PC, OFF_RSB,
+    OFF_RSB_TOP, OFF_SP, OFF_SPSR, OFF_T1_HITS, OFF_TLB_MASKS, OFF_TLB_TABLES, OFF_TPIDR_EL0,
+    OFF_TPIDR_EL1, OFF_TPIDRRO_EL0, OFF_TTBR0, OFF_TTBR1, OFF_V0, OFF_VBAR, OFF_X0,
+    detect_const_or_adr_fusion, fence_absorbed_ahead, insn_preserves_clean_store_buf,
 };
 use super::x64_asm::{Asm, Cc, Label, Reg};
 use super::{
@@ -460,6 +460,11 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
             ..
         }
         | Insn::Barrier(BarrierKind::DmbLd | BarrierKind::DmbSt | BarrierKind::DmbFull) => true,
+        Insn::Cas { pair: false, .. }
+        | Insn::Atomic {
+            op: AtomicOp::Add | AtomicOp::Swp | AtomicOp::Clr | AtomicOp::Set | AtomicOp::Eor,
+            ..
+        } => flags & FLAG_LSE != 0,
         Insn::Hint(h) => h != 1 && h != 2,
         Insn::System {
             read: true, key, ..
@@ -567,8 +572,19 @@ struct T1Region {
 
 /// Discovers up to `T1_MAX_BLOCKS` reachable intra-page basic blocks without
 /// heap allocation (matching T2's multi-block region coverage).
-fn discover_t1_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Option<T1Region> {
-    if !is_lifted(insns[start_idx], flags) {
+fn discover_t1_region(
+    insns: &[Insn; 1024],
+    start_idx: usize,
+    flags: u8,
+    shadow: bool,
+) -> Option<T1Region> {
+    let lifted = |insn: Insn| -> bool {
+        if shadow && matches!(insn, Insn::Cas { .. } | Insn::Atomic { .. }) {
+            return false;
+        }
+        is_lifted(insn, flags)
+    };
+    if !lifted(insns[start_idx]) {
         return None;
     }
     let mut leaders = [0usize; T1_MAX_BLOCKS];
@@ -580,7 +596,7 @@ fn discover_t1_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Opti
 
     let push =
         |leaders: &mut [usize; T1_MAX_BLOCKS], n: &mut usize, needs_t2: &mut bool, t: usize| {
-            if is_lifted(insns[t], flags) {
+            if lifted(insns[t]) {
                 if *n < T1_MAX_BLOCKS && !leaders[..*n].contains(&t) {
                     leaders[*n] = t;
                     *n += 1;
@@ -595,7 +611,7 @@ fn discover_t1_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Opti
         head += 1;
         while idx < 1024 && visited < T1_MAX_INSNS {
             let insn = insns[idx];
-            if !is_lifted(insn, flags) {
+            if !lifted(insn) {
                 if super::lift::is_lifted(insn, flags) {
                     needs_t2 = true;
                 }
@@ -800,6 +816,8 @@ fn insn_gpr_rw(insn: Insn) -> (u32, u32) {
         }
         Insn::LoadExclusive { rt, rn, .. } => (gpr_bit(rn), gpr_bit(rt)),
         Insn::StoreExclusive { rt, rn, .. } => (gpr_bit(rn) | gpr_bit(rt), 0),
+        Insn::Cas { rs, rt, rn, .. } => (gpr_bit(rn) | gpr_bit(rs) | gpr_bit(rt), gpr_bit(rs)),
+        Insn::Atomic { rs, rt, rn, .. } => (gpr_bit(rn) | gpr_bit(rs), gpr_bit(rt)),
         Insn::System { read, rt, .. } => {
             if read {
                 (0, gpr_bit(rt))
@@ -1318,6 +1336,12 @@ enum ColdStub {
         code: u64,
         cache: RegCache,
     },
+    ExitClearLse {
+        lbl: Label,
+        idx: usize,
+        extra_retired: i64,
+        cache: RegCache,
+    },
     Promote {
         lbl: Label,
         ret_lbl: Label,
@@ -1454,7 +1478,7 @@ impl T1Compiler {
         tramp: T1Trampolines,
         promote_slot: Option<usize>,
     ) -> Option<(&[u8], bool)> {
-        let region = discover_t1_region(insns, start_idx, flags)?;
+        let region = discover_t1_region(insns, start_idx, flags, self.shadow)?;
 
         self.asm.clear();
         self.stubs.clear();
@@ -1597,6 +1621,9 @@ impl T1Compiler {
                         exclusive: false,
                         ..
                     } => {}
+                    Insn::Cas { .. } | Insn::Atomic { .. } => {
+                        env.store_buf_clean = true;
+                    }
                     _ if !insn_preserves_clean_store_buf(insn) => {
                         env.store_buf_clean = false;
                     }
@@ -1936,6 +1963,52 @@ impl T1Env<'_> {
             cache: self.cache,
         });
         lbl
+    }
+
+    fn push_cold_exit_clear_lse(&mut self, idx: usize, extra_retired: i64) -> Label {
+        let lbl = self.a.label();
+        self.stubs.push(ColdStub::ExitClearLse {
+            lbl,
+            idx,
+            extra_retired,
+            cache: self.cache,
+        });
+        lbl
+    }
+
+    /// Emits alignment check, inline write-TLB probe (`host` -> `Reg::Rsi`),
+    /// and asymmetric Dekker LSE entry (`lse_slot` -> `Reg::Rdi`), falling back
+    /// to T0 on unaligned/TLB miss or any active `LDXR` holder.
+    fn emit_lse_enter(&mut self, rn: u8, size: u8, idx: usize, retired_before: i64) {
+        self.emit_base(rn, Reg::Rdx, idx, retired_before);
+        let bytes = 1i64 << size;
+        let miss_lbl = self.push_cold_exit(idx, retired_before, EXIT_FALLBACK);
+        if size >= 1 {
+            self.a.test_ri(false, Reg::Rdx, (bytes - 1) as i32);
+            self.a.jcc(Cc::Ne, miss_lbl);
+        }
+        self.emit_tlb_probe(Reg::Rdx, Reg::Rsi, 1, Access::Write, self.user(), miss_lbl);
+        self.a.mov_rm(true, Reg::Rdi, CPU_REG, OFF_LSE_SLOT);
+        let skip_enter = self.a.label();
+        self.a.test_rr(true, Reg::Rdi, Reg::Rdi);
+        self.a.jcc(Cc::E, skip_enter);
+        self.a.mov_ri64(Reg::Rax, u64::MAX);
+        self.a.xchg_mr_size(3, Reg::Rdi, 0, Reg::Rax);
+        self.a.bind(skip_enter);
+        let clear_miss = self.push_cold_exit_clear_lse(idx, retired_before);
+        self.a.mov_rm(true, Reg::Rax, CPU_REG, OFF_EXCL_ACTIVE_PTR);
+        self.a.mov_rm(true, Reg::Rax, Reg::Rax, 0);
+        self.a.test_rr(true, Reg::Rax, Reg::Rax);
+        self.a.jcc(Cc::Ne, clear_miss);
+    }
+
+    /// Clears `lse_slot` (in `Reg::Rdi`) on exit from an inline LSE fast path.
+    fn emit_lse_exit(&mut self) {
+        let skip_exit = self.a.label();
+        self.a.test_rr(true, Reg::Rdi, Reg::Rdi);
+        self.a.jcc(Cc::E, skip_exit);
+        self.a.mov_mi64_zero(Reg::Rdi, 0);
+        self.a.bind(skip_exit);
     }
 
     fn emit_base(&mut self, rn: u8, dst: Reg, idx: usize, retired_before: i64) {
@@ -3393,6 +3466,105 @@ impl T1Env<'_> {
                 }
                 self.store_buf_clean = !absorbed;
             }
+            Insn::Cas {
+                size,
+                pair: false,
+                rs,
+                rt,
+                rn,
+            } => {
+                self.emit_lse_enter(rn, size, idx, retired_before);
+                self.read_zr_into(rs, Reg::Rax, None);
+                self.read_zr_into(rt, Reg::Rcx, None);
+                self.a.lock_cmpxchg_mr(size, Reg::Rsi, 0, Reg::Rcx);
+                match size {
+                    0 => self.a.movzx_rr8(Reg::Rax, Reg::Rax),
+                    1 => self.a.movzx_rr16(Reg::Rax, Reg::Rax),
+                    2 => self.a.mov_rr(false, Reg::Rax, Reg::Rax),
+                    _ => {}
+                }
+                self.emit_lse_exit();
+                self.write_zr(rs, Reg::Rax);
+            }
+            Insn::Atomic {
+                size,
+                op,
+                rs,
+                rt,
+                rn,
+            } => {
+                self.emit_lse_enter(rn, size, idx, retired_before);
+                match op {
+                    AtomicOp::Add => {
+                        self.read_zr_into(rs, Reg::Rax, None);
+                        self.a.lock_xadd_mr(size, Reg::Rsi, 0, Reg::Rax);
+                        if rt < 31 {
+                            match size {
+                                0 => self.a.movzx_rr8(Reg::Rax, Reg::Rax),
+                                1 => self.a.movzx_rr16(Reg::Rax, Reg::Rax),
+                                _ => {}
+                            }
+                        }
+                    }
+                    AtomicOp::Swp => {
+                        self.read_zr_into(rs, Reg::Rax, None);
+                        self.a.xchg_mr_size(size, Reg::Rsi, 0, Reg::Rax);
+                        if rt < 31 {
+                            match size {
+                                0 => self.a.movzx_rr8(Reg::Rax, Reg::Rax),
+                                1 => self.a.movzx_rr16(Reg::Rax, Reg::Rax),
+                                _ => {}
+                            }
+                        }
+                    }
+                    AtomicOp::Clr | AtomicOp::Set | AtomicOp::Eor if rt == 31 => {
+                        self.read_zr_into(rs, Reg::Rax, None);
+                        match op {
+                            AtomicOp::Clr => {
+                                self.a.not(size == 3, Reg::Rax);
+                                self.a.lock_and_mr(size, Reg::Rsi, 0, Reg::Rax);
+                            }
+                            AtomicOp::Set => self.a.lock_or_mr(size, Reg::Rsi, 0, Reg::Rax),
+                            AtomicOp::Eor => self.a.lock_xor_mr(size, Reg::Rsi, 0, Reg::Rax),
+                            _ => unreachable!(),
+                        }
+                    }
+                    AtomicOp::Clr | AtomicOp::Set | AtomicOp::Eor => {
+                        self.read_zr_into(rs, Reg::Rdx, None);
+                        if matches!(op, AtomicOp::Clr) {
+                            self.a.not(true, Reg::Rdx);
+                        }
+                        match size {
+                            0 => self.a.movzx_rm8(Reg::Rax, Reg::Rsi, 0),
+                            1 => self.a.movzx_rm16(Reg::Rax, Reg::Rsi, 0),
+                            2 => self.a.mov_rm(false, Reg::Rax, Reg::Rsi, 0),
+                            _ => self.a.mov_rm(true, Reg::Rax, Reg::Rsi, 0),
+                        }
+                        let retry = self.a.label();
+                        self.a.bind(retry);
+                        self.a.mov_rr(true, Reg::Rcx, Reg::Rax);
+                        match op {
+                            AtomicOp::Clr => self.a.and_rr(true, Reg::Rcx, Reg::Rdx),
+                            AtomicOp::Set => self.a.or_rr(true, Reg::Rcx, Reg::Rdx),
+                            AtomicOp::Eor => self.a.xor_rr(true, Reg::Rcx, Reg::Rdx),
+                            _ => unreachable!(),
+                        }
+                        self.a.lock_cmpxchg_mr(size, Reg::Rsi, 0, Reg::Rcx);
+                        self.a.jcc(Cc::Ne, retry);
+                        match size {
+                            0 => self.a.movzx_rr8(Reg::Rax, Reg::Rax),
+                            1 => self.a.movzx_rr16(Reg::Rax, Reg::Rax),
+                            2 => self.a.mov_rr(false, Reg::Rax, Reg::Rax),
+                            _ => {}
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                self.emit_lse_exit();
+                if rt < 31 {
+                    self.write_zr(rt, Reg::Rax);
+                }
+            }
             Insn::System {
                 read: false,
                 key: DC_CVAC | DC_CVAU | DC_CIVAC,
@@ -4399,6 +4571,24 @@ impl T1Env<'_> {
                     self.emit_insn_pc(Reg::Rax, idx);
                     self.a.mov_ri32(Reg::Rcx, extra_retired as u32);
                     self.a.mov_ri32(Reg::Rdx, code as u32);
+                    self.a.jmp(self.exit_lbl);
+                }
+                ColdStub::ExitClearLse {
+                    lbl,
+                    idx,
+                    extra_retired,
+                    cache,
+                } => {
+                    self.a.bind(lbl);
+                    let skip = self.a.label();
+                    self.a.test_rr(true, Reg::Rdi, Reg::Rdi);
+                    self.a.jcc(Cc::E, skip);
+                    self.a.mov_mi64_zero(Reg::Rdi, 0);
+                    self.a.bind(skip);
+                    cache.emit_flush_snapshot(self.a);
+                    self.emit_insn_pc(Reg::Rax, idx);
+                    self.a.mov_ri32(Reg::Rcx, extra_retired as u32);
+                    self.a.mov_ri32(Reg::Rdx, EXIT_FALLBACK as u32);
                     self.a.jmp(self.exit_lbl);
                 }
                 ColdStub::Promote { lbl, ret_lbl } => {

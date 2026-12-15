@@ -410,8 +410,22 @@ impl Board {
         }
     }
 
+    /// Raw pointer to `vcpu`'s cache-line-isolated `lse_slot` for inline JIT
+    /// LSE Dekker synchronization, or null on single-vCPU guests.
+    #[inline]
+    pub fn lse_slot_ptr(&self, vcpu: usize) -> *const AtomicU64 {
+        if self.wakes.len() > 1
+            && let Some(wake) = self.wakes.get(vcpu)
+        {
+            &wake.lse_slot as *const AtomicU64
+        } else {
+            std::ptr::null()
+        }
+    }
+
     /// Waits for any sibling vCPU already in the fast-path LSE window on
-    /// `excl_monitors[slot_idx]` to finish before `LDXR` samples guest RAM.
+    /// `excl_monitors[slot_idx]` (or wildcard `u64::MAX` from inline JIT LSE)
+    /// to finish before `LDXR` samples guest RAM.
     #[inline]
     pub fn wait_lse_slot(&self, exclude_vcpu: usize, slot_idx: usize) {
         if self.wakes.len() <= 1 {
@@ -422,7 +436,11 @@ impl Board {
             if i == exclude_vcpu {
                 continue;
             }
-            while wake.lse_slot.load(Ordering::Acquire) == target {
+            loop {
+                let v = wake.lse_slot.load(Ordering::Acquire);
+                if v != target && v != u64::MAX {
+                    break;
+                }
                 std::hint::spin_loop();
             }
         }

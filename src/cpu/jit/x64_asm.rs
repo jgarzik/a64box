@@ -260,6 +260,150 @@ impl Asm {
         self.u8(0x90);
     }
 
+    /// Emits a REX byte for 8-bit register-memory encodings where `reg` may be
+    /// `spl`/`bpl`/`sil`/`dil` (`code >= 4`) or an extended register `r8..r15`.
+    fn rex_rr_byte(&mut self, reg: Reg, rm: Reg) {
+        let rex = 0x40 | (reg.hi() << 2) | rm.hi();
+        if rex != 0x40 || reg.code() >= 4 {
+            self.u8(rex);
+        }
+    }
+
+    /// `mov qword ptr [base + disp], 0` without modifying registers or `RFLAGS`.
+    pub fn mov_mi64_zero(&mut self, base: Reg, disp: i32) {
+        self.rex_ext(true, base);
+        self.u8(0xc7);
+        self.modrm_mem(0, base, disp);
+        self.i32(0);
+    }
+
+    /// `xchg {byte,word,dword,qword} ptr [base + disp], reg` (implicitly LOCKed).
+    pub fn xchg_mr_size(&mut self, size: u8, base: Reg, disp: i32, reg: Reg) {
+        match size {
+            0 => {
+                self.rex_rr_byte(reg, base);
+                self.u8(0x86);
+            }
+            1 => {
+                self.u8(0x66);
+                self.rex_rr(false, reg, base);
+                self.u8(0x87);
+            }
+            2 => {
+                self.rex_rr(false, reg, base);
+                self.u8(0x87);
+            }
+            _ => {
+                self.rex_rr(true, reg, base);
+                self.u8(0x87);
+            }
+        }
+        self.modrm_mem(reg.code(), base, disp);
+    }
+
+    /// `lock cmpxchg {byte,word,dword,qword} ptr [base + disp], src` (compares with `al/ax/eax/rax`).
+    pub fn lock_cmpxchg_mr(&mut self, size: u8, base: Reg, disp: i32, src: Reg) {
+        match size {
+            0 => {
+                self.u8(0xf0);
+                self.rex_rr_byte(src, base);
+                self.u8(0x0f);
+                self.u8(0xb0);
+            }
+            1 => {
+                self.u8(0x66);
+                self.u8(0xf0);
+                self.rex_rr(false, src, base);
+                self.u8(0x0f);
+                self.u8(0xb1);
+            }
+            2 => {
+                self.u8(0xf0);
+                self.rex_rr(false, src, base);
+                self.u8(0x0f);
+                self.u8(0xb1);
+            }
+            _ => {
+                self.u8(0xf0);
+                self.rex_rr(true, src, base);
+                self.u8(0x0f);
+                self.u8(0xb1);
+            }
+        }
+        self.modrm_mem(src.code(), base, disp);
+    }
+
+    /// `lock xadd {byte,word,dword,qword} ptr [base + disp], src`.
+    pub fn lock_xadd_mr(&mut self, size: u8, base: Reg, disp: i32, src: Reg) {
+        match size {
+            0 => {
+                self.u8(0xf0);
+                self.rex_rr_byte(src, base);
+                self.u8(0x0f);
+                self.u8(0xc0);
+            }
+            1 => {
+                self.u8(0x66);
+                self.u8(0xf0);
+                self.rex_rr(false, src, base);
+                self.u8(0x0f);
+                self.u8(0xc1);
+            }
+            2 => {
+                self.u8(0xf0);
+                self.rex_rr(false, src, base);
+                self.u8(0x0f);
+                self.u8(0xc1);
+            }
+            _ => {
+                self.u8(0xf0);
+                self.rex_rr(true, src, base);
+                self.u8(0x0f);
+                self.u8(0xc1);
+            }
+        }
+        self.modrm_mem(src.code(), base, disp);
+    }
+
+    fn lock_alu_mr(&mut self, size: u8, op8: u8, op32: u8, base: Reg, disp: i32, src: Reg) {
+        match size {
+            0 => {
+                self.u8(0xf0);
+                self.rex_rr_byte(src, base);
+                self.u8(op8);
+            }
+            1 => {
+                self.u8(0x66);
+                self.u8(0xf0);
+                self.rex_rr(false, src, base);
+                self.u8(op32);
+            }
+            2 => {
+                self.u8(0xf0);
+                self.rex_rr(false, src, base);
+                self.u8(op32);
+            }
+            _ => {
+                self.u8(0xf0);
+                self.rex_rr(true, src, base);
+                self.u8(op32);
+            }
+        }
+        self.modrm_mem(src.code(), base, disp);
+    }
+
+    pub fn lock_and_mr(&mut self, size: u8, base: Reg, disp: i32, src: Reg) {
+        self.lock_alu_mr(size, 0x20, 0x21, base, disp, src);
+    }
+
+    pub fn lock_or_mr(&mut self, size: u8, base: Reg, disp: i32, src: Reg) {
+        self.lock_alu_mr(size, 0x08, 0x09, base, disp, src);
+    }
+
+    pub fn lock_xor_mr(&mut self, size: u8, base: Reg, disp: i32, src: Reg) {
+        self.lock_alu_mr(size, 0x30, 0x31, base, disp, src);
+    }
+
     /// `lock add dword ptr [rsp], 0` — full x86-64 Store-Load memory barrier
     /// on this vCPU's private L1d-hot stack slot without `mfence`'s pipeline
     /// serialization penalty. Clobbers `RFLAGS`.

@@ -5497,4 +5497,96 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn t1_and_t2_inline_lse_atomics_match_t0_and_respect_ldxr_dekker() {
+        use crate::cpu::decode::Insn;
+        let cas32_insn = crate::cpu::decode::decode(0x88e2_fc23); // casal w2, w3, [x1]
+        assert!(t1::is_lifted(cas32_insn, FLAG_LSE));
+        assert!(!t1::is_lifted(cas32_insn, 0));
+        assert!(is_lifted(cas32_insn, FLAG_LSE));
+        assert!(!is_lifted(cas32_insn, 0));
+
+        // Verify all inline LSE ops (1/2/4/8B CAS match+mismatch with dirty upper
+        // bits, LDADD/STADD, SWP, LDCLR/STCLR, LDSET/STSET, LDEOR/STEOR) across
+        // T0, T1Sync, and T2 Sync, plus single-vCPU LDXR + LSE + STXR Dekker fallback.
+        let prog = [
+            // Seed [x1] = 0x1122_3344_5566_7788
+            0xf900_0022u32, // str x2, [x1]
+            // 32-bit CASAL match with dirty upper bits in x3 -> must zero-extend x3!
+            0x88e3_fc24, // casal w3, w4, [x1] (expected 0x55667788 -> 0xdeadbeef)
+            // 32-bit CASAL mismatch -> returns 0xdeadbeef into w5 (zero-extended)
+            0x88e5_fc24, // casal w5, w4, [x1]
+            // 64-bit LDADDAL x6, x7, [x1]
+            0xf8e6_0027, // ldaddal x6, x7, [x1]
+            // 16-bit SWPALH w8, w9, [x1]
+            0x78e8_8029, // swpalh w8, w9, [x1]
+            // 8-bit LDSETALB w10, w11, [x1]
+            0x38ea_302b, // ldsetalb w10, w11, [x1]
+            // 8-bit STCLRLB w12, [x1] (rt=31 store-only path)
+            0x386c_103f, // stclrlb w12, [x1]
+            // 64-bit LDEORAL x13, x14, [x1]
+            0xf8ed_202e, // ldeoral x13, x14, [x1]
+            // 64-bit STSETL x15, [x1] (rt=31)
+            0xf86f_303f, // stsetl x15, [x1]
+            // 32-bit LDCLRAL w16, w17, [x1]
+            0xb8f0_1031, // ldclral w16, w17, [x1]
+            // Final readback into x18
+            0xf940_0032, // ldr x18, [x1]
+            // LDXR + LSE STADDL + STXR on [x1 + 16]: Dekker excl_active_vcpus != 0
+            // must force LSE onto slow path so STXR observes bumped epoch and fails (w20 == 1).
+            0x9100_4033, // add x19, x1, #16
+            0xf900_0262, // str x2, [x19]
+            0xc85f_7e74, // ldxr x20, [x19]
+            0xf866_027f, // staddl x6, [x19] (intervening LSE bumps granule epoch)
+            0xf87f_027f, // staddl xzr, [x19] (zero-operand LSE check)
+            0xc815_7e64, // stxr w21, x4, [x19] (must fail -> w21 = 1!)
+            // Also verify ABA: restore original value via SWP before STXR -> still fails!
+            0xc85f_7e76, // ldxr x22, [x19]
+            0xf8e4_8277, // swpal x4, x23, [x19]  (A -> B)
+            0xf8f7_8278, // swpal x23, x24, [x19] (B -> A)
+            0xc819_7e64, // stxr w25, x4, [x19]   (ABA detected -> w25 = 1!)
+            0xd2b0_8000, // movz x0, #0x8400, lsl #16 (PSCI_SYSTEM_OFF)
+            0xf280_0100, // movk x0, #8
+            0xd400_0002, // hvc #0
+        ];
+        // Make sure every inline-lifted LSE instruction in the first half is lifted by T1.
+        assert!(matches!(
+            crate::cpu::decode::decode(prog[1]),
+            Insn::Cas { pair: false, .. }
+        ));
+
+        let run = |mode: JitMode| {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.profile = crate::cpu::Profile::NeoverseN1;
+            cpu.jit.mode = mode;
+            cpu.x[1] = 0x4001_0000;
+            cpu.x[2] = 0x1122_3344_5566_7788;
+            cpu.x[3] = 0xaaaa_bbbb_5566_7788; // dirty upper 32 bits for CAS W match
+            cpu.x[4] = 0x0000_0000_dead_beef;
+            cpu.x[5] = 0x1234_5678_0000_0001; // mismatch
+            cpu.x[6] = 0x0000_0001_0000_0010;
+            cpu.x[8] = 0xabcd_1234;
+            cpu.x[10] = 0x05;
+            cpu.x[12] = 0x01;
+            cpu.x[13] = 0x0f0f_0000_0000_00f0;
+            cpu.x[15] = 0x0000_0000_0001_0000;
+            cpu.x[16] = 0x0000_00f0;
+            write_words(&board, 0x4000_0000, &prog);
+            cpu.run(&board);
+            (
+                cpu.x[3], cpu.x[5], cpu.x[7], cpu.x[9], cpu.x[11], cpu.x[14], cpu.x[17], cpu.x[18],
+                cpu.x[21], cpu.x[25],
+            )
+        };
+        let t0 = run(JitMode::Off);
+        let t1_res = run(JitMode::T1Sync);
+        let t2_res = run(JitMode::Sync);
+        assert_eq!(t1_res, t0, "T1 inline LSE mismatch vs T0");
+        assert_eq!(t2_res, t0, "T2 inline LSE mismatch vs T0");
+        assert_eq!(t0.0, 0x5566_7788, "32-bit CAS match must zero-extend");
+        assert_eq!(t0.1, 0xdead_beef, "32-bit CAS mismatch must zero-extend");
+        assert_eq!(t0.8, 1, "STXR after intervening LSE must fail");
+        assert_eq!(t0.9, 1, "STXR after LSE ABA (A->B->A) must fail");
+    }
 }

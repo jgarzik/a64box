@@ -97,6 +97,8 @@ const OFF_CPU_PENDING_TLB_ACK: i32 = offset_of!(Cpu, pending_tlb_ack) as i32;
 const OFF_CPU_CODE_EPOCH: i32 =
     (offset_of!(Cpu, jit) + offset_of!(super::JitState, code_epoch)) as i32;
 const OFF_RAM_CODE_EPOCH_PTR: i32 = offset_of!(Cpu, ram_code_epoch) as i32;
+pub(super) const OFF_EXCL_ACTIVE_PTR: i32 = offset_of!(Cpu, excl_active_vcpus) as i32;
+pub(super) const OFF_LSE_SLOT: i32 = offset_of!(Cpu, lse_slot) as i32;
 const OFF_CPU_IRQ: i32 = offset_of!(Cpu, irq) as i32;
 pub(super) const OFF_TPIDR_EL0: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, tpidr_el0)) as i32;
 pub(super) const OFF_TPIDRRO_EL0: i32 =
@@ -4952,34 +4954,151 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 rn,
             } => {
                 let va = self.emit_base(rn, pos);
-                let slot = self.out_slot();
                 let exp0 = self.get_reg(rs);
                 let new0 = self.get_reg(rt);
-                self.b.ins().stack_store(I64, exp0, slot, 0);
-                self.b.ins().stack_store(I64, new0, slot, 16);
-                if pair {
-                    let exp1 = self.get_reg(rs + 1);
-                    let new1 = self.get_reg(rt + 1);
-                    self.b.ins().stack_store(I64, exp1, slot, 8);
-                    self.b.ins().stack_store(I64, new1, slot, 24);
-                }
-                let exp_ptr = self.b.ins().stack_addr(I64, slot, 0);
-                let new_ptr = self.b.ins().stack_addr(I64, slot, 16);
-                let packed = (size as i64) | ((pair as i64) << 8);
-                let packed_v = self.b.ins().iconst(I64, packed);
-                let status = self.emit_helper_call(
-                    HelperSig::R6,
-                    jit_cas as *const () as usize,
-                    &[self.cpu_ptr, self.board_ptr, va, packed_v, exp_ptr, new_ptr],
-                );
-                self.emit_status_with_commit(status, pos, |this| {
-                    let old0 = this.b.ins().stack_load(I64, I64, slot, 0);
-                    this.set_reg(rs, old0);
-                    if pair {
-                        let old1 = this.b.ins().stack_load(I64, I64, slot, 8);
-                        this.set_reg(rs + 1, old1);
+                if !pair && !self.shadow {
+                    let bytes = 1i64 << size;
+                    let user = self.user();
+                    let hit_blk = self.b.create_block();
+                    self.b.append_block_param(hit_blk, I64);
+                    let miss_blk = self.b.create_block();
+                    self.b.set_cold_block(miss_blk);
+                    let merge_blk = self.b.create_block();
+
+                    if size >= 1 {
+                        let probe_blk = self.b.create_block();
+                        let low = self.b.ins().band_imm_u(va, bytes - 1);
+                        let aligned = self.b.ins().icmp_imm_s(IntCC::Equal, low, 0);
+                        self.b.ins().brif(aligned, probe_blk, &[], miss_blk, &[]);
+                        self.b.switch_to_block(probe_blk);
                     }
-                });
+                    self.emit_tlb_probe(va, 1, Access::Write, user, hit_blk, miss_blk);
+
+                    self.b.switch_to_block(hit_blk);
+                    let host = self.b.block_params(hit_blk)[0];
+                    let mem = MemFlagsData::trusted();
+                    let lse_slot = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_LSE_SLOT);
+                    let has_slot = self.b.ins().icmp_imm_s(IntCC::NotEqual, lse_slot, 0);
+                    let enter_blk = self.b.create_block();
+                    let check_blk = self.b.create_block();
+                    self.b.ins().brif(has_slot, enter_blk, &[], check_blk, &[]);
+
+                    self.b.switch_to_block(enter_blk);
+                    let wild = self.b.ins().iconst(I64, -1);
+                    let _ = self
+                        .b
+                        .ins()
+                        .atomic_rmw(I64, mem, AtomicRmwOp::Xchg, lse_slot, wild);
+                    self.b.ins().jump(check_blk, &[]);
+
+                    self.b.switch_to_block(check_blk);
+                    let excl_ptr = self
+                        .b
+                        .ins()
+                        .load(I64, mem, self.cpu_ptr, OFF_EXCL_ACTIVE_PTR);
+                    let excl_active = self.b.ins().load(I64, mem, excl_ptr, 0);
+                    let no_excl = self.b.ins().icmp_imm_s(IntCC::Equal, excl_active, 0);
+                    let fast_blk = self.b.create_block();
+                    let clear_miss_blk = self.b.create_block();
+                    self.b.set_cold_block(clear_miss_blk);
+                    self.b
+                        .ins()
+                        .brif(no_excl, fast_blk, &[], clear_miss_blk, &[]);
+
+                    self.b.switch_to_block(clear_miss_blk);
+                    let clear_store_blk = self.b.create_block();
+                    self.b.set_cold_block(clear_store_blk);
+                    self.b
+                        .ins()
+                        .brif(has_slot, clear_store_blk, &[], miss_blk, &[]);
+                    self.b.switch_to_block(clear_store_blk);
+                    let zero64 = self.b.ins().iconst(I64, 0);
+                    self.b.ins().store(mem, zero64, lse_slot, 0);
+                    self.b.ins().jump(miss_blk, &[]);
+
+                    self.b.switch_to_block(fast_blk);
+                    let old_val = match size {
+                        0 => {
+                            let e = self.b.ins().ireduce(I8, exp0);
+                            let n = self.b.ins().ireduce(I8, new0);
+                            let o = self.b.ins().atomic_cas(mem, host, e, n);
+                            self.b.ins().uextend(I64, o)
+                        }
+                        1 => {
+                            let e = self.b.ins().ireduce(I16, exp0);
+                            let n = self.b.ins().ireduce(I16, new0);
+                            let o = self.b.ins().atomic_cas(mem, host, e, n);
+                            self.b.ins().uextend(I64, o)
+                        }
+                        2 => {
+                            let e = self.b.ins().ireduce(I32, exp0);
+                            let n = self.b.ins().ireduce(I32, new0);
+                            let o = self.b.ins().atomic_cas(mem, host, e, n);
+                            self.b.ins().uextend(I64, o)
+                        }
+                        _ => self.b.ins().atomic_cas(mem, host, exp0, new0),
+                    };
+                    let exit_slot_blk = self.b.create_block();
+                    let fast_done_blk = self.b.create_block();
+                    self.b
+                        .ins()
+                        .brif(has_slot, exit_slot_blk, &[], fast_done_blk, &[]);
+                    self.b.switch_to_block(exit_slot_blk);
+                    let zero64 = self.b.ins().iconst(I64, 0);
+                    self.b.ins().store(mem, zero64, lse_slot, 0);
+                    self.b.ins().jump(fast_done_blk, &[]);
+
+                    self.b.switch_to_block(fast_done_blk);
+                    self.set_reg(rs, old_val);
+                    self.b.ins().jump(merge_blk, &[]);
+
+                    self.b.switch_to_block(miss_blk);
+                    let slot = self.out_slot();
+                    self.b.ins().stack_store(I64, exp0, slot, 0);
+                    self.b.ins().stack_store(I64, new0, slot, 16);
+                    let exp_ptr = self.b.ins().stack_addr(I64, slot, 0);
+                    let new_ptr = self.b.ins().stack_addr(I64, slot, 16);
+                    let packed_v = self.b.ins().iconst(I64, size as i64);
+                    let status = self.emit_helper_call(
+                        HelperSig::R6,
+                        jit_cas as *const () as usize,
+                        &[self.cpu_ptr, self.board_ptr, va, packed_v, exp_ptr, new_ptr],
+                    );
+                    self.emit_status_with_commit(status, pos, |this| {
+                        let old0 = this.b.ins().stack_load(I64, I64, slot, 0);
+                        this.set_reg(rs, old0);
+                    });
+                    self.b.ins().jump(merge_blk, &[]);
+
+                    self.b.switch_to_block(merge_blk);
+                } else {
+                    let slot = self.out_slot();
+                    self.b.ins().stack_store(I64, exp0, slot, 0);
+                    self.b.ins().stack_store(I64, new0, slot, 16);
+                    if pair {
+                        let exp1 = self.get_reg(rs + 1);
+                        let new1 = self.get_reg(rt + 1);
+                        self.b.ins().stack_store(I64, exp1, slot, 8);
+                        self.b.ins().stack_store(I64, new1, slot, 24);
+                    }
+                    let exp_ptr = self.b.ins().stack_addr(I64, slot, 0);
+                    let new_ptr = self.b.ins().stack_addr(I64, slot, 16);
+                    let packed = (size as i64) | ((pair as i64) << 8);
+                    let packed_v = self.b.ins().iconst(I64, packed);
+                    let status = self.emit_helper_call(
+                        HelperSig::R6,
+                        jit_cas as *const () as usize,
+                        &[self.cpu_ptr, self.board_ptr, va, packed_v, exp_ptr, new_ptr],
+                    );
+                    self.emit_status_with_commit(status, pos, |this| {
+                        let old0 = this.b.ins().stack_load(I64, I64, slot, 0);
+                        this.set_reg(rs, old0);
+                        if pair {
+                            let old1 = this.b.ins().stack_load(I64, I64, slot, 8);
+                            this.set_reg(rs + 1, old1);
+                        }
+                    });
+                }
             }
             Insn::Atomic {
                 size,
@@ -4990,30 +5109,170 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             } => {
                 let va = self.emit_base(rn, pos);
                 let operand = self.get_reg(rs);
-                let slot = self.out_slot();
-                let out_ptr = self.b.ins().stack_addr(I64, slot, 0);
-                let op_code: i64 = match op {
-                    AtomicOp::Add => 0,
-                    AtomicOp::Clr => 1,
-                    AtomicOp::Eor => 2,
-                    AtomicOp::Set => 3,
-                    AtomicOp::Smax => 4,
-                    AtomicOp::Smin => 5,
-                    AtomicOp::Umax => 6,
-                    AtomicOp::Umin => 7,
-                    AtomicOp::Swp => 8,
+                let rmw_op = match op {
+                    AtomicOp::Add => Some(AtomicRmwOp::Add),
+                    AtomicOp::Clr => Some(AtomicRmwOp::And),
+                    AtomicOp::Eor => Some(AtomicRmwOp::Xor),
+                    AtomicOp::Set => Some(AtomicRmwOp::Or),
+                    AtomicOp::Swp => Some(AtomicRmwOp::Xchg),
+                    _ => None,
                 };
-                let packed = (size as i64) | (op_code << 8);
-                let packed_v = self.b.ins().iconst(I64, packed);
-                let status = self.emit_helper_call(
-                    HelperSig::R6,
-                    jit_atomic_rmw as *const () as usize,
-                    &[self.cpu_ptr, self.board_ptr, va, packed_v, operand, out_ptr],
-                );
-                self.emit_status_with_commit(status, pos, |this| {
-                    let old = this.b.ins().stack_load(I64, I64, slot, 0);
-                    this.set_reg(rt, old);
-                });
+                if let Some(rmw_op) = rmw_op
+                    && !self.shadow
+                {
+                    let bytes = 1i64 << size;
+                    let user = self.user();
+                    let hit_blk = self.b.create_block();
+                    self.b.append_block_param(hit_blk, I64);
+                    let miss_blk = self.b.create_block();
+                    self.b.set_cold_block(miss_blk);
+                    let merge_blk = self.b.create_block();
+
+                    if size >= 1 {
+                        let probe_blk = self.b.create_block();
+                        let low = self.b.ins().band_imm_u(va, bytes - 1);
+                        let aligned = self.b.ins().icmp_imm_s(IntCC::Equal, low, 0);
+                        self.b.ins().brif(aligned, probe_blk, &[], miss_blk, &[]);
+                        self.b.switch_to_block(probe_blk);
+                    }
+                    self.emit_tlb_probe(va, 1, Access::Write, user, hit_blk, miss_blk);
+
+                    self.b.switch_to_block(hit_blk);
+                    let host = self.b.block_params(hit_blk)[0];
+                    let mem = MemFlagsData::trusted();
+                    let lse_slot = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_LSE_SLOT);
+                    let has_slot = self.b.ins().icmp_imm_s(IntCC::NotEqual, lse_slot, 0);
+                    let enter_blk = self.b.create_block();
+                    let check_blk = self.b.create_block();
+                    self.b.ins().brif(has_slot, enter_blk, &[], check_blk, &[]);
+
+                    self.b.switch_to_block(enter_blk);
+                    let wild = self.b.ins().iconst(I64, -1);
+                    let _ = self
+                        .b
+                        .ins()
+                        .atomic_rmw(I64, mem, AtomicRmwOp::Xchg, lse_slot, wild);
+                    self.b.ins().jump(check_blk, &[]);
+
+                    self.b.switch_to_block(check_blk);
+                    let excl_ptr = self
+                        .b
+                        .ins()
+                        .load(I64, mem, self.cpu_ptr, OFF_EXCL_ACTIVE_PTR);
+                    let excl_active = self.b.ins().load(I64, mem, excl_ptr, 0);
+                    let no_excl = self.b.ins().icmp_imm_s(IntCC::Equal, excl_active, 0);
+                    let fast_blk = self.b.create_block();
+                    let clear_miss_blk = self.b.create_block();
+                    self.b.set_cold_block(clear_miss_blk);
+                    self.b
+                        .ins()
+                        .brif(no_excl, fast_blk, &[], clear_miss_blk, &[]);
+
+                    self.b.switch_to_block(clear_miss_blk);
+                    let clear_store_blk = self.b.create_block();
+                    self.b.set_cold_block(clear_store_blk);
+                    self.b
+                        .ins()
+                        .brif(has_slot, clear_store_blk, &[], miss_blk, &[]);
+                    self.b.switch_to_block(clear_store_blk);
+                    let zero64 = self.b.ins().iconst(I64, 0);
+                    self.b.ins().store(mem, zero64, lse_slot, 0);
+                    self.b.ins().jump(miss_blk, &[]);
+
+                    self.b.switch_to_block(fast_blk);
+                    let eff = if matches!(op, AtomicOp::Clr) {
+                        self.b.ins().bnot(operand)
+                    } else {
+                        operand
+                    };
+                    let old_opt = match size {
+                        0 => {
+                            let v = self.b.ins().ireduce(I8, eff);
+                            let o = self.b.ins().atomic_rmw(I8, mem, rmw_op, host, v);
+                            (rt < 31).then(|| self.b.ins().uextend(I64, o))
+                        }
+                        1 => {
+                            let v = self.b.ins().ireduce(I16, eff);
+                            let o = self.b.ins().atomic_rmw(I16, mem, rmw_op, host, v);
+                            (rt < 31).then(|| self.b.ins().uextend(I64, o))
+                        }
+                        2 => {
+                            let v = self.b.ins().ireduce(I32, eff);
+                            let o = self.b.ins().atomic_rmw(I32, mem, rmw_op, host, v);
+                            (rt < 31).then(|| self.b.ins().uextend(I64, o))
+                        }
+                        _ => {
+                            let o = self.b.ins().atomic_rmw(I64, mem, rmw_op, host, eff);
+                            (rt < 31).then_some(o)
+                        }
+                    };
+                    let exit_slot_blk = self.b.create_block();
+                    let fast_done_blk = self.b.create_block();
+                    self.b
+                        .ins()
+                        .brif(has_slot, exit_slot_blk, &[], fast_done_blk, &[]);
+                    self.b.switch_to_block(exit_slot_blk);
+                    let zero64 = self.b.ins().iconst(I64, 0);
+                    self.b.ins().store(mem, zero64, lse_slot, 0);
+                    self.b.ins().jump(fast_done_blk, &[]);
+
+                    self.b.switch_to_block(fast_done_blk);
+                    if let Some(old_val) = old_opt {
+                        self.set_reg(rt, old_val);
+                    }
+                    self.b.ins().jump(merge_blk, &[]);
+
+                    self.b.switch_to_block(miss_blk);
+                    let slot = self.out_slot();
+                    let out_ptr = self.b.ins().stack_addr(I64, slot, 0);
+                    let op_code: i64 = match op {
+                        AtomicOp::Add => 0,
+                        AtomicOp::Clr => 1,
+                        AtomicOp::Eor => 2,
+                        AtomicOp::Set => 3,
+                        AtomicOp::Swp => 8,
+                        _ => unreachable!(),
+                    };
+                    let packed = (size as i64) | (op_code << 8);
+                    let packed_v = self.b.ins().iconst(I64, packed);
+                    let status = self.emit_helper_call(
+                        HelperSig::R6,
+                        jit_atomic_rmw as *const () as usize,
+                        &[self.cpu_ptr, self.board_ptr, va, packed_v, operand, out_ptr],
+                    );
+                    self.emit_status_with_commit(status, pos, |this| {
+                        let old = this.b.ins().stack_load(I64, I64, slot, 0);
+                        this.set_reg(rt, old);
+                    });
+                    self.b.ins().jump(merge_blk, &[]);
+
+                    self.b.switch_to_block(merge_blk);
+                } else {
+                    let slot = self.out_slot();
+                    let out_ptr = self.b.ins().stack_addr(I64, slot, 0);
+                    let op_code: i64 = match op {
+                        AtomicOp::Add => 0,
+                        AtomicOp::Clr => 1,
+                        AtomicOp::Eor => 2,
+                        AtomicOp::Set => 3,
+                        AtomicOp::Smax => 4,
+                        AtomicOp::Smin => 5,
+                        AtomicOp::Umax => 6,
+                        AtomicOp::Umin => 7,
+                        AtomicOp::Swp => 8,
+                    };
+                    let packed = (size as i64) | (op_code << 8);
+                    let packed_v = self.b.ins().iconst(I64, packed);
+                    let status = self.emit_helper_call(
+                        HelperSig::R6,
+                        jit_atomic_rmw as *const () as usize,
+                        &[self.cpu_ptr, self.board_ptr, va, packed_v, operand, out_ptr],
+                    );
+                    self.emit_status_with_commit(status, pos, |this| {
+                        let old = this.b.ins().stack_load(I64, I64, slot, 0);
+                        this.set_reg(rt, old);
+                    });
+                }
             }
             Insn::Crypto { op, rd, rn, rm } => {
                 self.flush_vec(rd);

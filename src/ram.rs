@@ -61,6 +61,9 @@ pub struct Ram {
     code_epoch: AlignedAtomicU64,
     /// Incremented on global instruction-cache invalidation (`IC IALLU`).
     ic_all_epoch: AlignedAtomicU64,
+    /// Per-vCPU bitmask (`1 << vcpu`) of vCPUs currently holding a warm `LDXR`
+    /// reservation; when `0`, inline JIT LSE atomics bypass `excl_monitors`.
+    excl_active_vcpus: AlignedAtomicU64,
 }
 
 // SAFETY: `Ram` represents guest physical memory accessed only through
@@ -95,6 +98,7 @@ impl Ram {
             excl_monitors,
             code_epoch: AlignedAtomicU64(AtomicU64::new(1)),
             ic_all_epoch: AlignedAtomicU64(AtomicU64::new(1)),
+            excl_active_vcpus: AlignedAtomicU64(AtomicU64::new(0)),
         })
     }
 
@@ -275,6 +279,12 @@ impl Ram {
         self.excl_monitors[slot_idx].holders.load(Ordering::Acquire) != 0
     }
 
+    /// Raw pointer to the global bitmask of vCPUs holding a warm `LDXR` reservation.
+    #[inline]
+    pub fn excl_active_vcpus_ptr(&self) -> *const AtomicU64 {
+        &self.excl_active_vcpus.0 as *const AtomicU64
+    }
+
     /// Marks `vcpu` as holding a warm `LDXR` reservation on `slot_idx` (`SeqCst`).
     #[inline]
     pub fn excl_acquire_holder(&self, slot_idx: usize, vcpu: usize) {
@@ -282,6 +292,9 @@ impl Ram {
         self.excl_monitors[slot_idx]
             .holders
             .fetch_or(bit, Ordering::SeqCst);
+        self.excl_active_vcpus
+            .0
+            .fetch_or(1u64 << (vcpu & 63), Ordering::SeqCst);
     }
 
     /// Clears `vcpu`'s warm `LDXR` holder bit on `slot_idx`.
@@ -291,6 +304,9 @@ impl Ram {
         self.excl_monitors[slot_idx]
             .holders
             .fetch_and(!bit, Ordering::Release);
+        self.excl_active_vcpus
+            .0
+            .fetch_and(!(1u64 << (vcpu & 63)), Ordering::Release);
     }
 
     /// Reads the current quiescent (even) exclusive-monitor version for the
