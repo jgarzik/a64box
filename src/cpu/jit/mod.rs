@@ -4901,7 +4901,7 @@ mod tests {
             0x9000_0024, // adrp x4, +0x4000
             0x9109_5084, // add x4, x4, #0x254
             // 5. ADRP + SUB (negative page offset, same rd)
-            0xb0ff_ffe5, // adrp x5, -0x3000 (immlo=1, immhi=-1 -> -3 pages? exact vs T0)
+            0xb0ff_ffe5, // adrp x5, -0x3000 (immlo=1, immhi=-1 -> -3 pages)
             0xd101_00a5, // sub x5, x5, #0x40
             // 6. ADR + ADD (same rd)
             0x1000_0106, // adr x6, +0x20
@@ -4909,17 +4909,20 @@ mod tests {
             // 7. Non-fused ADRP x7 + ADD x8, x7, #0x80 (x7 must keep page base)
             0x9000_0047, // adrp x7, +0x2000
             0x9102_00e8, // add x8, x7, #0x80
+            // 8. ADRP outside signed 32-bit range (+3 GiB = 0x300000 pages) + ADD shifted LSL #12
+            0x9060_0009, // adrp x9, +0xc000_0000
+            0x9140_1129, // add x9, x9, #0x4000 (imm12=4, shift=12)
             0xd2b0_8000, // PSCI_SYSTEM_OFF
             0xf280_0100,
             0xd400_0002,
         ];
-        let run = |mode: JitMode| -> [u64; 9] {
+        let run = |mode: JitMode| -> [u64; 10] {
             let (mut cpu, board) = crate::cpu::tests::machine();
             cpu.jit.mode = mode;
             write_words(&board, 0x4000_0000, &prog);
             cpu.run(&board);
-            let mut out = [0u64; 9];
-            out.copy_from_slice(&cpu.x[..9]);
+            let mut out = [0u64; 10];
+            out.copy_from_slice(&cpu.x[..10]);
             out
         };
         let t0 = run(JitMode::Off);
@@ -4931,6 +4934,7 @@ mod tests {
         assert_eq!(t0[3], 0x0000_0000_0000_5553);
         assert_eq!(t0[4], 0x4000_4254);
         assert_eq!(t0[8], t0[7] + 0x80);
+        assert_eq!(t0[9], 0x4000_0000 + 0xc000_0000 + 0x4000);
     }
 
     #[test]
@@ -5172,11 +5176,20 @@ mod tests {
             0x0f0f_9409,    // sqshrn v9.8b, v0.8h, #1
             0x2f0f_9c0a,    // uqrshrn v10.8b, v0.8h, #1  (0xffff + round overflow check!)
             0x7f08_9c0b,    // uqrshrn b11, h0, #8        (scalar)
+            0x5f70_240c,    // srshr  d12, d0, #16        (scalar D)
+            0x0ea1_480d,    // sqxtn  v13.2s, v0.2d       (size==2 I64X2 -> I32X4)
+            0x2f28_840e,    // sqshrun v14.2s, v0.2d, #24 (size==2 I64X2 -> I32X4)
             0xd2b0_8000,    // movz x0, #0x8400, lsl #16
             0xf280_0100,    // movk x0, #8
             0xd400_0002,    // hvc #0
         ];
-        let run_int = |mode: JitMode, v0: u128| -> ([u128; 32], u32) {
+        for &w in &int_prog[..int_prog.len() - 3] {
+            assert!(
+                simd_lift::decode_lifted(w).is_some(),
+                "expected SIMD word {w:#010x} to be lifted natively"
+            );
+        }
+        let run_int = |mode: JitMode, v0: u128| -> ([u128; 32], u32, usize) {
             let (mut cpu, board) = crate::cpu::tests::machine();
             cpu.jit.mode = mode;
             cpu.sys.cpacr = 3 << 20;
@@ -5185,44 +5198,56 @@ mod tests {
             cpu.v[8] = 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00;
             write_words(&board, 0x4000_0000, &int_prog);
             cpu.run(&board);
-            (cpu.v, cpu.fpsr)
+            (cpu.v, cpu.fpsr, board.jit.compiled_count())
         };
         // Case 1: saturating inputs (0xffff, 0x8000, 0x7fff, -1, etc.)
         let sat_in = 0xffff_8000_7fff_01ff_fffe_0080_0001_8001u128;
-        assert_eq!(
-            run_int(JitMode::Sync, sat_in),
-            run_int(JitMode::Off, sat_in)
-        );
-        // Case 2: non-saturating small positive inputs -> FPSR.QC must remain 0!
-        let nosat_in = 0x0000_0010_0000_0020_0000_0004_0000_0008u128;
-        let (v_t2, fpsr_t2) = run_int(JitMode::Sync, nosat_in);
-        let (v_t0, fpsr_t0) = run_int(JitMode::Off, nosat_in);
+        let (v_t2, fpsr_t2, compiled) = run_int(JitMode::Sync, sat_in);
+        let (v_t0, fpsr_t0, _) = run_int(JitMode::Off, sat_in);
         assert_eq!((v_t2, fpsr_t2), (v_t0, fpsr_t0));
+        assert_eq!(compiled, 1);
+        // Case 2: non-saturating small positive inputs -> FPSR.QC must remain 0!
+        let nosat_in = 0x0000_0000_0000_0010_0000_0000_0000_0008u128;
+        let (v_t2, fpsr_t2, compiled) = run_int(JitMode::Sync, nosat_in);
+        let (v_t0, fpsr_t0, _) = run_int(JitMode::Off, nosat_in);
+        assert_eq!((v_t2, fpsr_t2), (v_t0, fpsr_t0));
+        assert_eq!(compiled, 1);
         assert_eq!(
             fpsr_t2 & (1 << 27),
             0,
             "FPSR.QC must stay clear when no lane saturates"
         );
 
-        // Vector + scalar SCVTF/UCVTF and FCVTZS/FCVTZU across fast and slow paths.
+        // Vector + scalar SCVTF/UCVTF and FCVTZS/FCVTZU across fast and slow paths,
+        // including 2S and scalar S with NaN/Inf in inactive upper lanes.
         let fp_prog = [
             0x4e21_d801u32, // scvtf  v1.4s, v0.4s
             0x6e21_d802,    // ucvtf  v2.4s, v0.4s
             0x4e61_d803,    // scvtf  v3.2d, v0.2d
             0x6e61_d804,    // ucvtf  v4.2d, v0.2d
-            0x5e61_d805,    // scvtf  d5, d0              (scalar)
+            0x5e61_d805,    // scvtf  d5, d0              (scalar D)
+            0x0e21_d80d,    // scvtf  v13.2s, v0.2s       (Q=0)
+            0x5e21_d80e,    // scvtf  s14, s0             (scalar S)
             0x4ea1_b826,    // fcvtzs v6.4s, v1.4s
             0x6ea1_b847,    // fcvtzu v7.4s, v2.4s
             0x4ee1_b868,    // fcvtzs v8.2d, v3.2d
             0x6ee1_b889,    // fcvtzu v9.2d, v4.2d
-            0x5ee1_b8aa,    // fcvtzs d10, d5             (scalar)
+            0x5ee1_b8aa,    // fcvtzs d10, d5             (scalar D)
+            0x0ea1_b9ef,    // fcvtzs v15.2s, v15.2s      (Q=0 with NaN/Inf in upper lanes)
+            0x5ea1_ba10,    // fcvtzs s16, s16            (scalar S with NaN/Inf in upper lanes)
             0x6ea1_b96b,    // fcvtzu v11.4s, v11.4s      (edge cases: -0.5, NaN, Inf, -0.0)
             0x4ee1_b98c,    // fcvtzs v12.2d, v12.2d      (edge cases: -2^63, +2^63)
             0xd2b0_8000,    // movz x0, #0x8400, lsl #16
             0xf280_0100,    // movk x0, #8
             0xd400_0002,    // hvc #0
         ];
-        let run_fp = |mode: JitMode, init_fpsr: u32| -> ([u128; 32], u32) {
+        for &w in &fp_prog[..fp_prog.len() - 3] {
+            assert!(
+                simd_lift::decode_lifted(w).is_some(),
+                "expected FP SIMD word {w:#010x} to be lifted natively"
+            );
+        }
+        let run_fp = |mode: JitMode, init_fpsr: u32| -> ([u128; 32], u32, usize) {
             let (mut cpu, board) = crate::cpu::tests::machine();
             cpu.jit.mode = mode;
             cpu.sys.cpacr = 3 << 20;
@@ -5240,11 +5265,26 @@ mod tests {
                 | ((f32_edges[3] as u128) << 96);
             cpu.v[12] = ((-9223372036854775808.0f64).to_bits() as u128)
                 | ((9223372036854775808.0f64.to_bits() as u128) << 64);
+            // Valid low lanes + NaN/Inf in inactive upper lanes (must not trigger slow path/IOC)
+            cpu.v[15] = (12.5f32.to_bits() as u128)
+                | ((f32::to_bits(-7.25f32) as u128) << 32)
+                | ((f32::NAN.to_bits() as u128) << 64)
+                | ((f32::INFINITY.to_bits() as u128) << 96);
+            cpu.v[16] = (99.5f32.to_bits() as u128)
+                | ((f32::NAN.to_bits() as u128) << 32)
+                | ((f32::NEG_INFINITY.to_bits() as u128) << 64)
+                | ((f32::NAN.to_bits() as u128) << 96);
             write_words(&board, 0x4000_0000, &fp_prog);
             cpu.run(&board);
-            (cpu.v, cpu.fpsr)
+            (cpu.v, cpu.fpsr, board.jit.compiled_count())
         };
-        assert_eq!(run_fp(JitMode::Sync, 0), run_fp(JitMode::Off, 0));
-        assert_eq!(run_fp(JitMode::Sync, 1 << 4), run_fp(JitMode::Off, 1 << 4));
+        let (v0, f0, c0) = run_fp(JitMode::Sync, 0);
+        let (tv0, tf0, _) = run_fp(JitMode::Off, 0);
+        assert_eq!((v0, f0), (tv0, tf0));
+        assert_eq!(c0, 1);
+        let (v1, f1, c1) = run_fp(JitMode::Sync, 1 << 4);
+        let (tv1, tf1, _) = run_fp(JitMode::Off, 1 << 4);
+        assert_eq!((v1, f1), (tv1, tf1));
+        assert_eq!(c1, 1);
     }
 }

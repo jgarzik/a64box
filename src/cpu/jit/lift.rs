@@ -269,7 +269,7 @@ pub(super) enum ConstAdrFusion {
     AdrAdd { rd: u8, page: bool, add: i64 },
 }
 
-/// Detects `MOVZ`/`MOVN` + 1..=3 `MOVK` (same `rd < 31`) or `ADRP`/`ADR` + `ADD`/`SUB imm`
+/// Detects `MOVZ`/`MOVN` + 1+ `MOVK` (same `rd < 31`) or `ADRP`/`ADR` + `ADD`/`SUB imm`
 /// (`wide`, `flags: false`, `rd2 == rd == rn < 31`) at `insns[idx..blk_end]`.
 #[inline]
 pub(super) fn detect_const_or_adr_fusion(
@@ -5433,8 +5433,11 @@ impl Compiler {
                                 | Insn::FpBinary { .. }
                                 | Insn::FpMulAdd { .. }
                                 | Insn::FpConvert { .. }
-                                | Insn::IntToFp { .. }
                                 | Insn::FpToInt { .. } => has_fp_ixc = true,
+                                // 32-bit int -> f64 is always exact and never queries fp_ctx_ok.
+                                Insn::IntToFp { wide, double, .. } if wide || !double => {
+                                    has_fp_ixc = true;
+                                }
                                 Insn::Simd(w) if simd_lift::uses_fp_ctx(w) => has_fp_ixc = true,
                                 _ => {}
                             }

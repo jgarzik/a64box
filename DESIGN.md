@@ -300,7 +300,8 @@ Translation architecture:
   cache uses an O(N) per-block reverse liveness pass for future-aware next-use
   eviction and dead-register write bypass, lowers hot ALU/shift/address ops
   directly in cached slots with x86-64-v3 BMI1/BMI2 (`ANDN`, `SHLX`/`SHRX`/
-  `SARX`, `RORX`) and `LEA`/`LEA SIB`, and preserves resident GPRs across
+  `SARX`, `RORX`) and `LEA`/`LEA SIB`, fuses `MOVZ`/`MOVN`+`MOVK` constant chains
+  and `ADRP`/`ADR`+`ADD`/`SUB` address pairs, and preserves resident GPRs across
   exact-fit self-loop backedges with zero per-iteration spills/reloads. T1 blocks emit zero
   prologue/epilogue and zero `pc`/`countdown` memory commits across T1→T1
   `JitL1`/`RSB` chains and patched `JMP rel32` direct exits; `L1Slot::rx_off`
@@ -310,7 +311,9 @@ Translation architecture:
   scalar/pair loads and stores (2–8 instructions within 4 KiB) under one inline
   TLB probe with sequential slow-path replay, lifts hot zero-side-effect EL1
   sysregs (`SPSR_EL1`, `ELR_EL1`, `ESR_EL1`, `FAR_EL1`, `VBAR_EL1`,
-  `TTBR0/1_EL1` reads, `SP_EL0`, `CTR_EL0`), and selectively promotes to
+  `TTBR0/1_EL1` reads, `SP_EL0`, `CTR_EL0`) as well as EL1 cache maintenance
+  (`DC CVAC`/`CVAU`/`CIVAC` with inline Read-TLB fast path and `IC IVAU`),
+  and selectively promotes to
   Cranelift T2 only when a region reaches T2-only operations (`AdvSIMD`, `FP`,
   `Crypto`, `LSE`, `LL/SC`, `CNTVCT_EL0`, `DC ZVA`), keeping pure scalar
   code in compact zero-prologue T1.
@@ -344,28 +347,34 @@ Translation architecture:
   `CodeSync` shootdowns while preserving exact SMC coherence.
 - **Native AdvSIMD (NEON) & guarded IEEE-754 FP lifting (`simd_lift.rs`).**
   Hot integer AdvSIMD operations (bitwise/ternary select, arithmetic,
-  scalar and vector saturating add/sub `SQADD`/`UQADD`/`SQSUB`/`UQSUB` with
-  branchless `FPSR.QC` tracking, halving adds `SHADD`/`UHADD`/`SRHADD`/`URHADD`, absolute difference &
+  scalar and vector saturating add/sub `SQADD`/`UQADD`/`SQSUB`/`UQSUB`,
+  saturating narrows `SQXTUN`/`SQXTN`/`UQXTN` and saturating narrowing shifts
+  `SQ[R]SHRUN`/`SQ[R]SHRN`/`UQ[R]SHRN` with branchless `FPSR.QC` tracking,
+  halving adds `SHADD`/`UHADD`/`SRHADD`/`URHADD`, absolute difference &
   accumulate `SABD`/`UABD`/`SABA`/`UABA`/`SABDL`/`UABDL`/`SABAL`/`UABAL`,
   min/max, pairwise/long/across reductions including `SADDLP`/`UADDLP`/
-  `SADALP`/`UADALP`, widening & high-narrow 3-diff including `ADDHN`/
-  `RADDHN`/`SUBHN`/`RSUBHN`, shifts including `RSHRN`, permutes,
-  extracts, 1-register `TBL`/`TBX`, indexed multiply/MLA/MLS, and
-  contiguous 1–4 register `LD1`/`ST1`/`LD1R`, 2-register interleaved
+  `SADALP`/`UADALP` and `SADDLV`/`UADDLV`, widening & high-narrow 3-diff
+  including `ADDHN`/`RADDHN`/`SUBHN`/`RSUBHN`, immediate, rounding
+  (`SRSHR`/`URSHR`/`SRSRA`/`URSRA`), and variable (`SSHL`/`USHL`) shifts,
+  permutes, extracts, 1–4 register `TBL`/`TBX`, indexed multiply/MLA/MLS,
+  and contiguous 1–4 register `LD1`/`ST1`/`LD1R`, 2-register interleaved
   `LD2`/`ST2`, and single-lane `LD1`/`ST1` with inline TLB-probe fast
   paths) and bit-exact scalar FP ops (`FMOV`, `FABS`, `FNEG`, `FCSEL`)
   lift unconditionally into native x86-64-v3 SSE/AVX2 Cranelift IR. Scalar
-  and vector FP arithmetic, FMA, sqrt, compares, and conversions lift via
-  guarded native SSE/FMA fast paths that verify `FPCR == 0`, finite
-  operands, `FPSR.IXC == 1` (where inexactness is possible), and strict
-  `min_normal < |res| < Inf` output bounds (catching before-rounding
-  underflow), delegating any edge case to cold `fp::*`/`simd::execute`
-  helpers without exiting the JIT block.
+  and vector FP arithmetic, FMA, sqrt, compares, and conversions (including
+  vector/scalar `SCVTF`/`UCVTF` and `FCVTZS`/`FCVTZU`) lift via guarded
+  native SSE/FMA fast paths that hoist `FPCR == 0` and sticky `FPSR.IXC == 1`
+  checks once per region (refreshed only on cold slow paths) and collapse
+  arithmetic guards into a single post-op `min_normal < |res| < Inf` check
+  (catching NaN/Inf/zero/overflow/before-rounding underflow), delegating any
+  edge case to cold `fp::*`/`simd::execute` helpers without exiting the JIT
+  block.
 - **Inline software TLB, `PreserveAll` cold helpers, memory-run fusion & precise fault recovery.**
-  Scalar and vector loads/stores probe `Cpu.tlb` inline with a single branch checking
+  Scalar and vector loads/stores (plus EL1 `DC CVAC`/`CVAU`/`CIVAC`) probe
+  `Cpu.tlb` inline with a single branch checking
   page match and end-of-access page-boundary containment, falling back to cold
   helpers on TLB misses, cross-page accesses, MMIO, code-page writes, and
-  atomics. All 23 cold memory, atomic, RSB, barrier, lazy-`NZCV`, and FP helpers route through
+  atomics. All 24 cold memory, atomic, cache-maintenance, RSB, barrier, lazy-`NZCV`, and FP helpers route through
   one process-wide 4 KiB W^X `CallConv::PreserveAll` trampoline page that saves
   and restores volatile GPRs and `xmm0..xmm15` only on the cold path (returning
   status via `Cpu.jit.helper_ret`), eliminating caller-saved register spills and
@@ -390,7 +399,7 @@ Translation architecture:
 Remaining translation work:
 
 - **Remaining AdvSIMD / FP tail.** Lift rarer AdvSIMD/FP forms (e.g.
-  multi-register `TBL`, saturating shifts, `FMIN`/`FMAX`) only if `fb_top`
+  `LD3`/`LD4`/`ST3`/`ST4`, `FMIN`/`FMAX`) only if `fb_top`
   profiling shows material guest time spent in them.
 - **Optional persistent cache.** Only if profiling on cold-heavy workloads
   warrants it.
