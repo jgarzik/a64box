@@ -715,6 +715,7 @@ impl JitCache {
             stp_miss: tramp_base + offs.stp_miss_off,
             cache_maint: tramp_base + offs.cache_maint_off,
             write_ttbr: tramp_base + offs.write_ttbr_off,
+            clock_now: tramp_base + offs.clock_now_off,
         };
         Ok(Self {
             inner: Arc::new(JitInner {
@@ -5588,5 +5589,168 @@ mod tests {
         assert_eq!(t0.1, 0xdead_beef, "32-bit CAS mismatch must zero-extend");
         assert_eq!(t0.8, 1, "STXR after intervening LSE must fail");
         assert_eq!(t0.9, 1, "STXR after LSE ABA (A->B->A) must fail");
+    }
+
+    #[test]
+    fn t1_lifts_dsb_isb_daif_and_cntvct_with_exact_traps_and_irq_unmask() {
+        use crate::cpu::decode::{BarrierKind, Insn};
+        use crate::cpu::sysreg::{CNTPCT_EL0, CNTVCT_EL0, DAIF};
+        let enc_sys = |read: bool, k: u16, rt: u8| -> u32 {
+            0xd500_0000 | ((read as u32) << 21) | ((k as u32) << 5) | (rt as u32 & 31)
+        };
+
+        assert!(t1::is_lifted(Insn::Barrier(BarrierKind::Dsb), 0));
+        assert!(t1::is_lifted(Insn::Barrier(BarrierKind::Isb), 0));
+        assert!(t1::is_lifted(Insn::Barrier(BarrierKind::Dsb), FLAG_USER));
+        assert!(t1::is_lifted(
+            Insn::MsrImm {
+                op1: 3,
+                crm: 2,
+                op2: 6
+            },
+            0
+        ));
+        assert!(!t1::is_lifted(
+            Insn::MsrImm {
+                op1: 3,
+                crm: 2,
+                op2: 6
+            },
+            FLAG_USER
+        ));
+        assert!(t1::is_lifted(
+            Insn::System {
+                read: true,
+                key: DAIF,
+                rt: 0
+            },
+            0
+        ));
+        assert!(!t1::is_lifted(
+            Insn::System {
+                read: true,
+                key: DAIF,
+                rt: 0
+            },
+            FLAG_USER
+        ));
+        assert!(t1::is_lifted(
+            Insn::System {
+                read: true,
+                key: CNTPCT_EL0,
+                rt: 0
+            },
+            0
+        ));
+        assert!(!t1::is_lifted(
+            Insn::System {
+                read: true,
+                key: CNTPCT_EL0,
+                rt: 0
+            },
+            FLAG_USER
+        ));
+        assert!(!t1::is_lifted(
+            Insn::System {
+                read: true,
+                key: CNTVCT_EL0,
+                rt: 0
+            },
+            FLAG_USER
+        ));
+        assert!(t1::is_lifted(
+            Insn::System {
+                read: true,
+                key: CNTVCT_EL0,
+                rt: 0
+            },
+            FLAG_USER | FLAG_EL0_VCT
+        ));
+
+        // Exercise DSB, ISB, DAIFSET/DAIFCLR, MRS/MSR DAIF, and CNTVCT/CNTPCT
+        // across T0, T1Sync, and T2 Sync while verifying cached GPR preservation
+        // across `clock_now` and exact IRQ delivery on DAIFCLR unmask.
+        let prog = [
+            0x9100_0421u32,               // add x1, x1, #1 (populate T1 GPR cache)
+            0x9100_0842,                  // add x2, x2, #2
+            0xd503_3f9f,                  // dsb sy
+            0xd503_3fdf,                  // isb
+            enc_sys(true, CNTVCT_EL0, 3), // mrs x3, cntvct_el0
+            enc_sys(true, CNTPCT_EL0, 4), // mrs x4, cntpct_el0
+            0xd503_4fff,                  // msr daifclr, #15 (unmask all)
+            enc_sys(true, DAIF, 5),       // mrs x5, daif (0)
+            0xd503_4adf,                  // msr daifset, #10 (D|I -> 0xa)
+            enc_sys(true, DAIF, 6),       // mrs x6, daif (0xa << 6 = 0x280)
+            enc_sys(false, DAIF, 7),      // msr daif, x7 (set to 0x5 << 6 = 0x140)
+            enc_sys(true, DAIF, 8),       // mrs x8, daif (0x140)
+            0xd503_42ff,                  // msr daifclr, #2 (unmask I)
+            0x8b02_0029,                  // add x9, x1, x2 (check cached GPRs survived clock_now)
+            0xd2b0_8000,                  // movz x0, #0x8400, lsl #16 (PSCI_SYSTEM_OFF)
+            0xf280_0100,                  // movk x0, #8
+            0xd400_0002,                  // hvc #0
+        ];
+        let run = |mode: JitMode| {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.x[1] = 100;
+            cpu.x[2] = 200;
+            cpu.x[7] = 0x140; // DAIF = 0b0101 << 6
+            write_words(&board, 0x4000_0000, &prog);
+            cpu.run(&board);
+            (
+                cpu.x[3], cpu.x[4], cpu.x[5], cpu.x[6], cpu.x[8], cpu.x[9], cpu.daif,
+            )
+        };
+        let t0 = run(JitMode::Off);
+        let t1_res = run(JitMode::T1Sync);
+        let t2_res = run(JitMode::Sync);
+        assert_eq!(
+            (t1_res.2, t1_res.3, t1_res.4, t1_res.5, t1_res.6),
+            (t0.2, t0.3, t0.4, t0.5, t0.6)
+        );
+        assert_eq!(
+            (t2_res.2, t2_res.3, t2_res.4, t2_res.5, t2_res.6),
+            (t0.2, t0.3, t0.4, t0.5, t0.6)
+        );
+        assert!(t1_res.1 >= t1_res.0, "CNTPCT must be monotonic >= CNTVCT");
+        assert_eq!(
+            t1_res.5, 303,
+            "cached GPRs must survive clock_now trampoline"
+        );
+
+        // Verify T1 `MSR DAIFCLR, #2` triggers immediate `EXIT_IRQ_YIELD` when `cpu.irq == true`.
+        let irq_prog = [
+            0xd503_42ff, // msr daifclr, #2 (unmask I)
+            0x9100_0421, // add x1, x1, #1 (must not run before IRQ handler!)
+            0xd2b0_8000,
+            0xf280_0100,
+            0xd400_0002,
+        ];
+        let irq_handler = [
+            0xd280_0542, // movz x2, #42 (marks IRQ taken!)
+            0xd2b0_8000, // PSCI_SYSTEM_OFF
+            0xf280_0100,
+            0xd400_0002,
+        ];
+        let (mut cpu, board) = crate::cpu::tests::machine();
+        cpu.jit.mode = JitMode::T1Sync;
+        cpu.arch.sp_sel = true; // EL1h -> IRQ vector at VBAR + 0x280
+        cpu.daif = 0xf; // I masked initially
+        cpu.sys.vbar = 0x4000_2000;
+        write_words(&board, 0x4000_0000, &irq_prog);
+        write_words(&board, 0x4000_2280, &irq_handler); // EL1h IRQ vector (+0x280)
+        // Pend timer IRQ via board GIC (PPI 27 or directly raise GIC SPI 32).
+        board.set_timers(0, true, false);
+        // Enable GICD + GICC and PPI 27 in GIC so `board.irq_pending(0)` is true.
+        board.write(0, 0x0800_0000, 4, 1); // GICD_CTLR = enable
+        board.write(0, 0x0800_0100, 4, 1 << 27); // GICD_ISENABLER0 |= PPI 27
+        board.write(0, 0x0801_0000, 4, 1); // GICC_CTLR = enable
+        board.write(0, 0x0801_0004, 4, 0xff); // GICC_PMR = 0xff
+        cpu.run(&board);
+        assert_eq!(cpu.x[2], 42, "T1 DAIFCLR unmask must deliver pending IRQ");
+        assert_eq!(
+            cpu.x[1], 0,
+            "instruction after DAIFCLR must not execute before IRQ entry"
+        );
     }
 }

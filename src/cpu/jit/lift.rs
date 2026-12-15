@@ -81,7 +81,8 @@ pub(super) const OFF_PC: i32 =
     (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, pc)) as i32;
 pub(super) const OFF_NZCV: i32 =
     (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, nzcv)) as i32;
-const OFF_DAIF: i32 = (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, daif)) as i32;
+pub(super) const OFF_DAIF: i32 =
+    (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, daif)) as i32;
 pub(super) const OFF_FPCR: i32 =
     (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, fpcr)) as i32;
 pub(super) const OFF_FPSR: i32 =
@@ -92,14 +93,14 @@ pub(super) const OFF_TLB_MASKS: i32 = offset_of!(Cpu, tlb) as i32;
 pub(super) const OFF_TLB_TABLES: i32 = OFF_TLB_MASKS + 16;
 pub(super) const OFF_COUNTDOWN: i32 = offset_of!(Cpu, countdown) as i32;
 pub(super) const OFF_BANKED_SP0: i32 = offset_of!(Cpu, banked_sp) as i32;
-const OFF_CPU_TLB_EPOCH: i32 = offset_of!(Cpu, tlb_epoch) as i32;
-const OFF_CPU_PENDING_TLB_ACK: i32 = offset_of!(Cpu, pending_tlb_ack) as i32;
-const OFF_CPU_CODE_EPOCH: i32 =
+pub(super) const OFF_CPU_TLB_EPOCH: i32 = offset_of!(Cpu, tlb_epoch) as i32;
+pub(super) const OFF_CPU_PENDING_TLB_ACK: i32 = offset_of!(Cpu, pending_tlb_ack) as i32;
+pub(super) const OFF_CPU_CODE_EPOCH: i32 =
     (offset_of!(Cpu, jit) + offset_of!(super::JitState, code_epoch)) as i32;
-const OFF_RAM_CODE_EPOCH_PTR: i32 = offset_of!(Cpu, ram_code_epoch) as i32;
+pub(super) const OFF_RAM_CODE_EPOCH_PTR: i32 = offset_of!(Cpu, ram_code_epoch) as i32;
 pub(super) const OFF_EXCL_ACTIVE_PTR: i32 = offset_of!(Cpu, excl_active_vcpus) as i32;
 pub(super) const OFF_LSE_SLOT: i32 = offset_of!(Cpu, lse_slot) as i32;
-const OFF_CPU_IRQ: i32 = offset_of!(Cpu, irq) as i32;
+pub(super) const OFF_CPU_IRQ: i32 = offset_of!(Cpu, irq) as i32;
 pub(super) const OFF_TPIDR_EL0: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, tpidr_el0)) as i32;
 pub(super) const OFF_TPIDRRO_EL0: i32 =
     (offset_of!(Cpu, sys) + offset_of!(Sys, tpidrro_el0)) as i32;
@@ -123,7 +124,7 @@ pub(super) const OFF_HELPER_RET: i32 =
     (offset_of!(Cpu, jit) + offset_of!(super::JitState, helper_ret)) as i32;
 pub(super) const OFF_BOARD_PTR: i32 =
     (offset_of!(Cpu, jit) + offset_of!(super::JitState, board_ptr)) as i32;
-const OFF_BOARD_TLB_EPOCH: i32 = offset_of!(Board, tlb_epoch) as i32;
+pub(super) const OFF_BOARD_TLB_EPOCH: i32 = offset_of!(Board, tlb_epoch) as i32;
 
 /// Shared immutable host TargetIsa (built once per process).
 static HOST_ISA: OnceLock<Arc<dyn TargetIsa>> = OnceLock::new();

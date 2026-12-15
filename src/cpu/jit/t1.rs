@@ -17,24 +17,26 @@ use super::super::decode::{
 };
 use super::super::mmu::Access;
 use super::super::sysreg::{
-    CNTFRQ_EL0, CTR, CTR_EL0, CURRENT_EL, DC_CIVAC, DC_CVAC, DC_CVAU, DCZID_EL0, ELR_EL1, ESR_EL1,
-    FAR_EL1, IC_IVAU, NZCV, SP_EL0, SPSR_EL1, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0, TTBR0_EL1,
-    TTBR1_EL1, VBAR_EL1, dczid_value,
+    CNTFRQ_EL0, CNTPCT_EL0, CNTVCT_EL0, CTR, CTR_EL0, CURRENT_EL, DAIF, DC_CIVAC, DC_CVAC, DC_CVAU,
+    DCZID_EL0, ELR_EL1, ESR_EL1, FAR_EL1, IC_IVAU, NZCV, SP_EL0, SPSR_EL1, TPIDR_EL0, TPIDR_EL1,
+    TPIDRRO_EL0, TTBR0_EL1, TTBR1_EL1, VBAR_EL1, dczid_value,
 };
 use super::lift::{
     ConstAdrFusion, FLAG_DZE, FLAG_EL0_VCT, FLAG_FP_ENABLED, FLAG_LSE, FLAG_SP_ALIGN, FLAG_SP_SEL,
-    FLAG_USER, OFF_BANKED_SP0, OFF_BOARD_PTR, OFF_COUNTDOWN, OFF_ELR, OFF_ESR, OFF_EXCL_ACTIVE_PTR,
-    OFF_FAR, OFF_L1_EPOCH, OFF_L1_PTR, OFF_L1_RX_BASE, OFF_LSE_SLOT, OFF_NZCV, OFF_PC, OFF_RSB,
-    OFF_RSB_TOP, OFF_SP, OFF_SPSR, OFF_T1_HITS, OFF_TLB_MASKS, OFF_TLB_TABLES, OFF_TPIDR_EL0,
-    OFF_TPIDR_EL1, OFF_TPIDRRO_EL0, OFF_TTBR0, OFF_TTBR1, OFF_V0, OFF_VBAR, OFF_X0,
-    detect_const_or_adr_fusion, fence_absorbed_ahead, insn_preserves_clean_store_buf,
+    FLAG_USER, OFF_BANKED_SP0, OFF_BOARD_PTR, OFF_BOARD_TLB_EPOCH, OFF_COUNTDOWN,
+    OFF_CPU_CODE_EPOCH, OFF_CPU_IRQ, OFF_CPU_PENDING_TLB_ACK, OFF_CPU_TLB_EPOCH, OFF_DAIF, OFF_ELR,
+    OFF_ESR, OFF_EXCL_ACTIVE_PTR, OFF_FAR, OFF_L1_EPOCH, OFF_L1_PTR, OFF_L1_RX_BASE, OFF_LSE_SLOT,
+    OFF_NZCV, OFF_PC, OFF_RAM_CODE_EPOCH_PTR, OFF_RSB, OFF_RSB_TOP, OFF_SP, OFF_SPSR, OFF_T1_HITS,
+    OFF_TLB_MASKS, OFF_TLB_TABLES, OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0, OFF_TTBR0,
+    OFF_TTBR1, OFF_V0, OFF_VBAR, OFF_X0, detect_const_or_adr_fusion, fence_absorbed_ahead,
+    insn_preserves_clean_store_buf,
 };
 use super::x64_asm::{Asm, Cc, Label, Reg};
 use super::{
-    EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_SP_ALIGN, L1_SLOTS, RSB_SLOTS, STATUS_SMC,
-    jit_cache_maint_slow, jit_crc, jit_ldp_slow, jit_link_direct, jit_link_direct_t1,
-    jit_load_slow, jit_patch_rsb_slot, jit_promote_t1, jit_store_slow, jit_stp_slow,
-    jit_write_ttbr,
+    EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_IRQ_YIELD, EXIT_SP_ALIGN, L1_SLOTS, RSB_SLOTS,
+    STATUS_SMC, jit_cache_maint_slow, jit_clock_now, jit_crc, jit_ldp_slow, jit_link_direct,
+    jit_link_direct_t1, jit_load_slow, jit_patch_rsb_slot, jit_promote_t1, jit_store_slow,
+    jit_stp_slow, jit_write_ttbr,
 };
 
 const T1_MAX_BLOCKS: usize = 16;
@@ -78,6 +80,7 @@ pub struct T1Trampolines {
     pub stp_miss: usize,
     pub cache_maint: usize,
     pub write_ttbr: usize,
+    pub clock_now: usize,
 }
 
 /// Offsets inside the permanent 4 KiB T1 trampoline buffer.
@@ -94,6 +97,7 @@ pub struct T1TrampOffsets {
     pub stp_miss_off: usize,
     pub cache_maint_off: usize,
     pub write_ttbr_off: usize,
+    pub clock_now_off: usize,
 }
 
 /// Generates all shared permanent T1/T2 trampolines into one compact buffer (<1.5 KiB).
@@ -376,6 +380,15 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     a.add_ri(true, Reg::Rsp, 8);
     a.ret();
 
+    // 9. `clock_now`: calls `jit_clock_now(board)` preserving T1 cached GPRs `r8..r11`.
+    let clock_now_off = a.pos();
+    emit_save_cache_regs(&mut a, 8);
+    a.mov_rm(true, Reg::Rdi, CPU_REG, OFF_BOARD_PTR);
+    a.mov_ri64(Reg::Rax, jit_clock_now as *const () as usize as u64);
+    a.call_reg(Reg::Rax);
+    emit_restore_cache_regs(&mut a, 8);
+    a.ret();
+
     let offsets = T1TrampOffsets {
         enter_t1_off,
         ret_off,
@@ -389,6 +402,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
         stp_miss_off,
         cache_maint_off,
         write_ttbr_off,
+        clock_now_off,
     };
     (a.finish().to_vec(), offsets)
 }
@@ -459,20 +473,23 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
             exclusive: false,
             ..
         }
-        | Insn::Barrier(BarrierKind::DmbLd | BarrierKind::DmbSt | BarrierKind::DmbFull) => true,
+        | Insn::Barrier(_) => true,
         Insn::Cas { pair: false, .. }
         | Insn::Atomic {
             op: AtomicOp::Add | AtomicOp::Swp | AtomicOp::Clr | AtomicOp::Set | AtomicOp::Eor,
             ..
         } => flags & FLAG_LSE != 0,
         Insn::Hint(h) => h != 1 && h != 2,
+        Insn::MsrImm {
+            op1: 3, op2: 6 | 7, ..
+        } => !user,
         Insn::System {
             read: true, key, ..
         } => match key {
             TPIDR_EL0 | TPIDRRO_EL0 | NZCV | DCZID_EL0 => true,
-            TPIDR_EL1 | CURRENT_EL | CTR_EL0 | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1
-            | VBAR_EL1 | TTBR0_EL1 | TTBR1_EL1 => !user,
-            CNTFRQ_EL0 => !user || (flags & FLAG_EL0_VCT != 0),
+            TPIDR_EL1 | DAIF | CURRENT_EL | CNTPCT_EL0 | CTR_EL0 | SPSR_EL1 | ELR_EL1 | ESR_EL1
+            | FAR_EL1 | VBAR_EL1 | TTBR0_EL1 | TTBR1_EL1 => !user,
+            CNTVCT_EL0 | CNTFRQ_EL0 => !user || (flags & FLAG_EL0_VCT != 0),
             SP_EL0 => !user && (flags & FLAG_SP_SEL != 0),
             _ => false,
         },
@@ -480,7 +497,7 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
             read: false, key, ..
         } => match key {
             TPIDR_EL0 | NZCV => true,
-            TPIDR_EL1 | TPIDRRO_EL0 | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1
+            TPIDR_EL1 | TPIDRRO_EL0 | DAIF | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1
             | TTBR0_EL1 | TTBR1_EL1 | DC_CVAC | DC_CVAU | DC_CIVAC | IC_IVAU => !user,
             SP_EL0 => !user && (flags & FLAG_SP_SEL != 0),
             _ => false,
@@ -579,7 +596,19 @@ fn discover_t1_region(
     shadow: bool,
 ) -> Option<T1Region> {
     let lifted = |insn: Insn| -> bool {
-        if shadow && matches!(insn, Insn::Cas { .. } | Insn::Atomic { .. }) {
+        if shadow
+            && matches!(
+                insn,
+                Insn::Cas { .. }
+                    | Insn::Atomic { .. }
+                    | Insn::Barrier(BarrierKind::Dsb | BarrierKind::Isb)
+                    | Insn::MsrImm { .. }
+                    | Insn::System {
+                        key: CNTVCT_EL0 | CNTPCT_EL0 | DAIF,
+                        ..
+                    }
+            )
+        {
             return false;
         }
         is_lifted(insn, flags)
@@ -1615,7 +1644,7 @@ impl T1Compiler {
                 let insn = insns[idx];
                 let terminated_here = env.emit_insn(insn, idx, retired_before, block_insns);
                 match insn {
-                    Insn::Barrier(BarrierKind::DmbFull)
+                    Insn::Barrier(BarrierKind::DmbFull | BarrierKind::Dsb)
                     | Insn::StoreExclusive {
                         pair: false,
                         exclusive: false,
@@ -1979,6 +2008,40 @@ impl T1Env<'_> {
     /// Emits alignment check, inline write-TLB probe (`host` -> `Reg::Rsi`),
     /// and asymmetric Dekker LSE entry (`lse_slot` -> `Reg::Rdi`), falling back
     /// to T0 on unaligned/TLB miss or any active `LDXR` holder.
+    /// Emits an inline TLB/code-epoch (and optional `pending_tlb_ack`) staleness
+    /// check for T1 `DSB`/`ISB`, exiting to T0 (`EXIT_FALLBACK`) on mismatch.
+    fn emit_sync_epochs(&mut self, idx: usize, retired_before: i64, check_pending: bool) {
+        let stale_lbl = self.push_cold_exit(idx, retired_before, EXIT_FALLBACK);
+        self.a.mov_rm(true, Reg::Rax, CPU_REG, OFF_CPU_TLB_EPOCH);
+        self.a.mov_rm(true, Reg::Rdx, CPU_REG, OFF_BOARD_PTR);
+        self.a.cmp_rm(true, Reg::Rax, Reg::Rdx, OFF_BOARD_TLB_EPOCH);
+        self.a.jcc(Cc::Ne, stale_lbl);
+        self.a.mov_rm(true, Reg::Rax, CPU_REG, OFF_CPU_CODE_EPOCH);
+        self.a
+            .mov_rm(true, Reg::Rcx, CPU_REG, OFF_RAM_CODE_EPOCH_PTR);
+        self.a.cmp_rm(true, Reg::Rax, Reg::Rcx, 0);
+        self.a.jcc(Cc::Ne, stale_lbl);
+        if check_pending {
+            self.a
+                .mov_rm(true, Reg::Rax, CPU_REG, OFF_CPU_PENDING_TLB_ACK);
+            self.a.test_rr(true, Reg::Rax, Reg::Rax);
+            self.a.jcc(Cc::Ne, stale_lbl);
+        }
+    }
+
+    /// Exits immediately at `idx + 1` with `EXIT_IRQ_YIELD` if `new_daif_reg`
+    /// has unmasked `I` (bit 1 == 0) while `cpu.irq != 0`.
+    fn emit_irq_unmask_exit(&mut self, new_daif_reg: Reg, idx: usize, retired_before: i64) {
+        let done_lbl = self.a.label();
+        self.a.test_ri(false, new_daif_reg, 2);
+        self.a.jcc(Cc::Ne, done_lbl);
+        self.a.movzx_rm8(Reg::Rcx, CPU_REG, OFF_CPU_IRQ);
+        self.a.test_rr(false, Reg::Rcx, Reg::Rcx);
+        let deliver_lbl = self.push_cold_exit(idx + 1, retired_before + 1, EXIT_IRQ_YIELD);
+        self.a.jcc(Cc::Ne, deliver_lbl);
+        self.a.bind(done_lbl);
+    }
+
     fn emit_lse_enter(&mut self, rn: u8, size: u8, idx: usize, retired_before: i64) {
         self.emit_base(rn, Reg::Rdx, idx, retired_before);
         let bytes = 1i64 << size;
@@ -3410,8 +3473,28 @@ impl T1Env<'_> {
                         self.store_buf_clean = true;
                     }
                 }
-                BarrierKind::Dsb | BarrierKind::Isb => unreachable!(),
+                BarrierKind::Dsb => {
+                    if !self.store_buf_clean {
+                        self.a.lock_add_rsp0();
+                    }
+                    self.store_buf_clean = true;
+                    self.emit_sync_epochs(idx, retired_before, true);
+                }
+                BarrierKind::Isb => {
+                    self.emit_sync_epochs(idx, retired_before, false);
+                }
             },
+            Insn::MsrImm { op1: 3, crm, op2 } => {
+                self.a.movzx_rm8(Reg::Rax, CPU_REG, OFF_DAIF);
+                if op2 == 6 {
+                    self.a.or_ri(false, Reg::Rax, crm as i32);
+                    self.a.mov_mr8(CPU_REG, OFF_DAIF, Reg::Rax);
+                } else {
+                    self.a.and_ri(false, Reg::Rax, (!(crm as i32)) & 0xff);
+                    self.a.mov_mr8(CPU_REG, OFF_DAIF, Reg::Rax);
+                    self.emit_irq_unmask_exit(Reg::Rax, idx, retired_before);
+                }
+            }
             Insn::LoadExclusive {
                 size,
                 pair: false,
@@ -3619,6 +3702,17 @@ impl T1Env<'_> {
                 self.a.mov_ri64(Reg::Rdx, EXIT_CONTINUE);
                 self.a.jmp(self.exit_lbl);
                 return true;
+            }
+            Insn::System {
+                read: false,
+                key: DAIF,
+                rt,
+            } => {
+                self.read_zr_into(rt, Reg::Rax, None);
+                self.a.shr_ri(false, Reg::Rax, 6);
+                self.a.and_ri(false, Reg::Rax, 15);
+                self.a.mov_mr8(CPU_REG, OFF_DAIF, Reg::Rax);
+                self.emit_irq_unmask_exit(Reg::Rax, idx, retired_before);
             }
             Insn::System { read, key, rt } => self.emit_move_sys(key, rt, !read),
             Insn::Hint(_) | Insn::Prefetch => {}
@@ -4482,6 +4576,16 @@ impl T1Env<'_> {
             }
             CNTFRQ_EL0 => {
                 self.a.mov_ri64(Reg::Rax, TIMER_HZ);
+                self.write_zr(rt, Reg::Rax);
+            }
+            CNTVCT_EL0 | CNTPCT_EL0 => {
+                self.a.mov_ri64(Reg::Rax, self.tramp.clock_now as u64);
+                self.a.call_reg(Reg::Rax);
+                self.write_zr(rt, Reg::Rax);
+            }
+            DAIF => {
+                self.a.movzx_rm8(Reg::Rax, CPU_REG, OFF_DAIF);
+                self.a.shl_ri(false, Reg::Rax, 6);
                 self.write_zr(rt, Reg::Rax);
             }
             DCZID_EL0 => {
