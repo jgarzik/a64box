@@ -479,8 +479,8 @@ pub(super) fn decode_lifted(word: u32) -> Option<SimdOp> {
                 0b01000 => same_width && u,
                 // SHL, SLI
                 0b01010 => same_width,
-                // SHRN (non-rounding, non-saturating)
-                0b10000 => !scalar && !u && size < 3,
+                // SHRN / RSHRN (non-saturating)
+                0b10000 | 0b10001 => !scalar && !u && size < 3,
                 // SSHLL, USHLL
                 0b10100 => !scalar && size < 3,
                 _ => false,
@@ -508,10 +508,21 @@ pub(super) fn decode_lifted(word: u32) -> Option<SimdOp> {
                     return None;
                 }
                 let opcode = bits(word, 12, 4) as u8;
-                // ADDL(0), ADDW(1), SUBL(2), SUBW(3), SMLAL/UMLAL(8), SMLSL/UMLSL(10), SMULL/UMULL(12).
+                // ADDL(0), ADDW(1), SUBL(2), SUBW(3), ADDHN/RADDHN(4), SABAL/UABAL(5),
+                // SUBHN/RSUBHN(6), SABDL/UABDL(7), SMLAL/UMLAL(8), SMLSL/UMLSL(10), SMULL/UMULL(12).
                 if !matches!(
                     opcode,
-                    0b0000 | 0b0001 | 0b0010 | 0b0011 | 0b1000 | 0b1010 | 0b1100
+                    0b0000
+                        | 0b0001
+                        | 0b0010
+                        | 0b0011
+                        | 0b0100
+                        | 0b0101
+                        | 0b0110
+                        | 0b0111
+                        | 0b1000
+                        | 0b1010
+                        | 0b1100
                 ) {
                     return None;
                 }
@@ -541,6 +552,8 @@ pub(super) fn decode_lifted(word: u32) -> Option<SimdOp> {
                         };
                         size < container
                     }
+                    // SADDLP / UADDLP (00010) and SADALP / UADALP (00110)
+                    0b00010 | 0b00110 => !scalar && size < 3,
                     // CNT (u=0, size=0) and NOT (u=1, size=0)
                     0b00101 if !scalar => size == 0,
                     // CMGT/CMGE/CMEQ/CMLE/CMLT #0, ABS, NEG
@@ -670,9 +683,11 @@ pub(super) fn decode_lifted(word: u32) -> Option<SimdOp> {
                 let ok = match opcode {
                     // CMGT/CMHI(00110), CMGE/CMHS(00111), ADD/SUB(10000), CMTST/CMEQ(10001)
                     0b00110 | 0b00111 | 0b10000 | 0b10001 => !scalar || size == 3,
-                    // SMAX/UMAX(01100), SMIN/UMIN(01101), MLA/MLS(10010),
+                    // SHADD/UHADD(00000), SRHADD/URHADD(00010), SMAX/UMAX(01100),
+                    // SMIN/UMIN(01101), SABD/UABD(01110), SABA/UABA(01111), MLA/MLS(10010),
                     // SMAXP/UMAXP(10100), SMINP/UMINP(10101)
-                    0b01100 | 0b01101 | 0b10010 | 0b10100 | 0b10101 => !scalar && size < 3,
+                    0b00000 | 0b00010 | 0b01100 | 0b01101 | 0b01110 | 0b01111 | 0b10010
+                    | 0b10100 | 0b10101 => !scalar && size < 3,
                     // MUL (u=0 only; u=1 is PMUL)
                     0b10011 => !scalar && !u && size < 3,
                     // ADDP
@@ -806,8 +821,8 @@ pub(super) fn scan_simd_regs(op: SimdOp, read: &mut RegMask, write: &mut RegMask
         } => {
             read.add_vec(rn);
             read.add_vec(rm);
-            if opcode == 0b10010 {
-                // MLA / MLS accumulate into rd.
+            if matches!(opcode, 0b01111 | 0b10010) {
+                // SABA / UABA / MLA / MLS accumulate into rd.
                 read.add_vec(rd);
             }
             write.add_vec(rd);
@@ -816,8 +831,8 @@ pub(super) fn scan_simd_regs(op: SimdOp, read: &mut RegMask, write: &mut RegMask
             q, opcode, rd, rn, ..
         } => {
             read.add_vec(rn);
-            if opcode == 0b10010 && q {
-                // XTN2 preserves low 64 bits of rd.
+            if opcode == 0b00110 || (opcode == 0b10010 && q) {
+                // SADALP/UADALP accumulate into rd; XTN2 preserves low 64 bits of rd.
                 read.add_vec(rd);
             }
             write.add_vec(rd);
@@ -878,7 +893,7 @@ pub(super) fn scan_simd_regs(op: SimdOp, read: &mut RegMask, write: &mut RegMask
             read.add_vec(rn);
             let reads_rd = matches!(opcode, 0b00010 | 0b01000)
                 || (opcode == 0b01010 && u)
-                || (opcode == 0b10000 && q);
+                || (matches!(opcode, 0b10000 | 0b10001) && q);
             if reads_rd {
                 read.add_vec(rd);
             }
@@ -904,12 +919,20 @@ pub(super) fn scan_simd_regs(op: SimdOp, read: &mut RegMask, write: &mut RegMask
             write.add_vec(rd);
         }
         SimdOp::Int3Diff {
-            opcode, rd, rn, rm, ..
+            q,
+            opcode,
+            rd,
+            rn,
+            rm,
+            ..
         } => {
             read.add_vec(rn);
             read.add_vec(rm);
-            if matches!(opcode, 0b1000 | 0b1010) {
-                // SMLAL/UMLAL/SMLSL/UMLSL accumulate into rd.
+            if matches!(opcode, 0b0101 | 0b1000 | 0b1010)
+                || (matches!(opcode, 0b0100 | 0b0110) && q)
+            {
+                // SABAL/UABAL/SMLAL/UMLAL/SMLSL/UMLSL accumulate into rd;
+                // ADDHN2/RADDHN2/SUBHN2/RSUBHN2 preserve low 64 bits of rd.
                 read.add_vec(rd);
             }
             write.add_vec(rd);
@@ -1299,6 +1322,22 @@ impl LiftEnv<'_, '_> {
                 let av = self.vcast(a, ty);
                 let bv = self.vcast(b, ty);
                 let res = match opcode {
+                    // SHADD / UHADD: (a & b) + ((a ^ b) >> 1) (exact, overflow-free)
+                    0b00000 => {
+                        let width = 8u32 << size;
+                        let and = self.b.ins().band(av, bv);
+                        let xor = self.b.ins().bxor(av, bv);
+                        let half = self.emit_vec_shr(xor, ty, width, 1, u);
+                        self.b.ins().iadd(and, half)
+                    }
+                    // SRHADD / URHADD: (a | b) - ((a ^ b) >> 1) (exact, overflow-free)
+                    0b00010 => {
+                        let width = 8u32 << size;
+                        let or = self.b.ins().bor(av, bv);
+                        let xor = self.b.ins().bxor(av, bv);
+                        let half = self.emit_vec_shr(xor, ty, width, 1, u);
+                        self.b.ins().isub(or, half)
+                    }
                     // CMGT / CMHI
                     0b00110 => {
                         let cc = if u {
@@ -1331,6 +1370,22 @@ impl LiftEnv<'_, '_> {
                             self.b.ins().umin(av, bv)
                         } else {
                             self.b.ins().smin(av, bv)
+                        }
+                    }
+                    // SABD / UABD (01110) and SABA / UABA (01111)
+                    0b01110 | 0b01111 => {
+                        let (mx, mn) = if u {
+                            (self.b.ins().umax(av, bv), self.b.ins().umin(av, bv))
+                        } else {
+                            (self.b.ins().smax(av, bv), self.b.ins().smin(av, bv))
+                        };
+                        let diff = self.b.ins().isub(mx, mn);
+                        if opcode == 0b01111 {
+                            let d = self.get_vec(rd);
+                            let dv = self.vcast(d, ty);
+                            self.b.ins().iadd(dv, diff)
+                        } else {
+                            diff
                         }
                     }
                     // ADD / SUB
@@ -1405,6 +1460,23 @@ impl LiftEnv<'_, '_> {
                         };
                         let mask = rev_mask(size, container);
                         let r = self.vshuffle(a, a, mask);
+                        self.finish_q(r, q)
+                    }
+                    // SADDLP / UADDLP (00010) and SADALP / UADALP (00110)
+                    0b00010 | 0b00110 => {
+                        let wide_ty = vec_type(size + 1);
+                        let ev_bytes = self.vshuffle(a, a, permute_mask(size, true, 0b001));
+                        let od_bytes = self.vshuffle(a, a, permute_mask(size, true, 0b101));
+                        let ew = self.widen_half(ev_bytes, ty, u, false);
+                        let ow = self.widen_half(od_bytes, ty, u, false);
+                        let sum = self.b.ins().iadd(ew, ow);
+                        let r = if opcode == 0b00110 {
+                            let d = self.get_vec(rd);
+                            let dv = self.vcast(d, wide_ty);
+                            self.b.ins().iadd(dv, sum)
+                        } else {
+                            sum
+                        };
                         self.finish_q(r, q)
                     }
                     // CNT / NOT
@@ -1652,10 +1724,17 @@ impl LiftEnv<'_, '_> {
                         };
                         self.finish_q(r, q && !scalar)
                     }
-                    // SHRN / SHRN2
-                    0b10000 => {
+                    // SHRN / SHRN2 (10000) and RSHRN / RSHRN2 (10001)
+                    0b10000 | 0b10001 => {
                         let wide_ty = vec_type(size + 1);
-                        let av = self.vcast(a, wide_ty);
+                        let mut av = self.vcast(a, wide_ty);
+                        if opcode == 0b10001 {
+                            let round = self.vconst_u128(
+                                wide_ty,
+                                splat_lane_mask(size + 1, 1u64 << (right - 1)),
+                            );
+                            av = self.b.ins().iadd(av, round);
+                        }
                         let sh = self.b.ins().iconst(I32, right as i64);
                         let shifted = self.b.ins().ushr(av, sh);
                         let mask = xtn_mask(size);
@@ -1797,6 +1876,29 @@ impl LiftEnv<'_, '_> {
                 let wide_ty = vec_type(size + 1);
                 let a = self.get_vec(rn);
                 let b = self.get_vec(rm);
+                // Narrowing high-half add/sub: ADDHN/RADDHN (0100), SUBHN/RSUBHN (0110)
+                if matches!(opcode, 0b0100 | 0b0110) {
+                    let av = self.vcast(a, wide_ty);
+                    let bv = self.vcast(b, wide_ty);
+                    let mut sum = if opcode == 0b0100 {
+                        self.b.ins().iadd(av, bv)
+                    } else {
+                        self.b.ins().isub(av, bv)
+                    };
+                    let width = 8u32 << size;
+                    if u {
+                        let round = self
+                            .vconst_u128(wide_ty, splat_lane_mask(size + 1, 1u64 << (width - 1)));
+                        sum = self.b.ins().iadd(sum, round);
+                    }
+                    let sh = self.b.ins().iconst(I32, width as i64);
+                    let hi = self.b.ins().ushr(sum, sh);
+                    let mask = xtn_mask(size);
+                    let narrow = self.vshuffle(hi, hi, mask);
+                    let out = self.emit_narrowed(rd, narrow, q);
+                    self.set_vec(rd, out);
+                    return;
+                }
                 let bw = self.widen_half(b, narrow_ty, u, q);
                 let r = match opcode {
                     // ADDW / SUBW: `a` is already wide
@@ -1815,6 +1917,26 @@ impl LiftEnv<'_, '_> {
                             self.b.ins().iadd(aw, bw)
                         } else {
                             self.b.ins().isub(aw, bw)
+                        }
+                    }
+                    // SABAL/UABAL (0101), SABDL/UABDL (0111)
+                    0b0101 | 0b0111 => {
+                        let aw = self.widen_half(a, narrow_ty, u, q);
+                        let diff = self.b.ins().isub(aw, bw);
+                        let abs = if size + 1 < 3 {
+                            self.b.ins().iabs(diff)
+                        } else {
+                            let s63 = self.b.ins().iconst(I32, 63);
+                            let sign = self.b.ins().sshr(diff, s63);
+                            let x = self.b.ins().bxor(diff, sign);
+                            self.b.ins().isub(x, sign)
+                        };
+                        if opcode == 0b0101 {
+                            let d = self.get_vec(rd);
+                            let dv = self.vcast(d, wide_ty);
+                            self.b.ins().iadd(dv, abs)
+                        } else {
+                            abs
                         }
                     }
                     // SMULL/UMULL (12), SMLAL/UMLAL (8), SMLSL/UMLSL (10)

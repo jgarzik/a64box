@@ -335,7 +335,11 @@ Current T2 architecture:
   `CodeSync` shootdowns while preserving exact SMC coherence.
 - **Native AdvSIMD (NEON) & guarded IEEE-754 FP lifting (`simd_lift.rs`).**
   Hot integer AdvSIMD operations (bitwise/ternary select, arithmetic,
-  min/max, pairwise/across reductions, widening 3-diff, shifts, permutes,
+  halving adds `SHADD`/`UHADD`/`SRHADD`/`URHADD`, absolute difference &
+  accumulate `SABD`/`UABD`/`SABA`/`UABA`/`SABDL`/`UABDL`/`SABAL`/`UABAL`,
+  min/max, pairwise/long/across reductions including `SADDLP`/`UADDLP`/
+  `SADALP`/`UADALP`, widening & high-narrow 3-diff including `ADDHN`/
+  `RADDHN`/`SUBHN`/`RSUBHN`, shifts including `RSHRN`, permutes,
   extracts, 1-register `TBL`/`TBX`, indexed multiply/MLA/MLS, and
   contiguous 1–4 register `LD1`/`ST1`/`LD1R`, 2-register interleaved
   `LD2`/`ST2`, and single-lane `LD1`/`ST1` with inline TLB-probe fast
