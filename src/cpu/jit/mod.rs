@@ -39,6 +39,11 @@ pub use t1::{T1Compiler, T1Trampolines, is_lifted as t1_is_lifted};
 /// unpatched initial bytes of an 8-byte-aligned direct-link jump slot.
 pub(super) const PATCH_NOP8: [u8; 8] = [0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00];
 
+/// Permanent 4 KiB shared T1/T2 trampoline page reserved at offset `0..4096`
+/// of `WxArena`, enabling 5-byte PC-relative `call rel32` / `jmp rel32` from
+/// every T1 block in both ping-pong halves.
+const TRAMP_BYTES: usize = 4096;
+
 /// Default W^X code cache size (384 MiB, split into two 192 MiB ping-pong halves
 /// for epoch-quiescent reclamation). Demand-paged via `memfd_create` so small
 /// guests only allocate what they emit.
@@ -432,7 +437,6 @@ struct AlignedEpoch(AtomicU64);
 struct JitInner {
     ram: Arc<Ram>,
     arena: WxArena,
-    _t1_tramp_arena: WxArena,
     t1_tramp: T1Trampolines,
     half_len: usize,
     arena_state: Mutex<ArenaState>,
@@ -489,6 +493,7 @@ impl JitInner {
         page_epoch: u64,
         ic_all_epoch: u64,
         machine_code: &[u8],
+        tramp_relocs: &[(usize, u16)],
         tier: u8,
         promotable: bool,
     ) -> Option<(JitFn, u8)> {
@@ -511,7 +516,8 @@ impl JitInner {
                 return Some((unsafe { existing.func(rx_base) }, existing.tier()));
             }
         }
-        let half_end = (st.active_half + 1) * self.half_len;
+        let mut half_base = TRAMP_BYTES + st.active_half * self.half_len;
+        let half_end = half_base + self.half_len;
         let mut aligned = (st.cursor + 15) & !15;
         let mut end = aligned.checked_add(machine_code.len())?;
         if end > half_end {
@@ -525,22 +531,27 @@ impl JitInner {
             }
             st.active_half ^= 1;
             st.reclaims += 1;
-            aligned = st.active_half * self.half_len;
+            half_base = TRAMP_BYTES + st.active_half * self.half_len;
+            aligned = half_base;
             end = aligned + machine_code.len();
             self.reclaim_epoch.0.fetch_add(1, Ordering::Release);
         }
         // SAFETY: `[aligned .. end)` lies exclusively in the quiescent active half
         // under `self.arena_state`.
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                machine_code.as_ptr(),
-                self.arena.rw.as_ptr().add(aligned),
-                machine_code.len(),
-            );
+            let dst = self.arena.rw.as_ptr().add(aligned);
+            std::ptr::copy_nonoverlapping(machine_code.as_ptr(), dst, machine_code.len());
+            for &(pos, target_off) in tramp_relocs {
+                debug_assert!((target_off as usize) < TRAMP_BYTES);
+                debug_assert!(pos + 4 <= machine_code.len());
+                let next_off = aligned + pos + 4;
+                let rel = i32::try_from((target_off as isize) - (next_off as isize))
+                    .expect("trampoline target out of rel32 range");
+                std::ptr::copy_nonoverlapping(rel.to_le_bytes().as_ptr(), dst.add(pos), 4);
+            }
         }
         st.cursor = end;
-        self.used_bytes
-            .store(end - st.active_half * self.half_len, Ordering::Relaxed);
+        self.used_bytes.store(end - half_base, Ordering::Relaxed);
         std::sync::atomic::fence(Ordering::Release);
         // SAFETY: `rx + aligned` aliases the just-written x86-64 function in the
         // `PROT_READ | PROT_EXEC` mapping and matches the `JitFn` SysV ABI.
@@ -630,6 +641,7 @@ impl JitInner {
                                 job.page_epoch,
                                 job.ic_all_epoch,
                                 &code_buf,
+                                &[],
                                 2,
                                 false,
                             );
@@ -681,27 +693,29 @@ impl JitCache {
     }
 
     pub fn with_capacity(ram: Arc<Ram>, vcpus: usize, bytes: usize) -> std::io::Result<Self> {
-        let len = bytes.max(64 * 1024) & !8191;
+        let half_len = (bytes.max(64 * 1024) & !8191) / 2;
+        let len = TRAMP_BYTES + 2 * half_len;
         assert!(
             len <= (ENTRY_OFF_MASK as usize) + 1,
             "JIT arena capacity {len} exceeds 1 GiB Entry offset range"
         );
-        let half_len = len / 2;
-        let tramp_arena = WxArena::new(4096)?;
+        let arena = WxArena::new(len)?;
         let (tramp_code, offs) = t1::build_shared_trampolines();
-        debug_assert!(tramp_code.len() <= 4096);
-        // SAFETY: `tramp_arena` is a freshly mapped 4 KiB dual-mapped RW/RX page
-        // that is never written again after this copy + Release fence.
+        assert!(
+            tramp_code.len() <= TRAMP_BYTES,
+            "shared T1 trampolines ({} B) exceed {} B page",
+            tramp_code.len(),
+            TRAMP_BYTES
+        );
+        // SAFETY: `[0 .. TRAMP_BYTES)` is permanently reserved at the base of
+        // `arena` and is never written again after this copy + Release fence.
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                tramp_code.as_ptr(),
-                tramp_arena.rw.as_ptr(),
-                tramp_code.len(),
-            );
+            std::ptr::copy_nonoverlapping(tramp_code.as_ptr(), arena.rw.as_ptr(), tramp_code.len());
         }
         std::sync::atomic::fence(Ordering::Release);
-        let tramp_base = tramp_arena.rx.as_ptr() as usize;
+        let tramp_base = arena.rx.as_ptr() as usize;
         let t1_tramp = T1Trampolines {
+            arena_rx_base: tramp_base,
             enter_t1: tramp_base + offs.enter_t1_off,
             epilogue: tramp_base,
             epilogue_ret: tramp_base + offs.ret_off,
@@ -724,12 +738,11 @@ impl JitCache {
         Ok(Self {
             inner: Arc::new(JitInner {
                 ram,
-                arena: WxArena::new(len)?,
-                _t1_tramp_arena: tramp_arena,
+                arena,
                 t1_tramp,
                 half_len,
                 arena_state: Mutex::new(ArenaState {
-                    cursor: 0,
+                    cursor: TRAMP_BYTES,
                     active_half: 0,
                     reclaims: 0,
                 }),
@@ -908,6 +921,7 @@ impl JitCache {
         page_epoch: u64,
         ic_all_epoch: u64,
         machine_code: &[u8],
+        tramp_relocs: &[(usize, u16)],
         tier: u8,
         promotable: bool,
     ) -> Option<(JitFn, u8)> {
@@ -918,6 +932,7 @@ impl JitCache {
             page_epoch,
             ic_all_epoch,
             machine_code,
+            tramp_relocs,
             tier,
             promotable,
         )
@@ -941,6 +956,7 @@ impl JitCache {
             page_epoch,
             ic_all_epoch,
             machine_code,
+            &[],
             tier,
             false,
         )
@@ -959,10 +975,17 @@ impl JitCache {
         let Some(target_off) = target_rx_addr.checked_sub(rx_base) else {
             return false;
         };
-        if (patch_off & 7) != 0 || patch_off + 8 > len || target_off >= len {
+        if patch_off < TRAMP_BYTES
+            || target_off < TRAMP_BYTES
+            || (patch_off & 7) != 0
+            || patch_off + 8 > len
+            || target_off >= len
+        {
             return false;
         }
-        if (patch_off / self.inner.half_len) != (target_off / self.inner.half_len) {
+        if ((patch_off - TRAMP_BYTES) / self.inner.half_len)
+            != ((target_off - TRAMP_BYTES) / self.inner.half_len)
+        {
             return false;
         }
         let Ok(rel32) = i32::try_from((target_off as isize) - (patch_off as isize + 5)) else {
@@ -991,10 +1014,17 @@ impl JitCache {
             return false;
         };
         let target_off = (target_rx_off & !ENTRY_TIER2_BIT) as usize;
-        if (slot_off & 3) != 0 || slot_off + 4 > len || target_off >= len {
+        if slot_off < TRAMP_BYTES
+            || target_off < TRAMP_BYTES
+            || (slot_off & 3) != 0
+            || slot_off + 4 > len
+            || target_off >= len
+        {
             return false;
         }
-        if (slot_off / self.inner.half_len) != (target_off / self.inner.half_len) {
+        if ((slot_off - TRAMP_BYTES) / self.inner.half_len)
+            != ((target_off - TRAMP_BYTES) / self.inner.half_len)
+        {
             return false;
         }
         // SAFETY: `slot_off` is 4-byte aligned and in-bounds of `arena.rw`; the
@@ -3820,7 +3850,7 @@ mod tests {
             .publish(0x4000_0008, 0, pfn, pe, ic, &PATCH_NOP8)
             .unwrap() as usize;
         assert!(
-            !jit.try_patch_direct_jump(f2, rx_base + half_len),
+            !jit.try_patch_direct_jump(f2, rx_base + TRAMP_BYTES + half_len),
             "cross-half patch must be refused"
         );
 
@@ -5003,11 +5033,11 @@ mod tests {
         // Publish two T1 return continuations: one pure-scalar (non-promotable), one promotable.
         let (t1_scalar, _) = board
             .jit
-            .publish_tier_promotable(0x4000_0040, 0, pfn, pe, ic, &[0xc3], 1, false)
+            .publish_tier_promotable(0x4000_0040, 0, pfn, pe, ic, &[0xc3], &[], 1, false)
             .unwrap();
         let (t1_promotable, _) = board
             .jit
-            .publish_tier_promotable(0x4000_0080, 0, pfn, pe, ic, &[0xc3], 1, true)
+            .publish_tier_promotable(0x4000_0080, 0, pfn, pe, ic, &[0xc3], &[], 1, true)
             .unwrap();
 
         let meta_t2 = 2u64 << 8;
@@ -5939,5 +5969,111 @@ mod tests {
             t1_excl.8, 0,
             "LSE slow trampolines with active excl holder must not trigger EXIT_FALLBACK"
         );
+    }
+
+    #[test]
+    fn wx_arena_pc_relative_trampolines_patch_in_both_halves_and_protect_tramp_page() {
+        use crate::cpu::decode::{Insn, decode};
+
+        // 1. Verify T1 blocks compiled against a real `JitCache` emit PC-relative
+        //    trampoline relocations and are strictly smaller than indirect-trampoline mode.
+        let ram = Arc::new(Ram::new(0x4000_0000, 64 * 1024).unwrap());
+        let jit = JitCache::with_capacity(Arc::clone(&ram), 1, 64 * 1024).unwrap();
+        let tramp = jit.t1_trampolines();
+        assert_eq!(tramp.arena_rx_base, jit.rx_base());
+        assert_eq!(tramp.epilogue, jit.rx_base());
+
+        let mut page = [Insn::Undefined; 1024];
+        page[0] = decode(0xf940_0020); // ldr x0, [x1]
+        page[1] = decode(0xf900_0020); // str x0, [x1]
+        page[2] = decode(0xd65f_03c0); // ret
+        let mut t1 = t1::T1Compiler::default();
+        let (rel_len, rel_count) = {
+            let (code, relocs, _) = t1
+                .compile_block_meta(&page, 0, 0, tramp, None)
+                .expect("T1 must compile load/store/ret");
+            (code.len(), relocs.len())
+        };
+        let mut indirect_tramp = tramp;
+        indirect_tramp.arena_rx_base = 0;
+        let indirect_len = t1
+            .compile_block(&page, 0, 0, indirect_tramp, None)
+            .expect("T1 indirect fallback")
+            .len();
+        assert!(
+            rel_count >= 4,
+            "expected >=4 PC-relative trampoline relocs (load_miss, store_miss, epilogue, epilogue_ret), got {rel_count}"
+        );
+        assert!(
+            rel_len < indirect_len,
+            "PC-relative trampolines ({rel_len} B) must be smaller than indirect ({indirect_len} B)"
+        );
+
+        // 2. Verify patching helpers refuse addresses inside the permanent trampoline page `[0..TRAMP_BYTES)`.
+        let rx_base = jit.rx_base();
+        assert!(!jit.try_patch_direct_jump(rx_base, rx_base + TRAMP_BYTES));
+        assert!(!jit.try_patch_direct_jump(rx_base + TRAMP_BYTES, rx_base));
+        assert!(!jit.try_patch_u32_slot(rx_base + 4, TRAMP_BYTES as u32));
+        assert!(!jit.try_patch_u32_slot(rx_base + TRAMP_BYTES + 4, 0));
+
+        // 3. Verify live execution across a ping-pong arena flip (both halves 0 and 1)
+        //    patches PC-relative trampolines to the right offset in both halves.
+        let (mut cpu, board) = crate::cpu::tests::machine();
+        let small_jit = JitCache::with_capacity(Arc::clone(&board.ram), 1, 64 * 1024).unwrap();
+        let pfn = board.ram.pfn(0x4000_0000).unwrap();
+        board.ram.mark_code_page(pfn);
+        let pe = board.ram.page_epoch(pfn);
+        let ic = board.ram.ic_all_epoch();
+        let small_tramp = small_jit.t1_trampolines();
+        let (code, relocs, _) = t1
+            .compile_block_meta(&page, 0, 0, small_tramp, None)
+            .unwrap();
+        let code_vec = code.to_vec();
+        let relocs_vec = relocs.to_vec();
+        // Publish repeatedly until the arena flips into half 1 (reclaims >= 1).
+        let mut f_half0 = None;
+        let mut f_half1 = None;
+        for i in 0..400u64 {
+            let pa = 0x4000_0000 + (i * 4) % 4096;
+            if let Some((f, _)) = small_jit.publish_tier_promotable(
+                pa,
+                0,
+                pfn,
+                pe,
+                ic,
+                &code_vec,
+                &relocs_vec,
+                1,
+                false,
+            ) {
+                let off = (f as usize) - small_jit.rx_base();
+                if off < TRAMP_BYTES + small_jit.inner.half_len {
+                    f_half0 = Some(f);
+                } else {
+                    f_half1 = Some(f);
+                    break;
+                }
+            }
+            small_jit.ack_reclaim(0, small_jit.reclaim_epoch());
+        }
+        assert!(f_half0.is_some(), "must publish into arena half 0");
+        assert!(
+            f_half1.is_some(),
+            "must flip and publish with patched PC-relative trampolines into arena half 1"
+        );
+        // Execute the block from half 1 via `enter_t1` to verify its patched rel32 jumps work.
+        cpu.pc = 0x4000_0000;
+        cpu.x[1] = 0x4001_0000;
+        cpu.x[30] = 0x4000_0100;
+        write_words(&board, 0x4001_0000, &[0xdead_beef, 0x1234_5678]);
+        cpu.jit.board_ptr = &board as *const Board as usize;
+        cpu.jit.l1.rx_base = small_jit.rx_base() as u64;
+        // SAFETY: `enter_t1` and `f_half1` live inside `small_jit`'s RX arena.
+        let enter_fn = unsafe { enter_t1_addr_to_fn(small_tramp.enter_t1) };
+        cpu.countdown = 100;
+        let exit_code = unsafe { enter_fn(&mut cpu, &board, f_half1.unwrap() as usize) };
+        assert_eq!(exit_code, EXIT_CONTINUE);
+        assert_eq!(cpu.x[0], 0x1234_5678_dead_beef);
+        assert_eq!(cpu.pc, 0x4000_0100);
     }
 }

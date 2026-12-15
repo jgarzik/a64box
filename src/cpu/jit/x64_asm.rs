@@ -96,6 +96,8 @@ pub struct Asm {
     buf: Vec<u8>,
     labels: Vec<Option<usize>>,
     fixups: Vec<(usize, Label)>,
+    short_fixups: Vec<(usize, Label)>,
+    tramp_relocs: Vec<(usize, u16)>,
 }
 
 impl Asm {
@@ -104,6 +106,8 @@ impl Asm {
             buf: Vec::with_capacity(bytes),
             labels: Vec::with_capacity(32),
             fixups: Vec::with_capacity(32),
+            short_fixups: Vec::with_capacity(16),
+            tramp_relocs: Vec::with_capacity(16),
         }
     }
 
@@ -111,6 +115,15 @@ impl Asm {
         self.buf.clear();
         self.labels.clear();
         self.fixups.clear();
+        self.short_fixups.clear();
+        self.tramp_relocs.clear();
+    }
+
+    /// Recorded `(disp32_pos, tramp_offset)` pairs for direct PC-relative
+    /// trampoline `call`/`jmp` instructions patched at arena publish time.
+    #[inline]
+    pub fn tramp_relocs(&self) -> &[(usize, u16)] {
+        &self.tramp_relocs
     }
 
     #[inline]
@@ -131,8 +144,13 @@ impl Asm {
         self.labels[label.0] = Some(self.buf.len());
     }
 
-    /// Resolves all recorded `rel32` branch fixups and returns the machine code.
+    /// Resolves all recorded `rel32` and `rel8` branch fixups and returns the machine code.
     pub fn finish(&mut self) -> &[u8] {
+        self.finish_with_relocs().0
+    }
+
+    /// Resolves all recorded branch fixups and returns `(code, tramp_relocs)`.
+    pub fn finish_with_relocs(&mut self) -> (&[u8], &[(usize, u16)]) {
         for &(patch_pos, label) in &self.fixups {
             let target = self.labels[label.0].expect("unbound label in T1 asm");
             let next_rip = patch_pos + 4;
@@ -141,7 +159,15 @@ impl Asm {
             self.buf[patch_pos..patch_pos + 4].copy_from_slice(&rel.to_le_bytes());
         }
         self.fixups.clear();
-        &self.buf
+        for &(patch_pos, label) in &self.short_fixups {
+            let target = self.labels[label.0].expect("unbound short label in T1 asm");
+            let next_rip = patch_pos + 1;
+            let disp = (target as isize) - (next_rip as isize);
+            let rel = i8::try_from(disp).expect("T1 short branch target out of rel8 range");
+            self.buf[patch_pos] = rel as u8;
+        }
+        self.short_fixups.clear();
+        (&self.buf, &self.tramp_relocs)
     }
 
     #[inline]
@@ -412,6 +438,14 @@ impl Asm {
     }
 
     pub fn jmp(&mut self, label: Label) {
+        if let Some(target) = self.labels[label.0] {
+            let disp = (target as isize) - ((self.buf.len() + 2) as isize);
+            if let Ok(rel8) = i8::try_from(disp) {
+                self.u8(0xeb);
+                self.u8(rel8 as u8);
+                return;
+            }
+        }
         self.u8(0xe9);
         let pos = self.buf.len();
         self.i32(0);
@@ -419,11 +453,65 @@ impl Asm {
     }
 
     pub fn jcc(&mut self, cc: Cc, label: Label) {
+        if let Some(target) = self.labels[label.0] {
+            let disp = (target as isize) - ((self.buf.len() + 2) as isize);
+            if let Ok(rel8) = i8::try_from(disp) {
+                self.u8(0x70 | (cc as u8));
+                self.u8(rel8 as u8);
+                return;
+            }
+        }
         self.u8(0x0f);
         self.u8(0x80 | (cc as u8));
         let pos = self.buf.len();
         self.i32(0);
         self.fixups.push((pos, label));
+    }
+
+    /// 2-byte short unconditional jump (`eb rel8`) for provably near targets.
+    pub fn jmp_short(&mut self, label: Label) {
+        self.u8(0xeb);
+        if let Some(target) = self.labels[label.0] {
+            let disp = (target as isize) - ((self.buf.len() + 1) as isize);
+            let rel8 = i8::try_from(disp).expect("T1 short jmp out of rel8 range");
+            self.u8(rel8 as u8);
+        } else {
+            let pos = self.buf.len();
+            self.u8(0);
+            self.short_fixups.push((pos, label));
+        }
+    }
+
+    /// 2-byte short conditional jump (`7x rel8`) for provably near targets.
+    pub fn jcc_short(&mut self, cc: Cc, label: Label) {
+        self.u8(0x70 | (cc as u8));
+        if let Some(target) = self.labels[label.0] {
+            let disp = (target as isize) - ((self.buf.len() + 1) as isize);
+            let rel8 = i8::try_from(disp).expect("T1 short jcc out of rel8 range");
+            self.u8(rel8 as u8);
+        } else {
+            let pos = self.buf.len();
+            self.u8(0);
+            self.short_fixups.push((pos, label));
+        }
+    }
+
+    /// 5-byte direct PC-relative `call rel32` to offset `tramp_off` in the
+    /// shared trampoline page at the base of `WxArena`, patched at publish time.
+    pub fn call_tramp(&mut self, tramp_off: u16) {
+        self.u8(0xe8);
+        let pos = self.buf.len();
+        self.i32(0);
+        self.tramp_relocs.push((pos, tramp_off));
+    }
+
+    /// 5-byte direct PC-relative `jmp rel32` to offset `tramp_off` in the
+    /// shared trampoline page at the base of `WxArena`, patched at publish time.
+    pub fn jmp_tramp(&mut self, tramp_off: u16) {
+        self.u8(0xe9);
+        let pos = self.buf.len();
+        self.i32(0);
+        self.tramp_relocs.push((pos, tramp_off));
     }
 
     pub fn jmp_reg(&mut self, target: Reg) {
@@ -1077,13 +1165,25 @@ mod tests {
         a.bind(done);
         a.ret();
         let code = a.finish();
-        // top=0: je +6 (target=12, next_rip=6 -> disp=6), nop (1), jmp -12 (next_rip=12 -> -12)
+        // top=0: je +3 (target=9, next_rip=6 -> disp=3), nop (1), short jmp -9 (eb f7, next_rip=9 -> -9)
         assert_eq!(code[0..2], [0x0f, 0x84]);
-        assert_eq!(i32::from_le_bytes(code[2..6].try_into().unwrap()), 6);
+        assert_eq!(i32::from_le_bytes(code[2..6].try_into().unwrap()), 3);
         assert_eq!(code[6], 0x90);
-        assert_eq!(code[7], 0xe9);
-        assert_eq!(i32::from_le_bytes(code[8..12].try_into().unwrap()), -12);
-        assert_eq!(code[12], 0xc3);
+        assert_eq!(code[7..9], [0xeb, (-9i8) as u8]);
+        assert_eq!(code[9], 0xc3);
+
+        // Verify explicit short forward branches and PC-relative trampoline relocs.
+        a.clear();
+        let skip = a.label();
+        a.jcc_short(Cc::Ne, skip);
+        a.call_tramp(0x120);
+        a.bind(skip);
+        a.jmp_tramp(0);
+        let code2 = a.finish();
+        assert_eq!(code2[0..2], [0x75, 5]); // jne +5 (over 5-byte call rel32)
+        assert_eq!(code2[2], 0xe8);
+        assert_eq!(code2[7], 0xe9);
+        assert_eq!(a.tramp_relocs(), &[(3, 0x120), (8, 0)]);
     }
 
     #[test]

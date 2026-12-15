@@ -67,6 +67,9 @@ const CACHE_REGS: [Reg; MAX_CACHE_SLOTS] = [Reg::R8, Reg::R9, Reg::R10, Reg::R11
 /// Shared permanent T1 trampoline entry addresses (allocated once per `JitCache`).
 #[derive(Clone, Copy, Default)]
 pub struct T1Trampolines {
+    /// Non-zero when the trampoline page resides at offset `0..4096` of `WxArena`,
+    /// enabling 5-byte PC-relative `call rel32` / `jmp rel32` from all T1 blocks.
+    pub arena_rx_base: usize,
     pub enter_t1: usize,
     pub epilogue: usize,
     pub epilogue_ret: usize,
@@ -1601,11 +1604,12 @@ impl T1Compiler {
         promote_slot: Option<usize>,
     ) -> Option<&[u8]> {
         self.compile_block_meta(insns, start_idx, flags, tramp, promote_slot)
-            .map(|(code, _)| code)
+            .map(|(code, _, _)| code)
     }
 
-    /// Compiles a T1 region and also reports whether it emitted a T1 -> T2
-    /// promotion counter (`promotable`).
+    /// Compiles a T1 region and returns `(machine_code, tramp_relocs, promotable)`,
+    /// where `promotable` is `true` iff it emitted a T1 -> T2 promotion counter.
+    #[allow(clippy::type_complexity)]
     pub fn compile_block_meta(
         &mut self,
         insns: &[Insn; 1024],
@@ -1613,7 +1617,7 @@ impl T1Compiler {
         flags: u8,
         tramp: T1Trampolines,
         promote_slot: Option<usize>,
-    ) -> Option<(&[u8], bool)> {
+    ) -> Option<(&[u8], &[(usize, u16)], bool)> {
         let region = discover_t1_region(insns, start_idx, flags, self.shadow)?;
 
         self.asm.clear();
@@ -1782,7 +1786,8 @@ impl T1Compiler {
         env.emit_epilogue_jump();
         env.emit_rsb_data_slots();
 
-        Some((self.asm.finish(), self.last_needs_t2))
+        let (code, relocs) = self.asm.finish_with_relocs();
+        Some((code, relocs, self.last_needs_t2))
     }
 }
 
@@ -1854,6 +1859,32 @@ impl T1Env<'_> {
         }
     }
 
+    /// Emits a 5-byte direct PC-relative `call rel32` when trampolines live at
+    /// `WxArena` offset `0..4096`, falling back to indirect `mov+call` in tests.
+    fn emit_call_tramp(&mut self, addr: usize, scratch: Reg) {
+        if self.tramp.arena_rx_base != 0 {
+            let off = u16::try_from(addr - self.tramp.arena_rx_base)
+                .expect("T1 trampoline offset exceeds 4 KiB page");
+            self.a.call_tramp(off);
+        } else {
+            self.a.mov_ri64(scratch, addr as u64);
+            self.a.call_reg(scratch);
+        }
+    }
+
+    /// Emits a 5-byte direct PC-relative `jmp rel32` when trampolines live at
+    /// `WxArena` offset `0..4096`, falling back to indirect `mov+jmp` in tests.
+    fn emit_jmp_tramp(&mut self, addr: usize, scratch: Reg) {
+        if self.tramp.arena_rx_base != 0 {
+            let off = u16::try_from(addr - self.tramp.arena_rx_base)
+                .expect("T1 trampoline offset exceeds 4 KiB page");
+            self.a.jmp_tramp(off);
+        } else {
+            self.a.mov_ri64(scratch, addr as u64);
+            self.a.jmp_reg(scratch);
+        }
+    }
+
     /// Tiny jump into the permanent shared epilogue trampoline.
     fn emit_epilogue_jump(&mut self) {
         self.a.bind(self.exit_lbl);
@@ -1867,14 +1898,12 @@ impl T1Env<'_> {
             return;
         }
         self.a.mov_ri32(Reg::Rsi, self.flags as u32);
-        self.a.mov_ri64(Reg::Rdi, self.tramp.epilogue as u64);
-        self.a.jmp_reg(Reg::Rdi);
+        self.emit_jmp_tramp(self.tramp.epilogue, Reg::Rdi);
 
         if self.has_ret {
             self.a.bind(self.ret_exit_lbl);
             self.a.mov_ri32(Reg::Rsi, self.flags as u32);
-            self.a.mov_ri64(Reg::Rdi, self.tramp.epilogue_ret as u64);
-            self.a.jmp_reg(Reg::Rdi);
+            self.emit_jmp_tramp(self.tramp.epilogue_ret, Reg::Rdi);
         }
     }
 
@@ -3859,8 +3888,7 @@ impl T1Env<'_> {
             } => {
                 self.read_zr_into(rt, Reg::Rdx, None);
                 self.a.mov_ri32(Reg::Rcx, 1);
-                self.a.mov_ri64(Reg::Rax, self.tramp.cache_maint as u64);
-                self.a.call_reg(Reg::Rax);
+                self.emit_call_tramp(self.tramp.cache_maint, Reg::Rax);
                 let non_ok = self.a.label();
                 self.a.test_rr(true, Reg::Rax, Reg::Rax);
                 self.a.jcc(Cc::Ne, non_ok);
@@ -3880,8 +3908,7 @@ impl T1Env<'_> {
                 self.cache.flush_dirty(self.a);
                 self.cache.clear();
                 self.a.mov_ri32(Reg::Rdx, (key & 1) as u32);
-                self.a.mov_ri64(Reg::Rax, self.tramp.write_ttbr as u64);
-                self.a.call_reg(Reg::Rax);
+                self.emit_call_tramp(self.tramp.write_ttbr, Reg::Rax);
                 // Chain through JitL1 at `pc + 4` using the updated ASID slot / epoch.
                 self.emit_insn_pc(Reg::Rax, idx + 1);
                 self.a.mov_ri64(Reg::Rcx, block_insns as u64);
@@ -4765,8 +4792,7 @@ impl T1Env<'_> {
                 self.write_zr(rt, Reg::Rax);
             }
             CNTVCT_EL0 | CNTPCT_EL0 => {
-                self.a.mov_ri64(Reg::Rax, self.tramp.clock_now as u64);
-                self.a.call_reg(Reg::Rax);
+                self.emit_call_tramp(self.tramp.clock_now, Reg::Rax);
                 self.write_zr(rt, Reg::Rax);
             }
             DAIF => {
@@ -4885,8 +4911,7 @@ impl T1Env<'_> {
                     cache,
                 } => {
                     self.a.bind(lbl);
-                    self.a.mov_ri64(Reg::Rax, self.tramp.sync_tlb as u64);
-                    self.a.call_reg(Reg::Rax);
+                    self.emit_call_tramp(self.tramp.sync_tlb, Reg::Rax);
                     self.a.test_rr(true, Reg::Rax, Reg::Rax);
                     self.a.jcc(Cc::E, merge);
                     cache.emit_flush_snapshot(self.a);
@@ -4906,8 +4931,7 @@ impl T1Env<'_> {
                     self.a.bind(lbl);
                     cache.emit_flush_snapshot(self.a);
                     self.a.mov_ri32(Reg::Rcx, size as u32);
-                    self.a.mov_ri64(Reg::Rdi, self.tramp.stlr_miss as u64);
-                    self.a.call_reg(Reg::Rdi);
+                    self.emit_call_tramp(self.tramp.stlr_miss, Reg::Rdi);
                     self.emit_store_tramp_epilogue(merge, idx, retired_before, WritebackKind::None);
                 }
                 ColdStub::LseCasMiss {
@@ -4924,7 +4948,7 @@ impl T1Env<'_> {
                     self.a.bind(clear_lbl);
                     let skip = self.a.label();
                     self.a.test_rr(true, Reg::Rdi, Reg::Rdi);
-                    self.a.jcc(Cc::E, skip);
+                    self.a.jcc_short(Cc::E, skip);
                     self.a.mov_mi64_zero(Reg::Rdi, 0);
                     self.a.bind(skip);
                     self.a.bind(miss_lbl);
@@ -4940,17 +4964,16 @@ impl T1Env<'_> {
                         self.a.mov_rm(true, Reg::Rsi, CPU_REG, gpr_off(rt));
                     }
                     self.a.mov_ri32(Reg::Rcx, size as u32);
-                    self.a.mov_ri64(Reg::Rdi, self.tramp.lse_cas_miss as u64);
-                    self.a.call_reg(Reg::Rdi);
+                    self.emit_call_tramp(self.tramp.lse_cas_miss, Reg::Rdi);
                     let non_ok = self.a.label();
                     self.a.test_rr(true, Reg::Rax, Reg::Rax);
-                    self.a.jcc(Cc::Ne, non_ok);
+                    self.a.jcc_short(Cc::Ne, non_ok);
                     self.a.mov_rr(true, Reg::Rax, Reg::Rcx);
                     self.a.jmp(merge);
                     self.a.bind(non_ok);
                     let smc_lbl = self.a.label();
                     self.a.cmp_ri(false, Reg::Rax, STATUS_SMC as i32);
-                    self.a.jcc(Cc::E, smc_lbl);
+                    self.a.jcc_short(Cc::E, smc_lbl);
                     self.emit_insn_pc(Reg::Rax, idx);
                     self.a.mov_ri32(Reg::Rcx, (retired_before + 1) as u32);
                     self.a.mov_ri32(Reg::Rdx, EXIT_FAULT as u32);
@@ -4978,7 +5001,7 @@ impl T1Env<'_> {
                     self.a.bind(clear_lbl);
                     let skip = self.a.label();
                     self.a.test_rr(true, Reg::Rdi, Reg::Rdi);
-                    self.a.jcc(Cc::E, skip);
+                    self.a.jcc_short(Cc::E, skip);
                     self.a.mov_mi64_zero(Reg::Rdi, 0);
                     self.a.bind(skip);
                     self.a.bind(miss_lbl);
@@ -4989,17 +5012,16 @@ impl T1Env<'_> {
                         self.a.mov_rm(true, Reg::Rax, CPU_REG, gpr_off(rs));
                     }
                     self.a.mov_ri32(Reg::Rcx, packed);
-                    self.a.mov_ri64(Reg::Rdi, self.tramp.lse_rmw_miss as u64);
-                    self.a.call_reg(Reg::Rdi);
+                    self.emit_call_tramp(self.tramp.lse_rmw_miss, Reg::Rdi);
                     let non_ok = self.a.label();
                     self.a.test_rr(true, Reg::Rax, Reg::Rax);
-                    self.a.jcc(Cc::Ne, non_ok);
+                    self.a.jcc_short(Cc::Ne, non_ok);
                     self.a.mov_rr(true, Reg::Rax, Reg::Rcx);
                     self.a.jmp(merge);
                     self.a.bind(non_ok);
                     let smc_lbl = self.a.label();
                     self.a.cmp_ri(false, Reg::Rax, STATUS_SMC as i32);
-                    self.a.jcc(Cc::E, smc_lbl);
+                    self.a.jcc_short(Cc::E, smc_lbl);
                     self.emit_insn_pc(Reg::Rax, idx);
                     self.a.mov_ri32(Reg::Rcx, (retired_before + 1) as u32);
                     self.a.mov_ri32(Reg::Rdx, EXIT_FAULT as u32);
@@ -5016,8 +5038,7 @@ impl T1Env<'_> {
                 ColdStub::Promote { lbl, ret_lbl } => {
                     self.a.bind(lbl);
                     self.a.mov_ri32(Reg::Rcx, self.flags as u32);
-                    self.a.mov_ri64(Reg::Rax, self.tramp.promote as u64);
-                    self.a.call_reg(Reg::Rax);
+                    self.emit_call_tramp(self.tramp.promote, Reg::Rax);
                     self.a.jmp(ret_lbl);
                 }
                 ColdStub::CacheMaintMiss {
@@ -5029,8 +5050,7 @@ impl T1Env<'_> {
                 } => {
                     self.a.bind(lbl);
                     self.a.mov_ri32(Reg::Rcx, 0);
-                    self.a.mov_ri64(Reg::Rax, self.tramp.cache_maint as u64);
-                    self.a.call_reg(Reg::Rax);
+                    self.emit_call_tramp(self.tramp.cache_maint, Reg::Rax);
                     self.a.test_rr(true, Reg::Rax, Reg::Rax);
                     self.a.jcc(Cc::E, merge);
                     cache.emit_flush_snapshot(self.a);
@@ -5049,7 +5069,7 @@ impl T1Env<'_> {
                     cache.emit_flush_snapshot(self.a);
                     let smc_lbl = self.a.label();
                     self.a.cmp_ri(false, Reg::Rax, STATUS_SMC as i32);
-                    self.a.jcc(Cc::E, smc_lbl);
+                    self.a.jcc_short(Cc::E, smc_lbl);
                     self.emit_insn_pc(Reg::Rax, idx);
                     self.a.mov_ri32(Reg::Rcx, (retired_before + 1) as u32);
                     self.a.mov_ri32(Reg::Rdx, EXIT_FAULT as u32);
@@ -5073,11 +5093,10 @@ impl T1Env<'_> {
                     cache.emit_flush_snapshot(self.a);
                     self.a.mov_ri32(Reg::Rcx, bytes);
                     self.a.mov_ri32(Reg::Rsi, user as u32);
-                    self.a.mov_ri64(Reg::Rax, self.tramp.load_miss as u64);
-                    self.a.call_reg(Reg::Rax);
+                    self.emit_call_tramp(self.tramp.load_miss, Reg::Rax);
                     let fault_lbl = self.a.label();
                     self.a.test_rr(true, Reg::Rax, Reg::Rax);
-                    self.a.jcc(Cc::Ne, fault_lbl);
+                    self.a.jcc_short(Cc::Ne, fault_lbl);
                     self.a.mov_rr(true, Reg::Rax, Reg::Rcx);
                     self.a.jmp(merge);
                     self.a.bind(fault_lbl);
@@ -5100,8 +5119,7 @@ impl T1Env<'_> {
                     cache.emit_flush_snapshot(self.a);
                     self.a.mov_ri32(Reg::Rcx, bytes);
                     self.a.mov_ri32(Reg::Rsi, user as u32);
-                    self.a.mov_ri64(Reg::Rdi, self.tramp.store_miss as u64);
-                    self.a.call_reg(Reg::Rdi);
+                    self.emit_call_tramp(self.tramp.store_miss, Reg::Rdi);
                     self.emit_store_tramp_epilogue(merge, idx, retired_before, wb);
                 }
                 ColdStub::LoadPairMiss {
@@ -5119,11 +5137,10 @@ impl T1Env<'_> {
                     self.a.mov_ri32(Reg::Rcx, size as u32);
                     self.a.mov_ri32(Reg::Rax, signed as u32);
                     self.a.mov_ri32(Reg::Rsi, user as u32);
-                    self.a.mov_ri64(Reg::Rdi, self.tramp.ldp_miss as u64);
-                    self.a.call_reg(Reg::Rdi);
+                    self.emit_call_tramp(self.tramp.ldp_miss, Reg::Rdi);
                     let fault_lbl = self.a.label();
                     self.a.test_rr(true, Reg::Rax, Reg::Rax);
-                    self.a.jcc(Cc::Ne, fault_lbl);
+                    self.a.jcc_short(Cc::Ne, fault_lbl);
                     self.a.mov_rr(true, Reg::Rax, Reg::Rcx);
                     self.a.mov_rr(true, Reg::Rcx, Reg::Rsi);
                     self.a.jmp(merge);
@@ -5147,8 +5164,7 @@ impl T1Env<'_> {
                     cache.emit_flush_snapshot(self.a);
                     self.a
                         .mov_ri32(Reg::Rcx, (size as u32) | ((user as u32) << 8));
-                    self.a.mov_ri64(Reg::Rdi, self.tramp.stp_miss as u64);
-                    self.a.call_reg(Reg::Rdi);
+                    self.emit_call_tramp(self.tramp.stp_miss, Reg::Rdi);
                     self.emit_store_tramp_epilogue(merge, idx, retired_before, wb);
                 }
                 ColdStub::DirectExit {
@@ -5160,7 +5176,7 @@ impl T1Env<'_> {
                     let cd_zero_lbl = self.a.label();
                     let patch_lbl = self.a.label();
                     self.a.sub_ri(false, COUNTDOWN_REG, block_insns as i32);
-                    self.a.jcc(Cc::Le, cd_zero_lbl);
+                    self.a.jcc_short(Cc::Le, cd_zero_lbl);
 
                     // Fast path (`countdown > 0`): update `ENTRY_PC_REG` in-place and
                     // execute the 8B-aligned patchable `JMP rel32` staying in the T1 frame!
@@ -5174,8 +5190,7 @@ impl T1Env<'_> {
                     self.a.nop8();
                     self.a.lea_rip(Reg::Rdx, patch_lbl);
                     self.a.mov_ri32(Reg::Rcx, (1u32 << 8) | (self.flags as u32));
-                    self.a.mov_ri64(Reg::Rax, self.tramp.link_direct_t1 as u64);
-                    self.a.jmp_reg(Reg::Rax);
+                    self.emit_jmp_tramp(self.tramp.link_direct_t1, Reg::Rax);
 
                     self.a.bind(cd_zero_lbl);
                     self.emit_insn_pc(Reg::Rax, target_idx);
@@ -5192,8 +5207,7 @@ impl T1Env<'_> {
                     // `rdx` already holds `ret_va`; `rsb_patch` preserves `rdx` and returns `rax`.
                     self.a.lea_rip(Reg::Rcx, slot_lbl);
                     self.a.mov_ri32(Reg::R8, (1u32 << 8) | (self.flags as u32));
-                    self.a.mov_ri64(Reg::Rdi, self.tramp.rsb_patch as u64);
-                    self.a.call_reg(Reg::Rdi);
+                    self.emit_call_tramp(self.tramp.rsb_patch, Reg::Rdi);
                     self.a.mov_rr(false, Reg::Rcx, Reg::Rax);
                     self.a.jmp(merge);
                 }
@@ -5230,11 +5244,10 @@ impl T1Env<'_> {
                             T1MemRunOp::Load { size, data, rt } => {
                                 self.a.mov_ri32(Reg::Rcx, 1u32 << size);
                                 self.a.mov_ri32(Reg::Rsi, user as u32);
-                                self.a.mov_ri64(Reg::Rax, self.tramp.load_miss as u64);
-                                self.a.call_reg(Reg::Rax);
+                                self.emit_call_tramp(self.tramp.load_miss, Reg::Rax);
                                 let fault_lbl = self.a.label();
                                 self.a.test_rr(true, Reg::Rax, Reg::Rax);
-                                self.a.jcc(Cc::Ne, fault_lbl);
+                                self.a.jcc_short(Cc::Ne, fault_lbl);
                                 // `rcx` holds loaded value; sign-extend if needed and store to `Cpu`.
                                 match (data, size) {
                                     (Data::Sign64, 0) => self.a.movsx_rr8(true, Reg::Rcx, Reg::Rcx),
@@ -5255,7 +5268,7 @@ impl T1Env<'_> {
                                     self.a.mov_mr(true, CPU_REG, gpr_off(rt), Reg::Rcx);
                                 }
                                 let next_lbl = self.a.label();
-                                self.a.jmp(next_lbl);
+                                self.a.jmp_short(next_lbl);
                                 self.a.bind(fault_lbl);
                                 self.emit_insn_pc(Reg::Rax, cur_idx);
                                 self.a.mov_ri32(Reg::Rcx, (cur_ret + 1) as u32);
@@ -5272,11 +5285,10 @@ impl T1Env<'_> {
                                 self.a.mov_ri32(Reg::Rcx, size as u32);
                                 self.a.mov_ri32(Reg::Rax, signed as u32);
                                 self.a.mov_ri32(Reg::Rsi, user as u32);
-                                self.a.mov_ri64(Reg::Rdi, self.tramp.ldp_miss as u64);
-                                self.a.call_reg(Reg::Rdi);
+                                self.emit_call_tramp(self.tramp.ldp_miss, Reg::Rdi);
                                 let fault_lbl = self.a.label();
                                 self.a.test_rr(true, Reg::Rax, Reg::Rax);
-                                self.a.jcc(Cc::Ne, fault_lbl);
+                                self.a.jcc_short(Cc::Ne, fault_lbl);
                                 if rt < 31 {
                                     self.a.mov_mr(true, CPU_REG, gpr_off(rt), Reg::Rcx);
                                 }
@@ -5284,7 +5296,7 @@ impl T1Env<'_> {
                                     self.a.mov_mr(true, CPU_REG, gpr_off(rt2), Reg::Rsi);
                                 }
                                 let next_lbl = self.a.label();
-                                self.a.jmp(next_lbl);
+                                self.a.jmp_short(next_lbl);
                                 self.a.bind(fault_lbl);
                                 self.emit_insn_pc(Reg::Rax, cur_idx);
                                 self.a.mov_ri32(Reg::Rcx, (cur_ret + 1) as u32);
@@ -5300,8 +5312,7 @@ impl T1Env<'_> {
                                 }
                                 self.a.mov_ri32(Reg::Rcx, 1u32 << size);
                                 self.a.mov_ri32(Reg::Rsi, user as u32);
-                                self.a.mov_ri64(Reg::Rdi, self.tramp.store_miss as u64);
-                                self.a.call_reg(Reg::Rdi);
+                                self.emit_call_tramp(self.tramp.store_miss, Reg::Rdi);
                                 let next_lbl = self.a.label();
                                 self.emit_store_tramp_epilogue(next_lbl, cur_idx, cur_ret, item_wb);
                                 self.a.bind(next_lbl);
@@ -5319,8 +5330,7 @@ impl T1Env<'_> {
                                 }
                                 self.a
                                     .mov_ri32(Reg::Rcx, (size as u32) | ((user as u32) << 8));
-                                self.a.mov_ri64(Reg::Rdi, self.tramp.stp_miss as u64);
-                                self.a.call_reg(Reg::Rdi);
+                                self.emit_call_tramp(self.tramp.stp_miss, Reg::Rdi);
                                 let next_lbl = self.a.label();
                                 self.emit_store_tramp_epilogue(next_lbl, cur_idx, cur_ret, item_wb);
                                 self.a.bind(next_lbl);
@@ -5376,7 +5386,7 @@ impl T1Env<'_> {
         self.a.test_rr(true, Reg::Rax, Reg::Rax);
         self.a.jcc(Cc::E, merge);
         self.a.cmp_ri(false, Reg::Rax, STATUS_SMC as i32);
-        self.a.jcc(Cc::E, smc_lbl);
+        self.a.jcc_short(Cc::E, smc_lbl);
 
         self.a.bind(fault_lbl);
         self.emit_insn_pc(Reg::Rax, idx);
