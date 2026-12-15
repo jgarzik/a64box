@@ -4627,4 +4627,34 @@ mod tests {
         };
         assert_eq!(run(JitMode::T1Sync), run(JitMode::Off));
     }
+
+    #[test]
+    fn t1_exact_fit_self_loop_preserves_regs_and_handles_countdown_yield() {
+        // Tight exact-fit self-loop (4 distinct GPRs <= 5 slots) iterating 5,000 times
+        // so it crosses multiple `POLL_INTERVAL` countdown yields on the backedge,
+        // exercising zero-spill backedge residency and yield/exit flush fidelity.
+        let program = [
+            0x8b02_0021, // loop: add x1, x1, x2
+            0x9100_0442, //       add x2, x2, #1
+            0xd100_0463, //       sub x3, x3, #1
+            0xb5ff_ffa3, //       cbnz x3, loop (-12)
+            0xd2b0_8000, // movz x0, #0x8400, lsl #16 (PSCI_SYSTEM_OFF)
+            0xf280_0100, // movk x0, #8
+            0xd400_0002, // hvc #0
+        ];
+        let run = |mode: JitMode| -> [u64; 31] {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.x[1] = 0;
+            cpu.x[2] = 1;
+            cpu.x[3] = 5_000;
+            write_words(&board, 0x4000_0000, &program);
+            cpu.run(&board);
+            cpu.x
+        };
+        let t0 = run(JitMode::Off);
+        let t1 = run(JitMode::T1Sync);
+        assert_eq!(t1, t0);
+        assert_eq!(t1[1], 5_000 * 5_001 / 2);
+    }
 }

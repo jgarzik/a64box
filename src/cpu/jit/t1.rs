@@ -804,6 +804,43 @@ fn next_read_distances(
 
 const EMPTY_SLOT: u8 = u8::MAX;
 
+/// Returns `Some((used_mask, written_mask))` when `blk` is a tight self-loop
+/// whose distinct GPRs fit completely inside `cap` cache slots (and has no `Crc`).
+fn exact_fit_self_loop(insns: &[Insn; 1024], blk: T1Block, cap: usize) -> Option<(u32, u32)> {
+    let last_idx = blk.end - 1;
+    let offset = match insns[last_idx] {
+        Insn::Branch {
+            link: false,
+            offset,
+        }
+        | Insn::BranchCond { offset, .. }
+        | Insn::CompareBranch { offset, .. }
+        | Insn::TestBranch { offset, .. } => offset,
+        _ => return None,
+    };
+    if page_target_idx(last_idx, offset) != Some(blk.start) {
+        return None;
+    }
+    let mut used = 0u32;
+    let mut written = 0u32;
+    for &insn in &insns[blk.start..blk.end] {
+        if matches!(
+            insn,
+            Insn::Binary {
+                op: Binary::Crc { .. },
+                ..
+            }
+        ) {
+            return None;
+        }
+        let (r, w) = insn_gpr_rw(insn);
+        used |= r | w;
+        written |= w;
+    }
+    let distinct = used.count_ones() as usize;
+    (distinct > 0 && distinct <= cap).then_some((used, written))
+}
+
 #[derive(Clone, Copy)]
 struct CacheSlot {
     guest: u8,
@@ -1371,13 +1408,14 @@ impl T1Compiler {
             blk_labels[i] = (b.start, self.asm.label());
         }
 
+        let cap = if self.shadow { 4 } else { MAX_CACHE_SLOTS };
         let ret_exit_lbl = self.asm.label();
         let mut env = T1Env {
             shadow: self.shadow,
             a: &mut self.asm,
             stubs: &mut self.stubs,
             insns,
-            cache: RegCache::with_cap(if self.shadow { 4 } else { MAX_CACHE_SLOTS }),
+            cache: RegCache::with_cap(cap),
             blk_start: start_idx,
             blk_len: 0,
             has_liveness: false,
@@ -1395,6 +1433,7 @@ impl T1Compiler {
             n_rsb_slots: 0,
             blk_labels,
             n_blks: region.len,
+            self_loop_lbl: None,
             tramp,
         };
 
@@ -1416,9 +1455,28 @@ impl T1Compiler {
             env.blk_start = blk.start;
             let blk_len = blk.end - blk.start;
             env.blk_len = blk_len;
-            // Short blocks (`<= 3` insns) rarely fill all 5 GPR cache slots;
+            env.self_loop_lbl = None;
+            if let Some((used, written)) = exact_fit_self_loop(insns, blk, cap) {
+                let mut slot = 0usize;
+                let mut m = used;
+                while m != 0 {
+                    let g = m.trailing_zeros() as u8;
+                    m &= m - 1;
+                    env.a.mov_rm(true, CACHE_REGS[slot], CPU_REG, gpr_off(g));
+                    env.cache.slots[slot] = CacheSlot {
+                        guest: g,
+                        dirty: (written & (1u32 << g)) != 0,
+                        age: 0,
+                    };
+                    slot += 1;
+                }
+                let body_lbl = env.a.label();
+                env.a.bind(body_lbl);
+                env.self_loop_lbl = Some(body_lbl);
+            }
+            // Short blocks (`<= 3` insns) and exact-fit self-loops never evict;
             // only pay for the O(blk_len) reverse liveness pass on longer blocks.
-            env.has_liveness = blk_len > 3;
+            env.has_liveness = blk_len > 3 && env.self_loop_lbl.is_none();
             if env.has_liveness {
                 let mut live = 0u32;
                 for rel in (0..blk_len).rev() {
@@ -1495,6 +1553,7 @@ struct T1Env<'a> {
     n_rsb_slots: usize,
     blk_labels: [(usize, Label); T1_MAX_BLOCKS],
     n_blks: usize,
+    self_loop_lbl: Option<Label>,
     tramp: T1Trampolines,
 }
 
@@ -1937,8 +1996,14 @@ impl T1Env<'_> {
         if !taken_kills {
             self.emit_pack_eflags(kind);
         }
-        self.cache.flush_dirty(self.a);
-        self.emit_branch_edge(br_idx, offset, block_insns);
+        if let Some(self_lbl) = self.self_loop_lbl
+            && page_target_idx(br_idx, offset) == Some(self.blk_start)
+        {
+            self.emit_self_loop_backedge(self_lbl, block_insns);
+        } else {
+            self.cache.flush_dirty(self.a);
+            self.emit_branch_edge(br_idx, offset, block_insns);
+        }
 
         Some(2)
     }
@@ -2253,6 +2318,16 @@ impl T1Env<'_> {
             block_insns,
         });
         true
+    }
+
+    fn emit_self_loop_backedge(&mut self, self_lbl: Label, block_insns: i64) {
+        self.a.sub_ri(false, COUNTDOWN_REG, block_insns as i32);
+        self.a.jcc(Cc::G, self_lbl);
+        self.cache.emit_flush_snapshot(self.a);
+        self.emit_insn_pc(Reg::Rax, self.blk_start);
+        self.a.mov_ri64(Reg::Rcx, 0);
+        self.a.mov_ri64(Reg::Rdx, EXIT_CONTINUE);
+        self.a.jmp(self.exit_lbl);
     }
 
     fn emit_edge_to(
@@ -3034,6 +3109,10 @@ impl T1Env<'_> {
                     self.a.mov_ri64(Reg::Rcx, block_insns as u64);
                     self.a.mov_ri64(Reg::Rdx, EXIT_CONTINUE);
                     self.a.jmp(self.exit_lbl);
+                } else if let Some(self_lbl) = self.self_loop_lbl
+                    && page_target_idx(idx, offset) == Some(self.blk_start)
+                {
+                    self.emit_self_loop_backedge(self_lbl, block_insns);
                 } else {
                     self.cache.flush_dirty(self.a);
                     self.emit_branch_edge(idx, offset, block_insns);
@@ -3068,10 +3147,29 @@ impl T1Env<'_> {
                 return true;
             }
             Insn::BranchCond { offset, cond } => {
-                self.cache.flush_dirty(self.a);
                 if (cond & 15) >= 14 {
-                    self.emit_branch_edge(idx, offset, block_insns);
+                    if let Some(self_lbl) = self.self_loop_lbl
+                        && page_target_idx(idx, offset) == Some(self.blk_start)
+                    {
+                        self.emit_self_loop_backedge(self_lbl, block_insns);
+                    } else {
+                        self.cache.flush_dirty(self.a);
+                        self.emit_branch_edge(idx, offset, block_insns);
+                    }
+                } else if let Some(self_lbl) = self.self_loop_lbl
+                    && page_target_idx(idx, offset) == Some(self.blk_start)
+                {
+                    let taken_lbl = self.a.label();
+                    self.emit_nzcv_jcc(cond, false, taken_lbl);
+                    let saved_cache = self.cache;
+                    self.cache.flush_dirty(self.a);
+                    let fall = (idx + 1 < 1024).then_some(idx + 1);
+                    self.emit_edge_to(idx, fall, idx + 1, block_insns);
+                    self.a.bind(taken_lbl);
+                    self.cache = saved_cache;
+                    self.emit_self_loop_backedge(self_lbl, block_insns);
                 } else {
+                    self.cache.flush_dirty(self.a);
                     let taken_lbl = self.a.label();
                     self.emit_nzcv_jcc(cond, false, taken_lbl);
                     let fall = (idx + 1 < 1024).then_some(idx + 1);
@@ -3088,14 +3186,29 @@ impl T1Env<'_> {
                 offset,
             } => {
                 let (_, r_rt) = self.read_zr_reg(rt, Reg::Rax, 0);
-                self.cache.flush_dirty(self.a);
-                let taken_lbl = self.a.label();
-                self.a.test_rr(wide, r_rt, r_rt);
-                self.a.jcc(if nonzero { Cc::Ne } else { Cc::E }, taken_lbl);
-                let fall = (idx + 1 < 1024).then_some(idx + 1);
-                self.emit_edge_to(idx, fall, idx + 1, block_insns);
-                self.a.bind(taken_lbl);
-                self.emit_branch_edge(idx, offset, block_insns);
+                if let Some(self_lbl) = self.self_loop_lbl
+                    && page_target_idx(idx, offset) == Some(self.blk_start)
+                {
+                    let taken_lbl = self.a.label();
+                    self.a.test_rr(wide, r_rt, r_rt);
+                    self.a.jcc(if nonzero { Cc::Ne } else { Cc::E }, taken_lbl);
+                    let saved_cache = self.cache;
+                    self.cache.flush_dirty(self.a);
+                    let fall = (idx + 1 < 1024).then_some(idx + 1);
+                    self.emit_edge_to(idx, fall, idx + 1, block_insns);
+                    self.a.bind(taken_lbl);
+                    self.cache = saved_cache;
+                    self.emit_self_loop_backedge(self_lbl, block_insns);
+                } else {
+                    self.cache.flush_dirty(self.a);
+                    let taken_lbl = self.a.label();
+                    self.a.test_rr(wide, r_rt, r_rt);
+                    self.a.jcc(if nonzero { Cc::Ne } else { Cc::E }, taken_lbl);
+                    let fall = (idx + 1 < 1024).then_some(idx + 1);
+                    self.emit_edge_to(idx, fall, idx + 1, block_insns);
+                    self.a.bind(taken_lbl);
+                    self.emit_branch_edge(idx, offset, block_insns);
+                }
                 return true;
             }
             Insn::TestBranch {
@@ -3105,14 +3218,29 @@ impl T1Env<'_> {
                 offset,
             } => {
                 let (_, r_rt) = self.read_zr_reg(rt, Reg::Rax, 0);
-                self.cache.flush_dirty(self.a);
-                let taken_lbl = self.a.label();
-                self.a.bt_ri(bit >= 32, r_rt, bit);
-                self.a.jcc(if nonzero { Cc::B } else { Cc::Ae }, taken_lbl);
-                let fall = (idx + 1 < 1024).then_some(idx + 1);
-                self.emit_edge_to(idx, fall, idx + 1, block_insns);
-                self.a.bind(taken_lbl);
-                self.emit_branch_edge(idx, offset, block_insns);
+                if let Some(self_lbl) = self.self_loop_lbl
+                    && page_target_idx(idx, offset) == Some(self.blk_start)
+                {
+                    let taken_lbl = self.a.label();
+                    self.a.bt_ri(bit >= 32, r_rt, bit);
+                    self.a.jcc(if nonzero { Cc::B } else { Cc::Ae }, taken_lbl);
+                    let saved_cache = self.cache;
+                    self.cache.flush_dirty(self.a);
+                    let fall = (idx + 1 < 1024).then_some(idx + 1);
+                    self.emit_edge_to(idx, fall, idx + 1, block_insns);
+                    self.a.bind(taken_lbl);
+                    self.cache = saved_cache;
+                    self.emit_self_loop_backedge(self_lbl, block_insns);
+                } else {
+                    self.cache.flush_dirty(self.a);
+                    let taken_lbl = self.a.label();
+                    self.a.bt_ri(bit >= 32, r_rt, bit);
+                    self.a.jcc(if nonzero { Cc::B } else { Cc::Ae }, taken_lbl);
+                    let fall = (idx + 1 < 1024).then_some(idx + 1);
+                    self.emit_edge_to(idx, fall, idx + 1, block_insns);
+                    self.a.bind(taken_lbl);
+                    self.emit_branch_edge(idx, offset, block_insns);
+                }
                 return true;
             }
             Insn::Barrier(kind) => match kind {
