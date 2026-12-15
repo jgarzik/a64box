@@ -1408,6 +1408,43 @@ impl Cpu {
         }
     }
 
+    /// Aligned exclusive load (`LDXR`/`LDAXR`/`LDXP`/`LDAXP`), returning
+    /// `(value, pa, excl_epoch)` sampled consistently against the per-granule
+    /// exclusive version monitor so intervening ABA writes invalidate `STXR`.
+    #[inline]
+    pub fn atomic_load_exclusive(
+        &mut self,
+        board: &Board,
+        va: u64,
+        bytes: usize,
+        user: bool,
+    ) -> Result<(u128, u64, u64), Fault> {
+        debug_assert!(matches!(bytes, 1 | 2 | 4 | 8 | 16) && va.is_multiple_of(bytes as u64));
+        let host = if let Some(host) = self.tlb.lookup(va, Access::Read, user) {
+            Ok(host)
+        } else {
+            self.resolve(va, Access::Read, user)?
+        };
+        match host {
+            Ok(host) => {
+                let pa = self.ram.pa_of_host_ptr(host);
+                loop {
+                    let epoch = self.ram.excl_epoch(pa);
+                    // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
+                    let value = unsafe { atomic_load_ram(host, bytes) };
+                    if self.ram.excl_epoch(pa) == epoch {
+                        return Ok((value, pa, epoch));
+                    }
+                }
+            }
+            Err(pa) => {
+                let epoch = self.ram.excl_epoch(pa);
+                let value = self.load_slow(board, va, bytes, user)?;
+                Ok((value, pa, epoch))
+            }
+        }
+    }
+
     /// Aligned atomic release store (`bytes` in 1,2,4,8).
     #[inline]
     pub fn atomic_store_release(
@@ -1420,14 +1457,20 @@ impl Cpu {
     ) -> Result<(), Fault> {
         debug_assert!(matches!(bytes, 1 | 2 | 4 | 8) && va.is_multiple_of(bytes as u64));
         if let Some(host) = self.tlb.lookup(va, Access::Write, user) {
+            let pa = self.ram.pa_of_host_ptr(host);
+            let old_epoch = self.ram.excl_lock_any(pa);
             // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
             unsafe { atomic_store_ram(host, bytes, value) };
+            self.ram.excl_unlock_bump(pa, old_epoch);
             return Ok(());
         }
         match self.resolve(va, Access::Write, user)? {
             Ok(host) => {
+                let pa = self.ram.pa_of_host_ptr(host);
+                let old_epoch = self.ram.excl_lock_any(pa);
                 // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
                 unsafe { atomic_store_ram(host, bytes, value) };
+                self.ram.excl_unlock_bump(pa, old_epoch);
                 self.post_ram_write_invalidate(host);
                 Ok(())
             }
@@ -1435,16 +1478,17 @@ impl Cpu {
         }
     }
 
-    /// Aligned atomic compare-exchange (`bytes` in 1,2,4,8,16). When `expected_pa`
-    /// is `Some(pa)`, fails without modifying memory if `va` now maps elsewhere.
-    /// Returns `(succeeded, prior_value)`.
+    /// Aligned atomic compare-exchange (`bytes` in 1,2,4,8,16). When `exclusive`
+    /// is `Some((pa, epoch))` (`STXR`/`STXP`), fails without modifying memory if
+    /// `va` now maps elsewhere or if any intervening atomic write bumped the
+    /// 16-byte granule monitor (preventing ABA). Returns `(succeeded, prior_value)`.
     #[inline]
     pub fn atomic_cas(
         &mut self,
         board: &Board,
         va: u64,
         bytes: usize,
-        expected_pa: Option<u64>,
+        exclusive: Option<(u64, u64)>,
         expected: u128,
         new: u128,
     ) -> Result<(bool, u128), Fault> {
@@ -1457,22 +1501,42 @@ impl Cpu {
         };
         match host {
             Ok(host) => {
-                if expected_pa.is_some_and(|pa| pa != self.ram.pa_of_host_ptr(host)) {
-                    return Ok((false, expected));
+                let pa = self.ram.pa_of_host_ptr(host);
+                if let Some((want_pa, want_epoch)) = exclusive {
+                    if want_pa != pa || !self.ram.excl_lock_if_epoch(pa, want_epoch) {
+                        return Ok((false, expected));
+                    }
+                    // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
+                    let res = unsafe { atomic_cas_ram(host, bytes, expected, new) };
+                    self.ram.excl_unlock_bump(pa, want_epoch);
+                    if res.0 {
+                        self.post_ram_write_invalidate(host);
+                    }
+                    Ok(res)
+                } else {
+                    let old_epoch = self.ram.excl_lock_any(pa);
+                    // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
+                    let res = unsafe { atomic_cas_ram(host, bytes, expected, new) };
+                    if res.0 {
+                        self.ram.excl_unlock_bump(pa, old_epoch);
+                        self.post_ram_write_invalidate(host);
+                    } else {
+                        self.ram.excl_unlock_unchanged(pa, old_epoch);
+                    }
+                    Ok(res)
                 }
-                // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
-                let res = unsafe { atomic_cas_ram(host, bytes, expected, new) };
-                if res.0 {
-                    self.post_ram_write_invalidate(host);
-                }
-                Ok(res)
             }
             Err(pa) => {
-                if expected_pa.is_some_and(|want| want != pa) {
+                if exclusive.is_some_and(|(want, _)| want != pa) {
                     return Ok((false, expected));
                 }
-                if expected_pa.is_some() {
+                if let Some((_, want_epoch)) = exclusive {
+                    if self.ram.excl_epoch(pa) != want_epoch {
+                        return Ok((false, expected));
+                    }
                     self.store_slow(board, va, bytes, new, user)?;
+                    let cur = self.ram.excl_lock_any(pa);
+                    self.ram.excl_unlock_bump(pa, cur);
                     Ok((true, expected))
                 } else {
                     let cur = self.load_slow(board, va, bytes, user)?;
@@ -1507,8 +1571,11 @@ impl Cpu {
         };
         match host {
             Ok(host) => {
+                let pa = self.ram.pa_of_host_ptr(host);
+                let old_epoch = self.ram.excl_lock_any(pa);
                 // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
                 let old = unsafe { atomic_rmw_ram(host, bytes, op, operand) };
+                self.ram.excl_unlock_bump(pa, old_epoch);
                 self.post_ram_write_invalidate(host);
                 Ok(old)
             }

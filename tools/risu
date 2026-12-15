@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""RISU-style multi-instruction / multi-block / fault / SMC differential test.
+"""RISU-style multi-instruction / multi-block / fault / SMC / FP+SIMD differential test.
 
 Generates random multi-block AArch64 programs (loops, branches, flag chains,
-cross-page loads/stores, LSE atomics, ARMv8 Crypto, deliberate faulting aborts,
-and same-page SMC) and compares full architectural state byte-for-byte across:
+cross-page loads/stores, LSE atomics, ARMv8 Crypto, scalar FP & AdvSIMD with
+FPCR modes, deliberate faulting aborts, and same-page SMC) and compares full
+architectural state byte-for-byte across:
   1. QEMU TCG (-cpu neoverse-n1)
   2. armemu interpreter (ARMEMU_DEBUG=nojit)
-  3. armemu Cranelift JIT (ARMEMU_DEBUG=jit-sync)
+  3. armemu T1 x86-64 JIT (ARMEMU_DEBUG=t1-sync)
+  4. armemu Cranelift T2 JIT (ARMEMU_DEBUG=jit-sync)
 """
 
 import argparse
@@ -30,6 +32,31 @@ NOP = 0xd503201f
 WORK_REGS = list(range(0, 20))
 
 
+F64_VALS = [
+    0x0000000000000000, 0x8000000000000000, 0x3ff0000000000000,
+    0xbff0000000000000, 0x7ff0000000000000, 0xfff0000000000000,
+    0x7ff8000000000000, 0xfff8000000000001, 0x7ff8000000000001,
+    0x0000000000000001, 0x0010000000000000, 0x0010000000000001,
+    0x7fefffffffffffff, 0x3fe0000000000000, 0x4000000000000000,
+    0x3fd5555555555555, 0x400921fb54442d18, 0xbfeccccccccccccd,
+]
+F32_VALS = [
+    0x00000000, 0x80000000, 0x3f800000, 0xbf800000, 0x7f800000,
+    0xff800000, 0x7fc00000, 0xffc00001, 0x00000001, 0x00800000,
+    0x00800001, 0x7f7fffff, 0x3f000000, 0x40000000, 0x3eaaaaab,
+    0x40490fdb,
+]
+
+
+def make_fp_lane(rng):
+    kind = rng.randrange(5)
+    if kind < 2:
+        return rng.choice(F64_VALS)
+    if kind < 4:
+        return rng.choice(F32_VALS) | (rng.choice(F32_VALS) << 32)
+    return rng.getrandbits(64)
+
+
 def make_set(rng):
     words = []
     for _ in range(31):
@@ -41,7 +68,7 @@ def make_set(rng):
         else:
             words.append(rng.getrandbits(64))
     words.append(rng.getrandbits(4) << 28)  # NZCV
-    words += [rng.getrandbits(64) for _ in range(64)]  # V0..V31
+    words += [make_fp_lane(rng) for _ in range(64)]  # V0..V31
     return struct.pack("<96Q", *words)
 
 
@@ -335,10 +362,124 @@ def gen_smc_patch(rng):
     return insns[:PROG_WORDS]
 
 
+def gen_fp_simd(rng):
+    """Multi-block scalar IEEE-754 FP & AdvSIMD vector chains across FPCR modes."""
+    insns = []
+    fpcr_val = rng.choice([
+        0, 0, 0,  # weight default FPCR=0 heavily to hit T2 guarded native fast paths
+        1 << 22, 2 << 22, 3 << 22,  # RP, RM, RZ rounding modes
+        1 << 24, 1 << 25, (1 << 24) | (1 << 25),  # FZ, DN, FZ|DN
+    ])
+    insns.append(movz(29, (fpcr_val >> 16) & 0xffff, hw=1, wide=1))
+    insns.append(0xd51b4400 | 29)  # msr fpcr, x29
+    insns.append(0xd51b443f)       # msr fpsr, xzr
+
+    insns.append(movz(28, rng.randint(2, 4)))
+    loop_top = len(insns)
+    vregs = list(range(0, 12))
+    for _ in range(28):
+        kind = rng.randrange(12)
+        rd, rn, rm, ra = (rng.choice(vregs) for _ in range(4))
+        dbl = rng.randrange(2)  # 0 = f32, 1 = f64
+        if kind == 0:
+            # Scalar FADD/FSUB/FMUL/FDIV
+            op = rng.choice([0x2, 0x3, 0x0, 0x1])  # FMUL=0, FDIV=1, FADD=2, FSUB=3
+            insns.append(0x1e200800 | (dbl << 22) | (rm << 16) | (op << 12) | (rn << 5) | rd)
+        elif kind == 1:
+            # Scalar FMADD / FMSUB / FNMADD / FNMSUB
+            o1 = rng.randrange(2)
+            o0 = rng.randrange(2)
+            insns.append(0x1f000000 | (dbl << 22) | (o1 << 21) | (rm << 16) | (o0 << 15) | (ra << 10) | (rn << 5) | rd)
+        elif kind == 2:
+            # Scalar FABS / FNEG / FSQRT
+            opc = rng.choice([1, 2, 3])
+            insns.append(0x1e204000 | (dbl << 22) | (opc << 15) | (rn << 5) | rd)
+        elif kind == 3:
+            # Scalar FCMP + FCSEL
+            insns.append(0x1e202000 | (dbl << 22) | (rm << 16) | (rn << 5))
+            cond = rng.randrange(14)
+            insns.append(0x1e200c00 | (dbl << 22) | (rm << 16) | (cond << 12) | (rn << 5) | rd)
+        elif kind == 4:
+            # Scalar FCVT (f32 <-> f64)
+            if dbl:
+                insns.append(0x1e22c000 | (rn << 5) | rd)  # fcvt d, s
+            else:
+                insns.append(0x1e624000 | (rn << 5) | rd)  # fcvt s, d
+        elif kind == 5:
+            # Vector FADD / FSUB / FMUL (4S or 2D)
+            op = rng.choice([
+                0x4e20d400,  # fadd.4s
+                0x4e60d400,  # fadd.2d
+                0x4ea0d400,  # fsub.4s
+                0x4ee0d400,  # fsub.2d
+                0x6e20dc00,  # fmul.4s
+                0x6e60dc00,  # fmul.2d
+            ])
+            insns.append(op | (rm << 16) | (rn << 5) | rd)
+        elif kind == 6:
+            # Vector FMLA / FMLS (4S or 2D)
+            op = rng.choice([
+                0x4e20cc00,  # fmla.4s
+                0x4e60cc00,  # fmla.2d
+                0x4ea0cc00,  # fmls.4s
+                0x4ee0cc00,  # fmls.2d
+            ])
+            insns.append(op | (rm << 16) | (rn << 5) | rd)
+        elif kind == 7:
+            # Vector FDIV / FSQRT (4S or 2D)
+            if rng.randrange(2):
+                op = rng.choice([0x6e20fc00, 0x6e60fc00])  # fdiv.4s / fdiv.2d
+                insns.append(op | (rm << 16) | (rn << 5) | rd)
+            else:
+                op = rng.choice([0x6ea1f800, 0x6ee1f800])  # fsqrt.4s / fsqrt.2d
+                insns.append(op | (rn << 5) | rd)
+        elif kind == 8:
+            # Vector integer ADD/SUB/EOR/BSL
+            op = rng.choice([
+                0x4ea08400,  # add.4s
+                0x4ee08400,  # add.2d
+                0x6ea08400,  # sub.4s
+                0x6e201c00,  # eor.16b
+                0x6e601c00,  # bsl.16b
+            ])
+            insns.append(op | (rm << 16) | (rn << 5) | rd)
+        elif kind == 9:
+            # Vector pair load/store on scratch memory (x26)
+            off = rng.randrange(0, 6) * 2  # 32-byte aligned inside 512B window
+            r2 = (rd + 1) % 12
+            if rng.randrange(2):
+                insns.append(stp_q(rd, r2, 26, off))
+            else:
+                insns.append(ldp_q(rd, r2, 26, off))
+        elif kind == 10:
+            # Scalar FCVTZS / FCVTZU / SCVTF / UCVTF
+            op = rng.choice([
+                0x9e780000,  # fcvtzs x, d
+                0x9e790000,  # fcvtzu x, d
+                0x9e620000,  # scvtf d, x
+                0x9e630000,  # ucvtf d, x
+            ])
+            gpr = rng.choice(WORK_REGS[:8])
+            if op in (0x9e780000, 0x9e790000):
+                insns.append(op | (rn << 5) | gpr)
+            else:
+                insns.append(op | (gpr << 5) | rd)
+        else:
+            # Scalar FMOV (GPR <-> D) or FMINNM/FMAXNM
+            op = rng.choice([0x1e604800, 0x1e605800, 0x1e606800, 0x1e607800])  # fmax/fmin/fmaxnm/fminnm d
+            insns.append(op | (rm << 16) | (rn << 5) | rd)
+    insns.append(add_imm(28, 28, 1, wide=1, sub=1, flags=1))
+    insns.append(cbz(28, loop_top - len(insns), nz=1, wide=1))
+    # Restore FPCR=0 cleanly at end so runner epilogue sees default FP environment.
+    insns.append(0xd51b441f)  # msr fpcr, xzr
+    return insns[:PROG_WORDS]
+
+
 SUITES = {
     "alu-cfg": gen_alu_cfg,
     "mem-atomic": gen_mem_atomic,
     "crypto-mix": gen_crypto_mix,
+    "fp-simd": gen_fp_simd,
     "fault-recover": gen_fault_recover,
     "smc-patch": gen_smc_patch,
 }
@@ -376,6 +517,11 @@ def run_engine(engine, args, blob, work, expect):
     elif engine == "armemu-t0":
         env["ARMEMU_DEBUG"] = "nojit"
         cmd = [args.armemu, "-cpu", "neoverse-n1", "-m", "256", "-kernel", path]
+    elif engine == "armemu-t1":
+        env["ARMEMU_DEBUG"] = "t1-sync"
+        cmd = [args.armemu, "-cpu", "neoverse-n1", "-m", "256", "-kernel", path]
+        if args.kvm:
+            cmd += ["-accel", "kvm"]
     else:
         env["ARMEMU_DEBUG"] = "jit-sync"
         cmd = [args.armemu, "-cpu", "neoverse-n1", "-m", "256", "-kernel", path]
@@ -403,18 +549,27 @@ def state_names():
     return res
 
 
+ENGINES = ("qemu", "armemu-t0", "armemu-t1", "armemu-t2")
+
+
 def explain(args, runner, sets, cases, idx, work):
     expect = OUT_SIZE + 1024
     blob = make_image(runner, sets, cases, idx, 1, 1)
     states = {}
-    for eng in ("qemu", "armemu-t0", "armemu-t2"):
+    for eng in ENGINES:
         out = run_engine(eng, args, blob, work, expect)
         states[eng] = struct.unpack(f"<{len(out) // 8}Q", out[:len(out) // 8 * 8])
     suite, _, words = cases[idx]
     print(f"\nMISMATCH {suite} #{idx}:")
-    for label, q, t0, t2 in zip(state_names(), states["qemu"], states["armemu-t0"], states["armemu-t2"]):
-        if not (q == t0 == t2):
-            print(f"  {label:10} qemu={q:016x} t0={t0:016x} t2={t2:016x}")
+    for label, q, t0, t1, t2 in zip(
+        state_names(),
+        states["qemu"],
+        states["armemu-t0"],
+        states["armemu-t1"],
+        states["armemu-t2"],
+    ):
+        if not (q == t0 == t1 == t2):
+            print(f"  {label:10} qemu={q:016x} t0={t0:016x} t1={t1:016x} t2={t2:016x}")
     # Disassemble the failing program
     p = work / "prog.bin"
     p.write_bytes(struct.pack(f"<{len(words)}I", *words))
@@ -451,13 +606,12 @@ def main():
         runner = build_runner(work)
         blob = make_image(runner, sets, cases, 0, len(cases), 0)
         expect = 8 * len(cases)
-        outs = {eng: run_engine(eng, args, blob, work, expect)
-                for eng in ("qemu", "armemu-t0", "armemu-t2")}
+        outs = {eng: run_engine(eng, args, blob, work, expect) for eng in ENGINES}
         bad = []
         for i in range(len(cases)):
             sl = slice(8 * i, 8 * i + 8)
-            q, t0, t2 = outs["qemu"][sl], outs["armemu-t0"][sl], outs["armemu-t2"][sl]
-            if len(q) < 8 or not (q == t0 == t2):
+            vals = [outs[eng][sl] for eng in ENGINES]
+            if len(vals[0]) < 8 or len(set(vals)) != 1:
                 bad.append(i)
         failed = {}
         for i in bad:

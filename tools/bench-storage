@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Storage & I/O durability E2E A/B benchmark vs QEMU 8.2.2.
+
+Exercises VirtIO-Blk (io_uring), raw disks, compressed-backing QCOW2 CoW chains,
+`fio` sequential/random 4K/64K R/W with CRC32C data verification, ext4 metadata
++ fsync storms, deliberate unclean SIGKILL crash recovery + ext4 journal replay
++ SHA-256 verification, and `qemu-img check` across alternating armemu vs QEMU.
+"""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import e2e_common as ec
+
+
+def run_one(engine: str, round_idx: int, args) -> dict:
+    guest_dir: Path = args.guest_dir
+    base = guest_dir / "base.qcow2"
+    key = guest_dir / "id_ed25519"
+    root_uuid = (guest_dir / "root-uuid").read_text().strip()
+    tag = f"stor-{engine}-r{round_idx}-{os.getpid()}"
+
+    os_ov = guest_dir / f".ov-{tag}-os.qcow2"
+    raw_data = guest_dir / f".ov-{tag}-raw.img"
+    base_data_raw = guest_dir / f".ov-{tag}-dbase.raw"
+    base_data_qcow = guest_dir / f".ov-{tag}-dbase.qcow2"
+    data_ov = guest_dir / f".ov-{tag}-data.qcow2"
+    log1 = guest_dir / f".log-{tag}-1.log"
+    log2 = guest_dir / f".log-{tag}-2.log"
+    cleanup = [os_ov, raw_data, base_data_raw, base_data_qcow, data_ov, log1, log2]
+
+    ec.create_cow_overlay(base, os_ov)
+    with raw_data.open("wb") as f:
+        f.truncate(256 * 1024 * 1024)
+    # Build a 320 MiB compressed QCOW2 base (distinct from 256 MiB raw so both
+    # armemu and QEMU identify raw vs QCOW2 disks reliably regardless of MMIO slot order).
+    pat = bytes(((i * 73) ^ (i >> 6)) & 0xFF for i in range(65536))
+    with base_data_raw.open("wb") as f:
+        for _ in range(64):
+            f.write(pat)
+        f.truncate(320 * 1024 * 1024)
+    subprocess.run(
+        ["qemu-img", "convert", "-c", "-f", "raw", "-O", "qcow2", str(base_data_raw), str(base_data_qcow)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    base_data_raw.unlink(missing_ok=True)
+    ec.create_cow_overlay(base_data_qcow, data_ov)
+
+    env1 = os.environ.copy()
+    env2 = os.environ.copy()
+    env1.pop("ARMEMU_DEBUG", None)
+    env2.pop("ARMEMU_DEBUG", None)
+    if engine == "armemu" and args.small_cache:
+        env1["ARMEMU_DEBUG"] = "small-cache"
+        env2["ARMEMU_DEBUG"] = "small-cache"
+    if engine == "armemu" and args.stats_dir:
+        args.stats_dir.mkdir(parents=True, exist_ok=True)
+        env1["ARMEMU_STATS"] = str(args.stats_dir / f"{tag}-1.stats")
+        env2["ARMEMU_STATS"] = str(args.stats_dir / f"{tag}-2.stats")
+
+    timings: dict[str, float] = {}
+    t_total = time.monotonic()
+    failed = False
+    print(f"=== [{round_idx}] storage/{engine} (cpu={args.cpu}, smp={args.smp}) ===", file=sys.stderr)
+    try:
+        # Boot 1: fio raw seq/rand4k + fio qcow2 rand4k + ext4 fsync metadata + deliberate SIGKILL!
+        ssh_port = ec.free_port()
+        cmd = ec.build_ubuntu_vm_cmd(
+            engine, args.armemu, args.qemu, guest_dir, os_ov, root_uuid,
+            args.cpu, args.smp, args.mem, ssh_port,
+            extra_drives=[(raw_data, "raw", ""), (data_ov, "qcow2", "")],
+            kvm=args.kvm,
+        )
+        with ec.run_vm(cmd, env1, log1) as vm:
+            timings["boot_to_ssh"] = round(ec.wait_for_ssh(vm, ssh_port, key), 3)
+            ec.check_guest_health(ssh_port, key, args.smp)
+            print(f"  {'boot_to_ssh':<22} ok ({timings['boot_to_ssh']:.2f}s)", file=sys.stderr)
+
+            # Discover raw (256 MiB) and QCOW2 (320 MiB) device paths dynamically
+            # (QEMU virt-8.2 enumerates VirtIO-MMIO slots in reverse order).
+            dev_probe = ec.ssh_run(
+                ssh_port, key,
+                "RAW_DEV=/dev/$(lsblk -dnbo NAME,SIZE | awk '$2==268435456{print $1; exit}')\n"
+                "QCOW_DEV=/dev/$(lsblk -dnbo NAME,SIZE | awk '$2==335544320{print $1; exit}')\n"
+                "echo RAW_DEV=$RAW_DEV QCOW_DEV=$QCOW_DEV\n",
+                timeout=30,
+            )
+            dm = re.search(r"RAW_DEV=(/dev/\S+) QCOW_DEV=(/dev/\S+)", dev_probe.stdout)
+            if not dm:
+                raise RuntimeError(f"could not locate data disks:\n{dev_probe.stdout}\n{dev_probe.stderr}")
+            raw_dev, qcow_dev = dm.group(1), dm.group(2)
+
+            # 1. fio sequential 64K W+R with crc32c verification on raw disk
+            t0 = time.monotonic()
+            res = ec.ssh_run(
+                ssh_port, key,
+                f"sudo fio --name=raw_seq --filename={raw_dev} --size=128M "
+                "--bs=64k --iodepth=16 --ioengine=psync --direct=1 "
+                "--rw=write --verify=crc32c --do_verify=1 --verify_fatal=1 "
+                "--output-format=terse >/dev/null",
+                timeout=300,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(f"fio raw_seq failed:\n{res.stderr}")
+            timings["fio_raw_seq64k"] = round(time.monotonic() - t0, 3)
+            print(f"  {'fio_raw_seq64k':<22} ok ({timings['fio_raw_seq64k']:.2f}s)", file=sys.stderr)
+
+            # 2. fio random 4K multi-job R/W with crc32c verify on raw disk
+            t0 = time.monotonic()
+            res = ec.ssh_run(
+                ssh_port, key,
+                f"sudo fio --name=raw_rand4k --filename={raw_dev} --size=16M --offset_increment=16M "
+                "--bs=4k --numjobs=4 --ioengine=psync --direct=1 --group_reporting "
+                "--rw=randrw --rwmixread=50 --verify=crc32c --do_verify=1 --verify_fatal=1 "
+                "--output-format=terse >/dev/null",
+                timeout=300,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(f"fio raw_rand4k failed:\n{res.stderr}")
+            timings["fio_raw_rand4k"] = round(time.monotonic() - t0, 3)
+            print(f"  {'fio_raw_rand4k':<22} ok ({timings['fio_raw_rand4k']:.2f}s)", file=sys.stderr)
+
+            # 3. fio random 4K + fsync storm on compressed-backing QCOW2 CoW disk
+            t0 = time.monotonic()
+            res = ec.ssh_run(
+                ssh_port, key,
+                f"sudo fio --name=qcow_rand4k --filename={qcow_dev} --size=16M --offset_increment=16M "
+                "--bs=4k --numjobs=2 --ioengine=psync --direct=1 --fsync=32 --group_reporting "
+                "--rw=randwrite --verify=crc32c --do_verify=1 --verify_fatal=1 "
+                "--output-format=terse >/dev/null",
+                timeout=300,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(f"fio qcow2_rand4k failed:\n{res.stderr}")
+            timings["fio_qcow2_rand4k"] = round(time.monotonic() - t0, 3)
+            print(f"  {'fio_qcow2_rand4k':<22} ok ({timings['fio_qcow2_rand4k']:.2f}s)", file=sys.stderr)
+
+            # 4. ext4 metadata + fsync storm on QCOW2 CoW disk, then SIGKILL crash test!
+            t0 = time.monotonic()
+            res = ec.ssh_run(
+                ssh_port, key,
+                f"QCOW_DEV={qcow_dev}\n" + r"""
+set -e
+sudo mkfs.ext4 -q -F "$QCOW_DEV"
+sudo mkdir -p /mnt/stress
+sudo mount "$QCOW_DEV" /mnt/stress
+sudo chown ubuntu:ubuntu /mnt/stress
+python3 - <<'PY'
+import hashlib, os
+from pathlib import Path
+root = Path("/mnt/stress/tree")
+root.mkdir(exist_ok=True)
+h = hashlib.sha256()
+for d in range(20):
+    sub = root / f"d{d:02d}"
+    sub.mkdir(exist_ok=True)
+    for f in range(60):
+        p = sub / f"f{f:03d}.dat"
+        data = f"armemu-stor-{d:02d}-{f:03d}-".encode() + bytes(((d*31 + f*17 + i) & 0xff) for i in range(4096))
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        os.write(fd, data)
+        if f % 8 == 0:
+            os.fsync(fd)
+        os.close(fd)
+        h.update(f"{d:02d}/{f:03d}:".encode())
+        h.update(hashlib.sha256(data).digest())
+digest = h.hexdigest()
+(root / "MANIFEST").write_text(digest + "\n")
+os.sync()
+print("TREE_SHA=" + digest)
+PY
+sync
+""",
+                timeout=300,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(f"ext4 metadata stress failed:\n{res.stdout}\n{res.stderr}")
+            m = re.search(r"TREE_SHA=([0-9a-f]{64})", res.stdout)
+            if not m:
+                raise RuntimeError(f"TREE_SHA missing:\n{res.stdout}")
+            want_tree_sha = m.group(1)
+            timings["ext4_fsync_tree"] = round(time.monotonic() - t0, 3)
+            print(f"  {'ext4_fsync_tree':<22} ok ({timings['ext4_fsync_tree']:.2f}s)", file=sys.stderr)
+
+            # Deliberate unclean crash (SIGKILL) while /mnt/stress is still mounted!
+            peak1 = ec.vm_peak_rss_mib(vm.pid)
+            vm.kill()
+            vm.wait(timeout=30)
+
+        # Boot 2: crash recovery! Mount ext4 (journal replay), verify all 1,200 files, clean poweroff.
+        t0 = time.monotonic()
+        ssh_port2 = ec.free_port()
+        cmd2 = ec.build_ubuntu_vm_cmd(
+            engine, args.armemu, args.qemu, guest_dir, os_ov, root_uuid,
+            args.cpu, args.smp, args.mem, ssh_port2,
+            extra_drives=[(raw_data, "raw", ""), (data_ov, "qcow2", "")],
+            kvm=args.kvm,
+        )
+        with ec.run_vm(cmd2, env2, log2) as vm2:
+            ec.wait_for_ssh(vm2, ssh_port2, key)
+            res = ec.ssh_run(
+                ssh_port2, key,
+                r"""
+set -e
+QCOW_DEV=/dev/$(lsblk -dnbo NAME,SIZE | awk '$2==335544320{print $1; exit}')
+sudo mkdir -p /mnt/stress
+sudo mount "$QCOW_DEV" /mnt/stress
+python3 - <<'PY'
+import hashlib
+from pathlib import Path
+root = Path("/mnt/stress/tree")
+h = hashlib.sha256()
+for d in range(20):
+    for f in range(60):
+        data = (root / f"d{d:02d}" / f"f{f:03d}.dat").read_bytes()
+        h.update(f"{d:02d}/{f:03d}:".encode())
+        h.update(hashlib.sha256(data).digest())
+got = h.hexdigest()
+want = (root / "MANIFEST").read_text().strip()
+assert got == want, f"post-crash tree mismatch: {got} != {want}"
+print("RECOVERED_SHA=" + got)
+PY
+sudo umount /mnt/stress
+sudo fsck.ext4 -fn "$QCOW_DEV" >/dev/null
+""",
+                timeout=300,
+            )
+            if res.returncode != 0 or f"RECOVERED_SHA={want_tree_sha}" not in res.stdout:
+                raise RuntimeError(f"crash recovery verification failed:\n{res.stdout}\n{res.stderr}")
+            ec.check_guest_health(ssh_port2, key, args.smp)
+            _, peak2 = ec.poweroff_and_check(vm2, ssh_port2, key, [os_ov, data_ov])
+        timings["crash_recover_verify"] = round(time.monotonic() - t0, 3)
+        print(
+            f"  {'crash_recover_verify':<22} ok ({timings['crash_recover_verify']:.2f}s, qemu-img check clean)",
+            file=sys.stderr,
+        )
+
+        return {
+            "engine": engine,
+            "round": round_idx,
+            "timings": timings,
+            "total_s": round(time.monotonic() - t_total, 3),
+            "peak_rss_mib": max(peak1, peak2),
+        }
+    except Exception:
+        failed = True
+        raise
+    finally:
+        for p in cleanup:
+            if failed and p in (log1, log2):
+                continue
+            p.unlink(missing_ok=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--guest-dir", type=Path, default=ec.DEFAULT_UBUNTU_DIR)
+    parser.add_argument("--armemu", type=Path, default=ec.DEFAULT_ARMEMU)
+    parser.add_argument("--qemu", default=ec.DEFAULT_QEMU)
+    parser.add_argument("--cpu", default="neoverse-n1", choices=["cortex-a57", "neoverse-n1"])
+    parser.add_argument("--smp", type=int, default=4)
+    parser.add_argument("--mem", type=int, default=2048)
+    parser.add_argument("--runs", type=int, default=2)
+    parser.add_argument("--only", choices=["armemu", "qemu"])
+    parser.add_argument("--kvm", action="store_true")
+    parser.add_argument("--small-cache", action="store_true")
+    parser.add_argument("--stats-dir", type=Path)
+    parser.add_argument("--json-out", type=Path)
+    args = parser.parse_args()
+
+    engines = [args.only] if args.only else ["armemu", "qemu"]
+    samples: dict[str, list[dict]] = {e: [] for e in engines}
+    order = list(engines)
+    for r in range(1, args.runs + 1):
+        for eng in order:
+            samples[eng].append(run_one(eng, r, args))
+        order.reverse()
+    stages = [
+        "boot_to_ssh",
+        "fio_raw_seq64k",
+        "fio_raw_rand4k",
+        "fio_qcow2_rand4k",
+        "ext4_fsync_tree",
+        "crash_recover_verify",
+    ]
+    return ec.summarize_ab("bench-storage", samples, stages, args.json_out)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

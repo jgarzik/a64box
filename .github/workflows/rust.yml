@@ -12,24 +12,28 @@ jobs:
           if git ls-files | grep -Ei '\.(c|cc|cpp|cxx|h|hpp)$'; then exit 1; fi
           cargo tree --locked --prefix none > "$RUNNER_TEMP/deps"
           if grep -E '^(cc|cmake|bindgen) ' "$RUNNER_TEMP/deps"; then exit 1; fi
+      - name: Install the reference emulator, qemu-utils and cross binutils
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils-aarch64-linux-gnu qemu-system-arm qemu-utils
       - run: cargo fmt --check
       - run: cargo clippy --release --locked --all-targets -- -D warnings
       - run: cargo test --release --locked
       - name: Test with overflow checks
         run: cargo test --locked
-      - name: Install the reference emulator and cross binutils
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            binutils-aarch64-linux-gnu qemu-system-arm
       - run: cargo build --release --locked
       - run: tools/check-entry
       - run: tools/difftest
+      - name: JIT differential tests (T1 x86-64)
+        env:
+          ARMEMU_DEBUG: "t1-sync"
+        run: tools/difftest --count 50
       - name: JIT differential tests (Cranelift T2)
         env:
           ARMEMU_DEBUG: "jit-sync"
         run: tools/difftest --count 50
-      - name: RISU multi-block, fault, and SMC differential tests
+      - name: RISU multi-block, FP/SIMD, fault, and SMC differential tests
         run: tools/risu --count 40
       - name: Bare-metal architectural and SMP litmus tests
         run: |

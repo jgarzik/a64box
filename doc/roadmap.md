@@ -60,10 +60,11 @@ end-to-end across both suites). Remaining translation work:
 
 ### SMP
 
-Multi-threaded SMP (1–8 vCPUs on GICv2, PSCI `CPU_ON`/`CPU_OFF`, real
-barriers, atomic LL/SC + LSE, deadlock-free `TLBI *IS`/`IC IALLUIS`
-shootdowns, and epoch-quiescent concurrent shared JIT reclamation) is in
-place and validated by `tools/archtest` and `tools/soak`. Remaining SMP work:
+Multi-threaded SMP (1–8 vCPUs on GICv2, PSCI `CPU_ON`/`CPU_OFF`/`SYSTEM_RESET`,
+real barriers, ABA-safe per-16B-ERG LL/SC + LSE atomics, deadlock-free
+`TLBI *IS`/`IC IALLUIS` shootdowns, and epoch-quiescent concurrent shared JIT
+reclamation) is in place and validated by `tests/integration.rs`,
+`tools/archtest`, and `tools/soak`. Remaining SMP work:
 
 - Add GICv3 (for >8 vCPUs) and the 16 KiB and 64 KiB translation granules.
 
@@ -73,13 +74,15 @@ Multi-drive `virtio-blk` (async off-CPU `io_uring` worker with coalesced
 `READV`/`WRITEV`, `FALLOCATE`, and R/W QCOW2 v2/v3 with zlib compression,
 backing CoW overlays, and cached metadata writeback), `virtio-net`
 (`io_uring` worker with rootless `-netdev user` WScale/`CSUM`/`TSO4` +
-Linux `-netdev tap`), `virtio-rng`, and `io_uring` boot/console I/O are in
-place. Remaining:
+Linux `-netdev tap`), `virtio-rng`, in-place PSCI `SYSTEM_RESET` reboot, and
+`io_uring` boot/console I/O are in place, verified end-to-end across Ubuntu
+26.04 LTS (`bench-pg`, `bench-storage`, `bench-net`, `bench-fp`, `bench-ci`)
+and Alpine Linux aarch64 (`bench-alpine`). Remaining:
 
-- Add UEFI firmware boot and VirtIO-PCI transport if cloud images require it.
-- Extend the verified Ubuntu 26.04 LTS SSH testbed (`systemd`, `apt`/`dpkg`,
-  `gcc`/`g++`, `python3`, `openssl`, `sqlite3`, `zstd`/`gzip`, HTTP/SSH) to
-  multi-day sustained soak runs.
+- Add UEFI firmware boot (`pflash`) and VirtIO-PCI transport to boot untouched
+  cloud images, BSDs, and U-Boot directly without extracting `-kernel`/`-initrd`.
+- Extend the verified Ubuntu 26.04 LTS & Alpine testbeds to multi-day
+  sustained soak runs.
 
 ### Hardware-assisted memory
 

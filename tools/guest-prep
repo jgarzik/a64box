@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+"""Provision reproducible, SHA-256 verified guest images under ~/.cache/armemu.
+
+Creates reusable read-only base images (preserved across `cargo clean`):
+  - ~/.cache/armemu/alpine/        Alpine Linux aarch64 virt (Image, initrd, alpine-virt.iso)
+  - ~/.cache/armemu/ubuntu-26.04/  Ubuntu 26.04 LTS arm64 cloud image (Image, initrd.img,
+                                   base.qcow2 with E2E tools pre-installed, id_ed25519, root-uuid)
+  - ~/.cache/armemu/ubuntu-initrd/ Optional Ubuntu 26.04.1 initramfs boot files from local ISO
+"""
+
+import argparse
+import gzip
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+REPO = Path(__file__).resolve().parent.parent
+DEFAULT_CACHE = Path.home() / ".cache" / "armemu"
+DEFAULT_ARMEMU = REPO / "target" / "release" / "armemu"
+
+UBUNTU_BASE_URL = "https://cloud-images.ubuntu.com/resolute/current"
+UBUNTU_IMG = "resolute-server-cloudimg-arm64.img"
+UBUNTU_KERNEL = "resolute-server-cloudimg-arm64-vmlinuz-generic"
+UBUNTU_INITRD = "resolute-server-cloudimg-arm64-initrd-generic"
+
+ALPINE_BASE_URL = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64"
+
+UBUNTU_E2E_PACKAGES = [
+    "fio",
+    "gcc",
+    "g++",
+    "make",
+    "python3",
+    "python3-numpy",
+    "openssl",
+    "sqlite3",
+    "zstd",
+    "ffmpeg",
+    "nginx-light",
+    "curl",
+    "git",
+    "postgresql",
+    "iproute2",
+    "util-linux",
+]
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def download_verified(url: str, dest: Path, expected_sha256: str) -> None:
+    if dest.exists() and sha256_file(dest) == expected_sha256:
+        print(f"  cached  {dest.name} (sha256 verified)", file=sys.stderr)
+        return
+    tmp = dest.with_suffix(dest.suffix + f".part.{os.getpid()}")
+    print(f"  fetch   {url}", file=sys.stderr)
+    try:
+        urllib.request.urlretrieve(url, tmp)
+        got = sha256_file(tmp)
+        if got != expected_sha256:
+            raise RuntimeError(
+                f"SHA-256 mismatch for {url}: want {expected_sha256}, got {got}"
+            )
+        tmp.replace(dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def fetch_text(url: str) -> str:
+    with urllib.request.urlopen(url, timeout=30) as resp:
+        return resp.read().decode("utf-8")
+
+
+def parse_sha256sums(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        m = re.match(r"^([0-9a-f]{64})\s+\*?(.+)$", line.strip())
+        if m:
+            out[m.group(2)] = m.group(1)
+    return out
+
+
+def _decompress_zboot(payload: bytes, src: Path) -> bytes:
+    start, size = struct.unpack_from("<II", payload, 8)
+    comp = payload[24:32].split(b"\0", 1)[0]
+    if start + size > len(payload):
+        raise RuntimeError(f"{src}: zboot payload range {start}+{size} exceeds {len(payload)}")
+    blob = payload[start : start + size]
+    if comp == b"zstd":
+        img = subprocess.run(
+            ["zstd", "-dc"], input=blob, stdout=subprocess.PIPE, check=True
+        ).stdout
+    elif comp == b"gzip":
+        img = gzip.decompress(blob)
+    else:
+        raise RuntimeError(f"{src}: unsupported zboot compression {comp!r}")
+    if len(img) < 64 or img[56:60] != b"ARM\x64":
+        raise RuntimeError(f"{src}: unpacked zboot is not an arm64 Image")
+    return img
+
+
+def unpack_arm64_kernel(src: Path, dst: Path) -> None:
+    """Convert raw, gzip-compressed, direct EFI-zboot, or UKI `.linux` arm64 vmlinuz into Image."""
+    raw = src.read_bytes()
+    if len(raw) >= 64 and raw[56:60] == b"ARM\x64":
+        dst.write_bytes(raw)
+        return
+    if raw[:2] == b"\x1f\x8b":
+        img = gzip.decompress(raw)
+        if len(img) < 64 or img[56:60] != b"ARM\x64":
+            raise RuntimeError(f"{src}: gzip payload is not an arm64 Image")
+        dst.write_bytes(img)
+        return
+    # Direct EFI zboot image (`MZ..zimg`, e.g. Alpine virt / Ubuntu cloudimg vmlinuz).
+    if len(raw) >= 32 and raw[4:8] == b"zimg":
+        dst.write_bytes(_decompress_zboot(raw, src))
+        return
+    # UKI PE/COFF container wrapping a `.linux` zboot section (e.g. Ubuntu live ISO).
+    with tempfile.TemporaryDirectory(prefix="armemu-zboot-") as tmp:
+        work = Path(tmp)
+        payload_path = work / "payload"
+        subprocess.run(
+            [
+                "aarch64-linux-gnu-objcopy",
+                "--dump-section",
+                f".linux={payload_path}",
+                str(src),
+                str(work / "stub"),
+            ],
+            check=True,
+        )
+        payload = payload_path.read_bytes()
+        if payload[4:8] != b"zimg":
+            raise RuntimeError(f"{src}: unsupported kernel container")
+        dst.write_bytes(_decompress_zboot(payload, src))
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def ssh_run(port: int, key: Path, script: str, timeout: int = 900) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [
+            "ssh", "-i", str(key), "-p", str(port),
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=5",
+            "-o", "ServerAliveInterval=15",
+            "ubuntu@127.0.0.1",
+            "bash", "-euo", "pipefail", "-s",
+        ],
+        input=script,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+    )
+
+
+def wait_for_ssh(vm: subprocess.Popen, port: int, key: Path, timeout: int = 360) -> float:
+    t0 = time.monotonic()
+    deadline = t0 + timeout
+    while time.monotonic() < deadline:
+        if vm.poll() is not None:
+            raise RuntimeError(f"VM exited early rc={vm.returncode} waiting for SSH")
+        try:
+            res = ssh_run(port, key, "echo SSH_OK", timeout=10)
+            if res.returncode == 0 and "SSH_OK" in res.stdout:
+                return time.monotonic() - t0
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(1.0)
+    raise TimeoutError(f"SSH not ready within {timeout}s")
+
+
+def prep_alpine(cache_dir: Path, force: bool) -> None:
+    dest = cache_dir / "alpine"
+    if not force and all((dest / f).exists() for f in ("Image", "initrd", "alpine-virt.iso")):
+        print(f"=== Alpine aarch64 already ready at {dest} ===", file=sys.stderr)
+        return
+    print(f"=== Provisioning Alpine aarch64 -> {dest} ===", file=sys.stderr)
+    dest.mkdir(parents=True, exist_ok=True)
+    yaml_text = fetch_text(f"{ALPINE_BASE_URL}/latest-releases.yaml")
+    # Parse alpine-virt entry from YAML without external deps.
+    iso_name = None
+    iso_sha = None
+    cur_flavor = None
+    cur_file = None
+    for line in yaml_text.splitlines():
+        s = line.strip()
+        if s.startswith("- "):
+            cur_flavor = None
+            cur_file = None
+            s = s[2:].strip()
+        if s.startswith("flavor:"):
+            cur_flavor = s.split(":", 1)[1].strip()
+        elif s.startswith("file:"):
+            cur_file = s.split(":", 1)[1].strip()
+        elif s.startswith("sha256:") and cur_flavor == "alpine-virt" and cur_file:
+            iso_name = cur_file
+            iso_sha = s.split(":", 1)[1].strip()
+            break
+    if not iso_name or not iso_sha:
+        raise RuntimeError("could not locate alpine-virt entry in latest-releases.yaml")
+
+    iso_path = dest / "alpine-virt.iso"
+    download_verified(f"{ALPINE_BASE_URL}/{iso_name}", iso_path, iso_sha)
+
+    with tempfile.TemporaryDirectory(dir=dest, prefix=".alpine-extract-") as tmp:
+        work = Path(tmp)
+        subprocess.run(
+            [
+                "xorriso", "-osirrox", "on", "-indev", str(iso_path),
+                "-extract", "/boot/vmlinuz-virt", str(work / "vmlinuz-virt"),
+                "-extract", "/boot/initramfs-virt", str(work / "initrd"),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        unpack_arm64_kernel(work / "vmlinuz-virt", work / "Image")
+        (work / "Image").replace(dest / "Image")
+        (work / "initrd").replace(dest / "initrd")
+    (dest / "release.txt").write_text(f"{iso_name} {iso_sha}\n")
+    print(f"  ready   {dest} ({iso_name})", file=sys.stderr)
+
+
+def build_cloud_init_seed(pubkey: str, out_iso: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="armemu-cidata-") as tmp:
+        work = Path(tmp)
+        (work / "meta-data").write_text(
+            "instance-id: armemu-ubuntu-2604\nlocal-hostname: armemu-ub26\n"
+        )
+        (work / "user-data").write_text(
+            "#cloud-config\n"
+            "users:\n"
+            "  - name: ubuntu\n"
+            "    sudo: ALL=(ALL) NOPASSWD:ALL\n"
+            "    shell: /bin/bash\n"
+            "    ssh_authorized_keys:\n"
+            f"      - {pubkey.strip()}\n"
+            "ssh_pwauth: false\n"
+            "package_update: false\n"
+            "package_upgrade: false\n"
+        )
+        subprocess.run(
+            [
+                "xorriso", "-as", "mkisofs",
+                "-output", str(out_iso),
+                "-volid", "cidata",
+                "-joliet", "-rock",
+                str(work / "user-data"),
+                str(work / "meta-data"),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def prep_ubuntu(cache_dir: Path, armemu_bin: Path, smp: int, force: bool) -> None:
+    dest = cache_dir / "ubuntu-26.04"
+    ready_files = ("Image", "initrd.img", "base.qcow2", "id_ed25519", "root-uuid")
+    if not force and all((dest / f).exists() for f in ready_files):
+        print(f"=== Ubuntu 26.04 base already ready at {dest} ===", file=sys.stderr)
+        return
+    if not armemu_bin.exists():
+        raise SystemExit(f"armemu binary not found at {armemu_bin}; run `cargo build --release`")
+
+    print(f"=== Provisioning Ubuntu 26.04 LTS arm64 -> {dest} ===", file=sys.stderr)
+    dest.mkdir(parents=True, exist_ok=True)
+
+    root_sums = parse_sha256sums(fetch_text(f"{UBUNTU_BASE_URL}/SHA256SUMS"))
+    unpacked_sums = parse_sha256sums(fetch_text(f"{UBUNTU_BASE_URL}/unpacked/SHA256SUMS"))
+    raw_cloud = dest / "cloudimg-orig.qcow2"
+    raw_vmlinuz = dest / "vmlinuz-orig"
+    raw_initrd = dest / "initrd.img"
+
+    download_verified(f"{UBUNTU_BASE_URL}/{UBUNTU_IMG}", raw_cloud, root_sums[UBUNTU_IMG])
+    download_verified(
+        f"{UBUNTU_BASE_URL}/unpacked/{UBUNTU_KERNEL}",
+        raw_vmlinuz,
+        unpacked_sums[UBUNTU_KERNEL],
+    )
+    download_verified(
+        f"{UBUNTU_BASE_URL}/unpacked/{UBUNTU_INITRD}",
+        raw_initrd,
+        unpacked_sums[UBUNTU_INITRD],
+    )
+    unpack_arm64_kernel(raw_vmlinuz, dest / "Image")
+
+    key = dest / "id_ed25519"
+    pub = dest / "id_ed25519.pub"
+    if not key.exists():
+        subprocess.run(
+            ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key), "-q"],
+            check=True,
+        )
+    os.chmod(key, 0o600)
+
+    tmp_disk = dest / f".prep-base-{os.getpid()}.qcow2"
+    seed_iso = dest / f".cidata-{os.getpid()}.iso"
+    log_path = dest / f".prep-console-{os.getpid()}.log"
+    failed = False
+    try:
+        build_cloud_init_seed(pub.read_text(), seed_iso)
+        shutil.copy2(raw_cloud, tmp_disk)
+        subprocess.run(
+            ["qemu-img", "resize", str(tmp_disk), "12G"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        ssh_port = free_port()
+        cmd = [
+            str(armemu_bin),
+            "-machine", "virt",
+            "-nographic",
+            "-cpu", "neoverse-n1",
+            "-smp", str(smp),
+            "-m", "4096",
+            "-kernel", str(dest / "Image"),
+            "-initrd", str(raw_initrd),
+            "-append", "console=ttyAMA0 root=LABEL=cloudimg-rootfs rw",
+            "-drive", f"file={tmp_disk},format=qcow2,if=none,id=d0",
+            "-device", "virtio-blk-device,drive=d0",
+            "-drive", f"file={seed_iso},format=raw,media=cdrom,if=none,id=d1",
+            "-device", "virtio-blk-device,drive=d1",
+            "-device", "virtio-rng-device",
+            "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
+            "-device", "virtio-net-device,netdev=n0",
+        ]
+        print(f"  booting Ubuntu 26.04 on armemu (smp={smp}) to configure base image...", file=sys.stderr)
+        with log_path.open("wb") as log_f:
+            vm = subprocess.Popen(
+                cmd, stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT
+            )
+            try:
+                boot_s = wait_for_ssh(vm, ssh_port, key, timeout=420)
+                print(f"  boot_to_ssh         ok ({boot_s:.2f}s)", file=sys.stderr)
+
+                pkgs = " ".join(UBUNTU_E2E_PACKAGES)
+                setup_script = f"""
+set -e
+cloud-init status --wait >/dev/null 2>&1 || true
+sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service 2>/dev/null || true
+sudo systemctl mask --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service >/dev/null 2>&1 || true
+sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends {pkgs}
+sudo systemctl disable --now nginx postgresql >/dev/null 2>&1 || true
+# Configure PostgreSQL remote auth cleanly so tools/bench-pg can also reuse this base.
+PGVER=$(ls /etc/postgresql | sort -V | tail -n1)
+HBA="/etc/postgresql/${{PGVER}}/main/pg_hba.conf"
+sudo tee "/etc/postgresql/${{PGVER}}/main/conf.d/99-armemu-bench.conf" >/dev/null <<'CFG'
+listen_addresses = '*'
+max_connections = 64
+shared_buffers = '512MB'
+work_mem = '16MB'
+maintenance_work_mem = '128MB'
+max_wal_size = '2GB'
+checkpoint_timeout = '15min'
+synchronous_commit = on
+CFG
+if ! sudo grep -q 'armemu-bench' "$HBA"; then
+  echo "host all all 10.0.2.0/24 scram-sha-256 # armemu-bench" | sudo tee -a "$HBA" >/dev/null
+fi
+sudo apt-get clean
+sudo rm -rf /var/lib/apt/lists/*
+# Disable cloud-init on subsequent boots so E2E overlays boot fast without seed ISO.
+sudo touch /etc/cloud/cloud-init.disabled
+echo "ROOT_UUID=$(findmnt -no UUID /)"
+"""
+                t0 = time.monotonic()
+                res = ssh_run(ssh_port, key, setup_script, timeout=1200)
+                if res.returncode != 0:
+                    raise RuntimeError(f"Ubuntu base setup failed:\n{res.stdout}\n{res.stderr}")
+                m = re.search(r"ROOT_UUID=(\S+)", res.stdout)
+                if not m:
+                    raise RuntimeError(f"could not determine ROOT_UUID:\n{res.stdout}")
+                root_uuid = m.group(1)
+                print(
+                    f"  install_e2e_pkgs    ok ({time.monotonic() - t0:.2f}s, uuid={root_uuid})",
+                    file=sys.stderr,
+                )
+                try:
+                    ssh_run(ssh_port, key, "sudo sync && sudo poweroff", timeout=20)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+                rc = vm.wait(timeout=120)
+                if rc != 0:
+                    raise RuntimeError(f"unclean guest poweroff rc={rc}")
+            finally:
+                if vm.poll() is None:
+                    vm.kill()
+                    vm.wait()
+
+        chk = subprocess.run(
+            ["qemu-img", "check", str(tmp_disk)],
+            capture_output=True,
+            text=True,
+        )
+        if chk.returncode != 0 or "No errors were found" not in chk.stdout:
+            raise RuntimeError(f"qemu-img check failed:\n{chk.stdout}\n{chk.stderr}")
+
+        tmp_disk.replace(dest / "base.qcow2")
+        (dest / "root-uuid").write_text(root_uuid + "\n")
+        print(f"  ready   {dest / 'base.qcow2'}", file=sys.stderr)
+    except Exception:
+        failed = True
+        print(f"  prep failed; console log kept at {log_path}", file=sys.stderr)
+        raise
+    finally:
+        tmp_disk.unlink(missing_ok=True)
+        seed_iso.unlink(missing_ok=True)
+        if not failed:
+            log_path.unlink(missing_ok=True)
+
+
+def prep_initramfs(cache_dir: Path, iso: Path, force: bool) -> None:
+    dest = cache_dir / "ubuntu-initrd"
+    if not force and (dest / "Image").exists() and (dest / "initrd").exists():
+        print(f"=== Ubuntu initramfs already ready at {dest} ===", file=sys.stderr)
+        return
+    if not iso.exists():
+        raise SystemExit(f"ISO not found: {iso}")
+    print(f"=== Extracting Ubuntu initramfs from {iso} -> {dest} ===", file=sys.stderr)
+    if dest.exists():
+        shutil.rmtree(dest)
+    subprocess.run([str(REPO / "tools" / "ubuntu"), str(iso), str(dest)], check=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE)
+    parser.add_argument("--armemu", type=Path, default=DEFAULT_ARMEMU)
+    parser.add_argument("--smp", type=int, default=4)
+    parser.add_argument("--only", choices=["alpine", "ubuntu", "initramfs"])
+    parser.add_argument(
+        "--iso",
+        type=Path,
+        default=Path.home() / "tmp" / "ubuntu-26.04.1-live-server-arm64.iso",
+    )
+    parser.add_argument("--force", action="store_true")
+    args = parser.parse_args()
+
+    if args.only in (None, "alpine"):
+        prep_alpine(args.cache_dir, args.force)
+    if args.only in (None, "ubuntu"):
+        prep_ubuntu(args.cache_dir, args.armemu, args.smp, args.force)
+    if args.only == "initramfs" or (args.only is None and args.iso.exists()):
+        prep_initramfs(args.cache_dir, args.iso, args.force)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

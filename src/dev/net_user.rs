@@ -2247,4 +2247,141 @@ mod tests {
         net.set_offloads(false, false);
         assert!(net.pop_rx_frame().is_none());
     }
+
+    #[test]
+    fn hostfwd_parse_and_tcp_wscale_and_checksums_pure_unit() {
+        // HostFwd::parse valid cases and defaults.
+        assert_eq!(
+            HostFwd::parse("tcp::2222-:22"),
+            Ok(HostFwd {
+                proto: ForwardProto::Tcp,
+                host_addr: Ipv4Addr::LOCALHOST,
+                host_port: 2222,
+                guest_addr: GUEST_IP,
+                guest_port: 22,
+            })
+        );
+        assert_eq!(
+            HostFwd::parse("udp:127.0.0.1:5353-10.0.2.20:53"),
+            Ok(HostFwd {
+                proto: ForwardProto::Udp,
+                host_addr: Ipv4Addr::LOCALHOST,
+                host_port: 5353,
+                guest_addr: Ipv4Addr::new(10, 0, 2, 20),
+                guest_port: 53,
+            })
+        );
+        // Ephemeral host port 0 is valid (OS-assigned), matching QEMU.
+        assert_eq!(HostFwd::parse("tcp::0-:22").unwrap().host_port, 0);
+        // HostFwd::parse invalid cases.
+        for bad in [
+            "",
+            "icmp::1-:1",
+            "tcp:2222-22",
+            "tcp::2222-:0",
+            "tcp:not-an-ip:2222-:22",
+            "tcp::2222-badip:22",
+            "tcp::70000-:22",
+            "tcp::2222-:70000",
+        ] {
+            assert!(HostFwd::parse(bad).is_err(), "expected error for {bad:?}");
+        }
+
+        // parse_tcp_wscale edge cases: empty, EOL, NOP padding, valid shift, clamp >14, malformed.
+        assert_eq!(parse_tcp_wscale(&[]), None);
+        assert_eq!(parse_tcp_wscale(&[0, 3, 3, 7]), None); // EOL stops parsing
+        assert_eq!(parse_tcp_wscale(&[1, 1, 3, 3, 7]), Some(7));
+        assert_eq!(parse_tcp_wscale(&[2, 4, 0x05, 0xb4, 3, 3, 14]), Some(14));
+        assert_eq!(parse_tcp_wscale(&[3, 3, 25]), Some(14)); // RFC 7323 clamps to 14
+        assert_eq!(parse_tcp_wscale(&[3, 2, 7]), None); // wrong length
+        assert_eq!(parse_tcp_wscale(&[3, 3]), None); // truncated
+        assert_eq!(parse_tcp_wscale(&[4, 0, 3, 3, 5]), None); // zero-length option aborts cleanly
+
+        // Internet and transport checksums (RFC 1071 odd-length and carry wrap).
+        let hdr = [
+            0x45, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11, 0x00, 0x00, 0xc0, 0xa8,
+            0x00, 0x01, 0xc0, 0xa8, 0x00, 0xc7,
+        ];
+        let csum = internet_checksum(&hdr);
+        assert_eq!(csum, 0xb861);
+        let mut verified = hdr;
+        verified[10..12].copy_from_slice(&csum.to_be_bytes());
+        assert_eq!(internet_checksum(&verified), 0);
+        // Odd-length payload checksum self-verifies (checksum at even byte offset 2..4).
+        let mut odd = vec![0x12, 0x34, 0x00, 0x00, 0x56];
+        let c = internet_checksum(&odd);
+        odd[2..4].copy_from_slice(&c.to_be_bytes());
+        assert_eq!(internet_checksum(&odd), 0);
+        // Transport checksum over pseudo-header + segment.
+        let mut tcp_seg = vec![0u8; 21];
+        tcp_seg[0..2].copy_from_slice(&12345u16.to_be_bytes());
+        tcp_seg[2..4].copy_from_slice(&80u16.to_be_bytes());
+        tcp_seg[12] = 0x50;
+        tcp_seg[20] = 0xAB;
+        let tcsum = transport_checksum(GUEST_IP, GATEWAY_IP, IP_PROTO_TCP, &tcp_seg);
+        tcp_seg[16..18].copy_from_slice(&tcsum.to_be_bytes());
+        assert_eq!(
+            transport_checksum(GUEST_IP, GATEWAY_IP, IP_PROTO_TCP, &tcp_seg),
+            0
+        );
+    }
+
+    #[test]
+    fn tcp_hostfwd_concurrent_clients_and_rst_teardown() {
+        let mut net = UserNet::new(
+            [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            &[HostFwd {
+                proto: ForwardProto::Tcp,
+                host_addr: Ipv4Addr::LOCALHOST,
+                host_port: 0,
+                guest_addr: GUEST_IP,
+                guest_port: 9090,
+            }],
+        )
+        .unwrap();
+        let port = net.tcp_fwds[0].listener.local_addr().unwrap().port();
+
+        // Open 4 simultaneous host connections and verify each receives a distinct SYN.
+        let mut clients = Vec::new();
+        for _ in 0..4 {
+            let s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            s.set_nonblocking(true).unwrap();
+            clients.push(s);
+        }
+        let mut syns = Vec::new();
+        for _ in 0..50 {
+            net.poll_rx();
+            while let Some(f) = net.pop_rx_frame() {
+                if f.data.len() >= 54 && f.data[23] == IP_PROTO_TCP {
+                    let remote_port = u16::from_be_bytes([f.data[34], f.data[35]]);
+                    let host_isn =
+                        u32::from_be_bytes([f.data[38], f.data[39], f.data[40], f.data[41]]);
+                    syns.push((remote_port, host_isn));
+                }
+            }
+            if syns.len() == 4 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(syns.len(), 4, "expected 4 inbound SYNs for 4 host clients");
+
+        // Send RST from guest on all 4 connections; UserNet must drop them cleanly.
+        for &(remote_port, host_isn) in &syns {
+            let mut rst = vec![0u8; 20];
+            rst[0..2].copy_from_slice(&9090u16.to_be_bytes());
+            rst[2..4].copy_from_slice(&remote_port.to_be_bytes());
+            rst[4..8].copy_from_slice(&0x1000u32.to_be_bytes());
+            rst[8..12].copy_from_slice(&host_isn.wrapping_add(1).to_be_bytes());
+            rst[12] = 0x50;
+            rst[13] = TCP_RST | TCP_ACK;
+            net.send_frame(&make_ipv4_frame(GUEST_IP, GATEWAY_IP, IP_PROTO_TCP, &rst));
+        }
+        net.poll_rx();
+        assert!(
+            net.tcp_conns.is_empty(),
+            "all RST connections must be reclaimed immediately"
+        );
+        drop(clients);
+    }
 }

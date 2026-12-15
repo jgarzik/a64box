@@ -202,13 +202,14 @@ impl FetchPage {
 }
 
 /// Per-vCPU exclusive reservation captured by `LDXR`/`LDXP` and validated
-/// atomically on `STXR`/`STXP` via `LOCK CMPXCHG` / `CMPXCHG16B`.
+/// atomically on `STXR`/`STXP` via per-granule version monitor + `LOCK CMPXCHG`/`CMPXCHG16B`.
 #[derive(Clone, Copy)]
 pub(super) struct Exclusive {
     pub va: u64,
     pub pa: u64,
     pub bytes: u8,
     pub value: u128,
+    pub epoch: u64,
 }
 
 enum JitLookup {

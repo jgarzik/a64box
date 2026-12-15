@@ -1841,21 +1841,31 @@ pub(super) unsafe extern "C" fn jit_ldxr(
             return STATUS_FAULT;
         }
         let user = cpu.arch.el == 0;
-        let (value, pa) = match cpu.atomic_load(board, va, bytes, user) {
-            Ok(v) => v,
-            Err(fault) => {
-                cpu.pending_fault = Some(fault);
-                return STATUS_FAULT;
-            }
-        };
-        if exclusive {
+        let value = if exclusive {
+            let (value, pa, epoch) = match cpu.atomic_load_exclusive(board, va, bytes, user) {
+                Ok(v) => v,
+                Err(fault) => {
+                    cpu.pending_fault = Some(fault);
+                    return STATUS_FAULT;
+                }
+            };
             cpu.exclusive = Some(Exclusive {
                 va,
                 pa,
                 bytes: bytes as u8,
                 value,
+                epoch,
             });
-        }
+            value
+        } else {
+            match cpu.atomic_load(board, va, bytes, user) {
+                Ok((v, _)) => v,
+                Err(fault) => {
+                    cpu.pending_fault = Some(fault);
+                    return STATUS_FAULT;
+                }
+            }
+        };
         let res = if pair {
             let half = 8 << size;
             let low = (value & ((1u128 << half) - 1)) as u64;
@@ -1915,7 +1925,14 @@ pub(super) unsafe extern "C" fn jit_stxr(
         let before_code = cpu.ram.code_epoch();
         let before_l1 = cpu.jit.l1.epoch();
         if let Some(mon) = mon {
-            match cpu.atomic_cas(board, va, bytes, Some(mon.pa), mon.value, value) {
+            match cpu.atomic_cas(
+                board,
+                va,
+                bytes,
+                Some((mon.pa, mon.epoch)),
+                mon.value,
+                value,
+            ) {
                 Ok((true, _)) => {
                     if cpu.ram.code_epoch() != before_code || cpu.jit.l1.epoch() != before_l1 {
                         STATUS_SMC
@@ -4230,5 +4247,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn t2_lifts_media_simd_uabal_addhn_uadalp_uabd_urhadd_rshrn() {
+        // Exercises all 6 newly lifted ffmpeg/media AdvSIMD families in Cranelift T2
+        // with zero SIMD fallbacks and bit-exact equivalence to T0.
+        let program = [
+            0x2e21_5002, // uabal   v2.8h, v0.8b, v1.8b
+            0x6e21_5002, // uabal2  v2.8h, v0.16b, v1.16b
+            0x0e61_5003, // sabal   v3.4s, v0.4h, v1.4h
+            0x4ea1_7004, // sabdl2  v4.2d, v0.4s, v1.4s
+            0x6e60_6845, // uadalp  v5.4s, v2.8h
+            0x2e20_2806, // uaddlp  v6.4h, v0.8b (q=0, zeros high 64 bits)
+            0x0e61_4047, // addhn   v7.4h, v2.4s, v1.4s
+            0x4e61_6047, // subhn2  v7.8h, v2.4s, v1.4s
+            0x6ea1_4048, // raddhn2 v8.4s, v2.2d, v1.2d
+            0x6e21_1409, // urhadd  v9.16b, v0.16b, v1.16b
+            0x4e61_040a, // shadd   v10.8h, v0.8h, v1.8h
+            0x6e21_740b, // uabd    v11.16b, v0.16b, v1.16b
+            0x4e61_7c0c, // saba    v12.8h, v0.8h, v1.8h
+            0x0f10_8c4d, // rshrn   v13.4h, v2.4s, #16
+            0x4f10_8c4d, // rshrn2  v13.8h, v2.4s, #16
+            0xd2b0_8000, // movz x0, #0x8400, lsl #16 (PSCI_SYSTEM_OFF)
+            0xf280_0100, // movk x0, #8
+            0xd400_0002, // hvc #0
+        ];
+        for &w in &program[..15] {
+            assert!(
+                simd_lift::decode_lifted(w).is_some(),
+                "expected SIMD word {w:08x} to lift natively in T2"
+            );
+        }
+        let run = |mode: JitMode| -> ([u128; 16], usize) {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.sys.cpacr = 3 << 20;
+            cpu.v[0] = 0x80ff_7f01_fedc_ba98_00ff_807f_1234_5678;
+            cpu.v[1] = 0x7f00_80fe_0123_4567_ff00_7f80_edcb_a987;
+            cpu.v[2] = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
+            cpu.v[3] = 0x1111_2222_3333_4444_5555_6666_7777_8888;
+            cpu.v[5] = 0x0001_0002_0003_0004_0005_0006_0007_0008;
+            cpu.v[7] = 0xaaaa_bbbb_cccc_dddd_eeee_ffff_1111_2222;
+            cpu.v[8] = 0x1234_5678_9abc_def0_0fed_cba9_8765_4321;
+            cpu.v[12] = 0x0010_0020_0030_0040_0050_0060_0070_0080;
+            cpu.v[13] = 0xdead_beef_cafe_babe_0123_4567_89ab_cdef;
+            write_words(&board, 0x4000_0000, &program);
+            cpu.run(&board);
+            let mut out = [0u128; 16];
+            out.copy_from_slice(&cpu.v[..16]);
+            (out, board.jit.compiled_count())
+        };
+        let (t0_v, _) = run(JitMode::Off);
+        let (t2_v, compiled) = run(JitMode::Sync);
+        assert_eq!(t2_v, t0_v, "T2 media SIMD mismatch vs T0");
+        assert_eq!(compiled, 1, "expected 1 compiled T2 region, got {compiled}");
     }
 }

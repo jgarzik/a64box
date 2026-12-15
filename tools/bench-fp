@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+"""Floating-point & AdvSIMD math-heavy E2E A/B benchmark & oracle check vs QEMU.
+
+Runs real-world numerical, scientific, media, and strict IEEE-754 workloads on
+an unmodified Ubuntu 26.04 aarch64 guest, cross-checking bit-exact / tolerance-
+verified digests between armemu and QEMU 8.2.2:
+  1. fp_numpy_blas:  OpenBLAS/NumPy f64+f32 GEMM, linear solve, SVD, 2D FFT
+  2. fp_c_kernels:   Compiled AArch64 C N-body, Mandelbrot, 2D Jacobi PDE, trig sweep
+  3. fp_ieee754_edge: Strict IEEE-754 rounding modes, FMA, subnormals, NaNs, fenv flags
+  4. fp_ffmpeg_media: ffmpeg synthetic video/audio NEON encode+decode framehash
+"""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import e2e_common as ec
+
+# Guest scripts are written into guest /tmp at runtime (never committed as .c files).
+NUMPY_SCRIPT = r"""
+import hashlib, numpy as np
+
+rng = np.random.default_rng(20261215)
+# 1. f64 dense GEMM (512x512)
+a64 = rng.standard_normal((512, 512), dtype=np.float64)
+b64 = rng.standard_normal((512, 512), dtype=np.float64)
+c64 = a64 @ b64
+for _ in range(2):
+    c64 = (c64 / (np.linalg.norm(c64) + 1.0)) @ b64
+
+# 2. f32 dense GEMM (640x640)
+a32 = rng.standard_normal((640, 640), dtype=np.float32)
+b32 = rng.standard_normal((640, 640), dtype=np.float32)
+c32 = a32 @ b32
+for _ in range(2):
+    c32 = (c32 / (np.linalg.norm(c32) + np.float32(1.0))) @ b32
+
+# 3. Linear solve + SVD (256x256)
+m = rng.standard_normal((256, 256), dtype=np.float64) + 12.0 * np.eye(256)
+rhs = rng.standard_normal(256, dtype=np.float64)
+x = np.linalg.solve(m, rhs)
+err = np.max(np.abs(m @ x - rhs))
+assert err < 1e-11, f"solve residual too large: {err}"
+s = np.linalg.svd(m, compute_uv=False)
+
+# 4. 2D FFT round-trip (512x512)
+grid = rng.standard_normal((512, 512), dtype=np.float64)
+spec = np.fft.fft2(grid)
+back = np.fft.ifft2(spec).real
+fft_err = np.max(np.abs(back - grid))
+assert fft_err < 1e-11, f"fft round-trip error: {fft_err}"
+
+# Quantize to 1e-9 for cross-thread BLAS reduction stability, plus exact bit check on solve/svd.
+summary = (
+    f"{c64.sum():.6f}|{float(c32.sum()):.3f}|{x.sum():.9f}|"
+    f"{s[0]:.9f}|{s[-1]:.9f}|{np.abs(spec).sum():.4f}"
+)
+print("NUMPY_OK=" + summary)
+"""
+
+C_KERNELS_SRC = r"""
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static uint64_t fnv(uint64_t h, uint64_t v) {
+    return (h ^ v) * 0x100000001b3ULL;
+}
+
+static uint64_t double_bits(double x) {
+    union { double d; uint64_t u; } u = { .d = x };
+    return u.u;
+}
+
+static uint64_t run_nbody(void) {
+    const int N = 256, STEPS = 60;
+    double x[N], y[N], z[N], vx[N], vy[N], vz[N], m[N];
+    for (int i = 0; i < N; i++) {
+        x[i] = sin((double)i * 0.37) * 10.0;
+        y[i] = cos((double)i * 0.53) * 10.0;
+        z[i] = sin((double)i * 0.19) * 5.0;
+        vx[i] = vy[i] = vz[i] = 0.0;
+        m[i] = 1.0 + (i % 7) * 0.25;
+    }
+    const double dt = 0.01, soft = 0.1;
+    for (int s = 0; s < STEPS; s++) {
+        for (int i = 0; i < N; i++) {
+            double ax = 0.0, ay = 0.0, az = 0.0;
+            for (int j = 0; j < N; j++) {
+                double dx = x[j] - x[i], dy = y[j] - y[i], dz = z[j] - z[i];
+                double r2 = dx*dx + dy*dy + dz*dz + soft;
+                double inv = 1.0 / (r2 * sqrt(r2));
+                double f = m[j] * inv;
+                ax = fma(dx, f, ax);
+                ay = fma(dy, f, ay);
+                az = fma(dz, f, az);
+            }
+            vx[i] += ax * dt;
+            vy[i] += ay * dt;
+            vz[i] += az * dt;
+        }
+        for (int i = 0; i < N; i++) {
+            x[i] += vx[i] * dt;
+            y[i] += vy[i] * dt;
+            z[i] += vz[i] * dt;
+        }
+    }
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (int i = 0; i < N; i++) {
+        h = fnv(h, double_bits(x[i]));
+        h = fnv(h, double_bits(y[i]));
+        h = fnv(h, double_bits(z[i]));
+    }
+    return h;
+}
+
+static uint64_t run_mandelbrot(void) {
+    const int W = 512, H = 512, MAXI = 128;
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (int py = 0; py < H; py++) {
+        double ci = -1.5 + 3.0 * py / H;
+        for (int px = 0; px < W; px++) {
+            double cr = -2.0 + 3.0 * px / W;
+            double zr = 0.0, zi = 0.0;
+            int it = 0;
+            while (it < MAXI && (zr*zr + zi*zi) <= 4.0) {
+                double nr = zr*zr - zi*zi + cr;
+                zi = 2.0*zr*zi + ci;
+                zr = nr;
+                it++;
+            }
+            h = fnv(h, (uint64_t)it);
+        }
+    }
+    return h;
+}
+
+static uint64_t run_jacobi(void) {
+    const int N = 256, ITERS = 120;
+    double *a = calloc(N * N, sizeof(double));
+    double *b = calloc(N * N, sizeof(double));
+    for (int i = 0; i < N; i++) {
+        a[i] = 1.0;
+        a[(N - 1) * N + i] = -1.0;
+        b[i] = 1.0;
+        b[(N - 1) * N + i] = -1.0;
+    }
+    for (int t = 0; t < ITERS; t++) {
+        for (int y = 1; y < N - 1; y++) {
+            for (int x = 1; x < N - 1; x++) {
+                b[y*N + x] = 0.25 * (a[(y-1)*N + x] + a[(y+1)*N + x] + a[y*N + x - 1] + a[y*N + x + 1]);
+            }
+        }
+        double *tmp = a; a = b; b = tmp;
+    }
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (int i = 0; i < N * N; i += 7) h = fnv(h, double_bits(a[i]));
+    free(a); free(b);
+    return h;
+}
+
+static uint64_t run_trig_sweep(void) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    double acc = 0.123456789;
+    for (int i = 1; i <= 200000; i++) {
+        double v = (double)i * 1e-4;
+        acc = fma(sin(v), cos(v * 0.5), exp(-v * 0.01) + log(1.0 + v)) * 0.5 + acc * 0.25;
+        if ((i & 1023) == 0) h = fnv(h, double_bits(acc));
+    }
+    return h;
+}
+
+int main(void) {
+    printf("CKERN=%016lx:%016lx:%016lx:%016lx\n",
+           (unsigned long)run_nbody(),
+           (unsigned long)run_mandelbrot(),
+           (unsigned long)run_jacobi(),
+           (unsigned long)run_trig_sweep());
+    return 0;
+}
+"""
+
+IEEE754_EDGE_SRC = r"""
+#include <fenv.h>
+#include <float.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#pragma STDC FENV_ACCESS ON
+
+static uint64_t u64(double d) { union { double d; uint64_t u; } v = { .d = d }; return v.u; }
+static uint32_t u32(float f)  { union { float f; uint32_t u; } v = { .f = f }; return v.u; }
+static uint64_t fnv(uint64_t h, uint64_t v) { return (h ^ v) * 0x100000001b3ULL; }
+
+int main(void) {
+    const int modes[4] = { FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO };
+    const double vals[] = {
+        0.0, -0.0, 1.0, -1.0, 3.0, -3.0, 0.5,
+        DBL_MIN, -DBL_MIN, DBL_TRUE_MIN, -DBL_TRUE_MIN,
+        DBL_MAX, -DBL_MAX, INFINITY, -INFINITY, NAN
+    };
+    const int NV = (int)(sizeof(vals) / sizeof(vals[0]));
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (int m = 0; m < 4; m++) {
+        fesetround(modes[m]);
+        for (int i = 0; i < NV; i++) {
+            for (int j = 0; j < NV; j++) {
+                volatile double a = vals[i], b = vals[j];
+                feclearexcept(FE_ALL_EXCEPT);
+                double r1 = a + b;
+                h = fnv(h, u64(r1));
+                h = fnv(h, (uint64_t)fetestexcept(FE_ALL_EXCEPT));
+
+                feclearexcept(FE_ALL_EXCEPT);
+                double r2 = a * b;
+                h = fnv(h, u64(r2));
+                h = fnv(h, (uint64_t)fetestexcept(FE_ALL_EXCEPT));
+
+                feclearexcept(FE_ALL_EXCEPT);
+                double r3 = a / b;
+                h = fnv(h, u64(r3));
+                h = fnv(h, (uint64_t)fetestexcept(FE_ALL_EXCEPT));
+
+                feclearexcept(FE_ALL_EXCEPT);
+                double r4 = fma(a, b, DBL_MIN);
+                h = fnv(h, u64(r4));
+                h = fnv(h, (uint64_t)fetestexcept(FE_ALL_EXCEPT));
+            }
+            volatile double a = vals[i];
+            feclearexcept(FE_ALL_EXCEPT);
+            double s = sqrt(a);
+            h = fnv(h, u64(s));
+            h = fnv(h, (uint64_t)fetestexcept(FE_ALL_EXCEPT));
+
+            volatile float fa = (float)vals[i];
+            feclearexcept(FE_ALL_EXCEPT);
+            float fs = sqrtf(fa);
+            h = fnv(h, (uint64_t)u32(fs));
+            h = fnv(h, (uint64_t)fetestexcept(FE_ALL_EXCEPT));
+        }
+    }
+    fesetround(FE_TONEAREST);
+    printf("IEEE_EDGE=%016lx\n", (unsigned long)h);
+    return 0;
+}
+"""
+
+
+def run_one(engine: str, round_idx: int, args) -> dict:
+    guest_dir: Path = args.guest_dir
+    base = guest_dir / "base.qcow2"
+    key = guest_dir / "id_ed25519"
+    root_uuid = (guest_dir / "root-uuid").read_text().strip()
+    tag = f"fp-{engine}-r{round_idx}-{os.getpid()}"
+
+    os_ov = guest_dir / f".ov-{tag}.qcow2"
+    log_path = guest_dir / f".log-{tag}.log"
+    ec.create_cow_overlay(base, os_ov)
+
+    ssh_port = ec.free_port()
+    env = os.environ.copy()
+    env.pop("ARMEMU_DEBUG", None)
+    if engine == "armemu" and args.small_cache:
+        env["ARMEMU_DEBUG"] = "small-cache"
+    if engine == "armemu" and args.stats_dir:
+        args.stats_dir.mkdir(parents=True, exist_ok=True)
+        env["ARMEMU_STATS"] = str(args.stats_dir / f"{tag}.stats")
+
+    cmd = ec.build_ubuntu_vm_cmd(
+        engine, args.armemu, args.qemu, guest_dir, os_ov, root_uuid,
+        args.cpu, args.smp, args.mem, ssh_port,
+        kvm=args.kvm,
+    )
+
+    timings: dict[str, float] = {}
+    digests: dict[str, str] = {}
+    t_total = time.monotonic()
+    failed = False
+    print(f"=== [{round_idx}] fp/{engine} (cpu={args.cpu}, smp={args.smp}) ===", file=sys.stderr)
+    try:
+        with ec.run_vm(cmd, env, log_path) as vm:
+            timings["boot_to_ssh"] = round(ec.wait_for_ssh(vm, ssh_port, key), 3)
+            ec.check_guest_health(ssh_port, key, args.smp)
+            print(f"  {'boot_to_ssh':<22} ok ({timings['boot_to_ssh']:.2f}s)", file=sys.stderr)
+
+            # 1. NumPy / OpenBLAS GEMM + solve + SVD + 2D FFT
+            t0 = time.monotonic()
+            res = ec.ssh_run(
+                ssh_port, key,
+                f"OMP_NUM_THREADS={args.smp} OPENBLAS_NUM_THREADS={args.smp} python3 - <<'PY'\n{NUMPY_SCRIPT}\nPY\n",
+                timeout=300,
+            )
+            if res.returncode != 0 or "NUMPY_OK=" not in res.stdout:
+                raise RuntimeError(f"NumPy BLAS failed:\n{res.stdout}\n{res.stderr}")
+            digests["numpy"] = re.search(r"NUMPY_OK=(.+)", res.stdout).group(1).strip()
+            timings["fp_numpy_blas"] = round(time.monotonic() - t0, 3)
+            print(f"  {'fp_numpy_blas':<22} ok ({timings['fp_numpy_blas']:.2f}s)", file=sys.stderr)
+
+            # 2. Compiled AArch64 C numerical kernels (N-body, Mandelbrot, Jacobi PDE, trig)
+            t0 = time.monotonic()
+            res = ec.ssh_run(
+                ssh_port, key,
+                f"cat >/tmp/ckern.c <<'EOF'\n{C_KERNELS_SRC}\nEOF\n"
+                "gcc -O3 -fno-fast-math /tmp/ckern.c -lm -o /tmp/ckern\n"
+                "/tmp/ckern\n"
+                "rm -f /tmp/ckern.c /tmp/ckern\n",
+                timeout=300,
+            )
+            if res.returncode != 0 or "CKERN=" not in res.stdout:
+                raise RuntimeError(f"C FP kernels failed:\n{res.stdout}\n{res.stderr}")
+            digests["ckern"] = re.search(r"CKERN=(\S+)", res.stdout).group(1)
+            timings["fp_c_kernels"] = round(time.monotonic() - t0, 3)
+            print(
+                f"  {'fp_c_kernels':<22} ok ({timings['fp_c_kernels']:.2f}s) {digests['ckern']}",
+                file=sys.stderr,
+            )
+
+            # 3. Strict IEEE-754 corner-case verifier (4 rounding modes, FMA, subnormals, NaNs, fenv)
+            t0 = time.monotonic()
+            res = ec.ssh_run(
+                ssh_port, key,
+                f"cat >/tmp/ieee.c <<'EOF'\n{IEEE754_EDGE_SRC}\nEOF\n"
+                "gcc -O2 -fno-fast-math -ffp-contract=off /tmp/ieee.c -lm -o /tmp/ieee\n"
+                "/tmp/ieee\n"
+                "rm -f /tmp/ieee.c /tmp/ieee\n",
+                timeout=180,
+            )
+            if res.returncode != 0 or "IEEE_EDGE=" not in res.stdout:
+                raise RuntimeError(f"IEEE-754 edge check failed:\n{res.stdout}\n{res.stderr}")
+            digests["ieee_edge"] = re.search(r"IEEE_EDGE=(\S+)", res.stdout).group(1)
+            timings["fp_ieee754_edge"] = round(time.monotonic() - t0, 3)
+            print(
+                f"  {'fp_ieee754_edge':<22} ok ({timings['fp_ieee754_edge']:.2f}s) {digests['ieee_edge']}",
+                file=sys.stderr,
+            )
+
+            # 4. ffmpeg synthetic video/audio NEON encode + decode hash
+            t0 = time.monotonic()
+            res = ec.ssh_run(
+                ssh_port, key,
+                f"SMP={args.smp}\n" + r"""
+set -e
+ffmpeg -nostdin -hide_banner -loglevel error -threads "$SMP" -f lavfi -i testsrc2=size=640x360:rate=25:duration=4 -f lavfi -i sine=frequency=440:sample_rate=48000:duration=4 -c:v mpeg4 -q:v 4 -c:a flac -y /tmp/clip.mkv
+HASH=$(ffmpeg -nostdin -hide_banner -loglevel error -threads 1 -i /tmp/clip.mkv -f hash -hash sha256 - | tr -d '\n')
+rm -f /tmp/clip.mkv
+echo "FFMPEG_HASH=$HASH"
+""",
+                timeout=300,
+            )
+            if res.returncode != 0 or "FFMPEG_HASH=" not in res.stdout:
+                raise RuntimeError(f"ffmpeg media test failed:\n{res.stdout}\n{res.stderr}")
+            digests["ffmpeg"] = re.search(r"FFMPEG_HASH=(\S+)", res.stdout).group(1)
+            timings["fp_ffmpeg_media"] = round(time.monotonic() - t0, 3)
+            print(
+                f"  {'fp_ffmpeg_media':<22} ok ({timings['fp_ffmpeg_media']:.2f}s)",
+                file=sys.stderr,
+            )
+
+            ec.check_guest_health(ssh_port, key, args.smp)
+            _, peak_mib = ec.poweroff_and_check(vm, ssh_port, key, [os_ov])
+
+        return {
+            "engine": engine,
+            "round": round_idx,
+            "timings": timings,
+            "digests": digests,
+            "total_s": round(time.monotonic() - t_total, 3),
+            "peak_rss_mib": peak_mib,
+        }
+    except Exception:
+        failed = True
+        raise
+    finally:
+        os_ov.unlink(missing_ok=True)
+        if not failed:
+            log_path.unlink(missing_ok=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--guest-dir", type=Path, default=ec.DEFAULT_UBUNTU_DIR)
+    parser.add_argument("--armemu", type=Path, default=ec.DEFAULT_ARMEMU)
+    parser.add_argument("--qemu", default=ec.DEFAULT_QEMU)
+    parser.add_argument("--cpu", default="neoverse-n1", choices=["cortex-a57", "neoverse-n1"])
+    parser.add_argument("--smp", type=int, default=4)
+    parser.add_argument("--mem", type=int, default=2048)
+    parser.add_argument("--runs", type=int, default=2)
+    parser.add_argument("--only", choices=["armemu", "qemu"])
+    parser.add_argument("--kvm", action="store_true")
+    parser.add_argument("--small-cache", action="store_true")
+    parser.add_argument("--stats-dir", type=Path)
+    parser.add_argument("--json-out", type=Path)
+    args = parser.parse_args()
+
+    engines = [args.only] if args.only else ["armemu", "qemu"]
+    samples: dict[str, list[dict]] = {e: [] for e in engines}
+    order = list(engines)
+    for r in range(1, args.runs + 1):
+        for eng in order:
+            samples[eng].append(run_one(eng, r, args))
+        order.reverse()
+
+    # Cross-engine bit-exact oracle verification!
+    if "armemu" in samples and "qemu" in samples:
+        a_d = samples["armemu"][0]["digests"]
+        q_d = samples["qemu"][0]["digests"]
+        for k in ("ckern", "ieee_edge", "numpy", "ffmpeg"):
+            if a_d[k] != q_d[k]:
+                print(
+                    f"ORACLE MISMATCH on {k}: armemu={a_d[k]} vs qemu={q_d[k]}",
+                    file=sys.stderr,
+                )
+                return 1
+        print(
+            f"  cross-engine oracle MATCH: ckern={a_d['ckern']} ieee={a_d['ieee_edge']}",
+            file=sys.stderr,
+        )
+
+    stages = [
+        "boot_to_ssh",
+        "fp_numpy_blas",
+        "fp_c_kernels",
+        "fp_ieee754_edge",
+        "fp_ffmpeg_media",
+    ]
+    return ec.summarize_ab("bench-fp", samples, stages, args.json_out)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

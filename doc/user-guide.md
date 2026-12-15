@@ -6,14 +6,16 @@ How to boot a guest with armemu. For installation and host setup, see the
 ## Synopsis
 
 ```bash
-armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB]
+armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB|N[M|G]]
        [-drive file=FILE[,format=raw|qcow2][,if=virtio|none][,id=ID][,readonly=on]]
        [-netdev user,id=ID[,hostfwd=tcp|udp:[ADDR]:HPORT-[GADDR]:GPORT]
         | tap,id=ID,ifname=IF|fd=N]
        [-device virtio-blk-device,drive=ID | virtio-net-device,netdev=ID[,mac=...]
         | virtio-rng-device]
-       [-machine virt] [-cpu cortex-a57|neoverse-n1] [-smp 1..=8] [-nographic]
-       [-accel tcg|kvm | -enable-kvm] [--version] [--help]
+       [-M|-machine virt[,gic-version=2][,accel=tcg|kvm]] [-cpu cortex-a57|neoverse-n1]
+       [-smp 1..=8] [-nographic] [-nodefaults] [-display none]
+       [-serial stdio|mon:stdio] [-monitor none] [-no-reboot]
+       [-accel tcg[,thread=multi]|kvm | -enable-kvm] [--version] [--help]
 ```
 
 | Option | Meaning |
@@ -21,15 +23,17 @@ armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB]
 | `-kernel FILE` | Uncompressed arm64 Linux `Image`. Required. |
 | `-initrd FILE` | Initial ramdisk. |
 | `-append TEXT` | Kernel command line. Default `console=ttyAMA0`. |
-| `-m MiB` | Guest RAM, 128–65536. Default 2048. |
+| `-m SIZE` | Guest RAM, 128 MiB–64 GiB (`2048`, `2048M`, `4G`, `size=4G`). Default 2048 MiB. |
 | `-drive OPTIONS` | Disk image (`raw` or R/W `qcow2` v2/v3) on a VirtIO block device. Repeatable (up to 8 total VirtIO devices). |
 | `-netdev OPTIONS` | Network backend: rootless `user` (`10.0.2.0/24` NAT + `hostfwd`) or Linux `tap` (`ifname=`/`fd=`). |
 | `-device OPTIONS` | Attach `virtio-blk-device`, `virtio-net-device`, or `virtio-rng-device` to the 8-slot VirtIO-MMIO bus. |
 | `-cpu MODEL` | `cortex-a57` (default, ARMv8.0) or `neoverse-n1` (adds LSE atomics, `FEAT_PAN`, and ARMv8.0 Crypto `AES`/`PMULL`/`SHA1`/`SHA256`). |
-| `-smp N` | Number of vCPUs, 1–8 (GICv2). Default 1. |
-| `-accel tcg` | Default armemu JIT and software MMU. |
+| `-smp SPEC` | Number of vCPUs, 1–8 (`4`, `cpus=4`, `4,cores=4,threads=1,sockets=1`; GICv2). Default 1. |
+| `-accel tcg[,thread=multi]` | Default armemu JIT and software MMU. |
 | `-accel kvm`, `-enable-kvm` | Experimental hardware-assisted address translation. |
-| `-machine virt`, `-nographic` | Accepted for QEMU compatibility. |
+| `-M`/`-machine virt[,gic-version=2][,accel=...]` | Virt board (accepts versioned `virt-*` aliases). |
+| `-nographic`, `-nodefaults`, `-display none`, `-serial stdio\|mon:stdio`, `-monitor none` | Accepted for drop-in QEMU headless console compatibility. |
+| `-no-reboot` | Exit cleanly on PSCI `SYSTEM_RESET` instead of rebooting in place. |
 | `--version`, `-version` | Print `armemu VERSION` and exit. |
 | `--help` | Print command-line usage and exit. |
 

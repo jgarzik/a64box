@@ -120,11 +120,14 @@ Cryptographic Extensions `AES`/`PMULL`/`SHA1`/`SHA256`).
   basic-block fusion of `AESE+AESMC` (`aesenc`) and `AESD+AESIMC` (`aesdec`),
   and bit-exact pure-Rust fallbacks when an optional crypto extension is absent.
 - **Exclusive monitor and LSE atomics.** Each vCPU tracks `(va, pa, size,
-  value)` for `LDXR`/`LDXP` and validates `STXR`/`STXP` with real x86
-  `LOCK CMPXCHG` / `LOCK CMPXCHG16B` (zero instrumentation on ordinary
-  stores). Exceptions, `ERET` and `CLREX` clear the reservation. Under
-  `neoverse-n1`, ARMv8.1 LSE `CAS`/`CASP`/`SWP`/`LD<op>`/`ST<op>` lower
-  directly to native x86 atomic RMW instructions.
+  value, epoch)` for `LDXR`/`LDXP` against a lock-free 4096-bucket per-16-byte
+  ERG version monitor on `Ram` (matching `CTR_EL0.ERG = 2`), and validates
+  `STXR`/`STXP` atomically with that granule version check plus real x86
+  `LOCK CMPXCHG` / `LOCK CMPXCHG16B` (eliminating atomic-write LL/SC ABA with
+  zero instrumentation on ordinary stores). Exceptions, `ERET` and `CLREX`
+  clear the reservation. Under `neoverse-n1`, ARMv8.1 LSE
+  `CAS`/`CASP`/`SWP`/`LD<op>`/`ST<op>` lower directly to native x86 atomic RMW
+  instructions and advance the granule monitor on writes.
 
 ### CPU profiles
 
@@ -332,7 +335,11 @@ Current T2 architecture:
   `CodeSync` shootdowns while preserving exact SMC coherence.
 - **Native AdvSIMD (NEON) & guarded IEEE-754 FP lifting (`simd_lift.rs`).**
   Hot integer AdvSIMD operations (bitwise/ternary select, arithmetic,
-  min/max, pairwise/across reductions, widening 3-diff, shifts, permutes,
+  halving adds `SHADD`/`UHADD`/`SRHADD`/`URHADD`, absolute difference &
+  accumulate `SABD`/`UABD`/`SABA`/`UABA`/`SABDL`/`UABDL`/`SABAL`/`UABAL`,
+  min/max, pairwise/long/across reductions including `SADDLP`/`UADDLP`/
+  `SADALP`/`UADALP`, widening & high-narrow 3-diff including `ADDHN`/
+  `RADDHN`/`SUBHN`/`RSUBHN`, shifts including `RSHRN`, permutes,
   extracts, 1-register `TBL`/`TBX`, indexed multiply/MLA/MLS, and
   contiguous 1–4 register `LD1`/`ST1`/`LD1R`, 2-register interleaved
   `LD2`/`ST2`, and single-lane `LD1`/`ST1` with inline TLB-probe fast
