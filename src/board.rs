@@ -696,15 +696,26 @@ impl Board {
     fn refresh_vcpu_irq(&self, gic: &Gic, vcpu: usize) {
         let pending = gic.pending(vcpu);
         let wake = &self.wakes[vcpu];
-        let prev = wake.irq_pending.swap(pending, Ordering::AcqRel);
-        if pending && !prev {
+        // Avoid dirtying sibling cache lines with `LOCK XCHG` when unchanged.
+        if wake.irq_pending.load(Ordering::Relaxed) == pending {
+            return;
+        }
+        // Dekker pair with `Cpu::wait` (`sleeping.store(true, SeqCst)` -> `irq_pending.load`):
+        // only acquire `wake.thread` + `unpark()` when the target vCPU is actually sleeping.
+        let prev = wake.irq_pending.swap(pending, Ordering::SeqCst);
+        if pending && !prev && wake.sleeping.load(Ordering::SeqCst) {
             wake.unpark();
         }
     }
 
-    fn refresh_all_irqs(&self, gic: &Gic) {
-        for vcpu in 0..self.wakes.len() {
-            self.refresh_vcpu_irq(gic, vcpu);
+    fn refresh_irq_mask(&self, gic: &Gic, mut mask: u8) {
+        let max_vcpus = self.wakes.len();
+        while mask != 0 {
+            let vcpu = mask.trailing_zeros() as usize;
+            if vcpu < max_vcpus {
+                self.refresh_vcpu_irq(gic, vcpu);
+            }
+            mask &= mask - 1;
         }
     }
 
@@ -718,8 +729,9 @@ impl Board {
 
     fn set_shared_irq(&self, spi: usize, level: bool) {
         let mut gic = self.gic.lock().unwrap();
-        gic.set_shared(spi, level);
-        self.refresh_all_irqs(&gic);
+        if gic.set_shared(spi, level) {
+            self.refresh_irq_mask(&gic, gic.spi_targets(spi));
+        }
     }
 
     /// Redirects console output.
@@ -753,25 +765,34 @@ impl Board {
             let offset = pa - GIC_BASE;
             let value = gic.read(vcpu, offset, size);
             // Acknowledging an SPI via GICC_IAR marks it active globally, so refresh
-            // all vCPUs' IRQ hints to avoid leaving sibling targets with stale pending state.
+            // all targeted vCPUs' IRQ hints to avoid leaving siblings with stale state.
             if offset == 0x1_000c && (32..1023).contains(&value) {
-                self.refresh_all_irqs(&gic);
+                let mask = gic.spi_targets(value as usize - 32) | (1u8 << vcpu);
+                self.refresh_irq_mask(&gic, mask);
             } else {
                 self.refresh_vcpu_irq(&gic, vcpu);
             }
             Some(value)
         } else if pa.wrapping_sub(UART_BASE) < UART_SIZE {
             let mut uart = self.uart.lock().unwrap();
+            let before = uart.dev.interrupt();
             let value = uart.dev.read(pa - UART_BASE);
             if uart.drain_input() {
                 self.console_rx_pending.store(true, Ordering::Release);
             }
-            self.set_shared_irq(UART_SPI, uart.dev.interrupt());
+            let after = uart.dev.interrupt();
+            if after != before {
+                self.set_shared_irq(UART_SPI, after);
+            }
             Some(value)
         } else if pa.wrapping_sub(RTC_BASE) < RTC_SIZE {
             let mut rtc = self.rtc.lock().unwrap();
+            let before = rtc.interrupt();
             let value = rtc.read(pa - RTC_BASE, wall_seconds());
-            self.set_shared_irq(RTC_SPI, rtc.interrupt());
+            let after = rtc.interrupt();
+            if after != before {
+                self.set_shared_irq(RTC_SPI, after);
+            }
             Some(value)
         } else if let Some((slot, offset)) = self.virtio_slot(pa) {
             Some(self.virtio[slot].lock().unwrap().read(offset, size))
@@ -783,24 +804,36 @@ impl Board {
     pub fn write(&self, vcpu: usize, pa: u64, size: usize, value: u64) -> Option<()> {
         if pa.wrapping_sub(GIC_BASE) < GIC_SIZE {
             let mut gic = self.gic.lock().unwrap();
-            gic.write(vcpu, pa - GIC_BASE, size, value);
-            self.refresh_all_irqs(&gic);
+            let mask = gic.write(vcpu, pa - GIC_BASE, size, value);
+            self.refresh_irq_mask(&gic, mask);
         } else if pa.wrapping_sub(UART_BASE) < UART_SIZE {
             let mut uart = self.uart.lock().unwrap();
+            let before = uart.dev.interrupt();
             uart.dev.write(pa - UART_BASE, value);
             if !uart.dev.output().is_empty() {
                 self.uart_dirty.store(true, Ordering::Release);
             }
-            self.set_shared_irq(UART_SPI, uart.dev.interrupt());
+            let after = uart.dev.interrupt();
+            if after != before {
+                self.set_shared_irq(UART_SPI, after);
+            }
         } else if pa.wrapping_sub(RTC_BASE) < RTC_SIZE {
             let mut rtc = self.rtc.lock().unwrap();
+            let before = rtc.interrupt();
             rtc.write(pa - RTC_BASE, value, wall_seconds());
             self.rtc_armed.store(rtc.is_armed(), Ordering::Release);
-            self.set_shared_irq(RTC_SPI, rtc.interrupt());
+            let after = rtc.interrupt();
+            if after != before {
+                self.set_shared_irq(RTC_SPI, after);
+            }
         } else if let Some((slot, offset)) = self.virtio_slot(pa) {
             let mut dev = self.virtio[slot].lock().unwrap();
+            let before = dev.interrupt();
             dev.write(offset, value, &self.ram);
-            self.set_shared_irq(VIRTIO_SPI + slot, dev.interrupt());
+            let after = dev.interrupt();
+            if after != before {
+                self.set_shared_irq(VIRTIO_SPI + slot, after);
+            }
         } else {
             return None;
         }
@@ -808,11 +841,13 @@ impl Board {
     }
 
     /// Moves console data and refreshes device interrupt lines when dirty.
-    /// Acquires zero mutexes on the steady-state hot path.
+    /// Acquires zero mutexes and performs zero atomic writes on the steady-state hot path.
     pub fn poll(&self) {
-        if self.uart_dirty.swap(false, Ordering::AcqRel)
-            | self.console_rx_pending.swap(false, Ordering::AcqRel)
-        {
+        let uart_dirty = self.uart_dirty.load(Ordering::Relaxed)
+            && self.uart_dirty.swap(false, Ordering::AcqRel);
+        let rx_dirty = self.console_rx_pending.load(Ordering::Relaxed)
+            && self.console_rx_pending.swap(false, Ordering::AcqRel);
+        if uart_dirty | rx_dirty {
             let uart = &mut *self.uart.lock().unwrap();
             if !uart.dev.output().is_empty() {
                 let _ = uart.output.write_all(uart.dev.output());
@@ -986,8 +1021,14 @@ mod tests {
         let handle = std::thread::spawn(move || {
             b1.register_vcpu(1);
             r1.store(true, Ordering::Release);
-            while !b1.irq_pending(1) {
+            loop {
+                b1.set_sleeping(1, true);
+                if b1.irq_pending(1) {
+                    b1.set_sleeping(1, false);
+                    break;
+                }
                 b1.wait(Some(Duration::from_secs(5)));
+                b1.set_sleeping(1, false);
             }
             b1.read(1, GIC_BASE + 0x1_000c, 4)
         });

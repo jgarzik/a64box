@@ -824,11 +824,10 @@ impl Cpu {
             // Mark sleeping before parking so cross-vCPU TLBI shootdowns and
             // W^X code-cache reclamation do not wait on a parked vCPU; re-sync
             // TLB and JIT reclaim epoch immediately after waking.
+            // (`Board::set_sleeping` also updates `JitCache::set_vcpu_active`.)
             board.set_sleeping(vcpu, true);
-            board.jit.set_vcpu_active(vcpu, false);
             self.sync_tlb(board);
             if board.irq_pending(vcpu) || board.is_stopped() {
-                board.jit.set_vcpu_active(vcpu, true);
                 board.set_sleeping(vcpu, false);
                 self.sync_tlb(board);
                 let reclaim = board.jit.reclaim_epoch();
@@ -844,7 +843,6 @@ impl Cpu {
             board.wait(deadline.map(|ticks| {
                 std::time::Duration::from_nanos(ticks.saturating_mul(1_000_000_000 / TIMER_HZ))
             }));
-            board.jit.set_vcpu_active(vcpu, true);
             board.set_sleeping(vcpu, false);
             self.sync_tlb(board);
             let reclaim = board.jit.reclaim_epoch();
