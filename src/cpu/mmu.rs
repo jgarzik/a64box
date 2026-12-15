@@ -1055,7 +1055,7 @@ fn apply_rmw_value(bytes: usize, op: AtomicOp, old: u64, operand: u64) -> u64 {
 
 impl Cpu {
     /// Translates without touching the TLB, ignoring `PSTATE.PAN` (as required
-    /// for `AT S1E1R/W`, `AT S1E0R/W`, and `IC IVAU`).
+    /// for `AT S1E1R/W`, `AT S1E0R/W`, `IC IVAU`, and `DC IVAC`/`CVAC`/`CVAU`/`CIVAC`).
     pub fn walk_ignoring_pan(&self, va: u64, access: Access, user: bool) -> Result<u64, u8> {
         let regime = Regime {
             pan: false,

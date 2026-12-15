@@ -35,9 +35,30 @@ const ID_AA64MMFR0: u64 = 0x0f00_0022;
 const ID_AA64MMFR1_N1: u64 = 0x0010_0000;
 /// 64-byte cache lines, 16-byte exclusive reservation granule.
 pub(super) const CTR: u64 = 0x8444_c004;
-/// DC ZVA clears 64 bytes.
+/// DC ZVA clears 64 bytes (`BS = 4` -> `4 << 4 = 64` bytes).
 pub(super) const DCZID: u64 = 4;
+/// `DCZID_EL0.DZP` (bit 4): `DC ZVA` is prohibited at EL0 when `SCTLR_EL1.DZE == 0`.
+pub(super) const DCZID_DZP: u64 = 1 << 4;
 const ZERO_BLOCK: u64 = 64;
+
+/// Number of hardware breakpoints (`ID_AA64DFR0.BRPs + 1`) and watchpoints (`WRPs + 1`).
+const NUM_BREAKPOINTS: u16 = 6;
+const NUM_WATCHPOINTS: u16 = 4;
+
+/// `MDSCR_EL1` enable bits for unmodelled self-hosted debug features.
+const MDSCR_SS: u64 = 1 << 0;
+const MDSCR_KDE: u64 = 1 << 13;
+const MDSCR_MDE: u64 = 1 << 15;
+
+/// Effective `DCZID_EL0` value: sets `DZP` (bit 4) at EL0 when `SCTLR_EL1.DZE == 0`.
+#[inline]
+pub(super) const fn dczid_value(user: bool, dze: bool) -> u64 {
+    if user && !dze {
+        DCZID | DCZID_DZP
+    } else {
+        DCZID
+    }
+}
 
 const FPCR_MASK: u64 = 0x07c0_0000;
 const FPSR_MASK: u64 = 0xf800_009f;
@@ -310,7 +331,7 @@ impl Cpu {
             CLIDR_EL1 => 0x0a20_0023,
             CSSELR_EL1 => self.sys.csselr,
             CTR_EL0 => CTR,
-            DCZID_EL0 => DCZID,
+            DCZID_EL0 => dczid_value(self.el == 0, self.regime.sctlr & SCTLR_DZE != 0),
             SCTLR_EL1 => self.regime.sctlr,
             ACTLR_EL1 => self.sys.actlr,
             CPACR_EL1 => self.sys.cpacr,
@@ -351,6 +372,8 @@ impl Cpu {
             CNTFRQ_EL0 => TIMER_HZ,
             CNTPCT_EL0 | CNTVCT_EL0 => now(),
             MDSCR_EL1 => self.sys.mdscr,
+            // OSLAR_EL1 is write-only; MRS is architecturally UNDEFINED.
+            OSLAR_EL1 => return Err(Fault::Undefined),
             OSLSR_EL1 => 8 | (self.sys.os_lock as u64) << 1,
             _ => {
                 let (op0, op1, crn, crm, op2) = fields(k);
@@ -366,6 +389,9 @@ impl Cpu {
                         1 => timer.control | (fired as u64) << 2,
                         _ => timer.compare,
                     }
+                } else if (op0, op1, crn) == (3, 0, 0) && crm == 0 {
+                    // Unallocated slots in CRm=0 (outside MIDR/MPIDR/REVIDR) are UNDEFINED.
+                    return Err(Fault::Undefined);
                 } else if (op0, op1, crn) == (3, 0, 0) && (1..8).contains(&crm) {
                     // The identification space reads as zero where unnamed.
                     match (crm, op2) {
@@ -383,6 +409,14 @@ impl Cpu {
                         _ => 0,
                     }
                 } else if (op0, op1, crn) == (2, 0, 0) && op2 >= 4 {
+                    let limit = if op2 < 6 {
+                        NUM_BREAKPOINTS
+                    } else {
+                        NUM_WATCHPOINTS
+                    };
+                    if crm >= limit {
+                        return Err(Fault::Undefined);
+                    }
                     self.sys.debug[op2 as usize - 4][crm as usize]
                 } else if absent(k) {
                     return Err(Fault::Undefined);
@@ -488,7 +522,9 @@ impl Cpu {
             TPIDRRO_EL0 if self.el > 0 => self.sys.tpidrro_el0 = value,
             CNTKCTL_EL1 => self.sys.cntkctl = value,
             // Software step and hardware debug events are not modelled.
-            MDSCR_EL1 if value & (1 | 1 << 13 | 1 << 15) != 0 => return Err(Fault::Unimplemented),
+            MDSCR_EL1 if value & (MDSCR_SS | MDSCR_KDE | MDSCR_MDE) != 0 => {
+                return Err(Fault::Unimplemented);
+            }
             MDSCR_EL1 => self.sys.mdscr = value,
             OSLAR_EL1 => self.sys.os_lock = value & 1 != 0,
             OSDLR_EL1 | MDCCINT_EL1 | DBGPRCR_EL1 => (),
@@ -508,6 +544,14 @@ impl Cpu {
                     }
                     self.countdown = 0;
                 } else if (op0, op1, crn) == (2, 0, 0) && op2 >= 4 {
+                    let limit = if op2 < 6 {
+                        NUM_BREAKPOINTS
+                    } else {
+                        NUM_WATCHPOINTS
+                    };
+                    if crm >= limit {
+                        return Err(Fault::Undefined);
+                    }
                     // An enabled breakpoint or watchpoint would never fire.
                     if op2 & 1 != 0 && value & 1 != 0 {
                         return Err(Fault::Unimplemented);
@@ -601,10 +645,10 @@ impl Cpu {
                         })?;
                 }
             }
-            // `DC IVAC` (EL1 data cache invalidate by VA) requires stage-1 write permission.
+            // `DC IVAC` (EL1 data cache invalidate by VA) requires stage-1 write
+            // permission and ignores `PSTATE.PAN` (Arm ASL `CreateAccDescDC`: `pan = FALSE`).
             (0, 7, 6, 1) => {
-                self.regime
-                    .walk(|pa| self.ram.read_u64(pa), value, Access::Write, false)
+                self.walk_ignoring_pan(value, Access::Write, false)
                     .map_err(|code| Fault::Abort {
                         va: value,
                         code,
@@ -751,7 +795,11 @@ mod tests {
             })
         ));
         assert!(cpu.system_read(&board, CNTVCT_EL0, 0).is_err());
+        // With SCTLR_EL1.DZE=0, EL0 sees DCZID_EL0.DZP=1; setting DZE=1 clears DZP.
+        assert_eq!(cpu.system_read(&board, DCZID_EL0, 0), Ok(DCZID | DCZID_DZP));
+        cpu.regime.sctlr |= SCTLR_DZE;
         assert_eq!(cpu.system_read(&board, DCZID_EL0, 0), Ok(DCZID));
+        cpu.regime.sctlr &= !SCTLR_DZE;
         cpu.x[1] = 0x77;
         assert_eq!(cpu.system_write(&board, TPIDR_EL0, 1), Ok(()));
         assert_eq!(
@@ -1151,5 +1199,68 @@ mod tests {
             3,
             "IC IALLUIS must mark its bumped code_epoch synced"
         );
+    }
+
+    #[test]
+    fn sysreg_spec_boundaries_wo_debug_id_and_dc_ivac_pan() {
+        let (mut cpu, board) = machine();
+
+        // 1. OSLAR_EL1 is write-only: MRS must be Undefined (not Unimplemented).
+        assert_eq!(cpu.system_read(&board, OSLAR_EL1, 0), Err(Fault::Undefined));
+        cpu.x[0] = 1;
+        assert_eq!(cpu.system_write(&board, OSLAR_EL1, 0), Ok(()));
+        assert_eq!(cpu.system_read(&board, OSLSR_EL1, 0), Ok(10));
+
+        // 2. Unallocated CRm=0 ID space (outside MIDR/MPIDR/REVIDR) is Undefined.
+        for op2 in [1, 2, 3, 4, 7] {
+            assert_eq!(
+                cpu.system_read(&board, el1(0, 0, op2), 0),
+                Err(Fault::Undefined),
+                "CRm=0 op2={op2}"
+            );
+        }
+
+        // 3. DBGBVR/BCR accept 0..6 and DBGWVR/WCR accept 0..4; higher indices are Undefined.
+        assert_eq!(cpu.system_read(&board, key(2, 0, 0, 5, 4), 0), Ok(0));
+        assert_eq!(cpu.system_read(&board, key(2, 0, 0, 5, 5), 0), Ok(0));
+        assert_eq!(cpu.system_read(&board, key(2, 0, 0, 3, 6), 0), Ok(0));
+        assert_eq!(cpu.system_read(&board, key(2, 0, 0, 3, 7), 0), Ok(0));
+        for &(crm, op2) in &[(6, 4), (6, 5), (15, 4), (4, 6), (4, 7), (15, 7)] {
+            let k = key(2, 0, 0, crm, op2);
+            assert_eq!(cpu.system_read(&board, k, 0), Err(Fault::Undefined));
+            assert_eq!(cpu.system_write(&board, k, 0), Err(Fault::Undefined));
+        }
+
+        // 4. DCZID_EL0 at EL1 ignores SCTLR_EL1.DZE (DZP=0); at EL0 DZP reflects !DZE.
+        cpu.regime.sctlr &= !SCTLR_DZE;
+        assert_eq!(cpu.system_read(&board, DCZID_EL0, 0), Ok(DCZID));
+        cpu.set_mode(0, false);
+        assert_eq!(cpu.system_read(&board, DCZID_EL0, 0), Ok(DCZID | DCZID_DZP));
+        cpu.regime.sctlr |= SCTLR_DZE;
+        assert_eq!(cpu.system_read(&board, DCZID_EL0, 0), Ok(DCZID));
+
+        // 5. Under FEAT_PAN (PAN=1), DC IVAC ignores PAN on an EL0-writable page,
+        //    whereas DC ZVA enforces PAN and raises a Data Abort (`cache: false`).
+        let (mut n1, board) = block_mapped();
+        n1.profile = Profile::NeoverseN1;
+        // Mark the 2 MiB block entry at 0x4000_2000 as AP[2:1] = 0b01 (EL0+EL1 RW).
+        let pte = 0x4000_0000u64 | (1 << 10) | (1 << 6) | 1;
+        board
+            .ram
+            .write_bytes(0x4000_2000, &pte.to_le_bytes())
+            .unwrap();
+        n1.set_pan(true);
+        n1.x[0] = 0x4000_8000;
+        const DC_IVAC: u16 = key(1, 0, 7, 6, 1);
+        assert_eq!(n1.system_write(&board, DC_IVAC, 0), Ok(()));
+        assert!(matches!(
+            n1.system_write(&board, DC_ZVA, 0),
+            Err(Fault::Abort {
+                va: 0x4000_8000,
+                access: Access::Write,
+                cache: false,
+                ..
+            })
+        ));
     }
 }

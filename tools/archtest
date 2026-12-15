@@ -4,8 +4,9 @@
 Assembles tests/archtest.S and executes the identical 4-vCPU binary image on:
   1. QEMU TCG (-cpu neoverse-n1 -smp 4)
   2. armemu interpreter (ARMEMU_DEBUG=nojit)
-  3. armemu Cranelift JIT (ARMEMU_DEBUG=jit-sync)
-  4. armemu Cranelift JIT with small code-cache reclaim (ARMEMU_DEBUG=jit-sync,small-cache)
+  3. armemu T1 x86-64 JIT (ARMEMU_DEBUG=t1-sync)
+  4. armemu Cranelift T2 JIT (ARMEMU_DEBUG=jit-sync)
+  5. armemu Cranelift T2 JIT with small code-cache reclaim (ARMEMU_DEBUG=jit-sync,small-cache)
 
 Verifies every test prints PASS and all engines produce identical output.
 """
@@ -69,6 +70,8 @@ def main():
                       "-kernel", str(img)], base_env),
             ("armemu-t0", [args.armemu, "-cpu", "neoverse-n1", "-smp", "4", "-m", "256",
                            "-kernel", str(img)], {**base_env, "ARMEMU_DEBUG": "nojit"}),
+            ("armemu-t1", [args.armemu, "-cpu", "neoverse-n1", "-smp", "4", "-m", "256",
+                           "-kernel", str(img)], {**base_env, "ARMEMU_DEBUG": "t1-sync"}),
             ("armemu-t2", [args.armemu, "-cpu", "neoverse-n1", "-smp", "4", "-m", "256",
                            "-kernel", str(img)], {**base_env, "ARMEMU_DEBUG": "jit-sync"}),
             ("armemu-reclaim", [args.armemu, "-cpu", "neoverse-n1", "-smp", "4", "-m", "256",

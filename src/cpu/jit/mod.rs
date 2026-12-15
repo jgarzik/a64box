@@ -4181,4 +4181,54 @@ mod tests {
             assert!(!lift::is_lifted(insn, 0));
         }
     }
+
+    #[test]
+    fn t1_and_t2_dczid_el0_respects_el0_dze_flag() {
+        use super::super::sysreg::{DCZID, DCZID_DZP, DCZID_EL0, SCTLR_DZE};
+        let enc_mrs_dczid = 0xd520_0000 | ((DCZID_EL0 as u32) << 5); // mrs x0, dczid_el0
+        let run_case = |mode: JitMode, el: u8, dze: bool| -> u64 {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.set_mode(el, el != 0);
+            if dze {
+                cpu.regime.sctlr |= SCTLR_DZE;
+            } else {
+                cpu.regime.sctlr &= !SCTLR_DZE;
+            }
+            // Vector table at 0x4000_2000; lower-EL A64 sync vector is at +0x400.
+            // SVC #0 exits EL0 into the EL1 handler which powers off via PSCI.
+            cpu.sys.vbar = 0x4000_2000;
+            let psci_off = [
+                0xd2b0_8000, // movz x0, #0x8400, lsl #16
+                0xf280_0100, // movk x0, #8
+                0xd400_0002, // hvc #0
+            ];
+            let el0_prog = [
+                enc_mrs_dczid, // mrs x0, dczid_el0
+                0xaa00_03e1,   // mov x1, x0
+                0xd400_0001,   // svc #0 (or at EL1, fall into handler)
+            ];
+            write_words(&board, 0x4000_0000, &el0_prog);
+            // Current-EL SPx sync (+0x200) and Lower-EL A64 sync (+0x400) both power off.
+            write_words(&board, 0x4000_2200, &psci_off);
+            write_words(&board, 0x4000_2400, &psci_off);
+            cpu.run(&board);
+            cpu.x[1]
+        };
+
+        for (el, dze, expected) in [
+            (0, false, DCZID | DCZID_DZP),
+            (0, true, DCZID),
+            (1, false, DCZID),
+            (1, true, DCZID),
+        ] {
+            for mode in [JitMode::Off, JitMode::T1Sync, JitMode::Sync] {
+                assert_eq!(
+                    run_case(mode, el, dze),
+                    expected,
+                    "DCZID_EL0 mismatch for mode={mode:?} el={el} dze={dze}"
+                );
+            }
+        }
+    }
 }

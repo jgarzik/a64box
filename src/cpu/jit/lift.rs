@@ -19,9 +19,9 @@ use super::super::decode::{
 };
 use super::super::mmu::{Access, Regime};
 use super::super::sysreg::{
-    CNTFRQ_EL0, CNTPCT_EL0, CNTVCT_EL0, CTR, CTR_EL0, CURRENT_EL, DAIF, DC_ZVA, DCZID, DCZID_EL0,
-    ELR_EL1, ESR_EL1, FAR_EL1, NZCV, SP_EL0, SPSR_EL1, Sys, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0,
-    TTBR0_EL1, TTBR1_EL1, VBAR_EL1,
+    CNTFRQ_EL0, CNTPCT_EL0, CNTVCT_EL0, CTR, CTR_EL0, CURRENT_EL, DAIF, DC_ZVA, DCZID_EL0, ELR_EL1,
+    ESR_EL1, FAR_EL1, NZCV, SP_EL0, SPSR_EL1, Sys, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0, TTBR0_EL1,
+    TTBR1_EL1, VBAR_EL1, dczid_value,
 };
 use super::simd_lift;
 use super::{
@@ -4225,7 +4225,10 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         &[self.board_ptr],
                     ),
                     CNTFRQ_EL0 => self.b.ins().iconst(I64, TIMER_HZ as i64),
-                    DCZID_EL0 => self.b.ins().iconst(I64, DCZID as i64),
+                    DCZID_EL0 => {
+                        let dczid = dczid_value(self.user(), self.flags & FLAG_DZE != 0);
+                        self.b.ins().iconst(I64, dczid as i64)
+                    }
                     _ => unreachable!("non-lifted MRS key"),
                 };
                 self.set_reg(rt, val);
