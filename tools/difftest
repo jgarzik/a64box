@@ -208,6 +208,13 @@ def hint(word, rng):
     return None if field(word, 5, 7) in (2, 3) else (word, [])
 
 
+def exc_gen(word, rng):
+    # HVC invokes the PSCI conduit in tests/difftest.S.
+    if field(word, 21, 3) == 0 and field(word, 0, 5) == 2:
+        return None
+    return word, []
+
+
 def classes(slot):
     return {
         "addsub-imm": ("xxx100010x xxxxxxxxxxxx xxxxx xxxxx", keep_sp),
@@ -233,7 +240,10 @@ def classes(slot):
         "br-all": ("1101011 x x xx xxxxx xxxx x x xxxxx xxxxx", branch_reg(slot)),
         "svc": ("11010100 000 xxxxxxxxxxxxxxxx 000 01", plain),
         "brk": ("11010100 001 xxxxxxxxxxxxxxxx 000 00", plain),
+        "exc-gen": ("11010100 xxx xxxxxxxxxxxxxxxx xxx xx", exc_gen),
         "hint": ("11010101000000110010 xxxx xxx 11111", hint),
+        "barriers": ("11010101 00 0 00 011 0011 xxxx xxx xxxxx", plain),
+        "unalloc": ("xxx 00xx xxxxxxxxxxxxxxxxxxxxxxxxx", plain),
         "mem-imm12": ("xx111x01xx xxxxxxxxxxxx xxxxx xxxxx", mem_imm12),
         "mem-imm9": ("xx111x00xx0 xxxxxxxxx xx xxxxx xxxxx", mem_imm9),
         "mem-reg": ("xx111x00xx1 xxxxx xxx x 10 xxxxx xxxxx", mem_reg),
@@ -260,7 +270,9 @@ def classes(slot):
         "simd-2reg": ("0xx01110 xx 10000 xxxxx 10 xxxxx xxxxx", plain),
         "simd-across": ("0xx01110 xx 11000 xxxxx 10 xxxxx xxxxx", plain),
         "simd-copy": ("0xx01110 000 xxxxx 0 xxxx 1 xxxxx xxxxx", plain),
+        "simd-tbl": ("0x001110 xx 0 xxxxx 0 xxx 00 xxxxx xxxxx", plain),
         "simd-permute": ("0xx01110 xx 0 xxxxx 0 xxxx 0 xxxxx xxxxx", plain),
+        "simd-ext": ("0x101110 xx 0 xxxxx 0 xxxx 0 xxxxx xxxxx", plain),
         "simd-imm": ("0xx0111100000 xxx xxxx x 1 xxxxx xxxxx", plain),
         "simd-shift": ("0xx011110 xxxx xxx xxxxx 1 xxxxx xxxxx", plain),
         "simd-index": ("0xx01111 xx x x xxxx xxxx x 0 xxxxx xxxxx", plain),

@@ -147,12 +147,13 @@ setup_tables:
     ldr x1, =0xdeadbeefcafebabe
     str x1, [x0]
 
-    // Copy tiny EL0 snippet (`svc #0x5a; b .`) into PA_EL0CODE
+    // Copy tiny EL0 snippet (`mrs x10, dczid_el0; svc #0x5a; b .`) into PA_EL0CODE
     ldr x0, =PA_EL0CODE
-    ldr w1, =0xd4000b41             // svc #0x5a
-    str w1, [x0]
-    ldr w1, =0x14000000             // b .
-    str w1, [x0, #4]
+    adr x1, el0_snippet
+    ldp w2, w3, [x1]
+    stp w2, w3, [x0]
+    ldr w2, [x1, #8]
+    str w2, [x0, #8]
 
     // Helper: populate L1/L2 for both ASID 1 and ASID 2:
     //   L1[0] (0x0000_0000..0x4000_0000): 1 GiB Device block
@@ -296,6 +297,63 @@ test_mmu_pan_tlbi:
     cmp x2, x3
     b.ne fail_pan_at
 
+    // 1e2: With PAN=1, DC IVAC ignores PAN (succeeds), while DC ZVA enforces PAN
+    //      and raises a Data Abort (EC=0x25, CM=0, WnR=1, DFSC=0x0f, FAR=VA_USER).
+    adr x0, last_exc
+    stp xzr, xzr, [x0]
+    ldr x1, =VA_USER
+    dc ivac, x1
+    adr x0, last_exc
+    ldr x3, [x0]
+    cbnz x3, fail_pan_dc
+
+    adr x0, last_exc
+    stp xzr, xzr, [x0]
+    ldr x1, =VA_USER
+    dc zva, x1                      // expects PAN permission abort
+    adr x0, last_exc
+    ldp x3, x4, [x0]
+    lsr x5, x3, #26
+    cmp x5, #0x25
+    b.ne fail_pan_dc
+    tst x3, #(1 << 8)               // CM must be 0 for DC ZVA
+    b.ne fail_pan_dc
+    tst x3, #(1 << 6)               // WnR must be 1
+    b.eq fail_pan_dc
+    and x5, x3, #0x3f
+    cmp x5, #0x0f
+    b.ne fail_pan_dc
+    cmp x4, x1
+    b.ne fail_pan_dc
+
+    // 1e3: Write-only OSLAR_EL1 read, out-of-range DBGBVR6/DBGWVR4, and unallocated
+    //      CRm=0 ID-space read must each raise Undefined (ESR = 0x0200_0000).
+    ldr x6, =0x02000000
+    adr x0, last_exc
+    stp xzr, xzr, [x0]
+    mrs x2, s2_0_c1_c0_4            // OSLAR_EL1 (write-only)
+    ldr x3, [x0]
+    cmp x3, x6
+    b.ne fail_sysreg_ud
+
+    stp xzr, xzr, [x0]
+    mrs x2, s2_0_c0_c6_4            // DBGBVR6_EL1 (BRPs=5 -> only 0..5)
+    ldr x3, [x0]
+    cmp x3, x6
+    b.ne fail_sysreg_ud
+
+    stp xzr, xzr, [x0]
+    mrs x2, s2_0_c0_c4_6            // DBGWVR4_EL1 (WRPs=3 -> only 0..3)
+    ldr x3, [x0]
+    cmp x3, x6
+    b.ne fail_sysreg_ud
+
+    stp xzr, xzr, [x0]
+    mrs x2, s3_0_c0_c0_1            // unallocated CRm=0 op2=1
+    ldr x3, [x0]
+    cmp x3, x6
+    b.ne fail_sysreg_ud
+
     // 1f: SPAN=0 sets PAN=1 on SVC entry, saving old PAN=0 in SPSR[22],
     //     and ERET restores PAN=0.
     msr pan, #0
@@ -376,6 +434,8 @@ fail_pan_fault: adr x0, msg_f_pan1; b fail
 fail_pan_ldtr:  adr x0, msg_f_ldtr; b fail
 fail_pan_kern:  adr x0, msg_f_kern; b fail
 fail_pan_at:    adr x0, msg_f_at;   b fail
+fail_pan_dc:    adr x0, msg_f_dc;   b fail
+fail_sysreg_ud: adr x0, msg_f_sru;  b fail
 fail_pan_eret:  adr x0, msg_f_eret; b fail
 fail_pan_span:  adr x0, msg_f_span; b fail
 fail_asid:      adr x0, msg_f_asid; b fail
@@ -388,13 +448,47 @@ fail_ro:        adr x0, msg_f_ro;   b fail
 test_el0_irq_timer:
     stp x29, x30, [sp, #-16]!
 
-    // 2a: Drop to EL0 at VA_EL0CODE (`svc #0x5a`), trap back to EL1.
+    // 2a: Drop to EL0 at VA_EL0CODE (`mrs x10, dczid_el0; svc #0x5a`) twice:
+    //     first with SCTLR_EL1.DZE=0 (DZP=1 -> 0x14), then with DZE=1 (DZP=0 -> 0x04).
+    mrs x0, sctlr_el1
+    bic x0, x0, #(1 << 14)          // DZE=0
+    msr sctlr_el1, x0
+    isb
     ldr x0, =EL0_STACK
     msr sp_el0, x0
     ldr x0, =VA_EL0CODE
     msr elr_el1, x0
     mov x0, #0                      // EL0t, DAIF=0, PAN=0
     msr spsr_el1, x0
+    mov x10, #0
+    adr x1, el0_return_pc
+    adr x2, after_el0_dze0
+    str x2, [x1]
+    eret
+
+after_el0_dze0:
+    adr x0, last_exc
+    ldr x1, [x0]
+    lsr x2, x1, #26
+    cmp x2, #0x15                   // SVC from AArch64
+    b.ne fail_el0
+    and x2, x1, #0xffff
+    cmp x2, #0x5a
+    b.ne fail_el0
+    cmp x10, #0x14                  // DZP=1, BS=4
+    b.ne fail_dczid
+
+    mrs x0, sctlr_el1
+    orr x0, x0, #(1 << 14)          // DZE=1
+    msr sctlr_el1, x0
+    isb
+    ldr x0, =EL0_STACK
+    msr sp_el0, x0
+    ldr x0, =VA_EL0CODE
+    msr elr_el1, x0
+    mov x0, #0
+    msr spsr_el1, x0
+    mov x10, #0
     adr x1, el0_return_pc
     adr x2, after_el0
     str x2, [x1]
@@ -409,6 +503,8 @@ after_el0:
     and x2, x1, #0xffff
     cmp x2, #0x5a
     b.ne fail_el0
+    cmp x10, #0x04                  // DZP=0, BS=4
+    b.ne fail_dczid
 
     // 2b: Configure GICv2 for PPI 27 (virtual timer) and wait via WFI.
     ldr x0, =GICD
@@ -444,7 +540,13 @@ after_el0:
     ret
 
 fail_el0:   adr x0, msg_f_el0; b fail
+fail_dczid: adr x0, msg_f_dczid; b fail
 fail_timer: adr x0, msg_f_tmr; b fail
+
+el0_snippet:
+    mrs x10, dczid_el0
+    svc #0x5a
+    b .
 
 // ===========================================================================
 // TEST 3: ARMv8 Crypto (FIPS-197 AES-128 enc/dec with fused aese;aesmc,
@@ -1092,12 +1194,15 @@ msg_f_pan1: .asciz "FAIL pan_fault\n"
 msg_f_ldtr: .asciz "FAIL pan_ldtr\n"
 msg_f_kern: .asciz "FAIL pan_kern\n"
 msg_f_at:   .asciz "FAIL pan_at\n"
+msg_f_dc:   .asciz "FAIL pan_dc\n"
+msg_f_sru:  .asciz "FAIL sysreg_ud\n"
 msg_f_eret: .asciz "FAIL pan_eret\n"
 msg_f_span: .asciz "FAIL pan_span\n"
 msg_f_asid: .asciz "FAIL asid\n"
 msg_f_tlbi: .asciz "FAIL tlbi\n"
 msg_f_ro:   .asciz "FAIL ro_abort\n"
 msg_f_el0:  .asciz "FAIL el0_svc\n"
+msg_f_dczid:.asciz "FAIL el0_dczid\n"
 msg_f_tmr:  .asciz "FAIL timer_irq\n"
 msg_f_aes:  .asciz "FAIL crypto_aes\n"
 msg_f_pmu:  .asciz "FAIL crypto_pmull\n"
