@@ -13,8 +13,10 @@
 
 mod cache;
 mod common;
+mod fp_lift;
 mod helpers;
 mod lift;
+mod lift_mem;
 mod simd_lift;
 mod state;
 mod t1;

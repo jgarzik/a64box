@@ -1,25 +1,42 @@
-//! Native Cranelift SIMD & bit-exact FP lifter for hot AArch64 AdvSIMD and
-//! scalar floating-point instructions.
+//! Native Cranelift AdvSIMD lifter for hot AArch64 vector instructions.
 //!
 //! Every encoding accepted by [`decode_lifted`] is strictly validated against
 //! the same rules as `cpu::simd` so unallocated encodings always fall through
 //! to T0 (`Fault::Undefined` before `Fault::FpDisabled`), and all lifted ops
 //! only execute when `FLAG_FP_ENABLED` is set.
 
-use super::common::{InsnPos, OFF_FPCR, OFF_FPSR, OFF_V0};
-use super::lift::{HelperSig, LiftEnv, RegMask};
-use super::{
-    EXIT_FALLBACK, jit_fp_binary_slow, jit_fp_cmp_slow, jit_fp_cvt_slow, jit_fp_fma_slow,
-    jit_fp_sqrt_slow, jit_simd_fp_slow,
-};
-use crate::cpu::decode::{FpBinary, FpUnary};
+use super::EXIT_FALLBACK;
+use super::common::{InsnPos, OFF_FPSR, OFF_V0};
+use super::fp_lift::{VecFpBinSpec, VecFpCvtSpec};
+use super::lift::{LiftEnv, RegMask};
 use crate::cpu::fp;
 use crate::cpu::mmu::Access;
-use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     ConstantData, InstBuilder, MemFlagsData, Type, Value,
-    types::{F32, F32X4, F64, F64X2, I8, I8X16, I16, I16X8, I32, I32X4, I64, I64X2},
+    types::{I8, I8X16, I16, I16X8, I32, I32X4, I64, I64X2},
 };
+
+/// Saturation mode for [`LiftEnv::emit_sat_narrow`] (`SQXTN`/`UQXTN`/`SQXTUN`,
+/// `SQSHRN`/`UQSHRN`/`SQSHRUN`, `SQRSHRN`/`UQRSHRN`/`SQRSHRUN`).
+#[derive(Clone, Copy)]
+enum SatNarrowMode {
+    SignedToSigned,
+    UnsignedToUnsigned,
+    SignedToUnsigned,
+}
+
+impl SatNarrowMode {
+    #[inline]
+    fn from_flags(src_unsigned: bool, dst_unsigned: bool) -> Self {
+        match (src_unsigned, dst_unsigned) {
+            (true, true) => Self::UnsignedToUnsigned,
+            (false, true) => Self::SignedToUnsigned,
+            (false, false) => Self::SignedToSigned,
+            (true, false) => unreachable!("no unsigned-to-signed saturating narrow"),
+        }
+    }
+}
 
 #[inline]
 fn bits(word: u32, low: u32, count: u32) -> u32 {
@@ -1114,7 +1131,7 @@ impl LiftEnv<'_> {
 
     /// Directly loads `cpu.arch.v[r]` without updating SSA `v_vars[r]`.
     #[inline]
-    fn load_vec_from_cpu(&mut self, r: u8) -> Value {
+    pub(super) fn load_vec_from_cpu(&mut self, r: u8) -> Value {
         self.b.ins().load(
             I8X16,
             MemFlagsData::trusted(),
@@ -1150,7 +1167,7 @@ impl LiftEnv<'_> {
 
     /// Masks result to low 64 bits when `!q`, otherwise returns `val` as `I8X16`.
     #[inline]
-    fn finish_q(&mut self, val: Value, q: bool) -> Value {
+    pub(super) fn finish_q(&mut self, val: Value, q: bool) -> Value {
         let v = self.vcast(val, I8X16);
         if q { v } else { self.vzero_high64(v) }
     }
@@ -1184,119 +1201,6 @@ impl LiftEnv<'_> {
         }
     }
 
-    /// Lifts bit-exact `Insn::FpMoveGeneral`.
-    pub(super) fn lift_fp_move_general(
-        &mut self,
-        to_general: bool,
-        size: u8,
-        high: bool,
-        rd: u8,
-        rn: u8,
-    ) {
-        let bits_mask = if size >= 3 {
-            u64::MAX
-        } else {
-            (1u64 << (8u32 << size)) - 1
-        };
-        if to_general {
-            let v = self.get_vec(rn);
-            let v64 = self.vcast(v, I64X2);
-            let lane_val = self.b.ins().extractlane(v64, if high { 1 } else { 0 });
-            let out = if size >= 3 {
-                lane_val
-            } else {
-                self.b.ins().band_imm_u(lane_val, bits_mask as i64)
-            };
-            self.set_reg(rd, out);
-        } else {
-            let src = self.get_reg(rn);
-            if high {
-                let d = self.get_vec(rd);
-                let d64 = self.vcast(d, I64X2);
-                let res = self.b.ins().insertlane(d64, src, 1);
-                let res_v = self.vcast(res, I8X16);
-                self.set_vec(rd, res_v);
-            } else {
-                let masked = if size >= 3 {
-                    src
-                } else {
-                    self.b.ins().band_imm_u(src, bits_mask as i64)
-                };
-                let v64 = self.b.ins().scalar_to_vector(I64X2, masked);
-                let v = self.vcast(v64, I8X16);
-                self.set_vec(rd, v);
-            }
-        }
-    }
-
-    /// Lifts bit-exact `Insn::FpImm`.
-    pub(super) fn lift_fp_imm(&mut self, double: bool, rd: u8, imm8: u8) {
-        let bits_val = fp::expand_immediate(imm8, double);
-        let v = self.vconst_u128(I8X16, bits_val as u128);
-        self.set_vec(rd, v);
-    }
-
-    /// Lifts bit-exact `Insn::FpUnary` (`Mov`, `Abs`, `Neg`).
-    pub(super) fn lift_fp_unary_bitexact(&mut self, double: bool, op: FpUnary, rd: u8, rn: u8) {
-        let src = self.get_vec(rn);
-        let v64 = self.vcast(src, I64X2);
-        let raw = self.b.ins().extractlane(v64, 0);
-        let val = if double {
-            raw
-        } else {
-            let lo32 = self.b.ins().ireduce(I32, raw);
-            self.b.ins().uextend(I64, lo32)
-        };
-        let res = match op {
-            FpUnary::Mov => val,
-            FpUnary::Abs => {
-                let mask = if double {
-                    0x7fff_ffff_ffff_ffffu64 as i64
-                } else {
-                    0x7fff_ffffi64
-                };
-                self.b.ins().band_imm_u(val, mask)
-            }
-            FpUnary::Neg => {
-                let sign = self.b.ins().iconst(
-                    I64,
-                    if double {
-                        (1u64 << 63) as i64
-                    } else {
-                        (1u64 << 31) as i64
-                    },
-                );
-                self.b.ins().bxor(val, sign)
-            }
-            _ => unreachable!("non-bitexact FpUnary"),
-        };
-        let out64 = self.b.ins().scalar_to_vector(I64X2, res);
-        let out = self.vcast(out64, I8X16);
-        self.set_vec(rd, out);
-    }
-
-    /// Lifts bit-exact `Insn::FpCondSelect`.
-    pub(super) fn lift_fp_csel(&mut self, double: bool, rd: u8, rn: u8, rm: u8, cond: u8) {
-        let taken = self.eval_cond(cond);
-        let vn = self.get_vec(rn);
-        let vm = self.get_vec(rm);
-        let n64 = self.vcast(vn, I64X2);
-        let m64 = self.vcast(vm, I64X2);
-        let a = self.b.ins().extractlane(n64, 0);
-        let b = self.b.ins().extractlane(m64, 0);
-        let chosen = self.b.ins().select(taken, a, b);
-        let trimmed = if double {
-            chosen
-        } else {
-            let lo32 = self.b.ins().ireduce(I32, chosen);
-            self.b.ins().uextend(I64, lo32)
-        };
-        let out64 = self.b.ins().scalar_to_vector(I64X2, trimmed);
-        let out = self.vcast(out64, I8X16);
-        self.set_vec(rd, out);
-    }
-
-    /// Lifts any `SimdOp` decoded by [`decode_lifted`].
     /// Lane-wise integer vector multiply across `I8X16`/`I16X8`/`I32X4`.
     /// Cranelift's x86-64 ISLE backend implements `imul` for `I16X8`/`I32X4`/
     /// `I64X2` only, so `size == 0` (`I8X16`) widens low/high halves to `I16X8`,
@@ -1599,18 +1503,13 @@ impl LiftEnv<'_> {
                         } else {
                             let wide_ty = vec_type(size + 1);
                             let av = self.vcast(a, wide_ty);
-                            let src_unsigned = u && opcode == 0b10100;
-                            self.emit_sat_narrow(rd, size, q, scalar, src_unsigned, u, av)
+                            let mode = SatNarrowMode::from_flags(u && opcode == 0b10100, u);
+                            self.emit_sat_narrow(rd, size, q, scalar, mode, av)
                         }
                     }
                     // SHLL: widen half(a, q) and shift left by lane width (8 << size).
                     0b10011 => {
-                        let av = self.vcast(a, ty);
-                        let widened = if q {
-                            self.b.ins().uwiden_high(av)
-                        } else {
-                            self.b.ins().uwiden_low(av)
-                        };
+                        let widened = self.widen_half(a, ty, true, q);
                         let sh = self.b.ins().iconst(I32, (8u32 << size) as i64);
                         let r = self.b.ins().ishl(widened, sh);
                         self.vcast(r, I8X16)
@@ -1831,18 +1730,13 @@ impl LiftEnv<'_> {
                             let narrow = self.vshuffle(shifted, shifted, mask);
                             self.emit_narrowed(rd, narrow, q)
                         } else {
-                            self.emit_sat_narrow(rd, size, q, scalar, src_unsigned, u, shifted)
+                            let mode = SatNarrowMode::from_flags(src_unsigned, u);
+                            self.emit_sat_narrow(rd, size, q, scalar, mode, shifted)
                         }
                     }
                     // SSHLL / USHLL
                     0b10100 => {
-                        let av = self.vcast(a, ty);
-                        let widened = match (u, q) {
-                            (false, false) => self.b.ins().swiden_low(av),
-                            (false, true) => self.b.ins().swiden_high(av),
-                            (true, false) => self.b.ins().uwiden_low(av),
-                            (true, true) => self.b.ins().uwiden_high(av),
-                        };
+                        let widened = self.widen_half(a, ty, u, q);
                         let r = if left == 0 {
                             widened
                         } else {
@@ -2436,26 +2330,26 @@ impl LiftEnv<'_> {
                     self.lift_vec_fp_sqrt(word, q, double, rd, rn);
                 }
                 VecFpUnaryKind::Scvtf | VecFpUnaryKind::Ucvtf => {
-                    self.lift_vec_int_to_fp(
+                    self.lift_vec_int_to_fp(VecFpCvtSpec {
                         word,
                         q,
                         scalar,
                         double,
-                        kind == VecFpUnaryKind::Scvtf,
+                        signed: kind == VecFpUnaryKind::Scvtf,
                         rd,
                         rn,
-                    );
+                    });
                 }
                 VecFpUnaryKind::Fcvtzs | VecFpUnaryKind::Fcvtzu => {
-                    self.lift_vec_fp_to_int(
+                    self.lift_vec_fp_to_int(VecFpCvtSpec {
                         word,
                         q,
                         scalar,
                         double,
-                        kind == VecFpUnaryKind::Fcvtzs,
+                        signed: kind == VecFpUnaryKind::Fcvtzs,
                         rd,
                         rn,
-                    );
+                    });
                 }
             },
             SimdOp::VecFp3Same {
@@ -2467,7 +2361,16 @@ impl LiftEnv<'_> {
                 rn,
                 rm,
             } => {
-                self.lift_vec_fp_bin(word, q, double, kind, None, rd, rn, rm);
+                self.lift_vec_fp_bin(VecFpBinSpec {
+                    word,
+                    q,
+                    double,
+                    kind,
+                    indexed: None,
+                    rd,
+                    rn,
+                    rm,
+                });
             }
             SimdOp::VecFpIndexed {
                 word,
@@ -2479,937 +2382,18 @@ impl LiftEnv<'_> {
                 rn,
                 rm,
             } => {
-                self.lift_vec_fp_bin(word, q, double, kind, Some(index), rd, rn, rm);
+                self.lift_vec_fp_bin(VecFpBinSpec {
+                    word,
+                    q,
+                    double,
+                    kind,
+                    indexed: Some(index),
+                    rd,
+                    rn,
+                    rm,
+                });
             }
         }
-    }
-
-    /// Reads low 32/64 bits of vector register `r` as an `I64` (zero-extended if `!double`).
-    fn get_fp_bits(&mut self, r: u8, double: bool) -> Value {
-        let v = self.get_vec(r);
-        let v64 = self.vcast(v, I64X2);
-        let raw = self.b.ins().extractlane(v64, 0);
-        if double {
-            raw
-        } else {
-            let lo32 = self.b.ins().ireduce(I32, raw);
-            self.b.ins().uextend(I64, lo32)
-        }
-    }
-
-    /// Writes scalar FP bit pattern `bits` (`I64`, zero-extended for `f32`) into `rd`.
-    fn set_fp_bits(&mut self, rd: u8, bits: Value, double: bool) {
-        let trimmed = if double {
-            bits
-        } else {
-            let lo32 = self.b.ins().ireduce(I32, bits);
-            self.b.ins().uextend(I64, lo32)
-        };
-        let v64 = self.b.ins().scalar_to_vector(I64X2, trimmed);
-        let out = self.vcast(v64, I8X16);
-        self.set_vec(rd, out);
-    }
-
-    /// Returns `I8` boolean: `cpu.fpcr == 0` (RN, FZ=0, DN=0) and, if `need_ixc`,
-    /// `cpu.fpsr & IXC != 0`, hoisted once at region entry (and refreshed on
-    /// cold FP slow paths or `MSR FPCR`/`FPSR`).
-    fn fp_ctx_ok(&mut self, need_ixc: bool) -> Value {
-        if !need_ixc {
-            let var = self
-                .fpcr_ok_var
-                .expect("fpcr_ok_var hoisted for guarded FP region");
-            return self.b.use_var(var);
-        }
-        let var = self
-            .fp_ctx_ixc_var
-            .expect("fp_ctx_ixc_var hoisted for guarded FP region");
-        self.b.use_var(var)
-    }
-
-    /// Refreshes the cached `FPCR == 0 && FPSR.IXC != 0` SSA variable after a cold
-    /// FP slow helper or `MSR FPCR`/`FPSR` returns.
-    pub(super) fn refresh_fp_ctx_ixc(&mut self) {
-        let var = self.fp_ctx_ixc_var.expect("fp_ctx_ixc_var hoisted");
-        let mem = MemFlagsData::trusted();
-        let fpcr_ok = match self.fpcr_ok_var {
-            Some(v) => self.b.use_var(v),
-            None => {
-                let fpcr = self.b.ins().load(I32, mem, self.cpu_ptr, OFF_FPCR);
-                self.b.ins().icmp_imm_s(IntCC::Equal, fpcr, 0)
-            }
-        };
-        let fpsr = self.b.ins().load(I32, mem, self.cpu_ptr, OFF_FPSR);
-        let ixc = self.b.ins().band_imm_u(fpsr, fp::IXC as i64);
-        let ixc_ok = self.b.ins().icmp_imm_s(IntCC::NotEqual, ixc, 0);
-        let updated = self.b.ins().band(fpcr_ok, ixc_ok);
-        self.b.def_var(var, updated);
-    }
-
-    /// Returns `I8` boolean: scalar `bits` (`I64`) is finite (not Inf/NaN).
-    fn fp_is_finite(&mut self, bits: Value, double: bool) -> Value {
-        if double {
-            let em = self.b.ins().iconst(I64, 0x7ff0_0000_0000_0000u64 as i64);
-            let e = self.b.ins().band(bits, em);
-            self.b.ins().icmp(IntCC::NotEqual, e, em)
-        } else {
-            let em = self.b.ins().iconst(I64, 0x7f80_0000);
-            let e = self.b.ins().band(bits, em);
-            self.b.ins().icmp(IntCC::NotEqual, e, em)
-        }
-    }
-
-    /// Returns `I8` boolean: scalar `bits` (`I64`) satisfies `min_normal < |x| < Inf`
-    /// (not zero, not subnormal, not on the pre-rounding underflow boundary, not Inf/NaN).
-    fn fp_is_strictly_normal(&mut self, bits: Value, double: bool) -> Value {
-        if double {
-            let abs_m = self.b.ins().iconst(I64, 0x7fff_ffff_ffff_ffffu64 as i64);
-            let lo = self.b.ins().iconst(I64, 0x0010_0000_0000_0001u64 as i64);
-            let span = self.b.ins().iconst(
-                I64,
-                (0x7ff0_0000_0000_0000u64 - 0x0010_0000_0000_0001u64) as i64,
-            );
-            let abs_v = self.b.ins().band(bits, abs_m);
-            let shifted = self.b.ins().isub(abs_v, lo);
-            self.b.ins().icmp(IntCC::UnsignedLessThan, shifted, span)
-        } else {
-            let abs_v = self.b.ins().band_imm_u(bits, 0x7fff_ffff);
-            let lo = self.b.ins().iconst(I64, 0x0080_0001);
-            let span = self.b.ins().iconst(I64, 0x7f80_0000 - 0x0080_0001);
-            let shifted = self.b.ins().isub(abs_v, lo);
-            self.b.ins().icmp(IntCC::UnsignedLessThan, shifted, span)
-        }
-    }
-
-    fn bits_to_fp(&mut self, bits: Value, double: bool) -> Value {
-        if double {
-            self.b.ins().bitcast(F64, MemFlagsData::new(), bits)
-        } else {
-            let b32 = self.b.ins().ireduce(I32, bits);
-            self.b.ins().bitcast(F32, MemFlagsData::new(), b32)
-        }
-    }
-
-    fn fp_to_bits(&mut self, fpv: Value, double: bool) -> Value {
-        if double {
-            self.b.ins().bitcast(I64, MemFlagsData::new(), fpv)
-        } else {
-            let b32 = self.b.ins().bitcast(I32, MemFlagsData::new(), fpv);
-            self.b.ins().uextend(I64, b32)
-        }
-    }
-
-    /// Guarded native scalar `FSQRT` (single-guard post-op check: any negative/zero/Inf/NaN
-    /// input produces a zero/Inf/NaN result caught by `fp_is_strictly_normal`).
-    pub(super) fn lift_fp_sqrt(&mut self, double: bool, rd: u8, rn: u8) {
-        let a_bits = self.get_fp_bits(rn, double);
-        let ctx_ok = self.fp_ctx_ok(true);
-        let af = self.bits_to_fp(a_bits, double);
-        let rf = self.b.ins().sqrt(af);
-        let r_bits = self.fp_to_bits(rf, double);
-        let out_ok = self.fp_is_strictly_normal(r_bits, double);
-        let fast_ok = self.b.ins().band(ctx_ok, out_ok);
-
-        let slow_blk = self.b.create_block();
-        let merge_blk = self.b.create_block();
-        self.b.append_block_param(merge_blk, I64);
-        self.b.set_cold_block(slow_blk);
-
-        self.b
-            .ins()
-            .brif(fast_ok, merge_blk, &[r_bits.into()], slow_blk, &[]);
-
-        self.b.switch_to_block(slow_blk);
-        let dbl_v = self.b.ins().iconst(I64, double as i64);
-        let slow_res = self.emit_helper_call(
-            HelperSig::R3,
-            jit_fp_sqrt_slow as *const () as usize,
-            &[self.cpu_ptr, dbl_v, a_bits],
-        );
-        self.refresh_fp_ctx_ixc();
-        self.b.ins().jump(merge_blk, &[slow_res.into()]);
-
-        self.b.switch_to_block(merge_blk);
-        let res = self.b.block_params(merge_blk)[0];
-        self.set_fp_bits(rd, res, double);
-    }
-
-    /// Guarded native scalar `FADD`, `FSUB`, `FMUL`, `FNMUL`, `FDIV` (single-guard post-op
-    /// check: any NaN/Inf/div-by-zero/overflow/underflow/zero result fails `fp_is_strictly_normal`).
-    pub(super) fn lift_fp_binary(&mut self, double: bool, op: FpBinary, rd: u8, rn: u8, rm: u8) {
-        let a_bits = self.get_fp_bits(rn, double);
-        let b_bits = self.get_fp_bits(rm, double);
-        let ctx_ok = self.fp_ctx_ok(true);
-        let af = self.bits_to_fp(a_bits, double);
-        let bf = self.bits_to_fp(b_bits, double);
-        let rf = match op {
-            FpBinary::Add => self.b.ins().fadd(af, bf),
-            FpBinary::Sub => self.b.ins().fsub(af, bf),
-            FpBinary::Mul => self.b.ins().fmul(af, bf),
-            FpBinary::NegMul => {
-                let p = self.b.ins().fmul(af, bf);
-                self.b.ins().fneg(p)
-            }
-            FpBinary::Div => self.b.ins().fdiv(af, bf),
-            _ => unreachable!("non-lifted FpBinary"),
-        };
-        let r_bits = self.fp_to_bits(rf, double);
-        let out_ok = self.fp_is_strictly_normal(r_bits, double);
-        let fast_ok = self.b.ins().band(ctx_ok, out_ok);
-
-        let slow_blk = self.b.create_block();
-        let merge_blk = self.b.create_block();
-        self.b.append_block_param(merge_blk, I64);
-        self.b.set_cold_block(slow_blk);
-
-        self.b
-            .ins()
-            .brif(fast_ok, merge_blk, &[r_bits.into()], slow_blk, &[]);
-
-        self.b.switch_to_block(slow_blk);
-        let op_code: i64 = match op {
-            FpBinary::Add => 0,
-            FpBinary::Sub => 1,
-            FpBinary::Mul => 2,
-            FpBinary::NegMul => 3,
-            FpBinary::Div => 4,
-            _ => unreachable!(),
-        };
-        let packed = self.b.ins().iconst(I64, op_code | ((double as i64) << 8));
-        let slow_res = self.emit_helper_call(
-            HelperSig::R4,
-            jit_fp_binary_slow as *const () as usize,
-            &[self.cpu_ptr, packed, a_bits, b_bits],
-        );
-        self.refresh_fp_ctx_ixc();
-        self.b.ins().jump(merge_blk, &[slow_res.into()]);
-
-        self.b.switch_to_block(merge_blk);
-        let res = self.b.block_params(merge_blk)[0];
-        self.set_fp_bits(rd, res, double);
-    }
-
-    /// Guarded native scalar `FMADD`, `FMSUB`, `FNMADD`, `FNMSUB` (single-guard post-op check).
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn lift_fp_fma(
-        &mut self,
-        double: bool,
-        neg_product: bool,
-        neg_addend: bool,
-        rd: u8,
-        rn: u8,
-        rm: u8,
-        ra: u8,
-    ) {
-        let a_bits = self.get_fp_bits(rn, double);
-        let b_bits = self.get_fp_bits(rm, double);
-        let c_bits = self.get_fp_bits(ra, double);
-        let ctx_ok = self.fp_ctx_ok(true);
-        let mut af = self.bits_to_fp(a_bits, double);
-        let bf = self.bits_to_fp(b_bits, double);
-        let mut cf = self.bits_to_fp(c_bits, double);
-        if neg_product {
-            af = self.b.ins().fneg(af);
-        }
-        if neg_addend {
-            cf = self.b.ins().fneg(cf);
-        }
-        let rf = self.b.ins().fma(af, bf, cf);
-        let r_bits = self.fp_to_bits(rf, double);
-        let out_ok = self.fp_is_strictly_normal(r_bits, double);
-        let fast_ok = self.b.ins().band(ctx_ok, out_ok);
-
-        let slow_blk = self.b.create_block();
-        let merge_blk = self.b.create_block();
-        self.b.append_block_param(merge_blk, I64);
-        self.b.set_cold_block(slow_blk);
-
-        self.b
-            .ins()
-            .brif(fast_ok, merge_blk, &[r_bits.into()], slow_blk, &[]);
-
-        self.b.switch_to_block(slow_blk);
-        let packed_imm = (double as i64) | ((neg_product as i64) << 1) | ((neg_addend as i64) << 2);
-        let packed = self.b.ins().iconst(I64, packed_imm);
-        let slow_res = self.emit_helper_call(
-            HelperSig::R5,
-            jit_fp_fma_slow as *const () as usize,
-            &[self.cpu_ptr, packed, a_bits, b_bits, c_bits],
-        );
-        self.refresh_fp_ctx_ixc();
-        self.b.ins().jump(merge_blk, &[slow_res.into()]);
-
-        self.b.switch_to_block(merge_blk);
-        let res = self.b.block_params(merge_blk)[0];
-        self.set_fp_bits(rd, res, double);
-    }
-
-    /// Guarded native scalar `FCMP` / `FCMPE` (no `IXC` requirement; zero `FPSR` changes on non-NaN!).
-    pub(super) fn lift_fp_cmp(
-        &mut self,
-        double: bool,
-        signaling: bool,
-        zero: bool,
-        rn: u8,
-        rm: u8,
-    ) {
-        let a_bits = self.get_fp_bits(rn, double);
-        let b_bits = if zero {
-            self.b.ins().iconst(I64, 0)
-        } else {
-            self.get_fp_bits(rm, double)
-        };
-        let ctx_ok = self.fp_ctx_ok(false);
-        // Non-NaN iff `|x| <= exp_max` (permits finite, ±0.0, subnormals, and ±Inf!).
-        let not_nan = |this: &mut Self, bits: Value| -> Value {
-            if double {
-                let abs_m = this.b.ins().iconst(I64, 0x7fff_ffff_ffff_ffffu64 as i64);
-                let em = this.b.ins().iconst(I64, 0x7ff0_0000_0000_0000u64 as i64);
-                let a = this.b.ins().band(bits, abs_m);
-                this.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, a, em)
-            } else {
-                let em = this.b.ins().iconst(I64, 0x7f80_0000);
-                let a = this.b.ins().band_imm_u(bits, 0x7fff_ffff);
-                this.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, a, em)
-            }
-        };
-        let a_ok = not_nan(self, a_bits);
-        let in_ok = if zero {
-            a_ok
-        } else {
-            let b_ok = not_nan(self, b_bits);
-            self.b.ins().band(a_ok, b_ok)
-        };
-        let fast_ok = self.b.ins().band(ctx_ok, in_ok);
-
-        let fast_blk = self.b.create_block();
-        let slow_blk = self.b.create_block();
-        let merge_blk = self.b.create_block();
-        self.b.append_block_param(merge_blk, I32);
-        self.b.set_cold_block(slow_blk);
-
-        self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
-
-        self.b.switch_to_block(fast_blk);
-        let af = self.bits_to_fp(a_bits, double);
-        let bf = self.bits_to_fp(b_bits, double);
-        let is_eq = self.b.ins().fcmp(FloatCC::Equal, af, bf);
-        let is_lt = self.b.ins().fcmp(FloatCC::LessThan, af, bf);
-        let nzcv_gt = self.b.ins().iconst(I32, 0b0010); // C
-        let nzcv_lt = self.b.ins().iconst(I32, 0b1000); // N
-        let nzcv_eq = self.b.ins().iconst(I32, 0b0110); // Z | C
-        let lt_or_gt = self.b.ins().select(is_lt, nzcv_lt, nzcv_gt);
-        let nzcv = self.b.ins().select(is_eq, nzcv_eq, lt_or_gt);
-        self.b.ins().jump(merge_blk, &[nzcv.into()]);
-
-        self.b.switch_to_block(slow_blk);
-        let packed = self
-            .b
-            .ins()
-            .iconst(I64, (double as i64) | ((signaling as i64) << 1));
-        let slow_nzcv64 = self.emit_helper_call(
-            HelperSig::R4,
-            jit_fp_cmp_slow as *const () as usize,
-            &[self.cpu_ptr, packed, a_bits, b_bits],
-        );
-        let slow_nzcv = self.b.ins().ireduce(I32, slow_nzcv64);
-        self.b.ins().jump(merge_blk, &[slow_nzcv.into()]);
-
-        self.b.switch_to_block(merge_blk);
-        let res = self.b.block_params(merge_blk)[0];
-        self.set_nzcv(res);
-    }
-
-    /// Guarded native scalar `FCVT` (`f32 <-> f64`).
-    pub(super) fn lift_fp_convert(&mut self, from: u8, to: u8, rd: u8, rn: u8) {
-        let from_dbl = from == 3;
-        let to_dbl = to == 3;
-        let a_bits = self.get_fp_bits(rn, from_dbl);
-        // Widening f32 -> f64 is exact for every finite input (no IXC needed).
-        let widening = !from_dbl && to_dbl;
-        let ctx_ok = self.fp_ctx_ok(!widening);
-        let af = self.bits_to_fp(a_bits, from_dbl);
-        let rf = if widening {
-            self.b.ins().fpromote(F64, af)
-        } else {
-            self.b.ins().fdemote(F32, af)
-        };
-        let r_bits = self.fp_to_bits(rf, to_dbl);
-        let guard_ok = if widening {
-            self.fp_is_finite(a_bits, false)
-        } else {
-            self.fp_is_strictly_normal(r_bits, false)
-        };
-        let fast_ok = self.b.ins().band(ctx_ok, guard_ok);
-
-        let slow_blk = self.b.create_block();
-        let merge_blk = self.b.create_block();
-        self.b.append_block_param(merge_blk, I64);
-        self.b.set_cold_block(slow_blk);
-
-        self.b
-            .ins()
-            .brif(fast_ok, merge_blk, &[r_bits.into()], slow_blk, &[]);
-
-        self.b.switch_to_block(slow_blk);
-        let packed = self
-            .b
-            .ins()
-            .iconst(I64, ((from as i64) << 8) | ((to as i64) << 16));
-        let slow_res = self.emit_helper_call(
-            HelperSig::R3,
-            jit_fp_cvt_slow as *const () as usize,
-            &[self.cpu_ptr, packed, a_bits],
-        );
-        if !widening {
-            self.refresh_fp_ctx_ixc();
-        }
-        self.b.ins().jump(merge_blk, &[slow_res.into()]);
-
-        self.b.switch_to_block(merge_blk);
-        let res = self.b.block_params(merge_blk)[0];
-        self.set_fp_bits(rd, res, to_dbl);
-    }
-
-    /// Guarded native scalar `SCVTF` / `UCVTF` (`fbits == 0`).
-    pub(super) fn lift_int_to_fp(
-        &mut self,
-        wide: bool,
-        double: bool,
-        signed: bool,
-        rd: u8,
-        rn: u8,
-    ) {
-        let raw = self.get_reg(rn);
-        // 32-bit int -> f64 is ALWAYS exact (no rounding, zero FPSR flags, even if FPCR != 0!).
-        let always_exact = !wide && double;
-        let fp_ty = if double { F64 } else { F32 };
-        if always_exact {
-            let i32v = self.b.ins().ireduce(I32, raw);
-            let fpv = if signed {
-                self.b.ins().fcvt_from_sint(F64, i32v)
-            } else {
-                self.b.ins().fcvt_from_uint(F64, i32v)
-            };
-            let bits = self.fp_to_bits(fpv, true);
-            self.set_fp_bits(rd, bits, true);
-            return;
-        }
-        let fast_ok = self.fp_ctx_ok(true);
-        let fast_blk = self.b.create_block();
-        let slow_blk = self.b.create_block();
-        let merge_blk = self.b.create_block();
-        self.b.append_block_param(merge_blk, I64);
-        self.b.set_cold_block(slow_blk);
-
-        self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
-
-        self.b.switch_to_block(fast_blk);
-        let src = if wide {
-            raw
-        } else {
-            self.b.ins().ireduce(I32, raw)
-        };
-        let fpv = if signed {
-            self.b.ins().fcvt_from_sint(fp_ty, src)
-        } else {
-            self.b.ins().fcvt_from_uint(fp_ty, src)
-        };
-        let bits = self.fp_to_bits(fpv, double);
-        self.b.ins().jump(merge_blk, &[bits.into()]);
-
-        self.b.switch_to_block(slow_blk);
-        let packed = self.b.ins().iconst(
-            I64,
-            1 | ((wide as i64) << 8) | ((double as i64) << 16) | ((signed as i64) << 24),
-        );
-        let slow_res = self.emit_helper_call(
-            HelperSig::R3,
-            jit_fp_cvt_slow as *const () as usize,
-            &[self.cpu_ptr, packed, raw],
-        );
-        self.refresh_fp_ctx_ixc();
-        self.b.ins().jump(merge_blk, &[slow_res.into()]);
-
-        self.b.switch_to_block(merge_blk);
-        let res = self.b.block_params(merge_blk)[0];
-        self.set_fp_bits(rd, res, double);
-    }
-
-    /// Guarded native scalar `FCVTZS` / `FCVTZU` (`round == Round::Zero && fbits == 0`).
-    pub(super) fn lift_fp_to_int(
-        &mut self,
-        wide: bool,
-        double: bool,
-        signed: bool,
-        rd: u8,
-        rn: u8,
-    ) {
-        let a_bits = self.get_fp_bits(rn, double);
-        let ctx_ok = self.fp_ctx_ok(true);
-        let af = self.bits_to_fp(a_bits, double);
-        let (lo_val, hi_val) = match (double, wide, signed) {
-            (true, false, true) => (
-                self.b.ins().f64const(-2147483648.0f64),
-                self.b.ins().f64const(2147483648.0f64),
-            ),
-            (true, false, false) => (
-                self.b.ins().f64const(0.0f64),
-                self.b.ins().f64const(4294967296.0f64),
-            ),
-            (true, true, true) => (
-                self.b.ins().f64const(-9223372036854775808.0f64),
-                self.b.ins().f64const(9223372036854775808.0f64),
-            ),
-            (true, true, false) => (
-                self.b.ins().f64const(0.0f64),
-                self.b.ins().f64const(18446744073709551616.0f64),
-            ),
-            (false, false, true) => (
-                self.b.ins().f32const(-2147483648.0f32),
-                self.b.ins().f32const(2147483648.0f32),
-            ),
-            (false, false, false) => (
-                self.b.ins().f32const(0.0f32),
-                self.b.ins().f32const(4294967296.0f32),
-            ),
-            (false, true, true) => (
-                self.b.ins().f32const(-9223372036854775808.0f32),
-                self.b.ins().f32const(9223372036854775808.0f32),
-            ),
-            (false, true, false) => (
-                self.b.ins().f32const(0.0f32),
-                self.b.ins().f32const(18446744073709551616.0f32),
-            ),
-        };
-        // Both `fcmp` ops return false on NaN, so `in_range` excludes NaN, ±Inf, and overflow!
-        let ge_lo = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, af, lo_val);
-        let lt_hi = self.b.ins().fcmp(FloatCC::LessThan, af, hi_val);
-        let in_range = self.b.ins().band(ge_lo, lt_hi);
-        let fast_ok = self.b.ins().band(ctx_ok, in_range);
-
-        let fast_blk = self.b.create_block();
-        let slow_blk = self.b.create_block();
-        let merge_blk = self.b.create_block();
-        self.b.append_block_param(merge_blk, I64);
-        self.b.set_cold_block(slow_blk);
-
-        self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
-
-        self.b.switch_to_block(fast_blk);
-        let int_ty = if wide { I64 } else { I32 };
-        let cvt = if signed {
-            self.b.ins().fcvt_to_sint_sat(int_ty, af)
-        } else {
-            self.b.ins().fcvt_to_uint_sat(int_ty, af)
-        };
-        let cvt64 = if wide {
-            cvt
-        } else {
-            self.b.ins().uextend(I64, cvt)
-        };
-        self.b.ins().jump(merge_blk, &[cvt64.into()]);
-
-        self.b.switch_to_block(slow_blk);
-        let packed = self.b.ins().iconst(
-            I64,
-            2 | ((wide as i64) << 8) | ((double as i64) << 16) | ((signed as i64) << 24),
-        );
-        let slow_res = self.emit_helper_call(
-            HelperSig::R3,
-            jit_fp_cvt_slow as *const () as usize,
-            &[self.cpu_ptr, packed, a_bits],
-        );
-        self.refresh_fp_ctx_ixc();
-        self.b.ins().jump(merge_blk, &[slow_res.into()]);
-
-        self.b.switch_to_block(merge_blk);
-        let res = self.b.block_params(merge_blk)[0];
-        self.set_reg(rd, res);
-    }
-
-    /// Returns a vector mask of lanes that are NOT strictly normal (`!(min_normal < |x| < Inf)`).
-    fn vec_fp_not_strictly_normal(&mut self, v: Value, double: bool) -> Value {
-        let (ity, sz, abs_lane, lo_lane, span_lane) = if double {
-            (
-                I64X2,
-                3u8,
-                0x7fff_ffff_ffff_ffffu64,
-                0x0010_0000_0000_0001u64,
-                0x7ff0_0000_0000_0000u64 - 0x0010_0000_0000_0001u64,
-            )
-        } else {
-            (
-                I32X4,
-                2u8,
-                0x7fff_ffffu64,
-                0x0080_0001u64,
-                0x7f80_0000u64 - 0x0080_0001u64,
-            )
-        };
-        let abs_m = self.vconst_u128(ity, splat_lane_mask(sz, abs_lane));
-        let lo = self.vconst_u128(ity, splat_lane_mask(sz, lo_lane));
-        let span = self.vconst_u128(ity, splat_lane_mask(sz, span_lane));
-        let iv = self.vcast(v, ity);
-        let abs_v = self.b.ins().band(iv, abs_m);
-        let shifted = self.b.ins().isub(abs_v, lo);
-        self.b
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThanOrEqual, shifted, span)
-    }
-
-    /// Guarded native vector `FSQRT` (`F32X4` / `F32X2` / `F64X2`, single-guard post-op check).
-    fn lift_vec_fp_sqrt(&mut self, word: u32, q: bool, double: bool, rd: u8, rn: u8) {
-        let a = self.get_vec(rn);
-        let ctx_ok = self.fp_ctx_ok(true);
-        let (ity, fty) = if double {
-            (I64X2, F64X2)
-        } else {
-            (I32X4, F32X4)
-        };
-        let af = self.vcast(a, fty);
-        let rf = self.b.ins().sqrt(af);
-        let mut out_bad = self.vec_fp_not_strictly_normal(rf, double);
-        if !q {
-            let lo_mask = self.vconst_u128(ity, u64::MAX as u128);
-            out_bad = self.b.ins().band(out_bad, lo_mask);
-        }
-        let any_out_bad = self.b.ins().vany_true(out_bad);
-        let out_ok = self.b.ins().icmp_imm_s(IntCC::Equal, any_out_bad, 0);
-        let fast_ok = self.b.ins().band(ctx_ok, out_ok);
-        let fast_out = self.finish_q(rf, q);
-
-        let slow_blk = self.b.create_block();
-        let merge_blk = self.b.create_block();
-        self.b.append_block_param(merge_blk, I8X16);
-        self.b.set_cold_block(slow_blk);
-
-        self.b
-            .ins()
-            .brif(fast_ok, merge_blk, &[fast_out.into()], slow_blk, &[]);
-
-        self.b.switch_to_block(slow_blk);
-        self.flush_vec(rn);
-        let word_v = self.b.ins().iconst(I64, word as i64);
-        self.emit_helper_void(
-            HelperSig::V3,
-            jit_simd_fp_slow as *const () as usize,
-            &[self.cpu_ptr, self.board_ptr, word_v],
-        );
-        self.refresh_fp_ctx_ixc();
-        let slow_out = self.load_vec_from_cpu(rd);
-        self.b.ins().jump(merge_blk, &[slow_out.into()]);
-
-        self.b.switch_to_block(merge_blk);
-        let res = self.b.block_params(merge_blk)[0];
-        self.set_vec(rd, res);
-    }
-
-    /// Guarded native vector `FADD`/`FSUB`/`FMUL`/`FDIV`/`FMLA`/`FMLS` (3-same or indexed,
-    /// single-guard post-op check with region-hoisted `FPCR`/`FPSR.IXC`).
-    #[allow(clippy::too_many_arguments)]
-    fn lift_vec_fp_bin(
-        &mut self,
-        word: u32,
-        q: bool,
-        double: bool,
-        kind: VecFpBinKind,
-        indexed: Option<u8>,
-        rd: u8,
-        rn: u8,
-        rm: u8,
-    ) {
-        let a = self.get_vec(rn);
-        let b_raw = self.get_vec(rm);
-        let (ity, fty) = if double {
-            (I64X2, F64X2)
-        } else {
-            (I32X4, F32X4)
-        };
-        let b = if let Some(idx) = indexed {
-            let bv = self.vcast(b_raw, ity);
-            let lane = self.b.ins().extractlane(bv, idx);
-            let sp = self.b.ins().splat(ity, lane);
-            self.vcast(sp, I8X16)
-        } else {
-            b_raw
-        };
-        let is_fma = matches!(kind, VecFpBinKind::Mla | VecFpBinKind::Mls);
-        let d = is_fma.then(|| self.get_vec(rd));
-
-        let ctx_ok = self.fp_ctx_ok(true);
-        let af = self.vcast(a, fty);
-        let bf = self.vcast(b, fty);
-        let rf = match kind {
-            VecFpBinKind::Add => self.b.ins().fadd(af, bf),
-            VecFpBinKind::Sub => self.b.ins().fsub(af, bf),
-            VecFpBinKind::Mul => self.b.ins().fmul(af, bf),
-            VecFpBinKind::Div => self.b.ins().fdiv(af, bf),
-            VecFpBinKind::Mla => {
-                let df = self.vcast(d.unwrap(), fty);
-                self.b.ins().fma(af, bf, df)
-            }
-            VecFpBinKind::Mls => {
-                let df = self.vcast(d.unwrap(), fty);
-                let naf = self.b.ins().fneg(af);
-                self.b.ins().fma(naf, bf, df)
-            }
-        };
-        let mut out_bad = self.vec_fp_not_strictly_normal(rf, double);
-        if !q {
-            let lo_mask = self.vconst_u128(ity, u64::MAX as u128);
-            out_bad = self.b.ins().band(out_bad, lo_mask);
-        }
-        let any_out_bad = self.b.ins().vany_true(out_bad);
-        let out_ok = self.b.ins().icmp_imm_s(IntCC::Equal, any_out_bad, 0);
-        let fast_ok = self.b.ins().band(ctx_ok, out_ok);
-        let fast_out = self.finish_q(rf, q);
-
-        let slow_blk = self.b.create_block();
-        let merge_blk = self.b.create_block();
-        self.b.append_block_param(merge_blk, I8X16);
-        self.b.set_cold_block(slow_blk);
-
-        self.b
-            .ins()
-            .brif(fast_ok, merge_blk, &[fast_out.into()], slow_blk, &[]);
-
-        self.b.switch_to_block(slow_blk);
-        self.flush_vec(rn);
-        if rm != rn {
-            self.flush_vec(rm);
-        }
-        if is_fma && rd != rn && rd != rm {
-            self.flush_vec(rd);
-        }
-        let word_v = self.b.ins().iconst(I64, word as i64);
-        self.emit_helper_void(
-            HelperSig::V3,
-            jit_simd_fp_slow as *const () as usize,
-            &[self.cpu_ptr, self.board_ptr, word_v],
-        );
-        self.refresh_fp_ctx_ixc();
-        let slow_out = self.load_vec_from_cpu(rd);
-        self.b.ins().jump(merge_blk, &[slow_out.into()]);
-
-        self.b.switch_to_block(merge_blk);
-        let res = self.b.block_params(merge_blk)[0];
-        self.set_vec(rd, res);
-    }
-
-    /// Guarded native vector/scalar `SCVTF` / `UCVTF` (`2S` / `4S` / `2D` / `S` / `D`).
-    #[allow(clippy::too_many_arguments)]
-    fn lift_vec_int_to_fp(
-        &mut self,
-        word: u32,
-        q: bool,
-        scalar: bool,
-        double: bool,
-        signed: bool,
-        rd: u8,
-        rn: u8,
-    ) {
-        let a = self.get_vec(rn);
-        let ctx_ok = self.fp_ctx_ok(true);
-
-        let fast_blk = self.b.create_block();
-        let slow_blk = self.b.create_block();
-        let merge_blk = self.b.create_block();
-        self.b.append_block_param(merge_blk, I8X16);
-        self.b.set_cold_block(slow_blk);
-
-        self.b.ins().brif(ctx_ok, fast_blk, &[], slow_blk, &[]);
-
-        self.b.switch_to_block(fast_blk);
-        let fast_out = if scalar {
-            let a64 = self.vcast(a, I64X2);
-            let raw = self.b.ins().extractlane(a64, 0);
-            let src = if double {
-                raw
-            } else {
-                self.b.ins().ireduce(I32, raw)
-            };
-            let fp_ty = if double { F64 } else { F32 };
-            let fpv = if signed {
-                self.b.ins().fcvt_from_sint(fp_ty, src)
-            } else {
-                self.b.ins().fcvt_from_uint(fp_ty, src)
-            };
-            let bits = self.fp_to_bits(fpv, double);
-            let v64 = self.b.ins().scalar_to_vector(I64X2, bits);
-            self.vcast(v64, I8X16)
-        } else if !double {
-            let av = self.vcast(a, I32X4);
-            let fpv = if signed {
-                self.b.ins().fcvt_from_sint(F32X4, av)
-            } else {
-                self.b.ins().fcvt_from_uint(F32X4, av)
-            };
-            self.finish_q(fpv, q)
-        } else {
-            // x86-64-v3 has no 2x i64->f64 vector instruction; convert the two lanes natively.
-            let av = self.vcast(a, I64X2);
-            let x0 = self.b.ins().extractlane(av, 0);
-            let x1 = self.b.ins().extractlane(av, 1);
-            let f0 = if signed {
-                self.b.ins().fcvt_from_sint(F64, x0)
-            } else {
-                self.b.ins().fcvt_from_uint(F64, x0)
-            };
-            let f1 = if signed {
-                self.b.ins().fcvt_from_sint(F64, x1)
-            } else {
-                self.b.ins().fcvt_from_uint(F64, x1)
-            };
-            let v = self.b.ins().scalar_to_vector(F64X2, f0);
-            let v = self.b.ins().insertlane(v, f1, 1);
-            self.vcast(v, I8X16)
-        };
-        self.b.ins().jump(merge_blk, &[fast_out.into()]);
-
-        self.b.switch_to_block(slow_blk);
-        self.flush_vec(rn);
-        let word_v = self.b.ins().iconst(I64, word as i64);
-        self.emit_helper_void(
-            HelperSig::V3,
-            jit_simd_fp_slow as *const () as usize,
-            &[self.cpu_ptr, self.board_ptr, word_v],
-        );
-        self.refresh_fp_ctx_ixc();
-        let slow_out = self.load_vec_from_cpu(rd);
-        self.b.ins().jump(merge_blk, &[slow_out.into()]);
-
-        self.b.switch_to_block(merge_blk);
-        let res = self.b.block_params(merge_blk)[0];
-        self.set_vec(rd, res);
-    }
-
-    /// Guarded native vector/scalar `FCVTZS` / `FCVTZU` (`2S` / `4S` / `2D` / `S` / `D`).
-    #[allow(clippy::too_many_arguments)]
-    fn lift_vec_fp_to_int(
-        &mut self,
-        word: u32,
-        q: bool,
-        scalar: bool,
-        double: bool,
-        signed: bool,
-        rd: u8,
-        rn: u8,
-    ) {
-        let a = self.get_vec(rn);
-        let ctx_ok = self.fp_ctx_ok(true);
-        let (ity, fty, sz, lo_bits, hi_bits) = match (double, signed) {
-            (false, true) => (
-                I32X4,
-                F32X4,
-                2u8,
-                (-2147483648.0f32).to_bits() as u64,
-                2147483648.0f32.to_bits() as u64,
-            ),
-            (false, false) => (
-                I32X4,
-                F32X4,
-                2u8,
-                0.0f32.to_bits() as u64,
-                4294967296.0f32.to_bits() as u64,
-            ),
-            (true, true) => (
-                I64X2,
-                F64X2,
-                3u8,
-                (-9223372036854775808.0f64).to_bits(),
-                9223372036854775808.0f64.to_bits(),
-            ),
-            (true, false) => (
-                I64X2,
-                F64X2,
-                3u8,
-                0.0f64.to_bits(),
-                18446744073709551616.0f64.to_bits(),
-            ),
-        };
-        let lo_v = self.vconst_u128(fty, splat_lane_mask(sz, lo_bits));
-        let hi_v = self.vconst_u128(fty, splat_lane_mask(sz, hi_bits));
-        let af = self.vcast(a, fty);
-        let ge_lo = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, af, lo_v);
-        let lt_hi = self.b.ins().fcmp(FloatCC::LessThan, af, hi_v);
-        let in_range = self.b.ins().band(ge_lo, lt_hi);
-        let mut bad = self.b.ins().bnot(in_range);
-        if scalar && !double {
-            let mask = self.vconst_u128(ity, u32::MAX as u128);
-            bad = self.b.ins().band(bad, mask);
-        } else if scalar || !q {
-            let mask = self.vconst_u128(ity, u64::MAX as u128);
-            bad = self.b.ins().band(bad, mask);
-        }
-        let any_bad = self.b.ins().vany_true(bad);
-        let lanes_ok = self.b.ins().icmp_imm_s(IntCC::Equal, any_bad, 0);
-        let fast_ok = self.b.ins().band(ctx_ok, lanes_ok);
-
-        let fast_blk = self.b.create_block();
-        let slow_blk = self.b.create_block();
-        let merge_blk = self.b.create_block();
-        self.b.append_block_param(merge_blk, I8X16);
-        self.b.set_cold_block(slow_blk);
-
-        self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
-
-        self.b.switch_to_block(fast_blk);
-        let fast_out = if scalar {
-            let lane0 = self.b.ins().extractlane(af, 0);
-            let int_ty = if double { I64 } else { I32 };
-            let cvt = if signed {
-                self.b.ins().fcvt_to_sint_sat(int_ty, lane0)
-            } else {
-                self.b.ins().fcvt_to_uint_sat(int_ty, lane0)
-            };
-            let cvt64 = if double {
-                cvt
-            } else {
-                self.b.ins().uextend(I64, cvt)
-            };
-            let v64 = self.b.ins().scalar_to_vector(I64X2, cvt64);
-            self.vcast(v64, I8X16)
-        } else if !double {
-            let cvt = if signed {
-                self.b.ins().fcvt_to_sint_sat(I32X4, af)
-            } else {
-                self.b.ins().fcvt_to_uint_sat(I32X4, af)
-            };
-            self.finish_q(cvt, q)
-        } else {
-            let f0 = self.b.ins().extractlane(af, 0);
-            let f1 = self.b.ins().extractlane(af, 1);
-            let c0 = if signed {
-                self.b.ins().fcvt_to_sint_sat(I64, f0)
-            } else {
-                self.b.ins().fcvt_to_uint_sat(I64, f0)
-            };
-            let c1 = if signed {
-                self.b.ins().fcvt_to_sint_sat(I64, f1)
-            } else {
-                self.b.ins().fcvt_to_uint_sat(I64, f1)
-            };
-            let v = self.b.ins().scalar_to_vector(I64X2, c0);
-            let v = self.b.ins().insertlane(v, c1, 1);
-            self.vcast(v, I8X16)
-        };
-        self.b.ins().jump(merge_blk, &[fast_out.into()]);
-
-        self.b.switch_to_block(slow_blk);
-        self.flush_vec(rn);
-        let word_v = self.b.ins().iconst(I64, word as i64);
-        self.emit_helper_void(
-            HelperSig::V3,
-            jit_simd_fp_slow as *const () as usize,
-            &[self.cpu_ptr, self.board_ptr, word_v],
-        );
-        self.refresh_fp_ctx_ixc();
-        let slow_out = self.load_vec_from_cpu(rd);
-        self.b.ins().jump(merge_blk, &[slow_out.into()]);
-
-        self.b.switch_to_block(merge_blk);
-        let res = self.b.block_params(merge_blk)[0];
-        self.set_vec(rd, res);
     }
 
     fn emit_vec_shr(
@@ -3470,28 +2454,26 @@ impl LiftEnv<'_> {
     /// Saturates double-width lanes (`wide_ty = vec_type(size + 1)`) to narrow
     /// width `W = 8 << size` (signed or unsigned), sets `FPSR.QC` branchlessly,
     /// and returns the scalar or vector-narrowed `I8X16` result.
-    #[allow(clippy::too_many_arguments)]
     fn emit_sat_narrow(
         &mut self,
         rd: u8,
         size: u8,
         q: bool,
         scalar: bool,
-        src_unsigned: bool,
-        dst_unsigned: bool,
+        mode: SatNarrowMode,
         val: Value,
     ) -> Value {
         let wide_size = size + 1;
         let wide_ty = vec_type(wide_size);
         let width = 8u32 << size;
-        let (clamped, sat_mask) = match (src_unsigned, dst_unsigned) {
-            (true, true) => {
+        let (clamped, sat_mask) = match mode {
+            SatNarrowMode::UnsignedToUnsigned => {
                 let max_v =
                     self.vconst_u128(wide_ty, splat_lane_mask(wide_size, (1u64 << width) - 1));
                 let hi = self.b.ins().icmp(IntCC::UnsignedGreaterThan, val, max_v);
                 (self.b.ins().bitselect(hi, max_v, val), hi)
             }
-            (false, true) => {
+            SatNarrowMode::SignedToUnsigned => {
                 let z = self.vzero(wide_ty);
                 let max_v =
                     self.vconst_u128(wide_ty, splat_lane_mask(wide_size, (1u64 << width) - 1));
@@ -3502,7 +2484,7 @@ impl LiftEnv<'_> {
                 let sat = self.b.ins().bor(lo, hi);
                 (clamped, sat)
             }
-            (false, false) => {
+            SatNarrowMode::SignedToSigned => {
                 let min_v = self.vconst_u128(
                     wide_ty,
                     splat_lane_mask(wide_size, (-(1i64 << (width - 1))) as u64),
@@ -3518,7 +2500,6 @@ impl LiftEnv<'_> {
                 let sat = self.b.ins().bor(lo, hi);
                 (clamped, sat)
             }
-            (true, false) => unreachable!("no unsigned-to-signed saturating narrow"),
         };
 
         if scalar {
@@ -3805,7 +2786,7 @@ impl LiftEnv<'_> {
     }
 }
 
-fn splat_lane_mask(size: u8, lane_val: u64) -> u128 {
+pub(super) const fn splat_lane_mask(size: u8, lane_val: u64) -> u128 {
     let width = 8u32 << size;
     let mask = if width == 64 {
         u64::MAX
@@ -3813,70 +2794,86 @@ fn splat_lane_mask(size: u8, lane_val: u64) -> u128 {
         (1u64 << width) - 1
     };
     let lane = lane_val & mask;
+    let count = 128 / width;
     let mut out = 0u128;
-    for i in 0..(128 / width) {
+    let mut i = 0u32;
+    while i < count {
         out |= (lane as u128) << (i * width);
+        i += 1;
     }
     out
 }
 
 /// Builds `(even_mask, odd_mask)` for pairwise ops (`ADDP`, `SMAXP`, `UMINP`, ...).
-fn pairwise_masks(size: u8, q: bool) -> ([u8; 16], [u8; 16]) {
+const fn pairwise_masks(size: u8, q: bool) -> ([u8; 16], [u8; 16]) {
     let lane_bytes = 1usize << size;
     let count = (if q { 16 } else { 8 }) >> size;
     let half = count / 2;
     let mut evens = [0u8; 16];
     let mut odds = [0u8; 16];
-    for i in 0..count {
+    let mut i = 0usize;
+    while i < count {
         let base = if i < half { 0usize } else { 16usize };
         let pair_idx = i % half;
         let e_off = base + (2 * pair_idx) * lane_bytes;
         let o_off = base + (2 * pair_idx + 1) * lane_bytes;
-        for b in 0..lane_bytes {
+        let mut b = 0usize;
+        while b < lane_bytes {
             evens[i * lane_bytes + b] = (e_off + b) as u8;
             odds[i * lane_bytes + b] = (o_off + b) as u8;
+            b += 1;
         }
+        i += 1;
     }
     (evens, odds)
 }
 
 /// Builds a 16-byte shuffle mask for `REV64`/`REV32`/`REV16`.
-fn rev_mask(size: u8, container: u8) -> [u8; 16] {
+const fn rev_mask(size: u8, container: u8) -> [u8; 16] {
     let lane_bytes = 1usize << size;
     let lanes = 16 / lane_bytes;
     let group = (1usize << (container - size)) - 1;
     let mut mask = [0u8; 16];
-    for i in 0..lanes {
+    let mut i = 0usize;
+    while i < lanes {
         let src_lane = i ^ group;
-        for b in 0..lane_bytes {
+        let mut b = 0usize;
+        while b < lane_bytes {
             mask[i * lane_bytes + b] = (src_lane * lane_bytes + b) as u8;
+            b += 1;
         }
+        i += 1;
     }
     mask
 }
 
 /// Builds a 16-byte shuffle mask extracting the low byte/half/word of each
 /// double-width lane into bytes `0..8` (for `XTN` and `SHRN`).
-fn xtn_mask(size: u8) -> [u8; 16] {
+const fn xtn_mask(size: u8) -> [u8; 16] {
     let lane_bytes = 1usize << size;
     let wide_bytes = lane_bytes * 2;
     let count = 8 / lane_bytes;
     let mut mask = [0u8; 16];
-    for i in 0..count {
-        for b in 0..lane_bytes {
+    let mut i = 0usize;
+    while i < count {
+        let mut b = 0usize;
+        while b < lane_bytes {
             mask[i * lane_bytes + b] = (i * wide_bytes + b) as u8;
+            b += 1;
         }
+        i += 1;
     }
     mask
 }
 
 /// Builds a 16-byte shuffle mask for `UZP1`/`UZP2`, `TRN1`/`TRN2`, `ZIP1`/`ZIP2`.
-fn permute_mask(size: u8, q: bool, opcode: u8) -> [u8; 16] {
+const fn permute_mask(size: u8, q: bool, opcode: u8) -> [u8; 16] {
     let lane_bytes = 1usize << size;
     let count = (if q { 16 } else { 8 }) >> size;
     let part = (opcode >> 2) as usize;
     let mut mask = [0u8; 16];
-    for i in 0..count {
+    let mut i = 0usize;
+    while i < count {
         let (from_b, src_lane) = match opcode & 3 {
             1 => {
                 // UZP
@@ -3897,9 +2894,12 @@ fn permute_mask(size: u8, q: bool, opcode: u8) -> [u8; 16] {
             }
         };
         let base = if from_b { 16usize } else { 0usize };
-        for b in 0..lane_bytes {
+        let mut b = 0usize;
+        while b < lane_bytes {
             mask[i * lane_bytes + b] = (base + src_lane * lane_bytes + b) as u8;
+            b += 1;
         }
+        i += 1;
     }
     mask
 }
