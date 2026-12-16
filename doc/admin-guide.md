@@ -46,10 +46,10 @@ sha256sum --ignore-missing -c SHA256SUMS
 gh attestation verify FILE --repo jgarzik/a64box
 ```
 
-To build from source, let Cargo fetch a release:
+To install from crates.io (Rust 1.96 or newer):
 
 ```bash
-cargo install --locked --git https://github.com/jgarzik/a64box --tag vVERSION
+cargo install --locked a64box
 ```
 
 Or build a checkout:

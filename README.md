@@ -41,8 +41,9 @@ under mixed load for months.
 ## Quick start
 
 Each [release](https://github.com/jgarzik/a64box/releases) has a `.deb`, an
-`.rpm` and a tarball, and there is a container image at
-`ghcr.io/jgarzik/a64box`. See the [admin guide](doc/admin-guide.md#install).
+`.rpm` and a tarball, there is a container image at `ghcr.io/jgarzik/a64box`,
+and the crate can be installed with `cargo install --locked a64box`. See the
+[admin guide](doc/admin-guide.md#install).
 
 To build from source, install Rust 1.96 or newer. Then boot an arm64 `Image`
 with an initramfs:

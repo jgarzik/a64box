@@ -9,7 +9,7 @@ repository = "https://github.com/jgarzik/a64box"
 readme = "README.md"
 keywords = ["aarch64", "arm64", "emulator", "jit", "virtualization"]
 categories = ["emulators", "virtualization"]
-publish = false
+exclude = [".github/", ".config/", "AGENTS.md"]
 
 [dependencies]
 cranelift-codegen = "=0.136.7"
