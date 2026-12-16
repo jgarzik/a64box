@@ -481,18 +481,19 @@ impl WorkerSignal {
     }
 
     pub(crate) fn notify_work(&self) {
-        let wake = {
+        let notify_cv = {
             let mut state = self.pending.lock().unwrap();
             let wake = !state.0;
             state.0 = true;
-            wake
-        };
-        if wake {
-            if let Some(efd) = &self.eventfd {
+            if wake && let Some(efd) = &self.eventfd {
+                // Keep eventfd write synchronized with `state.0` so
+                // `poll_before_wait` cannot drain before the write lands.
                 signal_eventfd(efd);
-            } else {
-                self.cv.notify_one();
             }
+            wake && self.eventfd.is_none()
+        };
+        if notify_cv {
+            self.cv.notify_one();
         }
     }
 
@@ -562,9 +563,9 @@ impl Drop for DeviceWorker {
         {
             let mut state = self.signal.pending.lock().unwrap();
             state.1 = true;
-        }
-        if let Some(efd) = &self.signal.eventfd {
-            signal_eventfd(efd);
+            if let Some(efd) = &self.signal.eventfd {
+                signal_eventfd(efd);
+            }
         }
         self.signal.cv.notify_all();
         if let Some(handle) = self.handle.take() {

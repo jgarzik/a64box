@@ -534,7 +534,22 @@ impl TcpTable {
                     Ok(client_fd) => {
                         let stream = TcpStream::from(client_fd);
                         if stream.set_nodelay(true).is_ok() {
-                            let remote_port = self.next_ephemeral();
+                            let mut chosen = None;
+                            for _ in 0..=MAX_TCP_CONNS {
+                                let p = self.next_ephemeral();
+                                if !self.index.contains_key(&(
+                                    fwd.guest_ip,
+                                    fwd.guest_port,
+                                    GATEWAY_IP,
+                                    p,
+                                )) {
+                                    chosen = Some(p);
+                                    break;
+                                }
+                            }
+                            let Some(remote_port) = chosen else {
+                                continue;
+                            };
                             let host_seq = self.next_seq();
                             let conn = TcpConn::new(
                                 TcpInit {
@@ -636,7 +651,7 @@ impl TcpTable {
         now: Instant,
     ) -> bool {
         let fd = self.conns[i].stream.as_raw_fd();
-        let ready = match readiness.revents_for(fd) {
+        let ready = match readiness.revents_for(fd, libc::POLLOUT) {
             Some(rev) => rev & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) != 0,
             None => {
                 let mut rev = [0i16; 1];

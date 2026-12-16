@@ -99,25 +99,26 @@ impl HostFwd {
     }
 }
 
-/// Captures `wait_ready_into` revents so `poll_host` skips idle-socket syscalls
-/// on fds that were just polled and reported no readiness.
+/// Captures `wait_ready_into` `(events, revents)` so `poll_host` skips
+/// idle-socket syscalls on fds that were just polled for that direction and
+/// reported no readiness.
 pub(super) struct PollReadiness {
     active: bool,
-    revents: HashMap<RawFd, i16>,
+    entries: HashMap<RawFd, (i16, i16)>,
 }
 
 impl PollReadiness {
     fn new() -> Self {
         Self {
             active: false,
-            revents: HashMap::with_capacity(32),
+            entries: HashMap::with_capacity(32),
         }
     }
 
     fn record(&mut self, fds: &[(RawFd, i16)], revents: &[i16]) {
-        self.revents.clear();
-        for (&(fd, _), &rev) in fds.iter().zip(revents.iter()) {
-            self.revents.insert(fd, rev);
+        self.entries.clear();
+        for (&(fd, ev), &rev) in fds.iter().zip(revents.iter()) {
+            self.entries.insert(fd, (ev, rev));
         }
         self.active = true;
     }
@@ -126,21 +127,23 @@ impl PollReadiness {
         self.active = false;
     }
 
-    pub fn revents_for(&self, fd: RawFd) -> Option<i16> {
-        self.active
-            .then(|| self.revents.get(&fd).copied())
-            .flatten()
+    pub fn revents_for(&self, fd: RawFd, mask: i16) -> Option<i16> {
+        if !self.active {
+            return None;
+        }
+        let &(ev, rev) = self.entries.get(&fd)?;
+        ((ev & mask) == mask).then_some(rev)
     }
 
     pub fn is_readable(&self, fd: RawFd) -> bool {
-        match self.revents_for(fd) {
+        match self.revents_for(fd, libc::POLLIN) {
             Some(rev) => rev & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0,
             None => true,
         }
     }
 
     pub fn is_writable(&self, fd: RawFd) -> bool {
-        match self.revents_for(fd) {
+        match self.revents_for(fd, libc::POLLOUT) {
             Some(rev) => rev & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) != 0,
             None => true,
         }
@@ -226,6 +229,9 @@ impl UserNet {
 
     /// Consumes one outbound Ethernet frame transmitted by the guest.
     pub fn send_frame(&mut self, frame: &[u8]) {
+        // Guest TX may open/close sockets (reusing fds) or open TCP windows /
+        // enqueue `to_host` bytes, invalidating pre-TX poll readiness snapshots.
+        self.readiness.clear();
         if frame.len() < ETH_HLEN {
             return;
         }
@@ -1107,5 +1113,39 @@ mod tests {
             "all RST connections must be reclaimed immediately"
         );
         drop(clients);
+    }
+
+    #[test]
+    fn poll_readiness_checks_requested_event_mask_and_clears_on_tx() {
+        let mut r = PollReadiness::new();
+        // Unrecorded / inactive readiness conservatively reports ready.
+        assert!(r.is_readable(10));
+        assert!(r.is_writable(10));
+
+        // fd 10 polled for POLLOUT only (returned 0): write is idle, read was NOT polled -> true.
+        // fd 11 polled for POLLIN only (returned POLLIN): read is ready, write was NOT polled -> true.
+        // fd 12 polled for POLLIN | POLLOUT (returned 0): both idle.
+        r.record(
+            &[
+                (10, libc::POLLOUT),
+                (11, libc::POLLIN),
+                (12, libc::POLLIN | libc::POLLOUT),
+            ],
+            &[0, libc::POLLIN, 0],
+        );
+        assert!(r.is_readable(10));
+        assert!(!r.is_writable(10));
+        assert_eq!(r.revents_for(10, libc::POLLIN), None);
+        assert_eq!(r.revents_for(10, libc::POLLOUT), Some(0));
+
+        assert!(r.is_readable(11));
+        assert!(r.is_writable(11));
+
+        assert!(!r.is_readable(12));
+        assert!(!r.is_writable(12));
+
+        r.clear();
+        assert!(r.is_readable(12));
+        assert!(r.is_writable(12));
     }
 }

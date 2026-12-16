@@ -451,6 +451,7 @@ impl LiftEnv<'_> {
     /// MMIO, or code-page writes so faults and writebacks remain 100% exact.
     pub(super) fn emit_mem_run(&mut self, run: &MemRun, first_pos: InsnPos) {
         let base = self.emit_base(run.rn, first_pos);
+        let sp_was_aligned = self.sp_aligned_known;
         let eff_base = if let Some(po) = run.pre_off {
             self.b.ins().iadd_imm_s(base, po)
         } else {
@@ -532,7 +533,7 @@ impl LiftEnv<'_> {
         if run.rn == 31 && final_wb.is_some() {
             let aligned_wb =
                 (run.pre_off.unwrap_or(0) & 15 == 0) && (run.post_off.unwrap_or(0) & 15 == 0);
-            self.sp_aligned_known = self.sp_aligned_known && aligned_wb;
+            self.sp_aligned_known = sp_was_aligned && aligned_wb;
         }
     }
 

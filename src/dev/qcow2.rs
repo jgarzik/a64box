@@ -535,20 +535,22 @@ impl Qcow2Disk {
     }
 
     fn evict_one_rb(&mut self) -> io::Result<()> {
-        if let Some(old) = self.rb_order.pop_front() {
+        if let Some(&old) = self.rb_order.front() {
             if self.dirty_rb.contains(&old) {
                 self.flush_metadata()?;
             }
+            self.rb_order.pop_front();
             self.rb_cache.remove(&old);
         }
         Ok(())
     }
 
     fn evict_one_l2(&mut self) -> io::Result<()> {
-        if let Some(old) = self.l2_order.pop_front() {
+        if let Some(&old) = self.l2_order.front() {
             if self.dirty_l2.contains(&old) {
                 self.flush_metadata()?;
             }
+            self.l2_order.pop_front();
             self.l2_cache.remove(&old);
         }
         Ok(())

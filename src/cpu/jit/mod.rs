@@ -34,7 +34,6 @@ pub use common::{
     FLAG_CRYPTO, FLAG_DZE, FLAG_EL0_VCT, FLAG_FP_ENABLED, FLAG_LSE, FLAG_SP_ALIGN, FLAG_SP_SEL,
     FLAG_USER,
 };
-#[allow(unused_imports)]
 use helpers::{
     jit_atomic_rmw, jit_cache_maint_slow, jit_cas, jit_clock_now, jit_clrex, jit_crc,
     jit_dc_zva_slow, jit_fp_binary_slow, jit_fp_cmp_slow, jit_fp_cvt_slow, jit_fp_fma_slow,
@@ -44,8 +43,6 @@ use helpers::{
     jit_vstore_slow, jit_vstp_slow, jit_write_ttbr, preserve_all_stub,
 };
 pub use lift::{Compiler, is_lifted};
-#[allow(unused_imports)]
-use state::{JitL1, L1Slot, RsbEntry};
 pub use state::{JitState, L1_SLOTS, RSB_SLOTS, T1_HITS_SLOTS};
 pub use t1::{T1Compiler, is_lifted as t1_is_lifted};
 
