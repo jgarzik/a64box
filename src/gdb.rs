@@ -6,7 +6,7 @@
 //! what the client sends, and which vCPU trapped.
 
 use crate::cpu::debug::Register;
-use crate::debug::{Debugger, Motion};
+use crate::debug::{Debugger, Motion, Watch, Watchpoint};
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -30,7 +30,7 @@ enum Event {
     Connected(TcpStream),
     Received(Vec<u8>),
     Disconnected,
-    Trapped(usize),
+    Trapped(usize, Option<Watchpoint>),
     /// The machine is gone. Carries the exit status and where to acknowledge.
     Finished(u8, Sender<()>),
 }
@@ -48,8 +48,8 @@ impl Server {
         let listener = TcpListener::bind((address.0.as_str(), address.1))?;
         let (events, inbox) = channel();
         let traps = Mutex::new(events.clone());
-        let debugger = Arc::new(Debugger::new(vcpus, halted, move |vcpu| {
-            let _ = traps.lock().unwrap().send(Event::Trapped(vcpu));
+        let debugger = Arc::new(Debugger::new(vcpus, halted, move |vcpu, watchpoint| {
+            let _ = traps.lock().unwrap().send(Event::Trapped(vcpu, watchpoint));
         }));
 
         let session = Session {
@@ -59,6 +59,7 @@ impl Server {
             running: !halted,
             vcpu: 0,
             breakpoints: BTreeSet::new(),
+            watchpoints: BTreeSet::new(),
             stop: (SIGTRAP, 0),
             last_reply: Vec::new(),
         };
@@ -330,6 +331,7 @@ struct Session {
     /// The vCPU that register and memory packets mean.
     vcpu: usize,
     breakpoints: BTreeSet<u64>,
+    watchpoints: BTreeSet<Watchpoint>,
     /// The signal and the vCPU of the last halt.
     stop: (u8, usize),
     last_reply: Vec<u8>,
@@ -357,12 +359,15 @@ impl Session {
                 }
                 // The machine stays as it is, and the next client takes over.
                 Event::Disconnected => self.client = None,
-                Event::Trapped(vcpu) if self.running => {
+                Event::Trapped(vcpu, watchpoint) if self.running => {
                     if self.halt(SIGTRAP, Some(vcpu)) {
-                        self.reply_stop();
+                        match watchpoint {
+                            Some(watchpoint) => self.reply_watch(&watchpoint),
+                            None => self.reply_stop(),
+                        }
                     }
                 }
-                Event::Trapped(_) => (),
+                Event::Trapped(..) => (),
                 Event::Finished(status, done) => {
                     self.reply(&format!("W{status:02x}"));
                     let _ = done.send(());
@@ -416,6 +421,22 @@ impl Session {
         self.reply(&format!("T{signal:02x}thread:{:02x};", vcpu + 1));
     }
 
+    /// Tells which watchpoint stopped the selected vCPU. GDB then steps over
+    /// the access by itself and compares the values.
+    fn reply_watch(&mut self, watchpoint: &Watchpoint) {
+        let (signal, vcpu) = self.stop;
+        let kind = match watchpoint.kind {
+            Watch::Write => "watch",
+            Watch::Read => "rwatch",
+            Watch::Any => "awatch",
+        };
+        let address = watchpoint.address;
+        self.reply(&format!(
+            "T{signal:02x}thread:{:02x};{kind}:{address:x};",
+            vcpu + 1
+        ));
+    }
+
     /// Halts the machine and selects the vCPU that caused it. Returns false
     /// when there is no machine any more.
     fn halt(&mut self, signal: u8, cause: Option<usize>) -> bool {
@@ -443,6 +464,18 @@ impl Session {
         self.debugger.set_breakpoints(addresses);
     }
 
+    fn set_watchpoints(&self) {
+        let watchpoints = self.watchpoints.iter().copied().collect();
+        self.debugger.set_watchpoints(watchpoints);
+    }
+
+    fn clear_traps(&mut self) {
+        self.breakpoints.clear();
+        self.set_breakpoints();
+        self.watchpoints.clear();
+        self.set_watchpoints();
+    }
+
     /// Runs one command. `None` sends no reply, because the machine runs or
     /// is gone.
     fn execute(&mut self, packet: &[u8]) -> Option<String> {
@@ -457,8 +490,7 @@ impl Session {
         let reply = match command {
             b'?' => {
                 // A new client does not know about earlier breakpoints.
-                self.breakpoints.clear();
-                self.set_breakpoints();
+                self.clear_traps();
                 self.reply_stop();
                 return None;
             }
@@ -468,8 +500,7 @@ impl Session {
                 return None;
             }
             b'D' => {
-                self.breakpoints.clear();
-                self.set_breakpoints();
+                self.clear_traps();
                 self.reply("OK");
                 self.resume(|_| Motion::Continue);
                 return None;
@@ -480,7 +511,7 @@ impl Session {
             b'P' => self.write_register(body),
             b'm' => self.read_memory(body),
             b'M' => self.write_hex(body),
-            b'Z' | b'z' => self.change_breakpoint(command == b'Z', body),
+            b'Z' | b'z' => self.change_trap(command == b'Z', body),
             b'H' => self.select(body),
             b'T' => threads(body).map(|who| match who {
                 Threads::One(vcpu) if self.debugger.halted().contains(&vcpu) => "OK".into(),
@@ -680,20 +711,36 @@ impl Session {
         Some(if written { "OK" } else { BAD_ADDRESS }.into())
     }
 
-    fn change_breakpoint(&mut self, insert: bool, body: &str) -> Option<String> {
-        let (kind, rest) = body.split_once(',')?;
-        // Software and hardware breakpoints are the same here. The others are
-        // watchpoints.
-        if !matches!(kind, "0" | "1") {
-            return Some(String::new());
-        }
-        let (address, _) = rest.split_once(',')?;
-        let address = number(address).filter(|address| address % 4 == 0)?;
-        match insert {
-            true => self.breakpoints.insert(address),
-            false => self.breakpoints.remove(&address),
+    /// Inserts or removes a breakpoint or a watchpoint.
+    fn change_trap(&mut self, insert: bool, body: &str) -> Option<String> {
+        let (kind, range) = body.split_once(',')?;
+        let (address, length) = pair(range, ',')?;
+        let kind = match kind {
+            // Software and hardware breakpoints are the same here.
+            "0" | "1" => {
+                let address = Some(address).filter(|address| address % 4 == 0)?;
+                match insert {
+                    true => self.breakpoints.insert(address),
+                    false => self.breakpoints.remove(&address),
+                };
+                self.set_breakpoints();
+                return Some("OK".into());
+            }
+            "2" => Watch::Write,
+            "3" => Watch::Read,
+            "4" => Watch::Any,
+            _ => return Some(String::new()),
         };
-        self.set_breakpoints();
+        let watchpoint = Watchpoint {
+            kind,
+            address,
+            length: Some(length).filter(|&length| length > 0)?,
+        };
+        match insert {
+            true => self.watchpoints.insert(watchpoint),
+            false => self.watchpoints.remove(&watchpoint),
+        };
+        self.set_watchpoints();
         Some("OK".into())
     }
 }

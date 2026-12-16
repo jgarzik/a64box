@@ -213,8 +213,10 @@ gdb-multiarch vmlinux -ex "target remote :1234" -ex "break start_kernel" -ex con
 
 Each vCPU that is powered on appears as a thread. Breakpoints work in kernel
 and user code, also before the kernel turns on its page tables. Steps,
-registers and memory work as with QEMU. GDB can read and write RAM, but not
-device registers. Guest time stands still while the machine is halted.
+registers and memory work as with QEMU. So do `watch`, `rwatch` and `awatch`,
+and only accesses to the watched pages slow the guest down. GDB can read and
+write RAM, but not device registers. Guest time stands still while the machine
+is halted.
 
 Without a host name the server listens on the loopback interface only, unlike
 QEMU, which listens on all of them. Anyone who can connect controls the guest
@@ -224,7 +226,6 @@ so another session can continue.
 ## Limitations
 
 - Firmware gets no ACPI tables, so guests that need them do not boot.
-- The debugging server has no watchpoints. GDB steps instead, which is slow.
 - PCI has no bridges, hot plug or expansion ROMs, and only VirtIO devices.
 
 The [roadmap](roadmap.md) tracks each of these.

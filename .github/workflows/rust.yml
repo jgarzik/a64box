@@ -20,7 +20,8 @@ jobs:
             | sudo xargs -0r rm -f
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            binutils-aarch64-linux-gnu qemu-efi-aarch64 qemu-system-arm \
+            binutils-aarch64-linux-gnu gdb-multiarch qemu-efi-aarch64 \
+            qemu-system-arm \
             qemu-user-static qemu-utils rpm
       - run: cargo fmt --check
       - run: cargo clippy --release --locked --all-targets -- -D warnings
@@ -32,7 +33,7 @@ jobs:
       - run: tools/check-entry
       - run: tools/check-gicv3
       - run: tools/check-uefi
-      - run: tools/check-gdb
+      - run: tools/check-gdb --gdb gdb-multiarch
       - run: tools/difftest
       - name: JIT differential tests (T1 x86-64)
         env:

@@ -2036,7 +2036,7 @@ pub(super) unsafe extern "C" fn jit_dc_zva_slow(
         let before_code = cpu.ram.code_epoch();
         let before_l1 = cpu.jit.l1.epoch();
         if let Err(fault) = cpu
-            .probe_write_ram_block(board, aligned, u)
+            .probe_write_ram_block(board, aligned, 64, u)
             .map_err(map_abort)
         {
             cpu.pending_fault = Some(fault);

@@ -630,7 +630,7 @@ impl Cpu {
                     },
                     other => other,
                 };
-                self.probe_write_ram_block(board, va, user)
+                self.probe_write_ram_block(board, va, ZERO_BLOCK as usize, user)
                     .map_err(map_abort)?;
                 for offset in (0..ZERO_BLOCK).step_by(16) {
                     self.store(board, va + offset, 16, 0, user)

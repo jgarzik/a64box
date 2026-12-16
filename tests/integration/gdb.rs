@@ -347,6 +347,65 @@ fn a_vcpu_that_ends_its_step_by_stopping_is_reported() {
 }
 
 #[test]
+fn a_watchpoint_stops_the_vcpu_that_accesses() {
+    const WATCHED: u64 = 0x4100_0000;
+    for mode in ["nojit", "t1-sync", "jit-sync", ""] {
+        // The first vCPU reads next to the word that the second one counts in.
+        let mut a = Asm::new();
+        a.mov_imm64(0, 0xc400_0003); // CPU_ON
+        a.mov_imm64(1, 1);
+        a.emit(0x1000_0002); // adr x2, .
+        a.add_imm(2, 2, 32); // to the second loop
+        a.mov_imm64(3, 0);
+        a.hvc0();
+        a.mov_imm64(1, WATCHED);
+        a.emit(0xf940_0422); // ldr x2, [x1, #8]
+        a.b_rel(-1);
+        a.mov_imm64(1, WATCHED);
+        a.add_imm(9, 9, 1);
+        let store = 0x4000_0000 + 4 * a.pos() as u64;
+        a.emit(0xf900_0029); // str x9, [x1]
+        a.b_rel(-2);
+        let guest = Guest::boot_in_mode("gdb-watch", a, &["-smp", "2"], mode);
+        let mut gdb = guest.connect();
+        gdb.send("vCont;c");
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(gdb.interrupt().starts_with("T02"));
+
+        let watch = format!("2,{WATCHED:x},8");
+        let hit = format!("T05thread:02;watch:{WATCHED:x};");
+        let word = |gdb: &mut Client| {
+            let bytes = gdb.ask(&format!("m{WATCHED:x},8"));
+            u64::from_str_radix(&bytes, 16).unwrap().swap_bytes()
+        };
+        for _ in 0..20 {
+            assert_eq!(gdb.ask(&format!("Z{watch}")), "OK");
+            assert_eq!(gdb.ask("vCont;c"), hit, "{mode}");
+            assert_eq!(gdb.register(PC), store, "{mode}");
+            let count = gdb.register(9);
+            assert_eq!(word(&mut gdb), count - 1, "{mode}");
+            assert_eq!(gdb.ask(&format!("z{watch}")), "OK");
+            assert_eq!(gdb.ask("vCont;s:2"), "T05thread:02;", "{mode}");
+            assert_eq!(word(&mut gdb), count, "{mode}");
+        }
+        // A read does not stop for a write watchpoint, nor one without bytes.
+        assert_eq!(gdb.ask(&format!("Z2,{:x},8", WATCHED + 8)), "OK");
+        assert_eq!(gdb.ask(&format!("Z2,{WATCHED:x},0")), "E22");
+        gdb.send("vCont;c");
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(gdb.interrupt().starts_with("T02"), "{mode}");
+        // Detaching removes them all, so the count goes on until the next
+        // connection halts the machine.
+        let before = word(&mut gdb);
+        assert_eq!(gdb.ask(&format!("Z4,{WATCHED:x},10")), "OK");
+        assert_eq!(gdb.ask("D"), "OK");
+        drop(gdb);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(word(&mut guest.connect()) > before + 1, "{mode}");
+    }
+}
+
+#[test]
 fn a_busy_port_is_an_error() {
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("tcp::{}", taken.local_addr().unwrap().port());
@@ -397,6 +456,9 @@ fn malformed_packets_get_an_answer() {
         "vCont;c:9",
         "vCont;s:zz",
         "qThreadExtraInfo,0",
+        "Z2,0",
+        "Z3,0,0",
+        "Z4,x,1",
         "qXfer:features:read:target.xml:zz,1",
         "qXfer:features:read:target.xml:ffffff,1",
     ] {
@@ -408,7 +470,7 @@ fn malformed_packets_get_an_answer() {
         "_",
         "vFile:open",
         "qRcmd,00",
-        "Z2,0,4",
+        "Z5,0,4",
         "qXfer:memory-map:read::0,9",
     ] {
         assert_eq!(gdb.ask(packet), "", "{packet}");

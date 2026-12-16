@@ -515,7 +515,14 @@ original instruction. Changing a breakpoint invalidates all translated code,
 as `IC IALLU` does. Without breakpoints none of this costs anything, and guest
 memory never shows them.
 
-The server outlives a machine reset, and so do its breakpoints. A step that
+A watchpoint keeps its page out of the software TLB for data, so every access
+to that page takes the slow path in every tier, as one to a device does. The
+slow path compares the exact range and stops before the access, which is where
+the architecture stops and where GDB expects it. Instructions with several
+accesses check all of them first. Other pages keep their speed. KVM acceleration
+pauses while there are watchpoints, because its tables map whole pages.
+
+The server outlives a machine reset, and so do its breakpoints and watchpoints. A step that
 resets the machine, or powers its vCPU off, is reported like any other. The new
 machine then waits at its first instruction. Any other reset releases the vCPUs
 that the debugger held, because they no longer exist.

@@ -204,6 +204,10 @@ impl Vcpu {
         board: &Board,
         tier: u8,
     ) -> Result<Option<u64>> {
+        // The shadow tables would hide accesses to watched pages.
+        if !cpu.watchpoints.is_empty() {
+            return Ok(None);
+        }
         let Some(host) = cpu.tlb.lookup(cpu.pc, Access::Fetch, cpu.el == 0) else {
             return Ok(None);
         };

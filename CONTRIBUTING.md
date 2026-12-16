@@ -14,7 +14,7 @@ armemu builds on x86-64-v3 Linux with Rust 1.96 or newer. The guest checks
 and benchmark also need Python 3 and these Ubuntu packages.
 
 ```bash
-sudo apt install binutils-aarch64-linux-gnu qemu-efi-aarch64 \
+sudo apt install binutils-aarch64-linux-gnu gdb-multiarch qemu-efi-aarch64 \
     qemu-system-arm qemu-user-static xorriso zstd
 ```
 
@@ -33,7 +33,7 @@ tools/check-host
 tools/check-entry
 tools/check-gicv3
 tools/check-uefi
-tools/check-gdb
+tools/check-gdb --gdb gdb-multiarch
 tools/difftest
 ARMEMU_DEBUG=t1-sync tools/difftest --count 50
 ARMEMU_DEBUG=jit-sync tools/difftest --count 50
@@ -75,8 +75,10 @@ boots from flash, lists the PCI devices, stores a variable and reads it back
 after a reset. Pass `--firmware DIRECTORY` if AAVMF is not in
 `/usr/share/AAVMF`.
 
-`tools/check-gdb` holds one GDB remote protocol session with each engine while
-`tests/gdb.S` runs, and every answer must match. It needs no GDB.
+`tools/check-gdb` holds GDB remote protocol sessions with each engine, and
+every answer must match. One debugs `tests/gdb.S`. The other sets watchpoints
+in `tests/watch.S`, which accesses memory with every kind of instruction. With
+`--gdb`, a real GDB debugs that guest as `tests/gdb_session.py` says.
 
 `tools/difftest` is the instruction oracle. It draws random encodings from
 each A64 instruction class and runs every one alone, from random register

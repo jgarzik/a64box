@@ -18,6 +18,7 @@ mod stats;
 mod sysreg;
 
 use crate::board::{Board, TLB_LOG, TlbOp};
+use crate::debug::Watchpoint;
 use crate::ram::Ram;
 use cache::DecodeCache;
 use mmu::{Access, Regime, Tlb};
@@ -66,6 +67,8 @@ pub enum Fault {
     Reset,
     /// The PC reached a debugger's breakpoint.
     Breakpoint,
+    /// The instruction is about to access what a debugger watches.
+    Watchpoint(Watchpoint),
 }
 
 /// Virtual CPU profile advertised through identification registers and
@@ -269,6 +272,7 @@ pub struct Cpu {
     pub profile: Profile,
     /// Virtual addresses where a debugger wants to halt.
     breakpoints: Arc<[u64]>,
+    watchpoints: Arc<[Watchpoint]>,
     diag: Option<Box<Diagnostics>>,
     kvm: Option<Box<kvm::Vcpu>>,
 }
@@ -343,6 +347,7 @@ impl Cpu {
             profile: Profile::default(),
             instructions: 0,
             breakpoints: Arc::new([]),
+            watchpoints: Arc::new([]),
             diag: None,
             kvm: None,
         }
@@ -553,7 +558,8 @@ impl Cpu {
             | Fault::PowerOff
             | Fault::Reset
             | Fault::Unimplemented
-            | Fault::Breakpoint => unreachable!(),
+            | Fault::Breakpoint
+            | Fault::Watchpoint(_) => unreachable!(),
         };
         self.sys.esr = class << 26 | 1 << 25 | iss;
         if let Some(diag) = self.diag.as_deref_mut() {
@@ -877,9 +883,13 @@ impl Cpu {
             Fault::CpuOff => Err(Stop::CpuOff),
             Fault::PowerOff => Err(Stop::PowerOff),
             Fault::Reset => Err(Stop::Reset),
-            Fault::Breakpoint => {
+            Fault::Breakpoint | Fault::Watchpoint(_) => {
+                let watchpoint = match fault {
+                    Fault::Watchpoint(watchpoint) => Some(watchpoint),
+                    _ => None,
+                };
                 if let Some(debugger) = board.debugger() {
-                    debugger.trap(self.vcpu_index());
+                    debugger.trap(self.vcpu_index(), watchpoint);
                 }
                 // Let the run loop halt this vCPU.
                 self.countdown = 0;
@@ -931,7 +941,7 @@ impl Cpu {
         self.tlb_epoch = board.register_vcpu(vcpu);
         board.set_active_asid(vcpu, self.regime.asid());
         self.lse_slot = board.lse_slot_ptr(vcpu);
-        self.adopt_breakpoints(board);
+        self.adopt_traps(board);
         let stop = self.run_loop(board);
         self.lse_slot = std::ptr::null();
         self.exclusive = None;

@@ -5,12 +5,16 @@
 //! instruction at a breakpoint's page offset into [`decode::Insn::Trap`] in
 //! every page. No JIT tier translates that, so all reach [`Cpu::execute_trapped`],
 //! which compares the full address and otherwise executes the original.
+//!
+//! A watched page never enters the TLB for data. Every access to it then
+//! reaches the slow paths in `mmu.rs`, from all tiers, and those compare the
+//! exact range. An instruction that hits has not changed anything yet.
 
 use super::decode;
 use super::mmu::{Access, Regime};
 use super::{Cpu, Fault, Stop, sysreg};
 use crate::board::Board;
-use crate::debug::Order;
+use crate::debug::{Order, Watch};
 use std::sync::Arc;
 
 /// Registers in the order of GDB's AArch64 target description.
@@ -52,12 +56,42 @@ impl Register {
 }
 
 impl Cpu {
-    /// Takes up the debugger's current breakpoints.
-    pub(super) fn adopt_breakpoints(&mut self, board: &Board) {
+    /// Takes up the debugger's current breakpoints and watchpoints.
+    pub(super) fn adopt_traps(&mut self, board: &Board) {
         if let Some(debugger) = board.debugger() {
             self.breakpoints = debugger.breakpoints();
             self.decode_cache.set_traps(&self.breakpoints);
             self.invalidate_fetch();
+            let watchpoints = debugger.watchpoints();
+            if watchpoints != self.watchpoints {
+                self.watchpoints = watchpoints;
+                self.tlb.flush();
+            }
+        }
+    }
+
+    /// Whether the page of `va` has to stay out of the TLB for data.
+    pub(super) fn watches_page(&self, va: u64) -> bool {
+        let mut watchpoints = self.watchpoints.iter();
+        watchpoints.any(|watchpoint| watchpoint.overlaps(va & !4095, 4096))
+    }
+
+    /// Stops an access to `[va, va + size)` that a watchpoint covers.
+    pub(super) fn check_watchpoints(
+        &self,
+        va: u64,
+        size: usize,
+        access: Access,
+    ) -> Result<(), Fault> {
+        let exempt = match access {
+            Access::Read => Watch::Write,
+            Access::Write => Watch::Read,
+            Access::Fetch => return Ok(()),
+        };
+        let mut watchpoints = self.watchpoints.iter();
+        match watchpoints.find(|w| w.kind != exempt && w.overlaps(va, size as u64)) {
+            Some(&watchpoint) => Err(Fault::Watchpoint(watchpoint)),
+            None => Ok(()),
         }
     }
 
@@ -76,19 +110,21 @@ impl Cpu {
             match order {
                 Some(Order::Run(job)) => job(self, board),
                 Some(Order::Step) => {
-                    self.adopt_breakpoints(board);
+                    self.adopt_traps(board);
                     // A step may start at a breakpoint and leaves it.
                     self.breakpoints = Arc::new([]);
                     let stepped = self.step_t0(board);
                     // The step is also over when it powered this vCPU off or
-                    // reset the machine. The debugger waits for a report.
+                    // reset the machine. The debugger waits for a report. If
+                    // the step hit a watchpoint, this is a second one, which
+                    // the server ignores.
                     if let Ok(()) | Err(Stop::CpuOff | Stop::Reset) = stepped {
-                        debugger.trap(vcpu);
+                        debugger.trap(vcpu, None);
                     }
                     stepped?;
                 }
                 Some(Order::Continue) => {
-                    self.adopt_breakpoints(board);
+                    self.adopt_traps(board);
                     return Ok(());
                 }
                 None => return Ok(()),
