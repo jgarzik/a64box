@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Multi-vCPU private-granule LDXR/STXR scaling benchmark (single vs alternating ERGs)."""
+
+import argparse
+import json
+from pathlib import Path
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def run_case(armemu, image, smp, cpu, runs):
+    cmd = [
+        str(armemu),
+        "-machine",
+        "virt",
+        "-nographic",
+        "-cpu",
+        cpu,
+        "-m",
+        "256",
+        "-smp",
+        str(smp),
+        "-kernel",
+        str(image),
+    ]
+    times = []
+    for _ in range(runs):
+        start = time.monotonic()
+        res = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+            timeout=120,
+        )
+        elapsed = time.monotonic() - start
+        if res.stdout != b"P":
+            raise RuntimeError(f"unexpected stdout {res.stdout!r} stderr={res.stderr!r}")
+        times.append(elapsed)
+    return times
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--armemu", default=str(ROOT / "target/release/armemu"))
+    parser.add_argument("--cpu", default="cortex-a57", choices=["cortex-a57", "neoverse-n1"])
+    parser.add_argument("--smp", default="1,4,8", help="comma-separated vCPU counts")
+    parser.add_argument("--iters", type=int, default=10_000_000,
+                        help="loop iterations per vCPU (2 LDXR/STXR pairs per iteration)")
+    parser.add_argument("--runs", type=int, default=3)
+    args = parser.parse_args()
+    if args.runs < 1 or args.iters < 1:
+        parser.error("--runs and --iters must be positive")
+    smps = [int(x) for x in args.smp.split(",")]
+    for n in smps:
+        if not 1 <= n <= 8:
+            parser.error(f"invalid smp count {n} (expected 1..8)")
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        obj, image = root / "image.o", root / "Image"
+        summary = {}
+        for smp in smps:
+            summary[smp] = {}
+            for name, stride in [("single", 0), ("alternating", 64)]:
+                subprocess.run(
+                    [
+                        "aarch64-linux-gnu-as",
+                        "--defsym",
+                        f"NCPU={smp}",
+                        "--defsym",
+                        f"STRIDE={stride}",
+                        "--defsym",
+                        f"ITERS={args.iters}",
+                        str(ROOT / "tests/smp_llsc.S"),
+                        "-o",
+                        str(obj),
+                    ],
+                    check=True,
+                )
+                subprocess.run(
+                    ["aarch64-linux-gnu-objcopy", "-O", "binary", str(obj), str(image)],
+                    check=True,
+                )
+                times = run_case(args.armemu, image, smp, args.cpu, args.runs)
+                med = statistics.median(times)
+                summary[smp][name] = med
+                print(
+                    json.dumps(
+                        {
+                            "cpu": args.cpu,
+                            "smp": smp,
+                            "case": name,
+                            "iters_per_vcpu": args.iters,
+                            "median_seconds": round(med, 4),
+                            "samples": [round(t, 4) for t in times],
+                        }
+                    ),
+                    flush=True,
+                )
+        ratios = {
+            str(smp): round(vals["alternating"] / vals["single"], 3)
+            for smp, vals in summary.items()
+        }
+        print(json.dumps({"cpu": args.cpu, "alternating_over_single": ratios}), flush=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1601,9 +1601,11 @@ impl Cpu {
     fn switch_excl_holder(&mut self, board: &Board, slot_idx: usize) {
         let vcpu = self.vcpu_index();
         if let Some(old) = self.excl_held_slot.replace(slot_idx) {
-            self.ram.excl_release_holder(old, vcpu);
+            self.ram.excl_switch_holder(old, slot_idx, vcpu);
+        } else {
+            self.ram
+                .excl_acquire_holder(slot_idx, vcpu, self.profile.has_lse());
         }
-        self.ram.excl_acquire_holder(slot_idx, vcpu);
         board.wait_lse_slot(vcpu, slot_idx);
     }
 

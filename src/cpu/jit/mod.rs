@@ -5926,11 +5926,11 @@ mod tests {
             write_words(&board, 0x4001_1000, &[0x1234_5678, 0x9abc_def0]);
             if force_excl {
                 // Force LSE fast path to bail to `lse_cas_miss` / `lse_rmw_miss` even on hot TLB.
-                board.ram.excl_acquire_holder(0, 1);
+                board.ram.excl_acquire_holder(0, 1, true);
             }
             cpu.run(&board);
             if force_excl {
-                board.ram.excl_release_holder(0, 1);
+                board.ram.excl_release_holder(0, 1, true);
             }
             let fallbacks = cpu.diag.as_ref().unwrap().jit_fallbacks;
             (

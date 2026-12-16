@@ -709,7 +709,8 @@ impl Cpu {
         if self.exclusive.is_none()
             && let Some(slot) = self.excl_held_slot.take()
         {
-            self.ram.excl_release_holder(slot, self.vcpu_index());
+            self.ram
+                .excl_release_holder(slot, self.vcpu_index(), self.profile.has_lse());
         }
     }
 

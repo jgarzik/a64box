@@ -286,27 +286,54 @@ impl Ram {
     }
 
     /// Marks `vcpu` as holding a warm `LDXR` reservation on `slot_idx` (`SeqCst`).
+    /// When `track_global` is `true` (LSE-capable CPU profiles), also sets
+    /// `vcpu`'s bit in [`Self::excl_active_vcpus`] so inline JIT LSE fast paths
+    /// fall back to the per-slot monitor check.
     #[inline]
-    pub fn excl_acquire_holder(&self, slot_idx: usize, vcpu: usize) {
+    pub fn excl_acquire_holder(&self, slot_idx: usize, vcpu: usize, track_global: bool) {
         let bit = 1u8 << (vcpu & 7);
         self.excl_monitors[slot_idx]
             .holders
             .fetch_or(bit, Ordering::SeqCst);
-        self.excl_active_vcpus
-            .0
-            .fetch_or(1u64 << (vcpu & 63), Ordering::SeqCst);
+        if track_global {
+            self.excl_active_vcpus
+                .0
+                .fetch_or(1u64 << (vcpu & 63), Ordering::SeqCst);
+        }
     }
 
-    /// Clears `vcpu`'s warm `LDXR` holder bit on `slot_idx`.
+    /// Moves `vcpu`'s warm `LDXR` holder bit from `old_slot` to `new_slot`
+    /// without touching [`Self::excl_active_vcpus`].
+    ///
+    /// Safe for Dekker synchronization because `vcpu`'s bit in
+    /// `excl_active_vcpus` (when tracked) stays continuously set across the
+    /// slot transition, while `new_slot`'s `SeqCst` `fetch_or` pairs with the
+    /// caller's `wait_lse_slot`.
     #[inline]
-    pub fn excl_release_holder(&self, slot_idx: usize, vcpu: usize) {
+    pub fn excl_switch_holder(&self, old_slot: usize, new_slot: usize, vcpu: usize) {
+        debug_assert_ne!(old_slot, new_slot);
+        let bit = 1u8 << (vcpu & 7);
+        self.excl_monitors[old_slot]
+            .holders
+            .fetch_and(!bit, Ordering::Release);
+        self.excl_monitors[new_slot]
+            .holders
+            .fetch_or(bit, Ordering::SeqCst);
+    }
+
+    /// Clears `vcpu`'s warm `LDXR` holder bit on `slot_idx` (and its bit in
+    /// [`Self::excl_active_vcpus`] when `track_global` is `true`).
+    #[inline]
+    pub fn excl_release_holder(&self, slot_idx: usize, vcpu: usize, track_global: bool) {
         let bit = 1u8 << (vcpu & 7);
         self.excl_monitors[slot_idx]
             .holders
             .fetch_and(!bit, Ordering::Release);
-        self.excl_active_vcpus
-            .0
-            .fetch_and(!(1u64 << (vcpu & 63)), Ordering::Release);
+        if track_global {
+            self.excl_active_vcpus
+                .0
+                .fetch_and(!(1u64 << (vcpu & 63)), Ordering::Release);
+        }
     }
 
     /// Reads the current quiescent (even) exclusive-monitor version for the
@@ -529,14 +556,47 @@ mod tests {
         assert_eq!(ram.excl_epoch(other_erg), e_other);
 
         // Per-vCPU holder bits gate the LSE fast path independently of epoch updates.
+        let pa_idx = Ram::excl_index(pa);
         let other_idx = Ram::excl_index(other_erg);
         assert!(!ram.excl_has_holders(other_idx));
-        ram.excl_acquire_holder(other_idx, 0);
-        ram.excl_acquire_holder(other_idx, 3);
+        assert_eq!(ram.excl_active_vcpus.0.load(Ordering::Acquire), 0);
+
+        // LSE-tracked acquire sets both per-slot holders and global excl_active_vcpus.
+        ram.excl_acquire_holder(other_idx, 0, true);
+        ram.excl_acquire_holder(other_idx, 3, true);
         assert!(ram.excl_has_holders(other_idx));
-        ram.excl_release_holder(other_idx, 0);
+        assert_eq!(
+            ram.excl_active_vcpus.0.load(Ordering::Acquire),
+            (1 << 0) | (1 << 3)
+        );
+
+        // Slot-to-slot switch moves only per-slot holder bits and preserves excl_active_vcpus.
+        ram.excl_switch_holder(other_idx, pa_idx, 0);
+        assert!(ram.excl_has_holders(pa_idx));
         assert!(ram.excl_has_holders(other_idx));
-        ram.excl_release_holder(other_idx, 3);
+        assert_eq!(
+            ram.excl_active_vcpus.0.load(Ordering::Acquire),
+            (1 << 0) | (1 << 3)
+        );
+        ram.excl_release_holder(pa_idx, 0, true);
+        assert!(!ram.excl_has_holders(pa_idx));
+        assert!(ram.excl_has_holders(other_idx));
+        assert_eq!(ram.excl_active_vcpus.0.load(Ordering::Acquire), 1 << 3);
+        ram.excl_release_holder(other_idx, 3, true);
         assert!(!ram.excl_has_holders(other_idx));
+        assert_eq!(ram.excl_active_vcpus.0.load(Ordering::Acquire), 0);
+
+        // Non-LSE profiles (`track_global = false`) update per-slot holders without
+        // touching the global `excl_active_vcpus` cache line.
+        ram.excl_acquire_holder(other_idx, 2, false);
+        assert!(ram.excl_has_holders(other_idx));
+        assert_eq!(ram.excl_active_vcpus.0.load(Ordering::Acquire), 0);
+        ram.excl_switch_holder(other_idx, pa_idx, 2);
+        assert!(!ram.excl_has_holders(other_idx));
+        assert!(ram.excl_has_holders(pa_idx));
+        assert_eq!(ram.excl_active_vcpus.0.load(Ordering::Acquire), 0);
+        ram.excl_release_holder(pa_idx, 2, false);
+        assert!(!ram.excl_has_holders(pa_idx));
+        assert_eq!(ram.excl_active_vcpus.0.load(Ordering::Acquire), 0);
     }
 }

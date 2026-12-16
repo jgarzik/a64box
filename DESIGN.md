@@ -469,11 +469,12 @@ while `CASP` (`LOCK CMPXCHG16B`), min/max LSE, and LL/SC exclusives validate
 against cache-line-isolated per-16-byte-ERG monitors (`Ram::excl_monitors`)
 so intervening ABA writes invalidate `STXR` with zero false sharing across
 distinct 16-byte ERGs. An asymmetric Dekker fast path pairs per-ERG `holders`
-bitmasks and a global `Ram::excl_active_vcpus` mask (cleared lazily at
-`Cpu::poll`) with L1-private per-vCPU `lse_slot` indicators (including
-wildcard `u64::MAX` for inline JIT LSE) so ARMv8.1 LSE atomics execute
-without writing or spinning on `excl_monitors` whenever no vCPU holds an
-`LDXR` reservation.
+bitmasks and a global `Ram::excl_active_vcpus` mask (updated only on LSE-capable
+profiles and only on `None <-> Some` transitions, never on slot-to-slot `LDXR`
+switches, and cleared lazily at `Cpu::poll`) with L1-private per-vCPU `lse_slot`
+indicators (including wildcard `u64::MAX` for inline JIT LSE) so ARMv8.1 LSE
+atomics execute without writing or spinning on `excl_monitors` whenever no vCPU
+holds an `LDXR` reservation.
 
 Inner-shareable `TLBI *IS` and `IC IALLUIS`/`IC IVAU` broadcasts push into
 a lock-free 256-entry per-slot seqlock shootdown ring with a cache-line-isolated
