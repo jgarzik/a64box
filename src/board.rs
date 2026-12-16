@@ -990,7 +990,10 @@ impl Board {
         }
     }
 
+    /// Writes the low `size` bytes of `value`, at most 4.
     pub fn write(&self, vcpu: usize, pa: u64, size: usize, value: u64) -> Option<()> {
+        // A narrow store passes its whole register.
+        let value = value & u64::from(u32::MAX >> (32 - 8 * size.clamp(1, 4)));
         if let Some(offset) = self.gic_offset(pa) {
             let mut gic = self.gic.lock().unwrap();
             let mask = gic.write(vcpu, offset, size, value);
@@ -1220,6 +1223,25 @@ mod tests {
         assert_eq!(board.write(0, UART_BASE + UART_SIZE, 4, 0), None);
         assert!(board.read(0, GIC_BASE + 0x1_fffc, 4).is_some());
         assert_eq!(board.read(0, GIC_BASE + 0x2_1000, 4), None);
+    }
+
+    #[test]
+    fn a_narrow_write_ignores_the_upper_register_bits() {
+        const FUNCTION: u64 = pci::ECAM_BASE + (1 << 15);
+        const BAR: u64 = pci::MEMORY_BASE;
+        let mut devices = Devices::default();
+        devices.pci.push((1, VirtioDev::Rng(Default::default())));
+        let board = Board::with_devices(ram(), gic::Version::V2, 1, devices);
+        board.write(0, FUNCTION + 0x10, 4, BAR).unwrap();
+        board.write(0, FUNCTION + 4, 2, 0xabcd_0002).unwrap();
+
+        // The calling convention lets a u8 or u16 have anything above it.
+        let (status, queue, queue_size) = (BAR + 0x14, BAR + 0x16, BAR + 0x18);
+        board.write(0, queue, 2, 0xabcd_0000).unwrap();
+        assert_eq!(board.read(0, queue_size, 2), Some(64));
+        board.write(0, status, 1, 3).unwrap();
+        board.write(0, status, 1, 0x100).unwrap();
+        assert_eq!(board.read(0, status, 1), Some(0));
     }
 
     #[test]
