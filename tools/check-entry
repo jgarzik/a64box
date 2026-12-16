@@ -8,7 +8,7 @@ import tempfile
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--qemu", default="qemu-system-aarch64")
-parser.add_argument("--armemu", default="target/release/armemu")
+parser.add_argument("--a64box", default="target/release/a64box")
 args = parser.parse_args()
 
 with tempfile.TemporaryDirectory() as directory:
@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as directory:
     for engine in [
         [args.qemu, "-accel", "tcg", "-machine", "virt-8.2,gic-version=2",
          "-cpu", "cortex-a57", "-nodefaults", "-display", "none", "-serial", "stdio"],
-        [args.armemu],
+        [args.a64box],
     ]:
         result = subprocess.run(engine + ["-kernel", image, "-initrd", initrd, "-m", "256"],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

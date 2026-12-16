@@ -1,4 +1,4 @@
-//! armemu: a full-system AArch64 emulator for x86-64 Linux.
+//! a64box: a full-system AArch64 emulator for x86-64 Linux.
 
 mod board;
 mod cli;
@@ -33,7 +33,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-compile_error!("armemu requires x86-64 Linux");
+compile_error!("a64box requires x86-64 Linux");
 
 fn open_net(spec: &NetdevSpec, mac: [u8; 6]) -> Result<VirtioNet, Box<dyn Error>> {
     let backend = match spec {
@@ -128,7 +128,7 @@ fn run_machines(config: &Config, server: Option<&gdb::Server>) -> Result<(), Box
     if config.kvm && cpu::jit::debug_flags().jit_mode == cpu::jit::JitMode::Off {
         return Err("-accel kvm requires the JIT".into());
     }
-    let stats_file = if let Some(path) = std::env::var_os("ARMEMU_STATS") {
+    let stats_file = if let Some(path) = std::env::var_os("A64BOX_STATS") {
         let log = std::fs::File::create(&path)
             .map_err(|error| format!("{}: {error}", std::path::Path::new(&path).display()))?;
         Some(log)
@@ -248,7 +248,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("armemu: {error}");
+            eprintln!("a64box: {error}");
             ExitCode::FAILURE
         }
     }

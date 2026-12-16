@@ -38,7 +38,7 @@ pub const MASK_I: u8 = 2;
 pub enum Fault {
     /// The encoding is unallocated in this CPU profile.
     Undefined,
-    /// The encoding is allocated but armemu does not implement it.
+    /// The encoding is allocated but a64box does not implement it.
     Unimplemented,
     Svc(u16),
     Brk(u16),
@@ -106,7 +106,7 @@ pub enum Stop {
     CpuOff,
     PowerOff,
     Reset,
-    /// The guest executed something armemu lacks.
+    /// The guest executed something a64box lacks.
     Unimplemented {
         word: u32,
         pc: u64,
@@ -154,7 +154,7 @@ const _: () = {
 };
 
 /// Cold telemetry and profiling state kept off the hot CPU cache lines.
-/// Allocated only when `ARMEMU_STATS` is configured (`Cpu::diag` is `None` in
+/// Allocated only when `A64BOX_STATS` is configured (`Cpu::diag` is `None` in
 /// production runs and on secondary vCPUs).
 struct Diagnostics {
     /// Where to append one line of counters each second.
@@ -774,7 +774,7 @@ impl Cpu {
         self.sync_reclaim(board);
     }
 
-    /// Formats the counter line for `ARMEMU_STATS`.
+    /// Formats the counter line for `A64BOX_STATS`.
     #[cold]
     fn format_counters(&self, diag: &Diagnostics, board: &Board) -> String {
         let (jit_n, jit_ms, jit_kb) = board.jit.stats();
@@ -1502,7 +1502,7 @@ impl Cpu {
                 }
                 continue;
             }
-            // T0-only fallback loop (`ARMEMU_DEBUG=nojit`).
+            // T0-only fallback loop (`A64BOX_DEBUG=nojit`).
             while self.countdown > 0 {
                 if let Err(stop) = self.step_t0(board) {
                     return Self::finish_stop(board, stop);
@@ -1727,7 +1727,7 @@ pub mod tests {
     fn unimplemented_always_stops_the_machine() {
         let (mut cpu, board) = machine();
         cpu.sys.vbar = 0x4000_8000;
-        // mrs x0, s3_0_c15_c0_0: a register armemu does not model.
+        // mrs x0, s3_0_c15_c0_0: a register a64box does not model.
         let word = 0xd538f000u32;
         board.ram.write_bytes(cpu.pc, &word.to_le_bytes()).unwrap();
         assert_eq!(

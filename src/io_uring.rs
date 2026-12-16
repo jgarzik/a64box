@@ -1350,7 +1350,7 @@ mod tests {
     fn temp_file() -> std::fs::File {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("armemu-uring-{}-{id}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("a64box-uring-{}-{id}", std::process::id()));
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1531,7 +1531,7 @@ mod tests {
 
     #[test]
     fn io_uring_and_fallback_reject_overflow_offset_and_report_pollnval() {
-        let path = std::env::temp_dir().join(format!("armemu-uring-parity-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("a64box-uring-parity-{}", std::process::id()));
         let file = std::fs::File::options()
             .create(true)
             .truncate(true)

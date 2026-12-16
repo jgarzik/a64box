@@ -195,15 +195,15 @@ def run_one(engine: str, round_idx: int, args, host_http_port: int, host_udp_por
     echo_fwd = ec.free_port()
 
     env = os.environ.copy()
-    env.pop("ARMEMU_DEBUG", None)
-    if engine == "armemu" and args.small_cache:
-        env["ARMEMU_DEBUG"] = "small-cache"
-    if engine == "armemu" and args.stats_dir:
+    env.pop("A64BOX_DEBUG", None)
+    if engine == "a64box" and args.small_cache:
+        env["A64BOX_DEBUG"] = "small-cache"
+    if engine == "a64box" and args.stats_dir:
         args.stats_dir.mkdir(parents=True, exist_ok=True)
-        env["ARMEMU_STATS"] = str(args.stats_dir / f"{tag}.stats")
+        env["A64BOX_STATS"] = str(args.stats_dir / f"{tag}.stats")
 
     cmd = ec.build_ubuntu_vm_cmd(
-        engine, args.armemu, args.qemu, guest_dir, os_ov, root_uuid,
+        engine, args.a64box, args.qemu, guest_dir, os_ov, root_uuid,
         args.cpu, args.smp, args.mem, ssh_port,
         extra_hostfwds=[
             f"hostfwd=tcp:127.0.0.1:{http_fwd}-:8080",
@@ -236,7 +236,7 @@ Path("/tmp/www/1m.bin").write_bytes(blob)
 Path("/tmp/www/ok.txt").write_text("OK\\n")
 PY
 openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/tls/k.pem -out /tmp/tls/c.pem \
-  -days 1 -subj "/CN=armemu" 2>/dev/null
+  -days 1 -subj "/CN=a64box" 2>/dev/null
 cat >/tmp/nginx.conf <<'NGX'
 worker_processes 4;
 pid /tmp/nginx.pid;
@@ -344,7 +344,7 @@ s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.settimeout(5.0)
 dst = ("10.0.2.2", {host_udp_port})
 for i in range(400):
-    msg = f"armemu-udp-{{i:04d}}-".encode() + bytes((i + j) & 0xff for j in range(512))
+    msg = f"a64box-udp-{{i:04d}}-".encode() + bytes((i + j) & 0xff for j in range(512))
     s.sendto(msg, dst)
     got, _ = s.recvfrom(2048)
     assert got == msg, f"UDP mismatch at {{i}}"
@@ -381,13 +381,13 @@ PY
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--guest-dir", type=Path, default=ec.DEFAULT_UBUNTU_DIR)
-    parser.add_argument("--armemu", type=Path, default=ec.DEFAULT_ARMEMU)
+    parser.add_argument("--a64box", type=Path, default=ec.DEFAULT_A64BOX)
     parser.add_argument("--qemu", default=ec.DEFAULT_QEMU)
     parser.add_argument("--cpu", default="neoverse-n1", choices=["cortex-a57", "neoverse-n1"])
     parser.add_argument("--smp", type=int, default=4)
     parser.add_argument("--mem", type=int, default=2048)
     parser.add_argument("--runs", type=int, default=2)
-    parser.add_argument("--only", choices=["armemu", "qemu"])
+    parser.add_argument("--only", choices=["a64box", "qemu"])
     parser.add_argument("--kvm", action="store_true")
     parser.add_argument("--small-cache", action="store_true")
     parser.add_argument("--stats-dir", type=Path)
@@ -396,7 +396,7 @@ def main() -> int:
 
     http_port, udp_port, http_srv, stop_udp, t_http, t_udp = start_host_servers()
     try:
-        engines = [args.only] if args.only else ["armemu", "qemu"]
+        engines = [args.only] if args.only else ["a64box", "qemu"]
         samples: dict[str, list[dict]] = {e: [] for e in engines}
         order = list(engines)
         for r in range(1, args.runs + 1):

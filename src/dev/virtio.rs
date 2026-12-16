@@ -749,7 +749,7 @@ impl VirtioBlock {
         };
         let worker_signal = Arc::clone(&signal);
         let handle = std::thread::Builder::new()
-            .name("armemu-blk".into())
+            .name("a64box-blk".into())
             .spawn(move || {
                 block_worker_loop(
                     slot,
@@ -911,7 +911,7 @@ fn execute_request(
         }
         REQUEST_GET_ID => {
             let mut status_code = OK;
-            let id = b"armemu";
+            let id = b"a64box";
             let mut id_pos = 0usize;
             for &(address, length, writable) in &req.data {
                 ram.host_range(address, length)?;
@@ -1043,7 +1043,7 @@ mod tests {
     const STATUS: u64 = BASE + 0x6000;
 
     fn disk(name: &str, sectors: usize) -> File {
-        let path = std::env::temp_dir().join(format!("armemu-{name}-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("a64box-{name}-{}", std::process::id()));
         let mut file = File::options()
             .read(true)
             .write(true)
@@ -1143,7 +1143,7 @@ mod tests {
         assert_eq!(submit(&mut device, &ram, REQUEST_GET_ID, 0, 20), OK);
         let mut id = [0u8; 7];
         ram.read_bytes(DATA, &mut id).unwrap();
-        assert_eq!(&id, b"armemu\0");
+        assert_eq!(&id, b"a64box\0");
         assert_eq!(u16_at(&ram, USED + 2), Some(5));
     }
 

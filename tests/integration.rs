@@ -1,4 +1,4 @@
-//! Consolidated integration test binary for armemu.
+//! Consolidated integration test binary for a64box.
 //!
 //! All Rust integration tests live under `tests/integration/` as submodules of
 //! this single binary so `cargo test` compiles once and runs every end-to-end

@@ -65,10 +65,10 @@ impl Server {
         };
         let clients = events.clone();
         std::thread::Builder::new()
-            .name("armemu-gdb-rx".into())
+            .name("a64box-gdb-rx".into())
             .spawn(move || listen(&listener, &clients))?;
         std::thread::Builder::new()
-            .name("armemu-gdb".into())
+            .name("a64box-gdb".into())
             .spawn(move || session.serve(&inbox))?;
         Ok(Self { debugger, events })
     }
@@ -78,7 +78,7 @@ impl Server {
         self.debugger.finish();
         let (done, wait) = channel();
         if self.events.send(Event::Finished(status, done)).is_ok() {
-            // A client that stopped reading must not keep armemu alive.
+            // A client that stopped reading must not keep a64box alive.
             let _ = wait.recv_timeout(Duration::from_secs(1));
         }
     }

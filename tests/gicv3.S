@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Drives a GICv3 with 18 vCPUs and prints every value it observes.
-// tools/check-gicv3 compares the output of QEMU and armemu.
+// tools/check-gicv3 compares the output of QEMU and a64box.
 .arch armv8.2-a
 
 .equ GICD, 0x08000000

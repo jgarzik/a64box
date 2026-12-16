@@ -18,7 +18,7 @@ import time
 # The installer's first serial screen offers this choice.
 READY = b"Continue in basic mode"
 FATAL = [b"unimplemented instruction", b"Kernel panic", b"emergency mode"]
-# Device units wait 90 s by default; extend for slow hosts or ARMEMU_DEBUG=nojit.
+# Device units wait 90 s by default; extend for slow hosts or A64BOX_DEBUG=nojit.
 CMDLINE = "console=ttyAMA0 systemd.default_device_timeout_sec=1800"
 # Fails on every machine without Qualcomm hardware, QEMU's included.
 EXPECTED_FAILURES = (b"pd-mapper.service",)
@@ -56,25 +56,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("boot", type=Path, help="directory holding Image and initrd")
     parser.add_argument("iso", type=Path)
-    parser.add_argument("--engine", choices=["armemu", "qemu"], default="armemu")
+    parser.add_argument("--engine", choices=["a64box", "qemu"], default="a64box")
     parser.add_argument("--qemu", default="qemu-system-aarch64")
-    parser.add_argument("--armemu", default="target/release/armemu")
+    parser.add_argument("--a64box", default="target/release/a64box")
     parser.add_argument("--timeout", type=int, default=5400, help="seconds")
     parser.add_argument("--log", type=Path, default=Path("target/boot-live.log"))
-    parser.add_argument("--kvm", action="store_true", help="run armemu JIT with -accel kvm")
+    parser.add_argument("--kvm", action="store_true", help="run a64box JIT with -accel kvm")
     args = parser.parse_args()
     common = ["-m", "4096", "-kernel", str(args.boot / "Image"),
               "-initrd", str(args.boot / "initrd"), "-append", CMDLINE]
     if args.engine == "qemu":
         if args.kvm:
-            parser.error("--kvm requires armemu")
+            parser.error("--kvm requires a64box")
         command = [args.qemu, "-accel", "tcg", "-machine", "virt-8.2,gic-version=2",
                    "-cpu", "cortex-a57", "-nodefaults", "-display", "none",
                    "-serial", "stdio",
                    "-drive", f"file={args.iso},format=raw,if=none,id=cd,readonly=on",
                    "-device", "virtio-blk-device,drive=cd"] + common
     else:
-        command = [args.armemu, *(["-accel", "kvm"] if args.kvm else []), "-nographic",
+        command = [args.a64box, *(["-accel", "kvm"] if args.kvm else []), "-nographic",
                    "-drive", f"file={args.iso},format=raw,if=virtio,media=cdrom"] + common
     started = time.monotonic()
     args.log.parent.mkdir(parents=True, exist_ok=True)

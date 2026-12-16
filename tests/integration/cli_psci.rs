@@ -1,6 +1,6 @@
 //! Drop-in QEMU CLI flags and in-place PSCI `SYSTEM_RESET` reboot tests.
 
-use super::common::{Asm, TempDir, armemu, hello_image};
+use super::common::{Asm, TempDir, a64box, hello_image};
 
 /// Emits a bare-metal VirtIO-MMIO v2 single-sector read or write helper at `slot_base`.
 /// Uses `x10 = slot_base`, `x11 = queue_base` (`0x4010_0000`), `x12 = req_hdr`, `x13 = data_buf`,
@@ -112,7 +112,7 @@ fn emit_virtio_blk_io(
 fn dropin_qemu_cli_flags_boot_cleanly() {
     let dir = TempDir::new("cli-dropin");
     let kernel = dir.write("ok.img", &hello_image(b"DROPIN_OK\n"));
-    let output = armemu(&[
+    let output = a64box(&[
         "-M",
         "virt-8.2,gic-version=2",
         "-accel",
@@ -144,7 +144,7 @@ fn psci_reset_with_no_reboot_exits_immediately() {
     a.print_str(b"RESET_ONCE\n");
     a.psci_reset();
     let kernel = dir.write("reset.img", &a.build());
-    let output = armemu(&[
+    let output = a64box(&[
         "-m",
         "128",
         "-no-reboot",
@@ -193,7 +193,7 @@ fn psci_system_reset_reboots_in_place_and_persists_disk_writes() {
 
     let kernel = dir.write("reboot.img", &a.build());
     let drive_arg = format!("file={},format=raw,if=virtio", disk.display());
-    let output = armemu(&[
+    let output = a64box(&[
         "-m",
         "128",
         "-kernel",

@@ -2,7 +2,7 @@
 //!
 //! Each register is named by the key its MRS or MSR encoding packs. Reads
 //! and writes check the exception level and the EL1 trap controls first.
-//! A register this CPU profile lacks is undefined; a register armemu has
+//! A register this CPU profile lacks is undefined; a register a64box has
 //! not modelled stops the machine rather than reading as zero.
 
 use super::decode::key;

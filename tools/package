@@ -43,7 +43,7 @@ def normalize(tree, epoch):
 
 
 def build_tarball(binary, version, epoch, work, out):
-    name = f"armemu-v{version}-x86_64-unknown-linux-gnu"
+    name = f"a64box-v{version}-x86_64-unknown-linux-gnu"
 
     def anonymous(member):
         member.uid = member.gid = 0
@@ -52,7 +52,7 @@ def build_tarball(binary, version, epoch, work, out):
         return member
 
     tree = work / name
-    install(binary, tree / "armemu", 0o755)
+    install(binary, tree / "a64box", 0o755)
     for document in ["LICENSE", "README.md"]:
         install(ROOT / document, tree / document)
     normalize(tree, epoch)
@@ -66,19 +66,19 @@ def build_tarball(binary, version, epoch, work, out):
 
 def install_tree(binary, tree):
     """The files that both distribution packages install."""
-    install(binary, tree / "usr/bin/armemu", 0o755)
+    install(binary, tree / "usr/bin/a64box", 0o755)
     for manual in MANUALS:
-        install(ROOT / manual, tree / "usr/share/doc/armemu" / Path(manual).name)
+        install(ROOT / manual, tree / "usr/share/doc/a64box" / Path(manual).name)
 
 
 def build_deb(binary, version, epoch, work, out):
-    tree = work / "deb/debian/armemu"
+    tree = work / "deb/debian/a64box"
     install_tree(binary, tree)
-    install(ROOT / "packaging/copyright", tree / "usr/share/doc/armemu/copyright")
+    install(ROOT / "packaging/copyright", tree / "usr/share/doc/a64box/copyright")
 
     # dpkg-shlibdeps insists on a source package.
-    (work / "deb/debian/control").write_text("Source: armemu\n\nPackage: armemu\nArchitecture: amd64\n")
-    found = run("dpkg-shlibdeps", "-O", "debian/armemu/usr/bin/armemu",
+    (work / "deb/debian/control").write_text("Source: a64box\n\nPackage: a64box\nArchitecture: amd64\n")
+    found = run("dpkg-shlibdeps", "-O", "debian/a64box/usr/bin/a64box",
                 cwd=work / "deb", stdout=subprocess.PIPE).stdout
     size = sum(path.stat().st_size for path in tree.rglob("*") if path.is_file())
     control = fill("control.in", version=version, depends=found.split("=", 1)[1].strip(),
@@ -86,7 +86,7 @@ def build_deb(binary, version, epoch, work, out):
     (tree / "DEBIAN").mkdir()
     (tree / "DEBIAN/control").write_text(control)
     normalize(tree, epoch)
-    package = out / f"armemu_{version}-1_amd64.deb"
+    package = out / f"a64box_{version}-1_amd64.deb"
     run("dpkg-deb", "--root-owner-group", "-Zxz", "--build", tree, package,
         stdout=subprocess.DEVNULL)
     return package
@@ -95,43 +95,43 @@ def build_deb(binary, version, epoch, work, out):
 def build_rpm(binary, version, epoch, work, out):
     tree = work / "rpm/tree"
     install_tree(binary, tree)
-    install(ROOT / "LICENSE", tree / "usr/share/licenses/armemu/LICENSE")
+    install(ROOT / "LICENSE", tree / "usr/share/licenses/a64box/LICENSE")
     normalize(tree, epoch)
-    spec = work / "rpm/armemu.spec"
-    spec.write_text(fill("armemu.spec.in", version=version, tree=tree))
+    spec = work / "rpm/a64box.spec"
+    spec.write_text(fill("a64box.spec.in", version=version, tree=tree))
     run("rpmbuild", "-bb", "--quiet", "--target", "x86_64",
         "--define", f"_topdir {work / 'rpm'}", "--define", f"_rpmdir {out}",
         "--define", "_rpmfilename %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm", spec)
-    return out / f"armemu-{version}-1.x86_64.rpm"
+    return out / f"a64box-{version}-1.x86_64.rpm"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--armemu", type=Path, default=ROOT / "target/release/armemu")
+    parser.add_argument("--a64box", type=Path, default=ROOT / "target/release/a64box")
     parser.add_argument("--out", type=Path, default=ROOT / "target/dist")
     args = parser.parse_args()
 
     with open(ROOT / "Cargo.toml", "rb") as manifest:
         version = tomllib.load(manifest)["package"]["version"]
-    reported = run(args.armemu, "--version", stdout=subprocess.PIPE).stdout.strip()
-    if reported != f"armemu {version}":
-        parser.error(f"{args.armemu} is {reported!r}, not version {version}")
+    reported = run(args.a64box, "--version", stdout=subprocess.PIPE).stdout.strip()
+    if reported != f"a64box {version}":
+        parser.error(f"{args.a64box} is {reported!r}, not version {version}")
     commit_time = run("git", "log", "-1", "--format=%ct", cwd=ROOT, stdout=subprocess.PIPE)
     epoch = int(commit_time.stdout)
     os.environ["SOURCE_DATE_EPOCH"] = str(epoch)
 
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    for old in [*out.glob("armemu[-_]*"), *out.glob("SHA256SUMS")]:
+    for old in [*out.glob("a64box[-_]*"), *out.glob("SHA256SUMS")]:
         old.unlink()
     # Both package formats sort a tilde before everything: 1.0~rc.1 < 1.0.
     distro = version.replace("-", "~", 1)
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
         packages = [
-            build_tarball(args.armemu, version, epoch, work, out),
-            build_deb(args.armemu, distro, epoch, work, out),
-            build_rpm(args.armemu, distro, epoch, work, out),
+            build_tarball(args.a64box, version, epoch, work, out),
+            build_deb(args.a64box, distro, epoch, work, out),
+            build_rpm(args.a64box, distro, epoch, work, out),
         ]
     sums = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in packages]
     (out / "SHA256SUMS").write_text("".join(sums))

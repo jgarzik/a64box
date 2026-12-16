@@ -3,7 +3,7 @@
 
 Runs real-world numerical, scientific, media, and strict IEEE-754 workloads on
 an unmodified Ubuntu 26.04 aarch64 guest, cross-checking bit-exact / tolerance-
-verified digests between armemu and QEMU 8.2.2:
+verified digests between a64box and QEMU 8.2.2:
   1. fp_numpy_blas:  OpenBLAS/NumPy f64+f32 GEMM, linear solve, SVD, 2D FFT
   2. fp_c_kernels:   Compiled AArch64 C N-body, Mandelbrot, 2D Jacobi PDE, trig sweep
   3. fp_ieee754_edge: Strict IEEE-754 rounding modes, FMA, subnormals, NaNs, fenv flags
@@ -264,15 +264,15 @@ def run_one(engine: str, round_idx: int, args) -> dict:
 
     ssh_port = ec.free_port()
     env = os.environ.copy()
-    env.pop("ARMEMU_DEBUG", None)
-    if engine == "armemu" and args.small_cache:
-        env["ARMEMU_DEBUG"] = "small-cache"
-    if engine == "armemu" and args.stats_dir:
+    env.pop("A64BOX_DEBUG", None)
+    if engine == "a64box" and args.small_cache:
+        env["A64BOX_DEBUG"] = "small-cache"
+    if engine == "a64box" and args.stats_dir:
         args.stats_dir.mkdir(parents=True, exist_ok=True)
-        env["ARMEMU_STATS"] = str(args.stats_dir / f"{tag}.stats")
+        env["A64BOX_STATS"] = str(args.stats_dir / f"{tag}.stats")
 
     cmd = ec.build_ubuntu_vm_cmd(
-        engine, args.armemu, args.qemu, guest_dir, os_ov, root_uuid,
+        engine, args.a64box, args.qemu, guest_dir, os_ov, root_uuid,
         args.cpu, args.smp, args.mem, ssh_port,
         kvm=args.kvm,
     )
@@ -384,20 +384,20 @@ echo "FFMPEG_HASH=$HASH"
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--guest-dir", type=Path, default=ec.DEFAULT_UBUNTU_DIR)
-    parser.add_argument("--armemu", type=Path, default=ec.DEFAULT_ARMEMU)
+    parser.add_argument("--a64box", type=Path, default=ec.DEFAULT_A64BOX)
     parser.add_argument("--qemu", default=ec.DEFAULT_QEMU)
     parser.add_argument("--cpu", default="neoverse-n1", choices=["cortex-a57", "neoverse-n1"])
     parser.add_argument("--smp", type=int, default=4)
     parser.add_argument("--mem", type=int, default=2048)
     parser.add_argument("--runs", type=int, default=2)
-    parser.add_argument("--only", choices=["armemu", "qemu"])
+    parser.add_argument("--only", choices=["a64box", "qemu"])
     parser.add_argument("--kvm", action="store_true")
     parser.add_argument("--small-cache", action="store_true")
     parser.add_argument("--stats-dir", type=Path)
     parser.add_argument("--json-out", type=Path)
     args = parser.parse_args()
 
-    engines = [args.only] if args.only else ["armemu", "qemu"]
+    engines = [args.only] if args.only else ["a64box", "qemu"]
     samples: dict[str, list[dict]] = {e: [] for e in engines}
     order = list(engines)
     for r in range(1, args.runs + 1):
@@ -406,13 +406,13 @@ def main() -> int:
         order.reverse()
 
     # Cross-engine bit-exact oracle verification!
-    if "armemu" in samples and "qemu" in samples:
-        a_d = samples["armemu"][0]["digests"]
+    if "a64box" in samples and "qemu" in samples:
+        a_d = samples["a64box"][0]["digests"]
         q_d = samples["qemu"][0]["digests"]
         for k in ("ckern", "ieee_edge", "numpy", "ffmpeg"):
             if a_d[k] != q_d[k]:
                 print(
-                    f"ORACLE MISMATCH on {k}: armemu={a_d[k]} vs qemu={q_d[k]}",
+                    f"ORACLE MISMATCH on {k}: a64box={a_d[k]} vs qemu={q_d[k]}",
                     file=sys.stderr,
                 )
                 return 1

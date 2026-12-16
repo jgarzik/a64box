@@ -6,8 +6,8 @@ use crate::dev::{gic, net_user::HostFwd, pci};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-pub const VERSION: &str = concat!("armemu ", env!("CARGO_PKG_VERSION"));
-pub const USAGE: &str = "armemu -kernel Image [-initrd FILE] [-append CMDLINE] | -bios FILE \
+pub const VERSION: &str = concat!("a64box ", env!("CARGO_PKG_VERSION"));
+pub const USAGE: &str = "a64box -kernel Image [-initrd FILE] [-append CMDLINE] | -bios FILE \
 [-drive if=pflash,file=FILE,format=raw[,unit=0|1][,readonly=on]] [-m MiB|N[M|G]] \
 [-drive file=FILE,format=raw|qcow2,if=virtio|none[,id=ID][,readonly=on]] \
 [-netdev user,id=ID[,hostfwd=tcp|udp::H-:G] | tap,id=ID,ifname=NAME|fd=N] \
@@ -741,7 +741,7 @@ fn parse_gdb(text: &str) -> Result<Option<(String, u16)>, String> {
     Ok(Some((host.into(), port.parse().map_err(|_| error())?)))
 }
 
-/// Rejects an argument that asks for something armemu does not do.
+/// Rejects an argument that asks for something a64box does not do.
 fn only(option: &OsString, value: &str, supported: &[&str]) -> Result<(), String> {
     if supported.contains(&value) {
         return Ok(());

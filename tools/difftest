@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare single A64 instructions on armemu and QEMU.
+"""Compare single A64 instructions on a64box and QEMU.
 
 Each case loads a full register state, runs one random encoding from an
 instruction class and hashes every register plus a memory window. Cases
@@ -345,7 +345,7 @@ def run(engine, args, blob, work, expect):
                    "-cpu", args.cpu, "-nodefaults", "-display", "none",
                    "-serial", "stdio", "-m", "256", "-kernel", path]
     else:
-        command = [args.armemu, "-cpu", args.cpu, "-m", "256", "-kernel", path]
+        command = [args.a64box, "-cpu", args.cpu, "-m", "256", "-kernel", path]
         if args.kvm:
             command += ["-accel", "kvm"]
     try:
@@ -378,25 +378,25 @@ def names():
 
 def explain(args, runner, sets, cases, index, work):
     states = {}
-    for engine in ("qemu", "armemu"):
+    for engine in ("qemu", "a64box"):
         blob = image(runner, sets, cases, index, 1, 1)
         out = run(engine, args, blob, work, OUT_SIZE + 512)
         states[engine] = struct.unpack(f"<{len(out) // 8}Q", out[:len(out) // 8 * 8])
     name, word, _, fpcr, _ = cases[index]
     print(f"\n{name} #{index}: {word:08x}  {disassemble(word, work)}  fpcr={fpcr:08x}")
-    q, a = states["qemu"], states["armemu"]
+    q, a = states["qemu"], states["a64box"]
     if len(q) != len(a):
-        print(f"  output length qemu={len(q)} armemu={len(a)} words")
+        print(f"  output length qemu={len(q)} a64box={len(a)} words")
     for label, x, y in zip(names(), q, a):
         if x != y:
-            print(f"  {label:12} qemu={x:016x} armemu={y:016x}")
+            print(f"  {label:12} qemu={x:016x} a64box={y:016x}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("classes", nargs="*", help="classes to run; default all")
     parser.add_argument("--qemu", default="qemu-system-aarch64")
-    parser.add_argument("--armemu", default=str(ROOT / "target/release/armemu"))
+    parser.add_argument("--a64box", default=str(ROOT / "target/release/a64box"))
     parser.add_argument("--cpu", default="cortex-a57",
                         choices=["cortex-a57", "neoverse-n1"])
     parser.add_argument("--count", type=int, default=2000, help="cases per class")
@@ -404,7 +404,7 @@ def main():
     parser.add_argument("--show", type=int, default=5, help="mismatches to explain")
     parser.add_argument("--timeout", type=int, default=60)
     parser.add_argument("--list", action="store_true")
-    parser.add_argument("--kvm", action="store_true", help="run armemu JIT with -accel kvm")
+    parser.add_argument("--kvm", action="store_true", help="run a64box JIT with -accel kvm")
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory() as directory:
@@ -436,9 +436,9 @@ def main():
             cases = generate(rng, table, names_batch, args.count, len(sets))
             blob = image(runner, sets, cases, 0, len(cases), 0)
             hashes = {engine: run(engine, args, blob, work, 8 * len(cases))
-                      for engine in ("qemu", "armemu")}
+                      for engine in ("qemu", "a64box")}
             bad = [i for i in range(len(cases))
-                   if hashes["qemu"][8 * i:8 * i + 8] != hashes["armemu"][8 * i:8 * i + 8]
+                   if hashes["qemu"][8 * i:8 * i + 8] != hashes["a64box"][8 * i:8 * i + 8]
                    or len(hashes["qemu"]) < 8 * i + 8]
             failed = {}
             for i in bad:

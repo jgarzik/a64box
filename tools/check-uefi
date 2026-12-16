@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare a UEFI shell session on armemu and QEMU.
+"""Compare a UEFI shell session on a64box and QEMU.
 
 EDK2 boots from flash to its shell, lists the PCI devices, stores a variable
 and resets. The second boot reads the variable back and powers off.
@@ -25,7 +25,7 @@ MODES = ["", "nojit", "t1-sync", "jit-sync"]
 TIMEOUT = 120
 
 # The global namespace takes only the names in the UEFI specification.
-VARIABLE = "ArmemuTest -guid 12345678-1234-1234-1234-123456789abc"
+VARIABLE = "A64boxTest -guid 12345678-1234-1234-1234-123456789abc"
 # Text to wait for, then the keys to send.
 SESSION = [
     ("startup.nsh", "\x1b"),
@@ -94,7 +94,7 @@ def trace(engine, directory, firmware, block_device, env=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qemu", default="qemu-system-aarch64")
-    parser.add_argument("--armemu", default=str(ROOT / "target/release/armemu"))
+    parser.add_argument("--a64box", default=str(ROOT / "target/release/a64box"))
     parser.add_argument("--firmware", type=Path, default=Path("/usr/share/AAVMF"),
                         help="directory with AAVMF_CODE.fd and AAVMF_VARS.fd")
     parser.add_argument("--show", action="store_true", help="print QEMU's session")
@@ -104,17 +104,17 @@ def main():
     failed = False
     with tempfile.TemporaryDirectory() as name, ThreadPoolExecutor() as pool:
         work = Path(name)
-        # armemu's devices have no legacy interface.
+        # a64box's devices have no legacy interface.
         reference = pool.submit(trace, [args.qemu, "-accel", "tcg"], work / "qemu",
                                 args.firmware, device + ",disable-legacy=on")
         runs = {mode or "default": pool.submit(
-            trace, [args.armemu], work / (mode or "default"), args.firmware, device,
-            os.environ | {"ARMEMU_DEBUG": mode}) for mode in MODES}
+            trace, [args.a64box], work / (mode or "default"), args.firmware, device,
+            os.environ | {"A64BOX_DEBUG": mode}) for mode in MODES}
 
         expected = reference.result()
         if args.show:
             print("\n".join(expected))
-        if not any("ArmemuTest - 0002 Bytes" in line for line in expected):
+        if not any("A64boxTest - 0002 Bytes" in line for line in expected):
             sys.exit("the reference session did not read its variable back")
         for mode, run in runs.items():
             lines = list(difflib.unified_diff(expected, run.result(), "qemu", mode,

@@ -214,7 +214,7 @@ impl VirtioNet {
         };
         let worker_signal = Arc::clone(&signal);
         let handle = std::thread::Builder::new()
-            .name("armemu-net".into())
+            .name("a64box-net".into())
             .spawn(move || net_worker_loop(slot, backend, ram, worker_signal, irq_cb))
             .expect("failed to spawn virtio-net worker thread");
         Some(DeviceWorker::new(signal, handle))

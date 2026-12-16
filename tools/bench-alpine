@@ -104,7 +104,7 @@ def run_sh(vm, cmd: str, marker: str, timeout: float = 180.0) -> str:
 
 def run_one(engine: str, round_idx: int, args, http_port: int) -> dict:
     alpine_dir: Path = args.alpine_dir
-    with tempfile.TemporaryDirectory(prefix=f"armemu-alpine-{engine}-") as tmp:
+    with tempfile.TemporaryDirectory(prefix=f"a64box-alpine-{engine}-") as tmp:
         work = Path(tmp)
         raw_disk = work / "raw.img"
         qcow_disk = work / "data.qcow2"
@@ -134,8 +134,8 @@ def run_one(engine: str, round_idx: int, args, http_port: int) -> dict:
             "-netdev", "user,id=n0",
             "-device", "virtio-net-device,netdev=n0",
         ]
-        if engine == "armemu":
-            cmd = [str(args.armemu), "-nodefaults", "-display", "none", "-serial", "stdio"] + common
+        if engine == "a64box":
+            cmd = [str(args.a64box), "-nodefaults", "-display", "none", "-serial", "stdio"] + common
             if args.kvm:
                 cmd += ["-accel", "kvm"]
         else:
@@ -146,12 +146,12 @@ def run_one(engine: str, round_idx: int, args, http_port: int) -> dict:
             ] + common
 
         env = os.environ.copy()
-        env.pop("ARMEMU_DEBUG", None)
-        if engine == "armemu" and args.small_cache:
-            env["ARMEMU_DEBUG"] = "small-cache"
-        if engine == "armemu" and args.stats_dir:
+        env.pop("A64BOX_DEBUG", None)
+        if engine == "a64box" and args.small_cache:
+            env["A64BOX_DEBUG"] = "small-cache"
+        if engine == "a64box" and args.stats_dir:
             args.stats_dir.mkdir(parents=True, exist_ok=True)
-            env["ARMEMU_STATS"] = str(args.stats_dir / f"alpine-r{round_idx}.stats")
+            env["A64BOX_STATS"] = str(args.stats_dir / f"alpine-r{round_idx}.stats")
 
         print(f"=== [{round_idx}] alpine/{engine} (cpu={args.cpu}, smp={args.smp}) ===", file=sys.stderr)
         timings: dict[str, float] = {}
@@ -299,12 +299,12 @@ def run_one(engine: str, round_idx: int, args, http_port: int) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--alpine-dir", type=Path, default=ec.DEFAULT_ALPINE_DIR)
-    parser.add_argument("--armemu", type=Path, default=ec.DEFAULT_ARMEMU)
+    parser.add_argument("--a64box", type=Path, default=ec.DEFAULT_A64BOX)
     parser.add_argument("--qemu", default=ec.DEFAULT_QEMU)
     parser.add_argument("--cpu", default="neoverse-n1", choices=["cortex-a57", "neoverse-n1"])
     parser.add_argument("--smp", type=int, default=4)
     parser.add_argument("--runs", type=int, default=2)
-    parser.add_argument("--only", choices=["armemu", "qemu"])
+    parser.add_argument("--only", choices=["a64box", "qemu"])
     parser.add_argument("--kvm", action="store_true")
     parser.add_argument("--small-cache", action="store_true")
     parser.add_argument("--stats-dir", type=Path)
@@ -313,7 +313,7 @@ def main() -> int:
 
     http_port, srv, srv_thread = start_http_server()
     try:
-        engines = [args.only] if args.only else ["armemu", "qemu"]
+        engines = [args.only] if args.only else ["a64box", "qemu"]
         samples: dict[str, list[dict]] = {e: [] for e in engines}
         order = list(engines)
         for r in range(1, args.runs + 1):

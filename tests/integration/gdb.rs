@@ -22,18 +22,18 @@ impl Guest {
         Self::boot_in_mode(name, code, options, "")
     }
 
-    /// The same with a value for `ARMEMU_DEBUG`.
+    /// The same with a value for `A64BOX_DEBUG`.
     fn boot_in_mode(name: &str, code: Asm, options: &[&str], mode: &str) -> Self {
         let dir = TempDir::new(name);
         let kernel = dir.write("guest.img", &code.build());
         let address = unused_address();
-        let child = Command::new(env!("CARGO_BIN_EXE_armemu"))
+        let child = Command::new(env!("CARGO_BIN_EXE_a64box"))
             .args(["-m", "128", "-S", "-gdb", &format!("tcp:{address}")])
             .args(options)
             .arg("-kernel")
             .arg(kernel)
-            .env_remove("ARMEMU_STATS")
-            .env("ARMEMU_DEBUG", mode)
+            .env_remove("A64BOX_STATS")
+            .env("A64BOX_DEBUG", mode)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
@@ -453,7 +453,7 @@ fn a_busy_port_is_an_error() {
     let dir = TempDir::new("gdb-port");
     let kernel = dir.write("guest.img", &counter(false).build());
     let kernel = kernel.to_str().unwrap();
-    let output = super::common::armemu(&["-gdb", &address, "-kernel", kernel]);
+    let output = super::common::a64box(&["-gdb", &address, "-kernel", kernel]);
     assert!(!output.status.success());
     let errors = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(errors.contains("debugger at 127.0.0.1"), "{errors}");

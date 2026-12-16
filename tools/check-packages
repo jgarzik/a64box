@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
-IMAGE = "armemu:check"
+IMAGE = "a64box:check"
 DNF = "dnf -qy --disablerepo='*' install /dist/*.rpm"
 # The oldest supported release of each family, and a current one.
 DISTRIBUTIONS = {
@@ -62,7 +62,7 @@ def main():
         build_guest(Path(directory))
         checks = {"container image": [IMAGE, *GUEST]}
         for distribution, install in DISTRIBUTIONS.items():
-            script = f"{install} && armemu --version && exec armemu {' '.join(GUEST)}"
+            script = f"{install} && a64box --version && exec a64box {' '.join(GUEST)}"
             checks[distribution] = [distribution, "sh", "-c", script]
         for name, command in checks.items():
             passed = boots(dist, directory, *command)

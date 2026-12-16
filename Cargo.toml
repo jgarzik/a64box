@@ -1,11 +1,11 @@
 [package]
-name = "armemu"
+name = "a64box"
 version = "0.8.0"
 edition = "2024"
 rust-version = "1.96"
 description = "Full-system AArch64 emulator for x86-64-v3 Linux hosts"
 license = "GPL-3.0-only"
-repository = "https://github.com/jgarzik/armemu"
+repository = "https://github.com/jgarzik/a64box"
 readme = "README.md"
 keywords = ["aarch64", "arm64", "emulator", "jit", "virtualization"]
 categories = ["emulators", "virtualization"]

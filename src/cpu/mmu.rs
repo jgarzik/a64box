@@ -355,7 +355,7 @@ const _: () = {
     assert!(SETS <= 256);
 };
 
-/// How often the slow paths ran, for `ARMEMU_STATS`.
+/// How often the slow paths ran, for `A64BOX_STATS`.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct TlbCounts {
     pub misses: u64,

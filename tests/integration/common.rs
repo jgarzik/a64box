@@ -17,7 +17,7 @@ impl TempDir {
     pub fn new(tag: &str) -> Self {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let path =
-            std::env::temp_dir().join(format!("armemu-itest-{}-{tag}-{id}", std::process::id()));
+            std::env::temp_dir().join(format!("a64box-itest-{}-{tag}-{id}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         Self { path }
     }
@@ -39,12 +39,12 @@ impl Drop for TempDir {
     }
 }
 
-/// Runs the compiled `armemu` binary with a bounded deadline so hung guests fail fast.
-pub fn armemu_env(args: &[&str], envs: &[(&str, &str)], timeout: Duration) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_armemu"));
+/// Runs the compiled `a64box` binary with a bounded deadline so hung guests fail fast.
+pub fn a64box_env(args: &[&str], envs: &[(&str, &str)], timeout: Duration) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_a64box"));
     cmd.args(args)
-        .env_remove("ARMEMU_DEBUG")
-        .env_remove("ARMEMU_STATS")
+        .env_remove("A64BOX_DEBUG")
+        .env_remove("A64BOX_STATS")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -58,7 +58,7 @@ pub fn armemu_env(args: &[&str], envs: &[(&str, &str)], timeout: Duration) -> Ou
             let _ = child.kill();
             let out = child.wait_with_output().unwrap();
             panic!(
-                "armemu {args:?} (envs={envs:?}) timed out after {timeout:?}\nstdout={}\nstderr={}",
+                "a64box {args:?} (envs={envs:?}) timed out after {timeout:?}\nstdout={}\nstderr={}",
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr),
             );
@@ -68,8 +68,8 @@ pub fn armemu_env(args: &[&str], envs: &[(&str, &str)], timeout: Duration) -> Ou
     child.wait_with_output().unwrap()
 }
 
-pub fn armemu(args: &[&str]) -> Output {
-    armemu_env(args, &[], Duration::from_secs(30))
+pub fn a64box(args: &[&str]) -> Output {
+    a64box_env(args, &[], Duration::from_secs(30))
 }
 
 /// Minimal AArch64 bare-metal Linux `Image` builder (loaded at `0x4000_0000`).
@@ -270,7 +270,7 @@ pub fn hello_image(text: &[u8]) -> Vec<u8> {
 }
 
 /// An address that no other test uses. Each process has its own loopback
-/// host: a free port of a shared host could be taken before armemu binds it.
+/// host: a free port of a shared host could be taken before a64box binds it.
 pub fn unused_address() -> String {
     static PORT: AtomicU16 = AtomicU16::new(1234);
     let [_, a, b, c] = std::process::id().to_be_bytes();

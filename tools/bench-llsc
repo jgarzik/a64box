@@ -13,9 +13,9 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def run_case(armemu, image, smp, cpu, runs):
+def run_case(a64box, image, smp, cpu, runs):
     cmd = [
-        str(armemu),
+        str(a64box),
         "-machine",
         "virt",
         "-nographic",
@@ -48,7 +48,7 @@ def run_case(armemu, image, smp, cpu, runs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--armemu", default=str(ROOT / "target/release/armemu"))
+    parser.add_argument("--a64box", default=str(ROOT / "target/release/a64box"))
     parser.add_argument("--cpu", default="cortex-a57", choices=["cortex-a57", "neoverse-n1"])
     parser.add_argument("--smp", default="1,4,8", help="comma-separated vCPU counts")
     parser.add_argument("--iters", type=int, default=10_000_000,
@@ -88,7 +88,7 @@ def main():
                     ["aarch64-linux-gnu-objcopy", "-O", "binary", str(obj), str(image)],
                     check=True,
                 )
-                times = run_case(args.armemu, image, smp, args.cpu, args.runs)
+                times = run_case(args.a64box, image, smp, args.cpu, args.runs)
                 med = statistics.median(times)
                 summary[smp][name] = med
                 print(

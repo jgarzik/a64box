@@ -1,6 +1,6 @@
 //! End-to-end VirtIO-blk storage tests (multi-drive, read-only, QCOW2 rejection).
 
-use super::common::{Asm, TempDir, armemu, hello_image};
+use super::common::{Asm, TempDir, a64box, hello_image};
 
 #[test]
 fn multi_drive_virtio_mmio_enumeration_and_capacity() {
@@ -28,7 +28,7 @@ fn multi_drive_virtio_mmio_enumeration_and_capacity() {
         "file={},format=raw,readonly=on,if=none,id=blk1",
         d1.display()
     );
-    let out = armemu(&[
+    let out = a64box(&[
         "-m",
         "128",
         "-kernel",
@@ -64,7 +64,7 @@ fn corrupt_and_truncated_qcow2_images_fail_cleanly() {
     let kernel = dir.write("ok.img", &hello_image(b""));
     let bad = dir.write("corrupt.qcow2", b"QFI\xfb\x00\x00\x00\x03truncated");
     let arg = format!("file={},format=qcow2,if=virtio", bad.display());
-    let out = armemu(&[
+    let out = a64box(&[
         "-m",
         "128",
         "-kernel",

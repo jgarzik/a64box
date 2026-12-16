@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checked ARM block mapping benchmarks against both armemu modes and QEMU."""
+"""Checked ARM block mapping benchmarks against both a64box modes and QEMU."""
 
 import argparse
 import json
@@ -28,7 +28,7 @@ def check_coverage(stats):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--armemu", default=str(ROOT / "target/release/armemu"))
+    parser.add_argument("--a64box", default=str(ROOT / "target/release/a64box"))
     parser.add_argument("--qemu", default="qemu-system-aarch64")
     parser.add_argument("--runs", type=int, default=5)
     args = parser.parse_args()
@@ -40,8 +40,8 @@ def main():
         commands = {
             "qemu": [args.qemu, "-accel", "tcg", "-machine", "virt-8.2,gic-version=2",
                      "-nodefaults", "-display", "none", "-serial", "stdio"],
-            "software": [args.armemu],
-            "kvm": [args.armemu, "-accel", "kvm"],
+            "software": [args.a64box],
+            "kvm": [args.a64box, "-accel", "kvm"],
         }
         for name, stride, churn in [("sequential", 1, 0), ("permuted", 2053, 0),
                                     ("churn", 2053, 1)]:
@@ -54,10 +54,10 @@ def main():
             for _ in range(args.runs):
                 for engine in order:
                     env = os.environ.copy()
-                    env.pop("ARMEMU_STATS", None)
+                    env.pop("A64BOX_STATS", None)
                     if engine != "qemu":
                         stats.unlink(missing_ok=True)
-                        env["ARMEMU_STATS"] = str(stats)
+                        env["A64BOX_STATS"] = str(stats)
                     cmd = commands[engine] + ["-cpu", "cortex-a57", "-m", "256", "-kernel", image]
                     start = time.monotonic()
                     result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

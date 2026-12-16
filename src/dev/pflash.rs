@@ -324,7 +324,7 @@ mod tests {
 
     #[test]
     fn changes_reach_the_file_unless_read_only() {
-        let path = std::env::temp_dir().join(format!("armemu-pflash-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("a64box-pflash-{}", std::process::id()));
         let file = || File::options().read(true).write(true).open(&path).unwrap();
         std::fs::write(&path, [0; 4096]).unwrap();
         assert!(Pflash::open(file(), false).is_err());

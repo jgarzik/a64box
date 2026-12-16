@@ -1,15 +1,15 @@
-Package: armemu
+Package: a64box
 Version: {version}-1
 Architecture: amd64
-Maintainer: armemu <https://github.com/jgarzik/armemu>
+Maintainer: a64box <https://github.com/jgarzik/a64box>
 Installed-Size: {size}
 Depends: {depends}
 Suggests: qemu-efi-aarch64, qemu-utils
 Section: otherosfs
 Priority: optional
-Homepage: https://github.com/jgarzik/armemu
+Homepage: https://github.com/jgarzik/a64box
 Description: full-system AArch64 emulator
- armemu runs AArch64 Linux and UEFI guests on x86-64 Linux hosts. It accepts
+ a64box runs AArch64 Linux and UEFI guests on x86-64 Linux hosts. It accepts
  the command lines of qemu-system-aarch64 for the virt machine.
  .
  The processor must support x86-64-v3 (AVX2, BMI2, FMA).

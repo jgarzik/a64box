@@ -1,9 +1,9 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
-Upstream-Name: armemu
-Source: https://github.com/jgarzik/armemu
+Upstream-Name: a64box
+Source: https://github.com/jgarzik/a64box
 
 Files: *
-Copyright: armemu contributors
+Copyright: a64box contributors
 License: GPL-3.0-only
  On Debian systems, the text of the GNU General Public License version 3 is in
  /usr/share/common-licenses/GPL-3.

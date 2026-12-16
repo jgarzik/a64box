@@ -1,10 +1,10 @@
-# armemu
+# a64box
 
-armemu is a fast, pure-Rust full-system AArch64 emulator for x86-64-v3 Linux
+a64box is a fast, pure-Rust full-system AArch64 emulator for x86-64-v3 Linux
 hosts. It targets `qemu-system-aarch64` workloads — ARM servers, kernel
 development, and CI runners — without QEMU's host-portability overhead.
 
-By specializing for one host ISA (`x86-64-v3` Linux), armemu can use every
+By specializing for one host ISA (`x86-64-v3` Linux), a64box can use every
 x86-64-v3 instruction, CPU feature, and Linux kernel facility directly:
 
 - Cranelift-based x86-64 JIT with native NEON/FP/Crypto lowering and a
@@ -40,16 +40,16 @@ under mixed load for months.
 
 ## Quick start
 
-Each [release](https://github.com/jgarzik/armemu/releases) has a `.deb`, an
+Each [release](https://github.com/jgarzik/a64box/releases) has a `.deb`, an
 `.rpm` and a tarball, and there is a container image at
-`ghcr.io/jgarzik/armemu`. See the [admin guide](doc/admin-guide.md#install).
+`ghcr.io/jgarzik/a64box`. See the [admin guide](doc/admin-guide.md#install).
 
 To build from source, install Rust 1.96 or newer. Then boot an arm64 `Image`
 with an initramfs:
 
 ```bash
 cargo build --release --locked
-target/release/armemu -kernel Image -initrd initrd \
+target/release/a64box -kernel Image -initrd initrd \
     -cpu neoverse-n1 -smp 4 -append "console=ttyAMA0" -m 2048
 ```
 
@@ -71,7 +71,7 @@ tools/check-entry
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for differential testing
 (`tools/difftest`, `tools/risu`, `tools/archtest`), fuzzing, soak tests,
-and debugging (`ARMEMU_STATS`, `ARMEMU_DEBUG`).
+and debugging (`A64BOX_STATS`, `A64BOX_DEBUG`).
 
 ## Documentation
 
@@ -86,4 +86,4 @@ and debugging (`ARMEMU_STATS`, `ARMEMU_DEBUG`).
 
 ## License
 
-Original armemu code uses [GPL-3.0-only](LICENSE).
+Original a64box code uses [GPL-3.0-only](LICENSE).

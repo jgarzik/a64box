@@ -1,6 +1,6 @@
-//! Multi-vCPU SMP PSCI bring-up, atomic contention, and `ARMEMU_STATS` tests.
+//! Multi-vCPU SMP PSCI bring-up, atomic contention, and `A64BOX_STATS` tests.
 
-use super::common::{Asm, TempDir, armemu_env};
+use super::common::{Asm, TempDir, a64box_env};
 use std::time::Duration;
 
 /// Builds a 4-vCPU SMP bare-metal image:
@@ -105,7 +105,7 @@ fn smp_4vcpu_llsc_and_lse_counters_and_stats_exact_across_tiers() {
 
     // Test cortex-a57 (LL/SC) across nojit, t1-sync, jit-sync, small-cache.
     for mode in ["nojit", "t1-sync", "jit-sync", "jit-sync,small-cache"] {
-        let out = armemu_env(
+        let out = a64box_env(
             &[
                 "-m",
                 "128",
@@ -116,7 +116,7 @@ fn smp_4vcpu_llsc_and_lse_counters_and_stats_exact_across_tiers() {
                 "-kernel",
                 img_llsc.to_str().unwrap(),
             ],
-            &[("ARMEMU_DEBUG", mode)],
+            &[("A64BOX_DEBUG", mode)],
             Duration::from_secs(30),
         );
         assert!(out.status.success(), "LL/SC mode {mode} failed: {out:?}");
@@ -127,9 +127,9 @@ fn smp_4vcpu_llsc_and_lse_counters_and_stats_exact_across_tiers() {
         );
     }
 
-    // Test neoverse-n1 (LSE) in default async mode with ARMEMU_STATS enabled.
+    // Test neoverse-n1 (LSE) in default async mode with A64BOX_STATS enabled.
     let stats_path = dir.path().join("smp.stats");
-    let out = armemu_env(
+    let out = a64box_env(
         &[
             "-m",
             "128",
@@ -140,12 +140,12 @@ fn smp_4vcpu_llsc_and_lse_counters_and_stats_exact_across_tiers() {
             "-kernel",
             img_lse.to_str().unwrap(),
         ],
-        &[("ARMEMU_STATS", stats_path.to_str().unwrap())],
+        &[("A64BOX_STATS", stats_path.to_str().unwrap())],
         Duration::from_secs(30),
     );
     assert!(out.status.success(), "LSE async failed: {out:?}");
     assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
-    assert!(stats_path.exists(), "ARMEMU_STATS file was not created");
+    assert!(stats_path.exists(), "A64BOX_STATS file was not created");
 }
 
 /// Builds a 2-vCPU LL/SC ABA litmus test:
@@ -262,7 +262,7 @@ fn smp_llsc_rejects_aba_intervening_writes_across_tiers() {
         ("neoverse-n1", &img_lse, "LSE+LL/SC"),
     ] {
         for mode in ["nojit", "t1-sync", "jit-sync", "jit-sync,small-cache"] {
-            let out = armemu_env(
+            let out = a64box_env(
                 &[
                     "-m",
                     "128",
@@ -273,7 +273,7 @@ fn smp_llsc_rejects_aba_intervening_writes_across_tiers() {
                     "-kernel",
                     img.to_str().unwrap(),
                 ],
-                &[("ARMEMU_DEBUG", mode)],
+                &[("A64BOX_DEBUG", mode)],
                 Duration::from_secs(30),
             );
             assert!(
@@ -420,7 +420,7 @@ fn smp_llsc_slot_switch_preserves_lse_aba_dekker_across_tiers() {
     let img = dir.write("switch-aba.img", &build_slot_switch_lse_aba_image(64));
     let expected = "0000000000000000\n000000000000aaaa\n";
     for mode in ["nojit", "t1-sync", "jit-sync", "jit-sync,small-cache"] {
-        let out = armemu_env(
+        let out = a64box_env(
             &[
                 "-m",
                 "128",
@@ -431,7 +431,7 @@ fn smp_llsc_slot_switch_preserves_lse_aba_dekker_across_tiers() {
                 "-kernel",
                 img.to_str().unwrap(),
             ],
-            &[("ARMEMU_DEBUG", mode)],
+            &[("A64BOX_DEBUG", mode)],
             Duration::from_secs(30),
         );
         assert!(

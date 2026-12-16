@@ -1,6 +1,6 @@
-"""Shared A/B E2E VM harness utilities for armemu vs QEMU 8.2.2 benchmarks.
+"""Shared A/B E2E VM harness utilities for a64box vs QEMU 8.2.2 benchmarks.
 
-Provides disposable QCOW2 CoW overlays, matched armemu/QEMU command builders,
+Provides disposable QCOW2 CoW overlays, matched a64box/QEMU command builders,
 SSH readiness and command execution, kernel/systemd health verification,
 peak RSS (VmHWM) tracking, clean PSCI poweroff + `qemu-img check`, alternating
 A/B round ordering, and ratio summary reporting.
@@ -18,10 +18,10 @@ import sys
 import time
 
 REPO = Path(__file__).resolve().parent.parent
-DEFAULT_ARMEMU = REPO / "target" / "release" / "armemu"
+DEFAULT_A64BOX = REPO / "target" / "release" / "a64box"
 DEFAULT_QEMU = "qemu-system-aarch64"
-DEFAULT_UBUNTU_DIR = Path.home() / ".cache" / "armemu" / "ubuntu-26.04"
-DEFAULT_ALPINE_DIR = Path.home() / ".cache" / "armemu" / "alpine"
+DEFAULT_UBUNTU_DIR = Path.home() / ".cache" / "a64box" / "ubuntu-26.04"
+DEFAULT_ALPINE_DIR = Path.home() / ".cache" / "a64box" / "alpine"
 EXPECTED_FAILED_UNITS = {"pd-mapper.service"}
 
 
@@ -141,7 +141,7 @@ def create_cow_overlay(base: Path, overlay: Path) -> None:
 
 def build_ubuntu_vm_cmd(
     engine: str,
-    armemu_bin: Path,
+    a64box_bin: Path,
     qemu_bin: str,
     guest_dir: Path,
     overlay: Path,
@@ -177,8 +177,8 @@ def build_ubuntu_vm_cmd(
         "-netdev", netdev,
         "-device", "virtio-net-device,netdev=n0",
     ]
-    if engine == "armemu":
-        head = [str(armemu_bin), "-machine", "virt", "-nographic"]
+    if engine == "a64box":
+        head = [str(a64box_bin), "-machine", "virt", "-nographic"]
         if kvm:
             head += ["-accel", "kvm"]
         return head + common
@@ -234,7 +234,7 @@ def summarize_ab(
     json_out: Path | None = None,
     require_faster: bool = True,
 ) -> int:
-    """Print A/B medians & armemu/QEMU ratios; return non-zero if armemu loses a stage."""
+    """Print A/B medians & a64box/QEMU ratios; return non-zero if a64box loses a stage."""
     summary: dict = {"suite": suite_name, "medians": {}, "ratios": {}, "samples": samples}
     for eng, rows in samples.items():
         if not rows:
@@ -252,11 +252,11 @@ def summarize_ab(
         )
 
     print(f"\n=== {suite_name} MEDIANS ===", file=sys.stderr)
-    has_both = "armemu" in summary["medians"] and "qemu" in summary["medians"]
+    has_both = "a64box" in summary["medians"] and "qemu" in summary["medians"]
     slower_stages: list[str] = []
     for st in stages + ["total_s"]:
-        if has_both and st in summary["medians"]["armemu"] and st in summary["medians"]["qemu"]:
-            va = summary["medians"]["armemu"][st]
+        if has_both and st in summary["medians"]["a64box"] and st in summary["medians"]["qemu"]:
+            va = summary["medians"]["a64box"][st]
             vq = summary["medians"]["qemu"][st]
             ratio = round(va / vq, 3) if vq > 0 else 0.0
             speedup = round(vq / va, 2) if va > 0 else 0.0
@@ -265,7 +265,7 @@ def summarize_ab(
             if st != "total_s" and va > vq:
                 slower_stages.append(f"{st} ({va:.2f}s vs {vq:.2f}s)")
             print(
-                f"  {st:<24} armemu={va:7.2f}s  qemu={vq:7.2f}s  "
+                f"  {st:<24} a64box={va:7.2f}s  qemu={vq:7.2f}s  "
                 f"ratio={ratio:.2f}x ({speedup:.2f}x speedup){flag}",
                 file=sys.stderr,
             )
@@ -283,7 +283,7 @@ def summarize_ab(
 
     if require_faster and has_both and slower_stages:
         print(
-            f"PERF GATE: armemu slower than QEMU on: {', '.join(slower_stages)}",
+            f"PERF GATE: a64box slower than QEMU on: {', '.join(slower_stages)}",
             file=sys.stderr,
         )
         return 2

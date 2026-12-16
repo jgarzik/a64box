@@ -126,7 +126,7 @@ def bench_once(engine, args, work, http_port):
             "-nodefaults", "-display", "none", "-serial", "stdio",
         ] + common
     else:
-        cmd = [args.armemu, "-machine", "virt", "-nographic"] + common
+        cmd = [args.a64box, "-machine", "virt", "-nographic"] + common
 
     vm = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT)
@@ -204,7 +204,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("boot", type=Path, help="directory containing Image and initrd")
     parser.add_argument("--qemu", default="qemu-system-aarch64")
-    parser.add_argument("--armemu", default="target/release/armemu")
+    parser.add_argument("--a64box", default="target/release/a64box")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--smp", type=int, default=4)
     parser.add_argument("--cpu", default="neoverse-n1", choices=["cortex-a57", "neoverse-n1"])
@@ -212,10 +212,10 @@ def main():
 
     http_port, stop_srv, srv_thread = start_http_server()
     try:
-        with tempfile.TemporaryDirectory(prefix="armemu-ionet-bench-") as d:
+        with tempfile.TemporaryDirectory(prefix="a64box-ionet-bench-") as d:
             work = Path(d)
-            order = ["armemu", "qemu"]
-            samples = {"armemu": [], "qemu": []}
+            order = ["a64box", "qemu"]
+            samples = {"a64box": [], "qemu": []}
             for r in range(args.runs):
                 for eng in order:
                     s = bench_once(eng, args, work, http_port)
@@ -240,7 +240,7 @@ def main():
                 ("tcp_req 40x", "tcp_req_ms", None, "ms/rq"),
             ]
             for label, key, size_mib, unit in metrics:
-                ma = statistics.median(x[key] for x in samples["armemu"])
+                ma = statistics.median(x[key] for x in samples["a64box"])
                 mq = statistics.median(x[key] for x in samples["qemu"])
                 if size_mib is not None:
                     va, vq = size_mib / ma, size_mib / mq
@@ -248,7 +248,7 @@ def main():
                 else:
                     va, vq = ma, mq
                     ratio = vq / va
-                print(f"{label:12s}  armemu={va:7.2f} {unit:5s}  qemu={vq:7.2f} {unit:5s}  ratio={ratio:5.2f}x", flush=True)
+                print(f"{label:12s}  a64box={va:7.2f} {unit:5s}  qemu={vq:7.2f} {unit:5s}  ratio={ratio:5.2f}x", flush=True)
     finally:
         stop_srv.set()
         srv_thread.join(timeout=2)
