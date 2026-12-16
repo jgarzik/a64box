@@ -16,7 +16,7 @@ use crate::dev::{
     gic::{self, CpuMask, Gic},
     pl011::Pl011,
     pl031::Pl031,
-    virtio::{DeviceWorker, VirtioBlock},
+    virtio::{DeviceWorker, InterruptSink, VirtioBlock},
     virtio_net::VirtioNet,
 };
 use crate::ram::Ram;
@@ -324,9 +324,9 @@ impl Board {
             }
             let weak_board = Arc::downgrade(self);
             let spi = VIRTIO_SPI + slot_idx;
-            let irq_cb = Arc::new(move |level: bool| {
+            let irq_cb: InterruptSink = Arc::new(move |interrupts| {
                 if let Some(board) = weak_board.upgrade() {
-                    board.set_shared_irq(spi, level);
+                    board.set_shared_irq(spi, interrupts.line());
                 }
             });
             let worker = if kind == 1 {

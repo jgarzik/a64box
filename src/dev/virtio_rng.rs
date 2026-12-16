@@ -85,7 +85,7 @@ impl VirtioRng {
             count += 1;
         }
         if self.mmio.queues[0].should_notify_guest(ram, old_used)? {
-            self.mmio.interrupts |= 1;
+            self.mmio.interrupts.raise_queue(0);
         }
         Some(())
     }

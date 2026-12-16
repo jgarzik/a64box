@@ -8,7 +8,9 @@
 
 use crate::dev::net_tap::TapBackend;
 use crate::dev::net_user::{RxFrame, UserNet};
-use crate::dev::virtio::{DeviceWorker, FEATURE_VERSION_1, QUEUE_MAX, VirtioMmio, WorkerSignal};
+use crate::dev::virtio::{
+    DeviceWorker, FEATURE_VERSION_1, InterruptSink, QUEUE_MAX, VirtioMmio, WorkerSignal,
+};
 use crate::ram::Ram;
 use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex};
@@ -22,6 +24,9 @@ const FEATURE_GUEST_TSO4: u64 = 1 << 7;
 const FEATURE_HOST_TSO4: u64 = 1 << 11;
 const FEATURE_STATUS: u64 = 1 << 16;
 const LINK_UP: u16 = 1;
+/// Queue indexes.
+const RX: usize = 0;
+const TX: usize = 1;
 const NET_HDR_LEN: usize = 12;
 const MAX_FRAME_LEN: usize = 65600;
 
@@ -192,7 +197,7 @@ impl VirtioNet {
     pub fn start_worker(
         slot: Arc<Mutex<crate::dev::VirtioDev>>,
         ram: Arc<Ram>,
-        irq_cb: Arc<dyn Fn(bool) + Send + Sync>,
+        irq_cb: InterruptSink,
     ) -> Option<DeviceWorker> {
         let (backend, signal) = {
             let mut guard = slot.lock().unwrap();
@@ -286,7 +291,7 @@ impl VirtioNet {
             count += 1;
         }
         if self.mmio.queues[1].should_notify_guest(ram, old_used)? {
-            self.mmio.interrupts |= 1;
+            self.mmio.interrupts.raise_queue(TX);
         }
         Some(())
     }
@@ -367,7 +372,7 @@ impl VirtioNet {
             }
         }
         if self.mmio.queues[0].should_notify_guest(ram, old_used)? {
-            self.mmio.interrupts |= 1;
+            self.mmio.interrupts.raise_queue(RX);
         }
         Some(())
     }
@@ -378,7 +383,7 @@ fn net_worker_loop(
     mut backend: NetBackend,
     ram: Arc<Ram>,
     signal: Arc<WorkerSignal>,
-    irq_cb: Arc<dyn Fn(bool) + Send + Sync>,
+    irq_cb: InterruptSink,
 ) {
     let mut tx_frames: Vec<Vec<u8>> = Vec::with_capacity(16);
     let mut tx_scratch = Vec::with_capacity(2048);
@@ -438,17 +443,17 @@ fn net_worker_loop(
             // Update GIC level while holding `slot.lock()` (matching `Board::write`'s
             // `slot -> gic` lock order) so a concurrent `INTERRUPT_ACK` cannot race.
             if tx_failed {
-                irq_cb(net.mmio.interrupt());
+                irq_cb(&mut net.mmio.interrupts);
             } else if net.mmio.queues[1].used_index != old_tx_used {
                 match net.mmio.queues[1].should_notify_guest(&ram, old_tx_used) {
                     Some(true) => {
-                        net.mmio.interrupts |= 1;
-                        irq_cb(true);
+                        net.mmio.interrupts.raise_queue(TX);
+                        irq_cb(&mut net.mmio.interrupts);
                     }
                     Some(false) => {}
                     None => {
                         net.mmio.fail();
-                        irq_cb(net.mmio.interrupt());
+                        irq_cb(&mut net.mmio.interrupts);
                     }
                 }
             }
@@ -503,17 +508,17 @@ fn net_worker_loop(
                 }
                 rx_had_space = !undersized && net.rx_avail_count(&ram) > 0;
                 if rx_failed {
-                    irq_cb(net.mmio.interrupt());
+                    irq_cb(&mut net.mmio.interrupts);
                 } else if net.mmio.queues[0].used_index != old_rx_used {
                     match net.mmio.queues[0].should_notify_guest(&ram, old_rx_used) {
                         Some(true) => {
-                            net.mmio.interrupts |= 1;
-                            irq_cb(true);
+                            net.mmio.interrupts.raise_queue(RX);
+                            irq_cb(&mut net.mmio.interrupts);
                         }
                         Some(false) => {}
                         None => {
                             net.mmio.fail();
-                            irq_cb(net.mmio.interrupt());
+                            irq_cb(&mut net.mmio.interrupts);
                         }
                     }
                 }

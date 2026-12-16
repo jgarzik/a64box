@@ -166,6 +166,49 @@ impl Virtqueue {
     }
 }
 
+/// Why a device wants the driver's attention.
+///
+/// The status bits drive a level-sensitive line. The causes let a transport
+/// with message-signalled interrupts choose a vector for each queue.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Interrupts {
+    status: u32,
+    causes: u32,
+}
+
+impl Interrupts {
+    const QUEUE_STATUS: u32 = 1 << 0;
+    const CONFIG_STATUS: u32 = 1 << 1;
+    /// The cause bit of a configuration change. Lower bits name queues.
+    pub const CONFIG_CAUSE: u32 = 31;
+
+    pub fn raise_queue(&mut self, queue: usize) {
+        self.status |= Self::QUEUE_STATUS;
+        self.causes |= 1 << queue;
+    }
+
+    pub fn raise_config(&mut self) {
+        self.status |= Self::CONFIG_STATUS;
+        self.causes |= 1 << Self::CONFIG_CAUSE;
+    }
+
+    fn acknowledge(&mut self, status: u32) {
+        self.status &= !status;
+        if self.status == 0 {
+            self.causes = 0;
+        }
+    }
+
+    /// Level of the interrupt line.
+    #[inline]
+    pub fn line(&self) -> bool {
+        self.status != 0
+    }
+}
+
+/// Delivers a device's interrupts. Called with the device lock held.
+pub type InterruptSink = Arc<dyn Fn(&mut Interrupts) + Send + Sync>;
+
 /// Shared VirtIO-MMIO v2 register file with `N` split virtqueues.
 pub struct VirtioMmio<const N: usize> {
     device_id: u32,
@@ -173,7 +216,7 @@ pub struct VirtioMmio<const N: usize> {
     pub status: u32,
     features_select: [u32; 2],
     pub driver_features: u64,
-    pub interrupts: u32,
+    pub interrupts: Interrupts,
     queue_select: u32,
     pub queues: [Virtqueue; N],
     /// Monotonically incremented on reset so async workers discard stale completions.
@@ -188,7 +231,7 @@ impl<const N: usize> VirtioMmio<N> {
             status: 0,
             features_select: [0; 2],
             driver_features: 0,
-            interrupts: 0,
+            interrupts: Interrupts::default(),
             queue_select: 0,
             queues: [Virtqueue::default(); N],
             generation: 0,
@@ -197,7 +240,7 @@ impl<const N: usize> VirtioMmio<N> {
 
     #[inline]
     pub fn interrupt(&self) -> bool {
-        self.interrupts != 0
+        self.interrupts.line()
     }
 
     #[inline]
@@ -207,14 +250,14 @@ impl<const N: usize> VirtioMmio<N> {
 
     pub fn fail(&mut self) {
         self.status |= STATUS_NEEDS_RESET;
-        self.interrupts |= 2;
+        self.interrupts.raise_config();
     }
 
     pub fn reset(&mut self) {
         self.status = 0;
         self.features_select = [0; 2];
         self.driver_features = 0;
-        self.interrupts = 0;
+        self.interrupts = Interrupts::default();
         self.queue_select = 0;
         self.queues = [Virtqueue::default(); N];
         self.generation = self.generation.wrapping_add(1);
@@ -240,7 +283,7 @@ impl<const N: usize> VirtioMmio<N> {
             },
             0x034 => q.map_or(0, |_| self.queue_max),
             0x044 => q.map_or(0, |q| q.ready as u32),
-            0x060 => self.interrupts,
+            0x060 => self.interrupts.status,
             0x070 => self.status,
             _ => 0,
         }) as u64
@@ -279,7 +322,7 @@ impl<const N: usize> VirtioMmio<N> {
                 }
             }
             0x050 if (value as usize) < N => return Some(value as usize),
-            0x064 => self.interrupts &= !value,
+            0x064 => self.interrupts.acknowledge(value),
             0x070 if value == 0 => self.reset(),
             0x070 => {
                 let accepted = self.driver_features & !features == 0
@@ -621,7 +664,7 @@ impl VirtioBlock {
     pub fn start_worker(
         slot: Arc<Mutex<crate::dev::VirtioDev>>,
         ram: Arc<Ram>,
-        irq_cb: Arc<dyn Fn(bool) + Send + Sync>,
+        irq_cb: InterruptSink,
     ) -> Option<DeviceWorker> {
         let (backend, read_only, sectors, signal, inflight) = {
             let mut guard = slot.lock().unwrap();
@@ -692,7 +735,7 @@ impl VirtioBlock {
             self.mmio.queues[0].push_used(ram, req.head, written)?;
         }
         if self.mmio.queues[0].should_notify_guest(ram, old_used)? {
-            self.mmio.interrupts |= 1;
+            self.mmio.interrupts.raise_queue(0);
         }
         Some(())
     }
@@ -843,7 +886,7 @@ fn block_worker_loop(
     ram: Arc<Ram>,
     signal: Arc<WorkerSignal>,
     inflight: Arc<(Mutex<bool>, Condvar)>,
-    irq_cb: Arc<dyn Fn(bool) + Send + Sync>,
+    irq_cb: InterruptSink,
 ) {
     let mut io_reqs = Vec::with_capacity(16);
     loop {
@@ -868,7 +911,7 @@ fn block_worker_loop(
                     Some(None) => Ok(None),
                     None => {
                         blk.mmio.fail();
-                        irq_cb(blk.mmio.interrupt());
+                        irq_cb(&mut blk.mmio.interrupts);
                         Err(())
                     }
                 }
@@ -898,20 +941,20 @@ fn block_worker_loop(
                 Some(n) if blk.mmio.queues[0].push_used(&ram, req.head, n).is_some() => {
                     match blk.mmio.queues[0].should_notify_guest(&ram, old_used) {
                         Some(true) => {
-                            blk.mmio.interrupts |= 1;
-                            irq_cb(true);
+                            blk.mmio.interrupts.raise_queue(0);
+                            irq_cb(&mut blk.mmio.interrupts);
                         }
                         Some(false) => {}
                         None => {
                             blk.mmio.fail();
-                            irq_cb(blk.mmio.interrupt());
+                            irq_cb(&mut blk.mmio.interrupts);
                             break;
                         }
                     }
                 }
                 _ => {
                     blk.mmio.fail();
-                    irq_cb(blk.mmio.interrupt());
+                    irq_cb(&mut blk.mmio.interrupts);
                     break;
                 }
             }
@@ -1049,8 +1092,8 @@ mod tests {
         let _worker = VirtioBlock::start_worker(
             Arc::clone(&slot),
             Arc::clone(&ram),
-            Arc::new(move |level| {
-                if level {
+            Arc::new(move |interrupts: &mut Interrupts| {
+                if interrupts.line() {
                     irq_flag.store(true, Ordering::Release);
                 }
             }),
