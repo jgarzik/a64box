@@ -224,7 +224,7 @@ impl Diagnostics {
             }
         }
         if let Some(kvm) = kvm {
-            counters.push_str(&kvm.counters());
+            kvm.write_counters(&mut counters);
         }
         counters
     }

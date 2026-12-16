@@ -1234,7 +1234,7 @@ impl Cpu {
 
     /// Executes a compiled JIT block (or its KVM hardware loop if enabled)
     /// and translates the JIT exit status into a run-loop action.
-    fn run_jit_hit(&mut self, board: &Board, f: jit::JitFn, tier: u8) -> JitExitAction {
+    fn run_jit_hit(&mut self, board: &Board, f: jit::JitFn, tier: u8, flags: u8) -> JitExitAction {
         self.tlb.service_pending_grow();
         if let Some(diag) = self.diag.as_deref_mut() {
             diag.jit_execs += 1;
@@ -1244,7 +1244,7 @@ impl Cpu {
             && (self.countdown == POLL_INTERVAL || self.jit.mode != jit::JitMode::Async)
             && let Some(mut v) = self.kvm.take()
         {
-            let result = v.dispatch(self, board, tier);
+            let result = v.dispatch(self, board, tier, flags);
             self.kvm = Some(v);
             match result {
                 Ok(status) => status,
@@ -1373,12 +1373,14 @@ impl Cpu {
                             self.jit_lookup_or_compile(board, pc)
                         };
                         match lookup {
-                            JitLookup::Hit(f, tier) => match self.run_jit_hit(board, f, tier) {
-                                JitExitAction::Continue => continue,
-                                JitExitAction::Break => break,
-                                JitExitAction::Fallback => (),
-                                JitExitAction::Stop(stop) => return stop,
-                            },
+                            JitLookup::Hit(f, tier) => {
+                                match self.run_jit_hit(board, f, tier, flags) {
+                                    JitExitAction::Continue => continue,
+                                    JitExitAction::Break => break,
+                                    JitExitAction::Fallback => (),
+                                    JitExitAction::Stop(stop) => return stop,
+                                }
+                            }
                             JitLookup::Cold => {
                                 if let Err(stop) = self.run_cold_block(board, pc) {
                                     return Self::finish_stop(board, stop);

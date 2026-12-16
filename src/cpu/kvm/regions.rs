@@ -3,11 +3,12 @@
 use super::*;
 use crate::board::Board;
 use crate::cpu::{
-    decode::{Address, Binary, Insn},
+    decode::{Address, Binary, Data, Insn},
     jit,
     mmu::Regime,
 };
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
@@ -29,6 +30,7 @@ struct Region {
     entry: usize,
     end: usize,
     base: WindowBase,
+    uses_vec: bool,
 }
 
 #[derive(Default)]
@@ -39,42 +41,51 @@ pub(super) struct Regions {
     invalidations: u64,
     fallback: u64,
     retired: [u64; 2],
+    t1: Option<Box<jit::T1Compiler>>,
+    t2: Option<Box<jit::Compiler>>,
+    scratch: Option<Box<[Insn; 1024]>>,
+    scratch_dirty: std::ops::Range<usize>,
 }
 
 // Whitelist only instructions with self-contained lowering in both tiers.
-// Truncate the decoded page at the back edge so discovery cannot follow the
-// fallthrough into an instruction needing a host helper.
-fn loop_body(
-    page: &[Insn; 1024],
-    start: usize,
-    flags: u8,
-) -> Option<(Box<[Insn; 1024]>, WindowBase)> {
+// Returns `(end_idx, base, uses_vec)` so the caller can truncate a reusable
+// decoded-page scratch buffer at the back edge without allocating per compile.
+fn loop_body(page: &[Insn; 1024], start: usize, flags: u8) -> Option<(usize, WindowBase, bool)> {
     let mut memory = None;
+    let mut uses_vec = false;
     for (i, &op) in page.iter().enumerate().skip(start).take(256) {
         if !jit::t1_is_lifted(op, flags) || !jit::is_lifted(op, flags) {
             return None;
         }
         match op {
             Insn::Load {
+                data,
                 address: Address::Literal { offset },
                 ..
             } => {
+                uses_vec |= data == Data::Vector;
                 memory.get_or_insert(WindowBase::Literal(
                     4 * (i - start) as i64 + i64::from(offset),
                 ));
             }
             Insn::Load {
+                data,
                 rn,
                 unprivileged: false,
                 ..
             }
-            | Insn::Store {
+            | Insn::LoadPair { data, rn, .. } => {
+                uses_vec |= data == Data::Vector;
+                memory.get_or_insert(WindowBase::Register(rn));
+            }
+            Insn::Store {
+                vector,
                 rn,
                 unprivileged: false,
                 ..
             }
-            | Insn::LoadPair { rn, .. }
-            | Insn::StorePair { rn, .. } => {
+            | Insn::StorePair { vector, rn, .. } => {
+                uses_vec |= vector;
                 memory.get_or_insert(WindowBase::Register(rn));
             }
             Insn::BranchCond { offset, .. }
@@ -87,9 +98,7 @@ fn loop_body(
                 if offset != -4 * ((i - start) as i32) {
                     return None;
                 }
-                let mut body = Box::new([Insn::Undefined; 1024]);
-                body[start..=i].copy_from_slice(&page[start..=i]);
-                return Some((body, memory?));
+                return Some((i, memory?, uses_vec));
             }
             Insn::AddSubImm { .. }
             | Insn::AddSubShift { .. }
@@ -118,30 +127,45 @@ fn loop_body(
 impl Vcpu {
     fn compile(&mut self, page: &[Insn; 1024], key: Key) -> Option<Region> {
         let start = (key.pa as usize & 4095) / 4;
-        let (body, base) = loop_body(page, start, key.flags)?;
-        let bytes = if key.t2 {
-            jit::Compiler::shadow()
-                .compile_region(&body, start, key.flags, 0, 0)?
-                .to_vec()
+        let (end_idx, base, uses_vec) = loop_body(page, start, key.flags)?;
+        let regions = &mut self.regions;
+        let scratch = regions
+            .scratch
+            .get_or_insert_with(|| Box::new([Insn::Undefined; 1024]));
+        scratch[regions.scratch_dirty.clone()].fill(Insn::Undefined);
+        scratch[start..=end_idx].copy_from_slice(&page[start..=end_idx]);
+        regions.scratch_dirty = start..end_idx + 1;
+        let bytes: &[u8] = if key.t2 {
+            regions
+                .t2
+                .get_or_insert_with(|| Box::new(jit::Compiler::shadow()))
+                .compile_region(scratch, start, key.flags, 0, 0)?
         } else {
-            jit::T1Compiler::shadow()
-                .compile_block(&body, start, key.flags, Default::default(), None)?
-                .to_vec()
+            regions
+                .t1
+                .get_or_insert_with(|| Box::new(jit::T1Compiler::shadow()))
+                .compile_block(scratch, start, key.flags, Default::default(), None)?
         };
         if bytes.len() > 2 * M - START {
             return None;
         }
-        if self.regions.end + bytes.len() > 2 * M {
-            self.regions.code.clear();
-            self.regions.end = START;
+        if regions.end + bytes.len() > 2 * M {
+            regions.code.clear();
+            regions.end = START;
         }
-        let entry = self.regions.end.max(START);
-        self.bytes(entry, &bytes);
-        self.regions.end = (entry + bytes.len()).next_multiple_of(32);
+        let entry = regions.end.max(START);
+        // SAFETY: one Vcpu per slot index, mappings live in `self.vm` until all
+        // descriptors close, and no references survive `KVM_RUN`.
+        let slot_mem =
+            unsafe { std::slice::from_raw_parts_mut(self.vm.memory[self.id].as_mut_ptr(), SLOT) };
+        slot_mem[entry..entry + bytes.len()].copy_from_slice(bytes);
+        let end = entry + bytes.len();
+        regions.end = end.next_multiple_of(32);
         Some(Region {
             entry,
-            end: entry + bytes.len(),
+            end,
             base,
+            uses_vec,
         })
     }
     fn run_region(
@@ -166,8 +190,10 @@ impl Vcpu {
         self.put(state + 248, cpu.sp);
         self.put(state + 256, cpu.pc);
         self.mem()[state + 264] = cpu.nzcv;
-        for (i, v) in cpu.v.iter().enumerate() {
-            self.bytes(state + 288 + i * 16, &v.to_le_bytes())
+        if region.uses_vec {
+            for (i, v) in cpu.v.iter().enumerate() {
+                self.bytes(state + 288 + i * 16, &v.to_le_bytes());
+            }
         }
         let mut status = self.execute(cpu, board, region.entry..region.end, t2)?.rax;
         for (i, x) in cpu.x.iter_mut().enumerate() {
@@ -176,9 +202,11 @@ impl Vcpu {
         cpu.sp = self.get(state + 248);
         cpu.pc = self.get(state + 256);
         cpu.nzcv = self.mem()[state + 264];
-        for (i, v) in cpu.v.iter_mut().enumerate() {
-            let off = state + 288 + i * 16;
-            *v = u128::from_le_bytes(self.mem()[off..off + 16].try_into().unwrap())
+        if region.uses_vec {
+            for (i, v) in cpu.v.iter_mut().enumerate() {
+                let off = state + 288 + i * 16;
+                *v = u128::from_le_bytes(self.mem()[off..off + 16].try_into().unwrap());
+            }
         }
         let mut left = i32::from_le_bytes(
             self.mem()[state + COUNT..state + COUNT + 4]
@@ -203,6 +231,7 @@ impl Vcpu {
         cpu: &mut Cpu,
         board: &Board,
         tier: u8,
+        flags: u8,
     ) -> Result<Option<u64>> {
         // The shadow tables would hide accesses to watched pages.
         if !cpu.watchpoints.is_empty() {
@@ -218,7 +247,7 @@ impl Vcpu {
         }
         let key = Key {
             pa,
-            flags: cpu.jit_flags(),
+            flags,
             t2: tier == 2,
             page_epoch: cpu.ram.page_epoch(pfn),
             ic_epoch: cpu.ram.ic_all_epoch(),
@@ -271,9 +300,10 @@ impl Vcpu {
         }
         Ok(Some(status))
     }
-    pub(in crate::cpu) fn counters(&self) -> String {
+    pub(in crate::cpu) fn write_counters(&self, out: &mut String) {
         let r = &self.regions;
-        format!(
+        let _ = write!(
+            out,
             " kvm_entries={} kvm_fills={} kvm_flush={} kvm_fallback={} kvm_t1={} kvm_t2={} kvm_pt_bytes={}",
             self.entries,
             self.fills,
@@ -282,7 +312,7 @@ impl Vcpu {
             r.retired[0],
             r.retired[1],
             self.next - ROOT
-        )
+        );
     }
     pub(in crate::cpu) fn restart(&mut self) {
         self.regions.context = None;
@@ -324,7 +354,7 @@ mod tests {
         for (dst, &word) in page.iter_mut().zip(COUNT_LOOP) {
             *dst = crate::cpu::decode::decode(word);
         }
-        assert!(loop_body(&page, 0, 0).is_some());
+        assert_eq!(loop_body(&page, 0, 0).map(|(_, _, v)| v), Some(false));
         let mut compiler = jit::Compiler::shadow();
         assert!(compiler.compile_region(&page, 0, 0, 0, 0).is_some());
         page[1] = crate::cpu::decode::decode(0x9ac24c42); // crc32x w2,w2,x2
@@ -339,11 +369,21 @@ mod tests {
         assert!(compiler.compile_region(&page, 0, 0, 0, 0).is_none());
     }
 
+    fn dispatch_with_flags(
+        cpu: &mut Cpu,
+        v: &mut Vcpu,
+        board: &Board,
+        tier: u8,
+    ) -> Result<Option<u64>> {
+        let flags = cpu.jit_flags();
+        v.dispatch(cpu, board, tier, flags)
+    }
+
     #[test]
     fn both_tiers_refill_and_retire() {
         check(COUNT_LOOP, |cpu, v, board, tier| {
             assert_eq!(
-                v.dispatch(cpu, board, tier).unwrap(),
+                dispatch_with_flags(cpu, v, board, tier).unwrap(),
                 Some(jit::EXIT_CONTINUE)
             );
             assert_eq!(cpu.pc, RAM_BASE + 20);
@@ -358,7 +398,7 @@ mod tests {
             cpu.tlb
                 .evict_write_host_page(cpu.ram.page_ptr_by_pfn(1).unwrap(), 1);
             assert_eq!(
-                v.dispatch(cpu, board, tier).unwrap(),
+                dispatch_with_flags(cpu, v, board, tier).unwrap(),
                 Some(jit::EXIT_FALLBACK)
             );
             assert_eq!((cpu.pc, cpu.countdown, cpu.x[2]), (RAM_BASE + 8, 498, 101));
@@ -378,7 +418,7 @@ mod tests {
                     .write_bytes(RAM_BASE + 4096, &123u64.to_le_bytes())
                     .unwrap();
                 assert_eq!(
-                    v.dispatch(cpu, board, tier).unwrap(),
+                    dispatch_with_flags(cpu, v, board, tier).unwrap(),
                     Some(jit::EXIT_CONTINUE)
                 );
                 assert_eq!((cpu.x[2], cpu.countdown), (123, 700));
@@ -399,7 +439,7 @@ mod tests {
                 |cpu, v, board, tier| {
                     cpu.x[0] = 0x0900_0000;
                     assert_eq!(
-                        v.dispatch(cpu, board, tier).unwrap(),
+                        dispatch_with_flags(cpu, v, board, tier).unwrap(),
                         Some(jit::EXIT_FALLBACK)
                     );
                     assert_eq!((cpu.pc, cpu.countdown), (RAM_BASE + 16, 996));
@@ -418,7 +458,7 @@ mod tests {
                     cpu.x[2] = 123;
                     cpu.x[4] = addr;
                     assert_eq!(
-                        v.dispatch(cpu, board, tier).unwrap(),
+                        dispatch_with_flags(cpu, v, board, tier).unwrap(),
                         Some(jit::EXIT_FALLBACK)
                     );
                     assert_eq!(
@@ -444,18 +484,18 @@ mod tests {
             };
             cpu.x[0] |= 0xab << 56;
             v.sync = false; // Exercise the ioctl-only register path too.
-            assert!(v.dispatch(cpu, board, tier).unwrap().is_some());
+            assert!(dispatch_with_flags(cpu, v, board, tier).unwrap().is_some());
             assert_eq!(cpu.ram.read_u64(RAM_BASE + 4096), Some(100));
             cpu.pc = RAM_BASE;
             cpu.regime.pan = true;
             assert_eq!(
-                v.dispatch(cpu, board, tier).unwrap(),
+                dispatch_with_flags(cpu, v, board, tier).unwrap(),
                 Some(jit::EXIT_FALLBACK)
             );
             assert_eq!(cpu.pc, RAM_BASE);
             cpu.regime.pan = false;
             cpu.x[1] = 40;
-            assert!(v.dispatch(cpu, board, tier).unwrap().is_some());
+            assert!(dispatch_with_flags(cpu, v, board, tier).unwrap().is_some());
             assert_eq!(cpu.ram.read_u64(RAM_BASE + 4096), Some(140));
             cpu.pc = RAM_BASE;
             cpu.ram
@@ -463,7 +503,7 @@ mod tests {
                 .unwrap();
             cpu.tlb.flush_page(RAM_BASE + 4096, None);
             assert_eq!(
-                v.dispatch(cpu, board, tier).unwrap(),
+                dispatch_with_flags(cpu, v, board, tier).unwrap(),
                 Some(jit::EXIT_FALLBACK)
             );
             assert_eq!(cpu.pc, RAM_BASE + 8);
@@ -478,7 +518,7 @@ mod tests {
                 cpu.sys.cpacr = 3 << 20;
                 cpu.x[4] = RAM_BASE + 8192;
                 cpu.ram.write_bytes(cpu.x[0], &[0xab; 16]).unwrap();
-                assert!(v.dispatch(cpu, board, tier).unwrap().is_some());
+                assert!(dispatch_with_flags(cpu, v, board, tier).unwrap().is_some());
                 assert_eq!(cpu.v[0], u128::from_le_bytes([0xab; 16]));
                 assert_eq!(cpu.ram.read_u64(cpu.x[4] + 8), Some(0xabababababababab));
             },
