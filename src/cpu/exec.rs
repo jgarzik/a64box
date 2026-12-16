@@ -1147,11 +1147,13 @@ impl Cpu {
                 let value = get(self, rn, double);
                 let result = fp::to_fixed(
                     value,
-                    double,
-                    signed,
-                    Some(round),
-                    fbits as u32,
-                    bits,
+                    fp::FixedSpec {
+                        double,
+                        signed,
+                        round: Some(round),
+                        fbits: fbits as u32,
+                        width: bits,
+                    },
                     fpcr,
                     &mut fpsr,
                 );

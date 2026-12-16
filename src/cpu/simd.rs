@@ -11,7 +11,7 @@ use super::{Cpu, Fault, fp};
 use crate::board::Board;
 
 /// FPSR cumulative saturation.
-const QC: u32 = 1 << 27;
+pub(crate) const QC: u32 = 1 << 27;
 
 enum Out {
     Vector(u8, u128),
@@ -56,6 +56,19 @@ fn build(size: u8, count: usize, mut f: impl FnMut(usize) -> u64) -> u128 {
     (0..count).fold(0, |v, i| {
         v | ((f(i) & mask(size)) as u128) << (i << (size + 3))
     })
+}
+
+/// Applies `f(a_lane, d_lane)` to every lane of `a` and `d`.
+fn map_lanes(
+    size: u8,
+    count: usize,
+    a: u128,
+    d: u128,
+    mut f: impl FnMut(u64, u64) -> u64,
+) -> Result<u128, Fault> {
+    Ok(build(size, count, |i| {
+        f(lane(a, size, i), lane(d, size, i))
+    }))
 }
 
 /// Lanes in a 64-bit or 128-bit vector.
@@ -147,7 +160,6 @@ fn doubling_high(x: i128, y: i128, size: u8, round: bool, fpsr: &mut u32) -> u64
 }
 
 /// Integer three-same operations on one lane.
-#[allow(clippy::too_many_arguments)]
 fn integer(opcode: u32, u: bool, size: u8, a: u64, b: u64, d: u64, fpsr: &mut u32) -> u64 {
     let (x, y) = (int(a, size, u), int(b, size, u));
     let amount = b as i8 as i32;
@@ -418,11 +430,6 @@ impl Env<'_> {
         let fits = scalar || size < 3 || q;
         // Scalar forms of the compare, absolute and negate group are 64-bit.
         let compare_form = if scalar { size == 3 } else { fits };
-        let each = |f: &mut dyn FnMut(u64, u64) -> u64| {
-            Ok(build(size, count, |i| {
-                f(lane(a, size, i), lane(d, size, i))
-            }))
-        };
         let wide = size + 1;
         match opcode {
             // REV64, REV32, REV16: reverse lanes within each container.
@@ -447,11 +454,11 @@ impl Env<'_> {
                 base.wrapping_add(sum as u64)
             })),
             // SUQADD, USQADD.
-            0b00011 if fits => each(&mut |x, z| {
+            0b00011 if fits => map_lanes(size, count, a, d, |x, z| {
                 saturate(int(z, size, u) + int(x, size, !u), size, u, &mut self.fpsr)
             }),
             // CLS, CLZ.
-            0b00100 if !scalar && size < 3 => each(&mut |x, _| {
+            0b00100 if !scalar && size < 3 => map_lanes(size, count, a, d, |x, _| {
                 let unused = 64 - (8u32 << size);
                 if u {
                     (x << unused | 1 << (unused - 1)).leading_zeros() as u64
@@ -462,7 +469,7 @@ impl Env<'_> {
             }),
             // CNT, NOT, RBIT.
             0b00101 if !scalar => match (u, size) {
-                (false, 0) => each(&mut |x, _| x.count_ones() as u64),
+                (false, 0) => map_lanes(size, count, a, d, |x, _| x.count_ones() as u64),
                 (true, 0) => Ok(whole(!a)),
                 (true, 1) => Ok(build(0, lanes(0, q), |i| {
                     (lane(a, 0, i) as u8).reverse_bits() as u64
@@ -470,21 +477,23 @@ impl Env<'_> {
                 _ => UNDEFINED,
             },
             // SQABS, SQNEG.
-            0b00111 if fits => each(&mut |x, _| {
+            0b00111 if fits => map_lanes(size, count, a, d, |x, _| {
                 let x = int(x, size, false);
                 saturate(if u { -x } else { x.abs() }, size, false, &mut self.fpsr)
             }),
             // CMGT, CMGE, CMEQ, CMLE, CMLT against zero; ABS, NEG.
-            0b01000 if compare_form => each(&mut |x, _| {
+            0b01000 if compare_form => map_lanes(size, count, a, d, |x, _| {
                 let x = signed(x, size);
                 all(if u { x >= 0 } else { x > 0 })
             }),
-            0b01001 if compare_form => each(&mut |x, _| {
+            0b01001 if compare_form => map_lanes(size, count, a, d, |x, _| {
                 let x = signed(x, size);
                 all(if u { x <= 0 } else { x == 0 })
             }),
-            0b01010 if compare_form && !u => each(&mut |x, _| all(signed(x, size) < 0)),
-            0b01011 if compare_form => each(&mut |x, _| {
+            0b01010 if compare_form && !u => {
+                map_lanes(size, count, a, d, |x, _| all(signed(x, size) < 0))
+            }
+            0b01011 if compare_form => map_lanes(size, count, a, d, |x, _| {
                 let x = signed(x, size);
                 (if u {
                     x.wrapping_neg()
@@ -582,11 +591,13 @@ impl Env<'_> {
                 Ok(self.float(double, count, |i, fpcr, fpsr| {
                     fp::to_fixed(
                         lane(a, size, i),
-                        double,
-                        !u,
-                        Some(round),
-                        0,
-                        width,
+                        fp::FixedSpec {
+                            double,
+                            signed: !u,
+                            round: Some(round),
+                            fbits: 0,
+                            width,
+                        },
                         fpcr,
                         fpsr,
                     )
@@ -879,29 +890,26 @@ impl Env<'_> {
         let left = (amount - width) as i32;
         let count = if scalar { 1 } else { lanes(size, q) };
         let same_width = if scalar { size == 3 } else { size < 3 || q };
-        let each = |f: &mut dyn FnMut(u64, u64) -> u64| {
-            Ok(build(size, count, |i| {
-                f(lane(a, size, i), lane(d, size, i))
-            }))
-        };
         let wide = size + 1;
         match opcode {
             // SSHR, USHR, SSRA, USRA, SRSHR, URSHR, SRSRA, URSRA.
-            0b00000 | 0b00010 | 0b00100 | 0b00110 if same_width => each(&mut |x, z| {
-                let rounding = if opcode & 4 != 0 {
-                    1i128 << (right - 1)
-                } else {
-                    0
-                };
-                let shifted = ((int(x, size, u) + rounding) >> right) as u64;
-                if opcode & 2 != 0 {
-                    z.wrapping_add(shifted)
-                } else {
-                    shifted
-                }
-            }),
+            0b00000 | 0b00010 | 0b00100 | 0b00110 if same_width => {
+                map_lanes(size, count, a, d, |x, z| {
+                    let rounding = if opcode & 4 != 0 {
+                        1i128 << (right - 1)
+                    } else {
+                        0
+                    };
+                    let shifted = ((int(x, size, u) + rounding) >> right) as u64;
+                    if opcode & 2 != 0 {
+                        z.wrapping_add(shifted)
+                    } else {
+                        shifted
+                    }
+                })
+            }
             // SRI.
-            0b01000 if same_width && u => each(&mut |x, z| {
+            0b01000 if same_width && u => map_lanes(size, count, a, d, |x, z| {
                 let kept = if right as u32 == width {
                     0
                 } else {
@@ -910,7 +918,7 @@ impl Env<'_> {
                 z & !kept | (x.checked_shr(right as u32).unwrap_or(0)) & kept
             }),
             // SHL, SLI.
-            0b01010 if same_width => each(&mut |x, z| {
+            0b01010 if same_width => map_lanes(size, count, a, d, |x, z| {
                 let kept = mask(size) << left;
                 if u {
                     z & !kept | x << left & kept
@@ -919,7 +927,7 @@ impl Env<'_> {
                 }
             }),
             // SQSHLU, SQSHL, UQSHL.
-            0b01100 if u && (scalar || same_width) => each(&mut |x, _| {
+            0b01100 if u && (scalar || same_width) => map_lanes(size, count, a, d, |x, _| {
                 shift(
                     int(x, size, false),
                     size,
@@ -930,9 +938,9 @@ impl Env<'_> {
                     &mut self.fpsr,
                 )
             }),
-            0b01110 if scalar || same_width => {
-                each(&mut |x, _| shift(int(x, size, u), size, left, u, false, true, &mut self.fpsr))
-            }
+            0b01110 if scalar || same_width => map_lanes(size, count, a, d, |x, _| {
+                shift(int(x, size, u), size, left, u, false, true, &mut self.fpsr)
+            }),
             // SHRN, RSHRN, SQSHRUN, SQRSHRUN, SQSHRN, UQSHRN, SQRSHRN, UQRSHRN.
             0b10000..=0b10011 if size < 3 && (!scalar || u || opcode >= 0b10010) => {
                 let count = if scalar { 1 } else { 8 >> size };
@@ -967,11 +975,13 @@ impl Env<'_> {
                     } else {
                         fp::to_fixed(
                             x,
-                            double,
-                            !u,
-                            Some(Round::Zero),
-                            right as u32,
-                            width,
+                            fp::FixedSpec {
+                                double,
+                                signed: !u,
+                                round: Some(Round::Zero),
+                                fbits: right as u32,
+                                width,
+                            },
                             fpcr,
                             fpsr,
                         )
@@ -1200,19 +1210,20 @@ fn structure(cpu: &mut Cpu, board: &Board, word: u32) -> Result<(), Fault> {
     });
     let position = |e: usize| (shape.lane.unwrap_or(e)) << (shape.size + 3);
     let width = if shape.q { u128::MAX } else { u64::MAX as u128 };
+    let mut raw = [0u8; 64];
     if shape.load {
-        // Probe the whole transfer before reading any MMIO chunk or updating a register.
-        cpu.probe_read_range(board, base, total, user)?;
-        let mut data = [0u64; 64];
-        for (i, slot) in data.iter_mut().enumerate().take(total / bytes) {
-            *slot = cpu.load(board, base.wrapping_add((i * bytes) as u64), bytes, user)? as u64;
-        }
+        cpu.load_bytes(board, base, &mut raw[..total], bytes, user)?;
         if shape.lane.is_none() {
-            for (register, _) in slots.clone() {
-                cpu.v[register] = 0;
+            for r in 0..shape.repeats {
+                for s in 0..shape.registers {
+                    cpu.v[(rt + r + s) % 32] = 0;
+                }
             }
         }
-        for ((register, e), value) in slots.zip(data) {
+        for (i, (register, e)) in slots.enumerate() {
+            let mut elem = [0u8; 8];
+            elem[..bytes].copy_from_slice(&raw[i * bytes..(i + 1) * bytes]);
+            let value = u64::from_le_bytes(elem);
             let v = &mut cpu.v[register];
             if shape.replicate {
                 *v = build(shape.size, lanes(shape.size, shape.q), |_| value);
@@ -1225,17 +1236,11 @@ fn structure(cpu: &mut Cpu, board: &Board, word: u32) -> Result<(), Fault> {
             }
         }
     } else {
-        cpu.probe_write_range(board, base, total, user)?;
         for (i, (register, e)) in slots.enumerate() {
             let value = lane(cpu.v[register] >> position(e), shape.size, 0);
-            cpu.store(
-                board,
-                base.wrapping_add((i * bytes) as u64),
-                bytes,
-                value as u128,
-                user,
-            )?;
+            raw[i * bytes..(i + 1) * bytes].copy_from_slice(&value.to_le_bytes()[..bytes]);
         }
+        cpu.store_bytes(board, base, &raw[..total], bytes, user)?;
     }
     if bit(word, 23) {
         let step = if rm == 31 { total as u64 } else { cpu.reg(rm) };
@@ -1246,6 +1251,7 @@ fn structure(cpu: &mut Cpu, board: &Board, word: u32) -> Result<(), Fault> {
 
 /// Classifies an AdvSIMD encoding into `(class_tag, register_masked_word)`
 /// for bounded fallback opcode profiling when `A64BOX_STATS` is enabled.
+#[cold]
 pub fn classify(word: u32) -> (&'static str, u32) {
     if word & 0xbe00_0000 == 0x0c00_0000 {
         // Structure load/store: mask Rt (0..5), Rn (5..10), and Rm (16..21) when post-index.

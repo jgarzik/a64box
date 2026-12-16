@@ -480,22 +480,101 @@ impl Cpu {
         self.probe_range(board, va, size, Access::Read, user)
     }
 
-    /// Checks that a single aligned block `[va, va + size)` targets writable RAM
-    /// (for `DC ZVA`, which raises an Alignment Fault on Device memory).
-    pub(super) fn probe_write_ram_block(
+    /// Zeroes an aligned, intra-page RAM block `[va, va + size)` (for `DC ZVA`,
+    /// which raises an Alignment Fault `0x21` on Device/ROM memory).
+    pub(super) fn zero_ram_block(
         &mut self,
         board: &Board,
         va: u64,
         size: usize,
         user: bool,
     ) -> Result<(), Fault> {
-        if self.tlb.lookup(va, Access::Write, user).is_some() {
+        debug_assert!((va & 4095) as usize + size <= 4096);
+        if let Some(host) = self.tlb.lookup(va, Access::Write, user) {
+            // SAFETY: Write-TLB hits point to non-code, non-watched writable RAM
+            // with at least `size` bytes remaining in the 4 KiB page.
+            unsafe { std::ptr::write_bytes(host, 0, size) };
             return Ok(());
         }
         match self.resolve_data(board, va, size, Access::Write, user)? {
-            Ok(_) => Ok(()),
+            Ok(host) => {
+                // SAFETY: `host` points into a writable RAM page with `size` bytes left.
+                unsafe { std::ptr::write_bytes(host, 0, size) };
+                self.post_ram_write_invalidate(host);
+                Ok(())
+            }
             Err(_) => Err(Self::abort(va, 0x21, Access::Write)),
         }
+    }
+
+    /// Reads `dst.len()` contiguous bytes (composed of `elem_bytes`-wide elements,
+    /// `elem_bytes` in `{1, 2, 4, 8}`) with a single TLB lookup on intra-page RAM
+    /// hits, falling back to element-width loads for cross-page/MMIO/watched accesses.
+    pub(super) fn load_bytes(
+        &mut self,
+        board: &Board,
+        va: u64,
+        dst: &mut [u8],
+        elem_bytes: usize,
+        user: bool,
+    ) -> Result<(), Fault> {
+        debug_assert!(matches!(elem_bytes, 1 | 2 | 4 | 8));
+        debug_assert!(dst.len().is_multiple_of(elem_bytes));
+        if (va & 4095) as usize + dst.len() <= 4096
+            && let Some(host) = self.tlb.lookup(va, Access::Read, user)
+        {
+            // SAFETY: Read-TLB hits cover the entire 4 KiB RAM/ROM page and
+            // are never installed for watched pages.
+            unsafe { std::ptr::copy_nonoverlapping(host, dst.as_mut_ptr(), dst.len()) };
+            return Ok(());
+        }
+        self.probe_read_range(board, va, dst.len(), user)?;
+        for (i, chunk) in dst.chunks_exact_mut(elem_bytes).enumerate() {
+            let val = self.load(
+                board,
+                va.wrapping_add((i * elem_bytes) as u64),
+                elem_bytes,
+                user,
+            )?;
+            chunk.copy_from_slice(&val.to_le_bytes()[..elem_bytes]);
+        }
+        Ok(())
+    }
+
+    /// Writes `src.len()` contiguous bytes (composed of `elem_bytes`-wide elements,
+    /// `elem_bytes` in `{1, 2, 4, 8}`) with a single TLB lookup on intra-page RAM
+    /// hits, falling back to element-width stores for cross-page/MMIO/code/watched accesses.
+    pub(super) fn store_bytes(
+        &mut self,
+        board: &Board,
+        va: u64,
+        src: &[u8],
+        elem_bytes: usize,
+        user: bool,
+    ) -> Result<(), Fault> {
+        debug_assert!(matches!(elem_bytes, 1 | 2 | 4 | 8));
+        debug_assert!(src.len().is_multiple_of(elem_bytes));
+        if (va & 4095) as usize + src.len() <= 4096
+            && let Some(host) = self.tlb.lookup(va, Access::Write, user)
+        {
+            // SAFETY: Write-TLB hits cover the entire 4 KiB writable RAM page
+            // and are never installed for code or watched pages.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), host, src.len()) };
+            return Ok(());
+        }
+        self.probe_write_range(board, va, src.len(), user)?;
+        for (i, chunk) in src.chunks_exact(elem_bytes).enumerate() {
+            let mut buf = [0u8; 16];
+            buf[..elem_bytes].copy_from_slice(chunk);
+            self.store(
+                board,
+                va.wrapping_add((i * elem_bytes) as u64),
+                elem_bytes,
+                u128::from_le_bytes(buf),
+                user,
+            )?;
+        }
+        Ok(())
     }
 
     /// Checks every page touched by a contiguous write of `size` bytes
@@ -1477,7 +1556,7 @@ mod tests {
         );
         // DC ZVA targeting Device MMIO must raise Alignment Fault (0x21).
         assert_eq!(
-            cpu.probe_write_ram_block(&board, 0x0a00_0000, 64, false),
+            cpu.zero_ram_block(&board, 0x0a00_0000, 64, false),
             Err(Fault::Abort {
                 va: 0x0a00_0000,
                 code: 0x21,

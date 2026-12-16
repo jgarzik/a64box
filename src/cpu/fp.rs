@@ -134,6 +134,33 @@ impl Format {
         self.exponent_field(bits) == 0 && !self.is_zero(bits)
     }
 
+    /// Monotonic signed-magnitude comparison key for non-NaN values.
+    fn order_key(self, bits: u64) -> i64 {
+        let magnitude = (bits & !self.sign()) as i64;
+        if bits & self.sign() != 0 {
+            -magnitude
+        } else {
+            magnitude
+        }
+    }
+
+    /// Overflow result for `sign_bit` (0 or `self.sign()`) under `round`.
+    fn overflow(self, sign_bit: u64, round: Round) -> u64 {
+        let negative = sign_bit != 0;
+        let to_infinity = match round {
+            Round::Nearest | Round::Away => true,
+            Round::Plus => !negative,
+            Round::Minus => negative,
+            Round::Zero => false,
+        };
+        sign_bit
+            | if to_infinity {
+                self.infinity()
+            } else {
+                self.max_finite()
+            }
+    }
+
     /// Sign and, for a finite nonzero value, `significand * 2^exponent`.
     fn unpack(self, bits: u64) -> (bool, i32, u64) {
         let field = self.exponent_field(bits) as i32;
@@ -166,6 +193,22 @@ fn round_up(mode: Round, sign: bool, odd: bool, half: bool, sticky: bool) -> boo
     }
 }
 
+/// Right-shifts `value` by `shift > 0`, returning `(quotient, half_bit, sticky_bit)`.
+fn shift_right_sticky(value: u128, shift: u32) -> (u128, bool, bool) {
+    debug_assert!(shift > 0);
+    if shift > 127 {
+        (0, false, value != 0)
+    } else {
+        let dropped = value & ((1u128 << shift) - 1);
+        let half = 1u128 << (shift - 1);
+        (
+            value >> shift,
+            dropped & half != 0,
+            dropped & (half - 1) != 0,
+        )
+    }
+}
+
 /// Rounds `±significand * 2^exponent` into `format` with ARM's flags.
 fn pack(
     format: Format,
@@ -194,16 +237,8 @@ fn pack(
     let shift = unit - exponent;
     let (mut mantissa, half, sticky) = if shift <= 0 {
         (significand << -shift, false, false)
-    } else if shift > 127 {
-        (0, false, true)
     } else {
-        let dropped = significand & ((1 << shift) - 1);
-        let half = 1u128 << (shift - 1);
-        (
-            significand >> shift,
-            dropped & half != 0,
-            dropped & (half - 1) != 0,
-        )
+        shift_right_sticky(significand, shift as u32)
     };
     if round_up(round, sign, mantissa & 1 != 0, half, sticky) {
         mantissa += 1;
@@ -225,18 +260,7 @@ fn pack(
     }
     if field as u64 >= format.exponent_max() {
         *fpsr |= OFC | IXC;
-        let to_infinity = match round {
-            Round::Nearest | Round::Away => true,
-            Round::Plus => !sign,
-            Round::Minus => sign,
-            Round::Zero => false,
-        };
-        return sign_bit
-            | if to_infinity {
-                format.infinity()
-            } else {
-                format.max_finite()
-            };
+        return format.overflow(sign_bit, round);
     }
     sign_bit | (field as u64) << format.fraction | mantissa as u64 & format.fraction_mask()
 }
@@ -393,19 +417,15 @@ fn min_max(
     if let Some(nan) = process_nans(format, &[a, b], fpcr, fpsr) {
         return nan;
     }
-    let key = |bits: u64| {
-        let magnitude = (bits & !format.sign()) as i64;
-        if bits & format.sign() != 0 {
-            -magnitude
-        } else {
-            magnitude
-        }
-    };
     if format.is_zero(a) && format.is_zero(b) {
         // Positive zero is the larger zero.
         return if max { a & b } else { a | b };
     }
-    if (key(a) > key(b)) == max { a } else { b }
+    if (format.order_key(a) > format.order_key(b)) == max {
+        a
+    } else {
+        b
+    }
 }
 
 /// Rounds to an integral value in the same format.
@@ -429,17 +449,7 @@ fn round_integral(
         return bits;
     }
     let shift = -exponent as u32;
-    let (mut integer, half, sticky) = if shift > 63 {
-        (0, false, true)
-    } else {
-        let dropped = significand & ((1 << shift) - 1);
-        let half = 1u64 << (shift - 1);
-        (
-            significand >> shift,
-            dropped & half != 0,
-            dropped & (half - 1) != 0,
-        )
-    };
+    let (mut integer, half, sticky) = shift_right_sticky(significand as u128, shift);
     if round_up(round, sign, integer & 1 != 0, half, sticky) {
         integer += 1;
     }
@@ -448,15 +458,7 @@ fn round_integral(
     }
     // An integer below 2^(fraction + 1) converts back exactly.
     let mut ignored = 0;
-    pack(
-        format,
-        sign,
-        0,
-        integer as u128,
-        Round::Zero,
-        false,
-        &mut ignored,
-    )
+    pack(format, sign, 0, integer, Round::Zero, false, &mut ignored)
 }
 
 pub fn unary(op: FpUnary, a: u64, double: bool, fpcr: u32, fpsr: &mut u32) -> u64 {
@@ -543,15 +545,7 @@ pub fn compare(a: u64, b: u64, double: bool, signaling: bool, fpcr: u32, fpsr: &
         }
         return 0b0011;
     }
-    let key = |bits: u64| {
-        let magnitude = (bits & !format.sign()) as i64;
-        if bits & format.sign() != 0 {
-            -magnitude
-        } else {
-            magnitude
-        }
-    };
-    match key(a).cmp(&key(b)) {
+    match format.order_key(a).cmp(&format.order_key(b)) {
         std::cmp::Ordering::Equal => 0b0110,
         std::cmp::Ordering::Less => 0b1000,
         std::cmp::Ordering::Greater => 0b0010,
@@ -715,14 +709,27 @@ fn recip_table(a: u64) -> u64 {
     ((1 << 19) / (a * 2 + 1)).div_ceil(2)
 }
 
-/// The reciprocal square root estimate: 128..=511 to 256..=511.
-fn rsqrt_table(a: u64) -> u64 {
-    let a = if a < 256 { a * 2 + 1 } else { (a | 1) * 2 };
-    let mut b = 512;
-    while a * (b + 1) * (b + 1) < 1 << 28 {
-        b += 1;
+/// Precomputed reciprocal square root estimate table (`a in 128..=511` -> `256 + entry`).
+const RSQRT_TABLE: [u8; 384] = {
+    let mut table = [0u8; 384];
+    let mut idx = 0usize;
+    while idx < 384 {
+        let a = (idx + 128) as u64;
+        let scaled = if a < 256 { a * 2 + 1 } else { (a | 1) * 2 };
+        let mut b = 512u64;
+        while scaled * (b + 1) * (b + 1) < 1 << 28 {
+            b += 1;
+        }
+        table[idx] = (b.div_ceil(2) - 256) as u8;
+        idx += 1;
     }
-    b.div_ceil(2)
+    table
+};
+
+/// The reciprocal square root estimate: 128..=511 to 256..=511.
+#[inline]
+fn rsqrt_table(a: u64) -> u64 {
+    256 + RSQRT_TABLE[(a - 128) as usize] as u64
 }
 
 /// URECPE on one 32-bit lane.
@@ -764,18 +771,7 @@ pub fn recip_estimate(bits: u64, double: bool, fpcr: u32, fpsr: &mut u32) -> u64
     if exponent == 0 && fraction >> 50 == 0 {
         // Below a quarter of the smallest normal: the reciprocal overflows.
         *fpsr |= OFC | IXC;
-        let to_infinity = match mode(fpcr) {
-            Round::Plus => sign == 0,
-            Round::Minus => sign != 0,
-            Round::Zero => false,
-            _ => true,
-        };
-        return sign
-            | if to_infinity {
-                format.infinity()
-            } else {
-                format.max_finite()
-            };
+        return format.overflow(sign, mode(fpcr));
     }
     let top = format.exponent_max() as i64 - 2;
     if fpcr & FPCR_FZ != 0 && exponent >= top {
@@ -824,11 +820,9 @@ pub fn rsqrt_estimate(bits: u64, double: bool, fpcr: u32, fpsr: &mut u32) -> u64
     let mut exponent = format.exponent_field(bits) as i64;
     let mut fraction = (bits & format.fraction_mask()) << (52 - format.fraction);
     if exponent == 0 {
-        while fraction >> 51 == 0 {
-            fraction <<= 1;
-            exponent -= 1;
-        }
-        fraction = fraction << 1 & ((1 << 52) - 1);
+        let shift = fraction.leading_zeros() - 12;
+        exponent -= shift as i64;
+        fraction = (fraction << (shift + 1)) & ((1 << 52) - 1);
     }
     let scaled = if exponent & 1 == 0 {
         256 | fraction >> 44
@@ -854,28 +848,29 @@ pub fn recip_exponent(bits: u64, double: bool, fpcr: u32, fpsr: &mut u32) -> u64
     bits & format.sign() | exponent << format.fraction
 }
 
-/// Converts to a fixed-point integer of `width` bits with `fbits` fraction
-/// bits, saturating. `round` of `None` selects the FPCR mode.
-#[allow(clippy::too_many_arguments)]
-pub fn to_fixed(
-    bits: u64,
-    double: bool,
-    signed: bool,
-    round: Option<Round>,
-    fbits: u32,
-    width: u32,
-    fpcr: u32,
-    fpsr: &mut u32,
-) -> u64 {
-    let format = Format::of(double);
+/// Target integer format and rounding for [`to_fixed`].
+#[derive(Clone, Copy)]
+pub struct FixedSpec {
+    pub double: bool,
+    pub signed: bool,
+    /// `None` selects the FPCR rounding mode.
+    pub round: Option<Round>,
+    pub fbits: u32,
+    pub width: u32,
+}
+
+/// Converts to a fixed-point integer of `spec.width` bits with `spec.fbits`
+/// fraction bits, saturating.
+pub fn to_fixed(bits: u64, spec: FixedSpec, fpcr: u32, fpsr: &mut u32) -> u64 {
+    let format = Format::of(spec.double);
     if format.is_nan(bits) {
         *fpsr |= IOC;
         return 0;
     }
     let bits = flush_input(format, bits, fpcr, fpsr);
-    let mask = u64::MAX >> (64 - width);
-    let (min, max) = if signed {
-        (1u64 << (width - 1), mask >> 1)
+    let mask = u64::MAX >> (64 - spec.width);
+    let (min, max) = if spec.signed {
+        (1u64 << (spec.width - 1), mask >> 1)
     } else {
         (0, mask)
     };
@@ -889,7 +884,7 @@ pub fn to_fixed(
         return 0;
     }
     let (_, exponent, significand) = format.unpack(bits);
-    let exponent = exponent + fbits as i32;
+    let exponent = exponent + spec.fbits as i32;
     if exponent > 64 {
         *fpsr |= IOC;
         return saturated;
@@ -897,19 +892,10 @@ pub fn to_fixed(
     let significand = significand as u128;
     let (mut integer, half, sticky) = if exponent >= 0 {
         (significand << exponent, false, false)
-    } else if exponent < -127 {
-        (0, false, true)
     } else {
-        let shift = -exponent as u32;
-        let dropped = significand & ((1 << shift) - 1);
-        let half = 1u128 << (shift - 1);
-        (
-            significand >> shift,
-            dropped & half != 0,
-            dropped & (half - 1) != 0,
-        )
+        shift_right_sticky(significand, -exponent as u32)
     };
-    let round = round.unwrap_or_else(|| mode(fpcr));
+    let round = spec.round.unwrap_or_else(|| mode(fpcr));
     if round_up(round, negative, integer & 1 != 0, half, sticky) {
         integer += 1;
     }
@@ -1194,10 +1180,14 @@ mod tests {
     fn integer_conversions_saturate() {
         let to = |value: f64, signed, round, width| {
             let mut fpsr = 0;
-            (
-                to_fixed(d(value), true, signed, Some(round), 0, width, 0, &mut fpsr),
-                fpsr,
-            )
+            let spec = FixedSpec {
+                double: true,
+                signed,
+                round: Some(round),
+                fbits: 0,
+                width,
+            };
+            (to_fixed(d(value), spec, 0, &mut fpsr), fpsr)
         };
         assert_eq!(to(2.9, true, Round::Zero, 64), (2, IXC));
         assert_eq!(to(-2.9, true, Round::Zero, 64), ((-2i64) as u64, IXC));
@@ -1213,7 +1203,21 @@ mod tests {
         assert_eq!(to(f64::NAN, true, Round::Zero, 64), (0, IOC));
         let mut fpsr = 0;
         // Fixed point: 1.75 with two fraction bits is 7.
-        assert_eq!(to_fixed(d(1.75), true, true, None, 2, 32, 0, &mut fpsr), 7);
+        assert_eq!(
+            to_fixed(
+                d(1.75),
+                FixedSpec {
+                    double: true,
+                    signed: true,
+                    round: None,
+                    fbits: 2,
+                    width: 32,
+                },
+                0,
+                &mut fpsr,
+            ),
+            7
+        );
     }
 
     #[test]
@@ -1302,20 +1306,24 @@ mod tests {
 
         // to_fixed saturation and NaN handling (signed & unsigned).
         fpsr = 0;
-        assert_eq!(
-            to_fixed(d(f64::NAN), true, true, None, 4, 32, RZ, &mut fpsr),
-            0
-        );
+        let fspec = |signed, fbits| FixedSpec {
+            double: true,
+            signed,
+            round: None,
+            fbits,
+            width: 32,
+        };
+        assert_eq!(to_fixed(d(f64::NAN), fspec(true, 4), RZ, &mut fpsr), 0);
         assert_ne!(fpsr & IOC, 0);
         fpsr = 0;
         assert_eq!(
-            to_fixed(d(f64::INFINITY), true, false, None, 4, 32, RZ, &mut fpsr),
+            to_fixed(d(f64::INFINITY), fspec(false, 4), RZ, &mut fpsr),
             u32::MAX as u64
         );
         assert_ne!(fpsr & IOC, 0);
         fpsr = 0;
         assert_eq!(
-            to_fixed(d(-1.5), true, true, None, 2, 32, RZ, &mut fpsr),
+            to_fixed(d(-1.5), fspec(true, 2), RZ, &mut fpsr),
             ((-6i32) as u32) as u64
         );
         assert_eq!(fpsr, 0);

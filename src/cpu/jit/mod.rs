@@ -2035,21 +2035,9 @@ pub(super) unsafe extern "C" fn jit_dc_zva_slow(
         };
         let before_code = cpu.ram.code_epoch();
         let before_l1 = cpu.jit.l1.epoch();
-        if let Err(fault) = cpu
-            .probe_write_ram_block(board, aligned, 64, u)
-            .map_err(map_abort)
-        {
+        if let Err(fault) = cpu.zero_ram_block(board, aligned, 64, u).map_err(map_abort) {
             cpu.pending_fault = Some(fault);
             return STATUS_FAULT;
-        }
-        for offset in (0..64u64).step_by(16) {
-            if let Err(fault) = cpu
-                .store(board, aligned + offset, 16, 0, u)
-                .map_err(map_abort)
-            {
-                cpu.pending_fault = Some(fault);
-                return STATUS_FAULT;
-            }
         }
         if cpu.ram.code_epoch() != before_code || cpu.jit.l1.epoch() != before_l1 {
             STATUS_SMC
@@ -2443,11 +2431,13 @@ pub(super) unsafe extern "C" fn jit_fp_cvt_slow(cpu: *mut Cpu, packed: u64, val:
                 let bits = if arg1 != 0 { 64 } else { 32 };
                 fp::to_fixed(
                     val,
-                    arg2 != 0,
-                    arg3 != 0,
-                    Some(Round::Zero),
-                    0,
-                    bits,
+                    fp::FixedSpec {
+                        double: arg2 != 0,
+                        signed: arg3 != 0,
+                        round: Some(Round::Zero),
+                        fbits: 0,
+                        width: bits,
+                    },
                     cpu.fpcr,
                     &mut fpsr,
                 )
