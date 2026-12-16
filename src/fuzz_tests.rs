@@ -12,6 +12,7 @@
 //! `ARMEMU_FUZZ_SCALE` (via `tools/fuzz`) for long-running campaigns.
 
 use crate::board::{Board, RAM_BASE, Topology};
+use crate::cli::parse;
 use crate::cpu::decode::key;
 use crate::cpu::decode::{Insn, decode};
 use crate::dev::VirtioDev;
@@ -25,7 +26,6 @@ use crate::dev::virtio_net::{NetBackend, VirtioNet};
 use crate::dev::virtio_rng::VirtioRng;
 use crate::fdt;
 use crate::loader;
-use crate::parse;
 use crate::ram::Ram;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
