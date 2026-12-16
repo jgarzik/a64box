@@ -38,7 +38,7 @@ under mixed load for months.
 ## Quick start
 
 Install Rust 1.96 or newer (or download a verified tarball from GitHub
-Releases), then build and boot an uncompressed arm64 `Image` with an
+Releases), then build and boot an arm64 `Image` with an
 initramfs:
 
 ```bash

@@ -84,6 +84,6 @@ fn rejects_bad_invocations() {
     assert!(
         String::from_utf8(output.stderr)
             .unwrap()
-            .contains("uncompressed arm64 Linux Image")
+            .contains("expected an arm64 Linux Image")
     );
 }

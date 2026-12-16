@@ -202,6 +202,13 @@ unsafe fn crc32c_hw(value: u32, data: u64, bytes: u32) -> u32 {
     }
 }
 
+/// The CRC-32 (IEEE 802.3) that gzip trailers use.
+pub fn crc32(data: &[u8]) -> u32 {
+    !data
+        .iter()
+        .fold(!0, |value, &byte| crc_sw(value, byte as u64, 1, false))
+}
+
 fn crc_sw(mut value: u32, data: u64, bytes: u32, castagnoli: bool) -> u32 {
     let table = if castagnoli {
         &CRC32C_TABLE

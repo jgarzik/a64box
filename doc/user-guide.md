@@ -20,7 +20,7 @@ armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB|N[M|G]]
 
 | Option | Meaning |
 |---|---|
-| `-kernel FILE` | Uncompressed arm64 Linux `Image`. Required. |
+| `-kernel FILE` | arm64 Linux `Image`: raw, gzip or gzip EFI zboot. Required. |
 | `-initrd FILE` | Initial ramdisk. |
 | `-append TEXT` | Kernel command line. Default `console=ttyAMA0`. |
 | `-m SIZE` | Guest RAM, 128 MiB–64 GiB (`2048`, `2048M`, `4G`, `size=4G`). Default 2048 MiB. |
@@ -107,9 +107,9 @@ armemu -kernel Image -initrd initrd \
 
 ## Boot files
 
-The kernel must be a little-endian, 4 KiB-page arm64 `Image`. A compressed
-`vmlinuz` or an EFI zboot image fails with
-`expected an uncompressed arm64 Linux Image`; decompress it first.
+The kernel must be a little-endian, 4 KiB-page arm64 `Image`. armemu unpacks
+a gzip `vmlinuz` and a gzip EFI zboot image itself. Unpack other forms first, such as a
+zstd zboot image or the PE wrapper around Ubuntu's `vmlinuz`.
 
 `tools/ubuntu` extracts both files from the Ubuntu Server 26.04.1 arm64
 live ISO after verifying its checksum. It needs `xorriso`, `zstd` and
