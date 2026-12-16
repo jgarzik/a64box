@@ -1136,7 +1136,7 @@ impl Cpu {
             (((target.meta.phys_addr >> 2) ^ (target.meta.phys_addr >> 14)) as usize)
                 & (jit::T1_HITS_SLOTS - 1),
         );
-        let Some((code, tramp_relocs, promotable)) = self.jit.t1_compiler().compile_block_meta(
+        let Some(compiled) = self.jit.t1_compiler().compile_block_meta(
             target.insns,
             target.start_idx,
             target.meta.flags,
@@ -1145,6 +1145,8 @@ impl Cpu {
         ) else {
             return JitLookup::Unlifted;
         };
+        let (code, tramp_relocs, promotable) =
+            (compiled.code, compiled.tramp_relocs, compiled.promotable);
         board.jit.record_compile_ns(t0.elapsed().as_nanos() as u64);
         if !target.meta.is_coherent(&self.ram) {
             return JitLookup::Cold;

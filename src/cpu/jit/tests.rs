@@ -3368,10 +3368,10 @@ fn wx_arena_pc_relative_trampolines_patch_in_both_halves_and_protect_tramp_page(
     page[2] = decode(0xd65f_03c0); // ret
     let mut t1 = t1::T1Compiler::default();
     let (rel_len, rel_count) = {
-        let (code, relocs, _) = t1
+        let compiled = t1
             .compile_block_meta(&page, 0, 0, tramp, None)
             .expect("T1 must compile load/store/ret");
-        (code.len(), relocs.len())
+        (compiled.code.len(), compiled.tramp_relocs.len())
     };
     let mut indirect_tramp = tramp;
     indirect_tramp.arena_rx_base = 0;
@@ -3404,11 +3404,11 @@ fn wx_arena_pc_relative_trampolines_patch_in_both_halves_and_protect_tramp_page(
     let pe = board.ram.page_epoch(pfn);
     let ic = board.ram.ic_all_epoch();
     let small_tramp = small_jit.t1_trampolines();
-    let (code, relocs, _) = t1
+    let compiled = t1
         .compile_block_meta(&page, 0, 0, small_tramp, None)
         .unwrap();
-    let code_vec = code.to_vec();
-    let relocs_vec = relocs.to_vec();
+    let code_vec = compiled.code.to_vec();
+    let relocs_vec = compiled.tramp_relocs.to_vec();
     // Publish repeatedly until the arena flips into half 1 (reclaims >= 1).
     let mut f_half0 = None;
     let mut f_half1 = None;
