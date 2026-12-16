@@ -1,6 +1,6 @@
 //! Direct Linux boot: places the kernel, initramfs and device tree in RAM.
 
-use crate::board::{RAM_BASE, Topology};
+use crate::board::{RAM_BASE, ROM_SIZE, Topology};
 use crate::cpu::crc32;
 use crate::io_uring::IoRing;
 use crate::ram::Ram;
@@ -177,6 +177,26 @@ pub fn fill_random(buf: &mut [u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Puts firmware in ROM and the device tree at the start of RAM, where
+/// firmware for QEMU's `virt` machine looks for it.
+pub fn load_firmware(
+    ram: &Ram,
+    firmware: &Path,
+    topology: &Topology,
+) -> Result<(), Box<dyn Error>> {
+    let name = firmware.display();
+    let image = std::fs::read(firmware).map_err(|error| format!("{name}: {error}"))?;
+    ram.load_rom(&image)
+        .ok_or_else(|| format!("{name}: larger than a {} MiB flash bank", ROM_SIZE >> 20))?;
+
+    let mut seed = [0; SEED];
+    fill_random(&mut seed)?;
+    let tree = crate::fdt::build(ram.len(), None, "", &seed, topology)?;
+    ram.write_bytes(RAM_BASE, &tree)
+        .ok_or("device tree exceeds guest RAM")?;
+    Ok(())
+}
+
 /// Loads the boot files and returns the entry point and tree address.
 pub fn load(
     ram: &Ram,
@@ -245,6 +265,7 @@ mod tests {
         vcpus: 2,
         gic: Version::V2,
         virtio: 1,
+        firmware: false,
     };
 
     fn header(offset: u64, size: u64, flags: u64) -> [u8; 64] {

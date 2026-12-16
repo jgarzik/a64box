@@ -6,8 +6,6 @@ methodology live in [benchmark.md](benchmark.md).
 
 ## Guest boot and hardware expansion
 
-- **UEFI.** Add UEFI firmware boot (`pflash`) so untouched cloud images, BSDs,
-  and U-Boot boot directly without extracting `-kernel`/`-initrd`.
 - **Page granules.** Add the 16 KiB and 64 KiB translation granules.
 
 ## Guest debugging

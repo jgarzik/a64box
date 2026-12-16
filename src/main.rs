@@ -13,13 +13,14 @@ mod io_uring;
 mod loader;
 mod ram;
 
-use board::{Board, Devices, RAM_BASE, Topology};
-use cli::{Action, Config, Drive, DriveFormat, NetdevSpec, Transport};
+use board::{Board, Devices, RAM_BASE, ROM_BASE, ROM_SIZE, Topology};
+use cli::{Action, Boot, Config, Drive, DriveFormat, NetdevSpec, Transport};
 use cpu::Stop;
 use dev::{
     VirtioDev,
     net_tap::TapBackend,
     net_user::UserNet,
+    pflash::Pflash,
     virtio::VirtioBlock,
     virtio_net::{NetBackend, VirtioNet},
     virtio_rng::VirtioRng,
@@ -59,6 +60,27 @@ fn open_drive(drive: &Drive) -> Result<VirtioBlock, Box<dyn Error>> {
             Ok(VirtioBlock::from_backend(Box::new(disk), drive.read_only))
         }
     }
+}
+
+/// The flash bank for firmware variables, when the machine has firmware.
+fn open_flash(boot: &Boot) -> Result<Option<Pflash>, Box<dyn Error>> {
+    let drive = match boot {
+        Boot::Kernel { .. } => return Ok(None),
+        Boot::Firmware {
+            variables: None, ..
+        } => return Ok(Some(Pflash::blank())),
+        Boot::Firmware {
+            variables: Some(drive),
+            ..
+        } => drive,
+    };
+    let flash = std::fs::File::options()
+        .read(true)
+        .write(!drive.read_only)
+        .open(&drive.path)
+        .and_then(|file| Pflash::open(file, drive.read_only))
+        .map_err(|error| format!("{}: {error}", drive.path.display()))?;
+    Ok(Some(flash))
 }
 
 fn open_devices(config: &Config) -> Result<Devices, Box<dyn Error>> {
@@ -108,26 +130,41 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
     let quit_flag = Arc::clone(&initial_console.quit);
     let mut console_input = Some(initial_console.input);
 
+    let mut flash = open_flash(&config.boot)?;
+    let rom_size = match &config.boot {
+        Boot::Kernel { .. } => 0,
+        Boot::Firmware { .. } => ROM_SIZE as usize,
+    };
+
     loop {
-        let ram = Arc::new(ram::Ram::new(RAM_BASE, (config.mib << 20) as usize)?);
+        let ram_size = (config.mib << 20) as usize;
+        let ram = ram::Ram::with_rom(RAM_BASE, ram_size, ROM_BASE, rom_size)?;
+        let ram = Arc::new(ram);
         let accelerators = if config.kvm {
             cpu::kvm::create(ram.clone(), config.smp)
                 .map_err(|e| format!("KVM initialization (/dev/kvm): {e}"))?
         } else {
             Vec::new()
         };
-        let devices = open_devices(&config)?;
-        let (entry, tree) = loader::load(
-            &ram,
-            &config.kernel,
-            config.initrd.as_deref(),
-            &config.cmdline,
-            &Topology {
-                vcpus: config.smp,
-                gic: config.gic,
-                virtio: devices.mmio.len(),
-            },
-        )?;
+        let mut devices = open_devices(&config)?;
+        devices.flash = flash.take();
+        let topology = Topology {
+            vcpus: config.smp,
+            gic: config.gic,
+            virtio: devices.mmio.len(),
+            firmware: devices.flash.is_some(),
+        };
+        let (entry, tree) = match &config.boot {
+            Boot::Kernel {
+                kernel,
+                initrd,
+                cmdline,
+            } => loader::load(&ram, kernel, initrd.as_deref(), cmdline, &topology)?,
+            Boot::Firmware { code, .. } => {
+                loader::load_firmware(&ram, code, &topology)?;
+                (ROM_BASE, 0)
+            }
+        };
         let board = Arc::new(Board::with_devices(
             Arc::clone(&ram),
             config.gic,
@@ -145,6 +182,10 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
             cpu::run_machine(&board, entry, tree, config.cpu, stats, accelerators);
         board.poll();
         console_input = board.detach_console_input();
+        flash = board.detach_flash();
+        if let Some(flash) = &mut flash {
+            flash.reset();
+        }
         *wake_board.lock().unwrap() = Weak::new();
         // Drop `board` (joining I/O workers, flushing QCOW2, closing hostfwd sockets)
         // before deciding whether to reboot.

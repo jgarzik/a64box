@@ -4,6 +4,7 @@ pub mod gic;
 pub mod net_tap;
 pub mod net_user;
 pub mod pci;
+pub mod pflash;
 pub mod pl011;
 pub mod pl031;
 pub mod qcow2;

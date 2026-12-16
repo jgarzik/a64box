@@ -4,20 +4,21 @@
 //! 2. VirtIO-MMIO rings & descriptors (`blk`, `net`, `rng`)
 //! 3. QCOW2 v2/v3 parser, L1/L2/refcount walker, and compressed cluster decoder
 //! 4. `UserNet` Ethernet/ARP/IPv4/ICMP/DHCP/DNS/UDP/TCP parser
-//! 5. Platform MMIO (`GICv2`, `GICv3`, `PL011`, `PL031`, `Board` bus)
+//! 5. Platform MMIO (`GICv2`, `GICv3`, `PL011`, `PL031`, flash, `Board` bus)
 //! 6. Linux Image loader, FDT builder, and CLI argument parser
 //!
 //! Runs deterministically in CI under `cargo test` (with overflow checks in
 //! debug mode and optimized in release). Set `ARMEMU_FUZZ_SEED` and
 //! `ARMEMU_FUZZ_SCALE` (via `tools/fuzz`) for long-running campaigns.
 
-use crate::board::{Board, RAM_BASE, Topology};
+use crate::board::{Board, Devices, FLASH_BASE, FLASH_SIZE, RAM_BASE, Topology};
 use crate::cli::parse;
 use crate::cpu::decode::key;
 use crate::cpu::decode::{Insn, decode};
 use crate::dev::VirtioDev;
 use crate::dev::gic::{Gic, Version};
 use crate::dev::net_user::UserNet;
+use crate::dev::pflash::Pflash;
 use crate::dev::pl011::Pl011;
 use crate::dev::pl031::Pl031;
 use crate::dev::qcow2::Qcow2Disk;
@@ -384,7 +385,11 @@ fn fuzz_platform_mmio() {
     let mut rng = Rng::from_env(5);
     let iters = 10_000 * fuzz_scale();
     let ram = Arc::new(Ram::new(RAM_BASE, 1 << 20).unwrap());
-    let board = Board::new(ram, 4, None);
+    let devices = Devices {
+        flash: Some(Pflash::blank()),
+        ..Devices::default()
+    };
+    let board = Board::with_devices(ram, Version::V2, 4, devices);
     let mut gics = [Version::V2, Version::V3].map(|version| Gic::new(version, 4));
     let mut uart = Pl011::default();
     let mut rtc = Pl031::default();
@@ -414,6 +419,19 @@ fn fuzz_platform_mmio() {
         let r_off = (rng.next_u64() & 0xfff) & !3;
         let _ = rtc.read(r_off, 1_000_000);
         rtc.write(r_off, val, 1_000_000);
+
+        // Flash commands mean something only in sequence, so mostly send those.
+        let commands = [
+            0x10, 0x20, 0x40, 0x50, 0x60, 0x70, 0x90, 0x98, 0xd0, 0xe8, 0xff,
+        ];
+        let command = match rng.range(4) {
+            0 => val,
+            1 => rng.range(8) as u64,
+            _ => commands[rng.range(commands.len())] * 0x1_0001,
+        };
+        let f_addr = FLASH_BASE + rng.next_u64() % (FLASH_SIZE + 8) - 4;
+        let _ = board.read(vcpu, f_addr, size.min(4));
+        let _ = board.write(vcpu, f_addr, size.min(4), command);
 
         // Full board MMIO bus fuzzing across all device regions & unmapped gaps
         let base = match rng.range(6) {
@@ -490,6 +508,7 @@ fn fuzz_loader_fdt_and_cli() {
         vcpus: 1,
         gic: Version::V2,
         virtio: 1,
+        firmware: false,
     };
 
     // 1. Mutated Linux arm64 Image headers into loader::load
@@ -520,7 +539,12 @@ fn fuzz_loader_fdt_and_cli() {
         (Version::V3, 64),
     ] {
         for virtio in [0, 1, 8, 32] {
-            machine = Topology { vcpus, gic, virtio };
+            machine = Topology {
+                vcpus,
+                gic,
+                virtio,
+                firmware: virtio % 2 == 0,
+            };
             let dtb = fdt::build(64 << 20, None, "console=ttyAMA0", &seed, &machine).unwrap();
             assert!(dtb.len() >= 40);
             assert_eq!(&dtb[0..4], &0xd00d_feed_u32.to_be_bytes());

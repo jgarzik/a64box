@@ -293,7 +293,7 @@ impl Cpu {
     pub fn new(ram: Arc<Ram>, pc: u64, x0: u64) -> Self {
         let mut x = [0; 31];
         x[0] = x0;
-        let ram_pages = (ram.len() as usize).div_ceil(4096);
+        let ram_pages = ram.pages();
         let ram_code_epoch = ram.code_epoch_ptr();
         let excl_active_vcpus = ram.excl_active_vcpus_ptr();
         Self {

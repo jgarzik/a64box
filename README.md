@@ -15,6 +15,7 @@ x86-64-v3 instruction, CPU feature, and Linux kernel facility directly:
   ordering, and `cortex-a57` / `neoverse-n1` CPU profiles.
 - Modern VirtIO block (`raw` and R/W `qcow2`), network (rootless `user` NAT
   and `tap`), and RNG devices backed by Linux `io_uring`.
+- Boots a kernel directly, or an unmodified cloud image through UEFI firmware.
 - Drop-in QEMU `virt` command-line compatibility.
 
 The yardstick is an unmodified Ubuntu AArch64 server running PostgreSQL

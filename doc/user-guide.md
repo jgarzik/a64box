@@ -6,7 +6,9 @@ How to boot a guest with armemu. For installation and host setup, see the
 ## Synopsis
 
 ```bash
-armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB|N[M|G]]
+armemu -kernel Image [-initrd initrd] [-append CMDLINE] | -bios FILE
+       [-drive if=pflash,file=FILE,format=raw[,unit=0|1][,readonly=on]]
+       [-m MiB|N[M|G]]
        [-drive file=FILE[,format=raw|qcow2][,if=virtio|none][,id=ID][,readonly=on]]
        [-netdev user,id=ID[,hostfwd=tcp|udp:[ADDR]:HPORT-[GADDR]:GPORT]
         | tap,id=ID,ifname=IF|fd=N]
@@ -21,7 +23,8 @@ armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB|N[M|G]]
 
 | Option | Meaning |
 |---|---|
-| `-kernel FILE` | arm64 Linux `Image`: raw, gzip or gzip EFI zboot. Required. |
+| `-kernel FILE` | arm64 Linux `Image`: raw, gzip or gzip EFI zboot. Required without firmware. |
+| `-bios FILE` | Firmware to boot instead of a kernel. See [UEFI firmware](#uefi-firmware). |
 | `-initrd FILE` | Initial ramdisk. |
 | `-append TEXT` | Kernel command line. Default `console=ttyAMA0`. |
 | `-m SIZE` | Guest RAM, 128 MiB–64 GiB (`2048`, `2048M`, `4G`, `size=4G`). Default 2048 MiB. |
@@ -67,6 +70,7 @@ root resets, `kvm_fallback` counts exits requesting interpretation, and
 | Console | PL011 at `ttyAMA0` |
 | Clock | PL031 real-time clock that follows host time |
 | PCI | One PCI Express root bus with 31 device slots, MSI-X and INTx |
+| Firmware | 64 MiB of ROM and a 64 MiB flash bank for variables, with `-bios` or `if=pflash` |
 | Storage | Multi-drive VirtIO block devices over MMIO or PCI (`raw` and R/W `qcow2` v2/v3 with zlib compression and backing CoW, via `io_uring`) |
 | Network | VirtIO-net over MMIO or PCI via `io_uring`, with rootless `-netdev user` (ARP/IPv4/ICMP/DHCP/DNS/TCP+UDP NAT, WScale, `CSUM`/`TSO4`, `hostfwd`) or Linux `-netdev tap` |
 | Entropy | VirtIO-RNG (`/dev/hwrng`) via `-device virtio-rng-pci` or `virtio-rng-device` |
@@ -101,6 +105,7 @@ accepts:
 | `if=none,id=ID` | Declare only; attach with `-device virtio-blk-pci,drive=ID` or `virtio-blk-device`. |
 | `readonly=on` | Open the image read-only and tell the guest. |
 | `media=cdrom` | Same as `readonly=on`. |
+| `if=pflash` | Firmware code or variables. See [UEFI firmware](#uefi-firmware). |
 
 The guest sees drives as `/dev/vda`, `/dev/vdb`, etc. Block I/O runs on an
 off-CPU worker thread backed by Linux `io_uring` (with automatic POSIX
@@ -122,6 +127,30 @@ armemu -kernel Image -initrd initrd \
   offloads, and `hostfwd=tcp|udp:[hostaddr]:hostport-[guestaddr]:guestport`.
 - `tap,id=ID,ifname=tap0` (or `fd=N`): attaches to a pre-configured Linux
   TAP interface (`IFF_TAP | IFF_NO_PI`) driven by `io_uring`.
+
+## UEFI firmware
+
+Firmware finds the boot loader on the disk, so an unmodified cloud image boots
+without extracting its kernel. On Ubuntu and Debian the `qemu-efi-aarch64`
+package has the firmware. Keep a copy of the variables for each guest:
+
+```bash
+cp /usr/share/AAVMF/AAVMF_VARS.fd vars.fd
+armemu -m 4096 -smp 4 \
+    -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
+    -drive if=pflash,format=raw,file=vars.fd \
+    -drive if=none,id=d0,format=qcow2,file=cloudimg-arm64.img \
+    -device virtio-blk-pci,drive=d0 \
+    -netdev user,id=n0 -device virtio-net-pci,netdev=n0
+```
+
+The first `if=pflash` drive, or `unit=0`, is the firmware code. The guest can
+never change it, with or without `readonly=on`. The second, or `unit=1`, holds
+the variables and must be exactly 64 MiB. `-bios FILE` is another way to give
+the code. Without a variables image, they last until armemu exits.
+
+Firmware gets a device tree but no ACPI tables, and excludes `-kernel`,
+`-initrd` and `-append`.
 
 ## Boot files
 
@@ -170,7 +199,7 @@ unchanged. A guest `poweroff -f` also ends the process.
 
 ## Limitations
 
-- Direct-kernel boot only (no UEFI yet).
+- Firmware gets no ACPI tables, so guests that need them do not boot.
 - PCI has no bridges, hot plug or expansion ROMs, and only VirtIO devices.
 
 The [roadmap](roadmap.md) tracks each of these.

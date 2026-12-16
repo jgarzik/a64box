@@ -1243,8 +1243,8 @@ impl Cpu {
         }
     }
 
-    /// Resolves `va` to a host pointer for RAM, or a physical address for
-    /// anything else, filling the TLB on the way.
+    /// Resolves `va` to a host pointer for RAM and for reads of ROM, or a
+    /// physical address for anything else, filling the TLB on the way.
     #[cold]
     pub(super) fn resolve(
         &mut self,
@@ -1258,7 +1258,11 @@ impl Cpu {
             .walk_mapping(|pa| self.ram.read_u64(pa), va, access, user)
             .map_err(|code| Self::abort(va, code, access))?;
         self.tlb.counts.misses += 1;
-        Ok(match self.ram.page_ptr(mapping.pa) {
+        let page = match access {
+            Access::Write => self.ram.page_ptr(mapping.pa),
+            _ => self.ram.readable_page_ptr(mapping.pa),
+        };
+        Ok(match page {
             Some(page) => {
                 let pfn = self.ram.pfn_of_host_ptr(page);
                 // If this is the first global (`nG=0`) low-half translation since
@@ -2458,7 +2462,7 @@ mod tests {
             1,
             crate::board::Devices {
                 mmio: vec![crate::dev::VirtioDev::Rng(Default::default())],
-                pci: Vec::new(),
+                ..Default::default()
             },
         );
         let mut cpu = Cpu::new(ram, 0x4000_0000, 0);

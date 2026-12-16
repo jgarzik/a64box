@@ -35,7 +35,7 @@ install -m 755 target/release/armemu /usr/local/bin/
 ## Resource use
 
 - **Memory.** Guest RAM is one private anonymous mapping of the `-m` size,
-  populated on first touch. Budget the full size plus bounded emulator
+  populated on first touch. Firmware adds up to 128 MiB. Budget the full size plus bounded emulator
   caches: up to ~40 MiB per vCPU lazily allocated for the decode cache,
   software TLB and `JitL1`, plus a bounded dual-mapped ping-pong W^X JIT code
   cache (384 MiB, demand-paged and automatically reclaimed across quiescent
@@ -47,8 +47,8 @@ install -m 755 target/release/armemu /usr/local/bin/
   attached VirtIO block or network device runs one dedicated `io_uring`
   worker thread (`armemu-blk` / `armemu-net`), and one thread reads stdin
   via `io_uring`.
-- **Files.** The kernel and initramfs are read once at start and closed.
-  Writable `-drive` images and `ARMEMU_STATS` logs are the only files
+- **Files.** The kernel, initramfs and firmware code are read at each guest
+  boot and closed. Writable `-drive` images and `ARMEMU_STATS` logs are the only files
   armemu writes.
 - **Entropy.** Each launch reads 40 bytes from Linux `getrandom(2)`.
 

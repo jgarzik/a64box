@@ -7,7 +7,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 pub const VERSION: &str = concat!("armemu ", env!("CARGO_PKG_VERSION"));
-pub const USAGE: &str = "armemu -kernel Image [-initrd FILE] [-append CMDLINE] [-m MiB|N[M|G]] \
+pub const USAGE: &str = "armemu -kernel Image [-initrd FILE] [-append CMDLINE] | -bios FILE \
+[-drive if=pflash,file=FILE,format=raw[,unit=0|1][,readonly=on]] [-m MiB|N[M|G]] \
 [-drive file=FILE,format=raw|qcow2,if=virtio|none[,id=ID][,readonly=on]] \
 [-netdev user,id=ID[,hostfwd=tcp|udp::H-:G] | tap,id=ID,ifname=NAME|fd=N] \
 [-device virtio-blk-pci|virtio-blk-device,drive=ID | virtio-net-pci|virtio-net-device,netdev=ID[,mac=..] \
@@ -48,13 +49,26 @@ pub struct NetDeviceSpec {
     pub transport: Transport,
 }
 
+/// What the boot CPU runs first.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Boot {
+    Kernel {
+        kernel: PathBuf,
+        initrd: Option<PathBuf>,
+        cmdline: String,
+    },
+    Firmware {
+        code: PathBuf,
+        /// The flash image for variables. They do not persist without one.
+        variables: Option<Drive>,
+    },
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Config {
     pub kvm: bool,
     pub no_reboot: bool,
-    pub kernel: PathBuf,
-    pub initrd: Option<PathBuf>,
-    pub cmdline: String,
+    pub boot: Boot,
     pub mib: u64,
     pub smp: usize,
     pub gic: gic::Version,
@@ -231,7 +245,7 @@ pub enum DriveFormat {
     Qcow2,
 }
 
-/// A disk image attached to a VirtIO block device.
+/// An image of a disk, or of a flash bank.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Drive {
     pub path: PathBuf,
@@ -242,33 +256,52 @@ pub struct Drive {
     pub transport: Transport,
 }
 
-/// Parses a QEMU `-drive` option list.
-fn parse_drive(text: &str) -> Result<Drive, String> {
+/// Which flash bank an `if=pflash` drive fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bank {
+    /// The first free one, as without `unit=`.
+    Next,
+    Unit(usize),
+}
+
+/// Parses a QEMU `-drive` option list. Flash images also name their bank.
+fn parse_drive(text: &str) -> Result<(Drive, Option<Bank>), String> {
     let mut path = None;
     let mut format = DriveFormat::Raw;
     let (mut read_only, mut detached, mut id) = (false, false, String::new());
+    let (mut pflash, mut unit) = (false, Bank::Next);
     for item in text.split(',') {
         match item.split_once('=') {
             Some(("file", value)) if !value.is_empty() => path = Some(PathBuf::from(value)),
             Some(("format", "raw")) => format = DriveFormat::Raw,
             Some(("format", "qcow2")) => format = DriveFormat::Qcow2,
-            Some(("if", "virtio")) => detached = false,
+            Some(("if", "virtio")) => (detached, pflash) = (false, false),
+            Some(("if", "pflash")) => (detached, pflash) = (false, true),
+            Some(("unit", "0")) => unit = Bank::Unit(0),
+            Some(("unit", "1")) => unit = Bank::Unit(1),
             Some(("media", "disk")) => (),
             Some(("readonly", "off")) => read_only = false,
             Some(("readonly", "on")) | Some(("media", "cdrom")) => read_only = true,
-            Some(("if", "none")) => detached = true,
+            Some(("if", "none")) => (detached, pflash) = (true, false),
             Some(("id", value)) => id = value.to_owned(),
             _ => return Err(format!("unsupported drive option {item:?}")),
         }
     }
     let path = path.ok_or("a drive needs file=FILE")?;
-    Ok(Drive {
+    if pflash && format != DriveFormat::Raw {
+        return Err("a flash image must have format=raw".into());
+    }
+    if !pflash && unit != Bank::Next {
+        return Err("unit= needs if=pflash".into());
+    }
+    let drive = Drive {
         path,
         format,
         read_only,
         detached: detached.then_some(id),
         transport: Transport::Mmio,
-    })
+    };
+    Ok((drive, pflash.then_some(unit)))
 }
 
 fn parse_mac(text: &str) -> Result<[u8; 6], String> {
@@ -489,6 +522,9 @@ struct Options {
     kernel: Option<PathBuf>,
     initrd: Option<PathBuf>,
     cmdline: Option<String>,
+    bios: Option<PathBuf>,
+    /// Flash images for the firmware code and its variables.
+    flash: [Option<Drive>; 2],
     mib: Option<u64>,
     smp: Option<usize>,
     cpu: Option<Profile>,
@@ -521,7 +557,11 @@ impl Options {
             Some("append") => self.cmdline = Some(text()?),
             Some("m") => self.mib = Some(parse_mem_mib(&text()?)?),
             Some("smp") => self.smp = Some(parse_smp(&text()?)?),
-            Some("drive") => self.drives.push(parse_drive(&text()?)?),
+            Some("bios") => self.bios = Some(value()?.into()),
+            Some("drive") => match parse_drive(&text()?)? {
+                (drive, None) => self.drives.push(drive),
+                (drive, Some(bank)) => self.add_flash(drive, bank)?,
+            },
             Some("netdev") => self.netdevs.push(parse_netdev(&text()?)?),
             Some("device") => self.devices.push(parse_device(&text()?)?),
             Some("machine" | "M") => {
@@ -545,6 +585,19 @@ impl Options {
             Some("help" | "h") => self.help = true,
             Some("version") => self.version = true,
             _ => return Err(format!("unsupported argument {option:?}\n{USAGE}")),
+        }
+        Ok(())
+    }
+
+    fn add_flash(&mut self, drive: Drive, bank: Bank) -> Result<(), String> {
+        let unit = match bank {
+            Bank::Unit(unit) => unit,
+            Bank::Next => self.flash.iter().take_while(|bank| bank.is_some()).count(),
+        };
+        match self.flash.get_mut(unit) {
+            Some(bank @ None) => *bank = Some(drive),
+            Some(_) => return Err(format!("two images for flash unit {unit}")),
+            None => return Err("only two flash units exist".into()),
         }
         Ok(())
     }
@@ -582,14 +635,41 @@ impl Options {
         Ok(())
     }
 
+    /// Decides between a kernel and firmware.
+    fn boot(&mut self) -> Result<Boot, String> {
+        let [code, variables] = std::mem::take(&mut self.flash);
+        let code = match (self.bios.take(), code) {
+            (Some(_), Some(_)) => return Err("-bios and flash unit 0 are the same memory".into()),
+            (bios, code) => bios.or(code.map(|drive| drive.path)),
+        };
+        if let Some(code) = code {
+            if self.kernel.is_some() || self.initrd.is_some() || self.cmdline.is_some() {
+                return Err("firmware boots from a disk, not from -kernel".into());
+            }
+            return Ok(Boot::Firmware { code, variables });
+        }
+        if variables.is_some() {
+            return Err("flash unit 1 needs firmware in unit 0 or -bios".into());
+        }
+
+        let cmdline = self.cmdline.take();
+        let cmdline = cmdline.unwrap_or_else(|| "console=ttyAMA0".into());
+        if cmdline.len() >= 2048 {
+            return Err("expected a command line under 2048 bytes".into());
+        }
+        Ok(Boot::Kernel {
+            kernel: self.kernel.take().ok_or_else(|| USAGE.to_owned())?,
+            initrd: self.initrd.take(),
+            cmdline,
+        })
+    }
+
     fn finish(mut self) -> Result<Config, String> {
         let mib = self.mib.unwrap_or(2048);
-        let cmdline = self.cmdline.unwrap_or_else(|| "console=ttyAMA0".into());
-        if !(128..=MAX_MIB).contains(&mib) || cmdline.len() >= 2048 {
-            return Err(format!(
-                "expected 128–{MAX_MIB} MiB and a command line under 2048 bytes"
-            ));
+        if !(128..=MAX_MIB).contains(&mib) {
+            return Err(format!("expected 128–{MAX_MIB} MiB of RAM"));
         }
+        let boot = self.boot()?;
         let smp = self.smp.unwrap_or(1);
 
         let mut net_devices = Vec::new();
@@ -613,9 +693,7 @@ impl Options {
         Ok(Config {
             kvm: self.kvm.unwrap_or(false),
             no_reboot: self.no_reboot,
-            kernel: self.kernel.ok_or_else(|| USAGE.to_owned())?,
-            initrd: self.initrd,
-            cmdline,
+            boot,
             mib,
             smp,
             gic: choose_gic(self.gic, smp)?,
@@ -695,9 +773,11 @@ mod tests {
             Config {
                 kvm: false,
                 no_reboot: false,
-                kernel: "Image".into(),
-                initrd: Some("rd".into()),
-                cmdline: "quiet".into(),
+                boot: Boot::Kernel {
+                    kernel: "Image".into(),
+                    initrd: Some("rd".into()),
+                    cmdline: "quiet".into(),
+                },
                 mib: 512,
                 smp: 4,
                 gic: gic::Version::V2,
@@ -711,13 +791,23 @@ mod tests {
         let minimal = run_config(&["-kernel", "Image"]);
         assert_eq!(
             (
-                minimal.initrd,
+                minimal.boot,
                 minimal.mib,
                 minimal.smp,
                 minimal.cpu,
                 minimal.no_reboot
             ),
-            (None, 2048, 1, Profile::CortexA57, false)
+            (
+                Boot::Kernel {
+                    kernel: "Image".into(),
+                    initrd: None,
+                    cmdline: "console=ttyAMA0".into(),
+                },
+                2048,
+                1,
+                Profile::CortexA57,
+                false
+            )
         );
         let qemu_dropin = run_config(&[
             "-M",
@@ -910,6 +1000,32 @@ mod tests {
     }
 
     #[test]
+    fn firmware_options() {
+        let boot = |list: &[&str]| run_config(list).boot;
+        let code = |boot| match boot {
+            Boot::Firmware { code, variables } => (code, variables.map(|drive| drive.path)),
+            other => panic!("expected firmware, got {other:?}"),
+        };
+        assert_eq!(code(boot(&["-bios", "fw"])), ("fw".into(), None));
+        let (first, second) = ("if=pflash,file=code,readonly=on", "if=pflash,file=vars");
+        let both = ("code".into(), Some("vars".into()));
+        assert_eq!(code(boot(&["-drive", first, "-drive", second])), both);
+        let [vars, fw] = ["if=pflash,unit=1,file=vars", "if=pflash,unit=0,file=code"];
+        assert_eq!(code(boot(&["-drive", vars, "-drive", fw])), both);
+        assert_eq!(code(boot(&["-drive", vars, "-bios", "code"])), both);
+
+        assert!(args(&["-drive", vars]).is_err());
+        assert!(args(&["-drive", vars, "-kernel", "Image"]).is_err());
+        assert!(args(&["-bios", "fw", "-kernel", "Image"]).is_err());
+        assert!(args(&["-bios", "fw", "-append", "quiet"]).is_err());
+        assert!(args(&["-bios", "fw", "-drive", fw]).is_err());
+        assert!(args(&["-drive", fw, "-drive", fw]).is_err());
+        assert!(args(&["-drive", first, "-drive", second, "-drive", second]).is_err());
+        assert!(parse_drive("if=pflash,file=a,format=qcow2").is_err());
+        assert!(parse_drive("if=virtio,file=a,unit=1").is_err());
+    }
+
+    #[test]
     fn pci_devices_get_slots() {
         let drive = ["-kernel", "Image", "-drive", "file=a.img,if=none,id=d0"];
         let config = |devices: &[&str]| {
@@ -968,7 +1084,7 @@ mod tests {
         assert!(parse_mac("00:00:00:00:00:00").is_err());
         assert!(args(&["-kernel", "Image", "-netdev", "tap,id=n0,fd=0"]).is_err());
         assert!(args(&["-kernel", "Image", "-netdev", "tap,id=n0,fd=-1"]).is_err());
-        let d = parse_drive("file=a.img,if=none,id=d0,if=virtio").unwrap();
+        let (d, _) = parse_drive("file=a.img,if=none,id=d0,if=virtio").unwrap();
         assert_eq!(d.detached, None);
     }
 }

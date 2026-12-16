@@ -14,8 +14,8 @@ armemu builds on x86-64-v3 Linux with Rust 1.96 or newer. The guest checks
 and benchmark also need Python 3 and these Ubuntu packages.
 
 ```bash
-sudo apt install binutils-aarch64-linux-gnu qemu-system-arm \
-    qemu-user-static xorriso zstd
+sudo apt install binutils-aarch64-linux-gnu qemu-efi-aarch64 \
+    qemu-system-arm qemu-user-static xorriso zstd
 ```
 
 ## Build and test
@@ -32,6 +32,7 @@ cargo build --release --locked
 tools/check-host
 tools/check-entry
 tools/check-gicv3
+tools/check-uefi
 tools/difftest
 ARMEMU_DEBUG=t1-sync tools/difftest --count 50
 ARMEMU_DEBUG=jit-sync tools/difftest --count 50
@@ -61,6 +62,11 @@ recovery. It reports over the PL011 and powers down through PSCI. Pass
 
 `tools/check-gicv3` runs `tests/gicv3.S` on both engines with 18 vCPUs. The
 guest prints every GICv3 register it observes, and the two traces must match.
+
+`tools/check-uefi` holds the same UEFI shell session on both engines: EDK2
+boots from flash, lists the PCI devices, stores a variable and reads it back
+after a reset. Pass `--firmware DIRECTORY` if AAVMF is not in
+`/usr/share/AAVMF`.
 
 `tools/difftest` is the instruction oracle. It draws random encodings from
 each A64 instruction class and runs every one alone, from random register

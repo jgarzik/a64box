@@ -1,5 +1,9 @@
 //! Lock-free shared guest physical RAM backed by one private anonymous mapping.
 //!
+//! Firmware ROM, when present, follows RAM in the same mapping and shares its
+//! page numbering. The CPU can then read and execute ROM exactly like RAM. Only
+//! the functions that say so reach it, and none of them hands out write access.
+//!
 //! Guest memory is accessed exclusively through raw pointers derived from the
 //! mapping's base pointer — never through `&[u8]` or `&mut [u8]` references
 //! spanning live guest RAM — so software-TLB pointers, DMA transfers and
@@ -50,6 +54,9 @@ pub struct Ram {
     ptr: NonNull<u8>,
     len: usize,
     base: u64,
+    /// Physical address and size of the ROM at offset `len` of the mapping.
+    rom_base: u64,
+    rom_len: usize,
     /// One bit per 4 KiB page: set while decoded or translated code exists.
     code_pages: Box<[AtomicU64]>,
     /// Per-PFN-bucket monotonic invalidation counters so a page that is
@@ -73,8 +80,15 @@ unsafe impl Send for Ram {}
 unsafe impl Sync for Ram {}
 
 impl Ram {
+    #[cfg(test)]
     pub fn new(base: u64, len: usize) -> Result<Self> {
-        let mut map = MmapMut::map_anon(len)?;
+        Self::with_rom(base, len, 0, 0)
+    }
+
+    /// RAM and a zero-filled ROM. Both hold whole pages and do not overlap.
+    pub fn with_rom(base: u64, len: usize, rom_base: u64, rom_len: usize) -> Result<Self> {
+        assert!(rom_len == 0 || (len | rom_len).is_multiple_of(4096));
+        let mut map = MmapMut::map_anon(len + rom_len)?;
         if len >= (2 << 20) {
             // Best-effort transparent huge pages for large guest RAM mappings:
             // cuts host 4 KiB fault overhead during kernel/initrd load and guest
@@ -83,7 +97,7 @@ impl Ram {
         }
         let ptr = NonNull::new(map.as_mut_ptr())
             .ok_or_else(|| Error::other("anonymous RAM mapping returned null"))?;
-        let pages = len.div_ceil(4096);
+        let pages = (len + rom_len).div_ceil(4096);
         let words = pages.div_ceil(64);
         let code_pages = (0..words).map(|_| AtomicU64::new(0)).collect();
         let page_epochs = (0..PAGE_EPOCHS).map(|_| AtomicU64::new(1)).collect();
@@ -93,6 +107,8 @@ impl Ram {
             ptr,
             len,
             base,
+            rom_base,
+            rom_len,
             code_pages,
             page_epochs,
             excl_monitors,
@@ -107,6 +123,34 @@ impl Ram {
         self.len as u64
     }
 
+    /// Pages of RAM and ROM together, the exclusive bound of page numbers.
+    pub fn pages(&self) -> usize {
+        (self.len + self.rom_len).div_ceil(4096)
+    }
+
+    /// Fills the ROM from its start, before any vCPU runs.
+    pub fn load_rom(&self, image: &[u8]) -> Option<()> {
+        if image.len() > self.rom_len {
+            return None;
+        }
+        // SAFETY: the ROM spans `len..len + rom_len` of the mapping.
+        unsafe {
+            let rom = self.ptr.as_ptr().add(self.len);
+            std::ptr::copy_nonoverlapping(image.as_ptr(), rom, image.len());
+        }
+        Some(())
+    }
+
+    /// Like [`Self::offset`] for reads, which can also come from ROM.
+    #[inline]
+    fn read_offset(&self, pa: u64, len: usize) -> Option<usize> {
+        self.offset(pa, len).or_else(|| {
+            let offset = pa.wrapping_sub(self.rom_base);
+            let room = (self.rom_len as u64).checked_sub(offset)?;
+            (room >= len as u64).then_some(self.len + offset as usize)
+        })
+    }
+
     /// Offset of `len` bytes at physical address `pa`, if RAM holds them all.
     #[inline]
     fn offset(&self, pa: u64, len: usize) -> Option<usize> {
@@ -116,10 +160,10 @@ impl Ram {
     }
 
     /// Page frame number (0-based from RAM base) of the 4 KiB page at `pa`.
+    /// ROM pages follow the RAM pages.
     #[inline]
     pub fn pfn(&self, pa: u64) -> Option<usize> {
-        let offset = pa.wrapping_sub(self.base);
-        (offset < self.len as u64).then_some((offset >> 12) as usize)
+        self.read_offset(pa, 1).map(|offset| offset >> 12)
     }
 
     /// Host pointer to `[pa .. pa + len)` if the entire range lies inside guest RAM.
@@ -134,15 +178,24 @@ impl Ram {
     #[inline]
     pub fn page_ptr_by_pfn(&self, pfn: usize) -> Option<*mut u8> {
         let offset = pfn.checked_shl(12)?;
-        if offset.checked_add(4096)? <= self.len {
-            // SAFETY: `offset + 4096 <= self.len`, so the pointer lies in the mapping.
+        if offset.checked_add(4096)? <= self.len + self.rom_len {
+            // SAFETY: `offset + 4096 <= self.len + self.rom_len`, so the pointer lies in the mapping.
             Some(unsafe { self.ptr.as_ptr().add(offset) })
         } else {
             None
         }
     }
 
-    /// Host pointer to the start of the 4 KiB page at `pa`, for the TLB.
+    /// Host pointer to the start of the 4 KiB RAM or ROM page at `pa`, for TLB
+    /// entries that permit only reads or fetches.
+    #[inline]
+    pub fn readable_page_ptr(&self, pa: u64) -> Option<*mut u8> {
+        let offset = self.read_offset(pa & !4095, 4096)?;
+        // SAFETY: `offset + 4096` lies within RAM or within ROM.
+        Some(unsafe { self.ptr.as_ptr().add(offset) })
+    }
+
+    /// Host pointer to the start of the 4 KiB RAM page at `pa`, for the TLB.
     #[inline]
     pub fn page_ptr(&self, pa: u64) -> Option<*mut u8> {
         let offset = self.offset(pa & !4095, 4096)?;
@@ -154,16 +207,19 @@ impl Ram {
     #[inline]
     pub fn pfn_of_host_ptr(&self, host: *const u8) -> usize {
         let offset = (host as usize).wrapping_sub(self.ptr.as_ptr() as usize);
-        debug_assert!(offset < self.len);
+        debug_assert!(offset < self.len + self.rom_len);
         offset >> 12
     }
 
-    /// Guest physical address for a host pointer inside this RAM mapping.
+    /// Guest physical address for a host pointer inside this mapping.
     #[inline]
     pub fn pa_of_host_ptr(&self, host: *const u8) -> u64 {
         let offset = (host as usize).wrapping_sub(self.ptr.as_ptr() as usize);
-        debug_assert!(offset < self.len);
-        self.base + offset as u64
+        debug_assert!(offset < self.len + self.rom_len);
+        match offset.checked_sub(self.len) {
+            None => self.base + offset as u64,
+            Some(offset) => self.rom_base + offset as u64,
+        }
     }
 
     #[inline]
@@ -420,21 +476,21 @@ impl Ram {
 
     #[inline]
     pub fn read_u16(&self, pa: u64) -> Option<u16> {
-        let offset = self.offset(pa, 2)?;
+        let offset = self.read_offset(pa, 2)?;
         // SAFETY: bounds checked above; unaligned raw read without aliasing slice refs.
         Some(unsafe { self.ptr.as_ptr().add(offset).cast::<u16>().read_unaligned() }.to_le())
     }
 
     #[inline]
     pub fn read_u64(&self, pa: u64) -> Option<u64> {
-        let offset = self.offset(pa, 8)?;
+        let offset = self.read_offset(pa, 8)?;
         // SAFETY: bounds checked above; unaligned raw read without aliasing slice refs.
         Some(unsafe { self.ptr.as_ptr().add(offset).cast::<u64>().read_unaligned() }.to_le())
     }
 
     pub fn read_bytes(&self, pa: u64, dst: &mut [u8]) -> Option<()> {
-        let offset = self.offset(pa, dst.len())?;
-        // SAFETY: `offset + dst.len() <= self.len`; `dst` does not overlap guest RAM.
+        let offset = self.read_offset(pa, dst.len())?;
+        // SAFETY: the range lies within RAM or within ROM; `dst` does not overlap guest RAM.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 self.ptr.as_ptr().add(offset),
@@ -495,6 +551,31 @@ impl Ram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rom_is_readable_but_never_writable() {
+        let ram = Ram::with_rom(0x4000_0000, 8192, 0x1000, 8192).unwrap();
+        ram.load_rom(&[7; 4097]).unwrap();
+        assert!(ram.load_rom(&[0; 8193]).is_none());
+        assert_eq!(ram.read_u16(0x1fff), Some(0x0707));
+        assert_eq!(ram.read_u16(0x2fff), None);
+        assert_eq!(ram.read_u16(0xfff), None);
+        assert!(ram.write_bytes(0x1000, &[0]).is_none());
+        assert!(ram.host_range(0x1000, 1).is_none());
+        assert!(ram.page_ptr(0x1000).is_none());
+
+        // Page numbers continue after RAM, and convert back both ways.
+        assert_eq!(ram.pages(), 4);
+        for (pa, pfn) in [(0x4000_1000, 1), (0x1000, 2), (0x2000, 3)] {
+            let page = ram.readable_page_ptr(pa).unwrap();
+            assert_eq!(ram.pfn(pa), Some(pfn));
+            assert_eq!(ram.pfn_of_host_ptr(page), pfn);
+            assert_eq!(ram.pa_of_host_ptr(page), pa);
+            assert_eq!(ram.page_ptr_by_pfn(pfn), Some(page));
+        }
+        assert_eq!(ram.pfn(0x3000), None);
+        assert_eq!(ram.page_ptr_by_pfn(4), None);
+    }
 
     #[test]
     fn bounds() {

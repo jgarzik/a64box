@@ -15,6 +15,7 @@ use crate::dev::{
     VirtioDev,
     gic::{self, CpuMask, Gic, v2m},
     pci::{self, PciBus},
+    pflash::{self, Pflash},
     pl011::Pl011,
     pl031::Pl031,
     virtio::{DeviceWorker, InterruptSink, VirtioBlock},
@@ -28,6 +29,12 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::Thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Firmware ROM, which the boot CPU starts from.
+pub const ROM_BASE: u64 = 0;
+pub const ROM_SIZE: u64 = pflash::BANK_SIZE as u64;
+/// The flash bank for firmware variables.
+pub const FLASH_BASE: u64 = ROM_BASE + ROM_SIZE;
+pub const FLASH_SIZE: u64 = pflash::BANK_SIZE as u64;
 pub const RAM_BASE: u64 = 0x4000_0000;
 pub const GIC_BASE: u64 = 0x0800_0000;
 /// Where devices write to raise message-signalled interrupts.
@@ -53,15 +60,19 @@ pub struct Topology {
     pub gic: gic::Version,
     /// Attached VirtIO-MMIO devices.
     pub virtio: usize,
+    /// Whether the board has firmware ROM and a flash bank.
+    pub firmware: bool,
 }
 
-/// The VirtIO devices to attach.
+/// The optional devices to attach.
 #[derive(Default)]
 pub struct Devices {
     /// Devices on the MMIO transports, in slot order.
     pub mmio: Vec<VirtioDev>,
     /// Devices on PCI bus 0 with their device numbers, 1 to 31.
     pub pci: Vec<(usize, VirtioDev)>,
+    /// Firmware variables. Comes with firmware ROM in [`Board::ram`].
+    pub flash: Option<Pflash>,
 }
 
 /// The generic timer's counter, driven by the host monotonic clock.
@@ -252,6 +263,9 @@ pub struct Board {
     rtc: Mutex<Pl031>,
     virtio: Box<[Arc<Mutex<VirtioDev>>]>,
     pci: PciBus,
+    /// Whether [`ROM_BASE`] and [`FLASH_BASE`] decode.
+    has_flash: bool,
+    flash: Mutex<Option<Pflash>>,
     device_workers: Mutex<Vec<DeviceWorker>>,
     /// Lock-free hints avoiding device mutexes on every `poll()` tick.
     uart_dirty: AtomicBool,
@@ -274,7 +288,7 @@ impl Board {
     pub fn new(ram: Arc<Ram>, vcpus: usize, disk: Option<VirtioBlock>) -> Self {
         let devices = Devices {
             mmio: disk.into_iter().map(VirtioDev::Block).collect(),
-            pci: Vec::new(),
+            ..Devices::default()
         };
         Self::with_devices(ram, gic::Version::V2, vcpus, devices)
     }
@@ -313,6 +327,8 @@ impl Board {
             rtc: Mutex::new(Pl031::default()),
             virtio,
             pci: PciBus::new(devices.pci),
+            has_flash: devices.flash.is_some(),
+            flash: Mutex::new(devices.flash),
             device_workers: Mutex::new(Vec::new()),
             uart_dirty: AtomicBool::new(false),
             console_rx_pending: AtomicBool::new(false),
@@ -378,6 +394,11 @@ impl Board {
     /// Detaches any live host console input channel for reuse across a PSCI reset.
     pub fn detach_console_input(&self) -> Option<Receiver<u8>> {
         self.uart.lock().unwrap().input.take()
+    }
+
+    /// Detaches the flash bank, whose contents survive a machine reset.
+    pub fn detach_flash(&self) -> Option<Pflash> {
+        self.flash.lock().unwrap().take()
     }
 
     #[inline]
@@ -797,6 +818,18 @@ impl Board {
         self.refresh_irq_mask(&gic, gic.spi_targets(spi));
     }
 
+    /// Reads ROM or the flash bank. The CPU reads ROM directly except where an
+    /// access crosses its end.
+    fn read_flash(&self, pa: u64, size: usize) -> u32 {
+        if let Some(offset) = pa.checked_sub(FLASH_BASE) {
+            let flash = self.flash.lock().unwrap();
+            return flash.as_ref().map_or(0, |flash| flash.read(offset, size));
+        }
+        let mut bytes = [0; 4];
+        let _ = self.ram.read_bytes(pa, &mut bytes[..size.min(4)]);
+        u32::from_le_bytes(bytes)
+    }
+
     /// Redirects console output.
     #[cfg(test)]
     pub fn set_output(&self, output: Box<dyn Write + Send>) {
@@ -853,6 +886,7 @@ impl Board {
             || self.virtio_slot(pa).is_some()
             || PciBus::decodes(pa)
             || pa.wrapping_sub(V2M_BASE) < v2m::SIZE
+            || self.has_flash && pa < FLASH_BASE + FLASH_SIZE
     }
 
     /// Reads a device register on behalf of `vcpu`. `None` means nothing decodes the address.
@@ -889,6 +923,8 @@ impl Board {
             Some(self.pci.read(pa, size, self))
         } else if pa.wrapping_sub(V2M_BASE) < v2m::SIZE {
             Some(v2m::read(pa - V2M_BASE) as u64)
+        } else if self.has_flash && pa < FLASH_BASE + FLASH_SIZE {
+            Some(self.read_flash(pa, size) as u64)
         } else {
             None
         }
@@ -932,6 +968,13 @@ impl Board {
         } else if pa.wrapping_sub(V2M_BASE) < v2m::SIZE {
             if let Some(spi) = v2m::write(pa - V2M_BASE, value as u32) {
                 self.signal_shared_irq(spi);
+            }
+        } else if self.has_flash && pa < FLASH_BASE + FLASH_SIZE {
+            // ROM ignores writes.
+            if let Some(offset) = pa.checked_sub(FLASH_BASE)
+                && let Some(flash) = self.flash.lock().unwrap().as_mut()
+            {
+                flash.write(offset, size, value as u32);
             }
         } else {
             return None;

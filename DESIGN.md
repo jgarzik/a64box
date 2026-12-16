@@ -45,8 +45,7 @@ layer what exists and what it is designed to become.
                 KVM shadow tables [experimental], fastmem [planned]
                         |
   board: GICv2/GICv3, timers, PL011, PL031, PSCI, VirtIO-MMIO, PCI Express
-         (blk raw/qcow2 via io_uring, net user/tap, rng) [exists]
-         UEFI [planned]
+         (blk raw/qcow2 via io_uring, net user/tap, rng), firmware flash [exists]
                         |
                 x86-64-v3 Linux host
 ```
@@ -67,6 +66,18 @@ Every launch reads fresh host entropy for `rng-seed` and `kaslr-seed`.
 Execution follows the
 [arm64 boot protocol](https://docs.kernel.org/arch/arm64/booting.html):
 EL1, MMU off, tree address in `x0`.
+
+With firmware (`-bios` or `if=pflash`) the boot CPU instead starts at address
+0, in a 64 MiB ROM, and the tree sits at the start of RAM where firmware for
+QEMU's `virt` machine looks for it. The ROM extends the RAM mapping and shares
+its page numbering, so firmware runs through the TLB, the decode cache and the
+JIT like any other code. Only the read and fetch paths resolve ROM addresses.
+Writes, DMA and the KVM accelerator never get a pointer to it.
+
+A second 64 MiB bank (`dev/pflash.rs`) holds firmware variables behind the
+Intel flash command set. It is a device, so every access to it dispatches to
+the board. Changes go through to the image file at once. There is no `fw_cfg`
+and no ACPI: firmware describes the machine to the guest by device tree.
 
 ## CPU core
 

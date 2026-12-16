@@ -1,8 +1,9 @@
 //! Device tree for the virt board.
 
 use crate::board::{
-    GIC_BASE, MAX_VIRTIO, RAM_BASE, RTC_BASE, RTC_SIZE, RTC_SPI, Topology, UART_BASE, UART_SIZE,
-    UART_SPI, V2M_BASE, VIRTIO_BASE, VIRTIO_SIZE, VIRTIO_SPI,
+    FLASH_BASE, FLASH_SIZE, GIC_BASE, MAX_VIRTIO, RAM_BASE, ROM_BASE, ROM_SIZE, RTC_BASE, RTC_SIZE,
+    RTC_SPI, Topology, UART_BASE, UART_SIZE, UART_SPI, V2M_BASE, VIRTIO_BASE, VIRTIO_SIZE,
+    VIRTIO_SPI,
 };
 use crate::dev::gic::{Version, affinity, v2m};
 use crate::dev::pci;
@@ -122,6 +123,9 @@ pub fn build(
         fdt.end_node(node)?;
     }
     pci_host(&mut fdt)?;
+    if machine.firmware {
+        flash_banks(&mut fdt)?;
+    }
     fdt.end_node(root)?;
     fdt.finish()
 }
@@ -150,6 +154,20 @@ fn interrupt_controller(fdt: &mut FdtWriter, machine: &Topology) -> Result<(), E
     fdt.property_array_u64("reg", &[V2M_BASE, v2m::SIZE])?;
     fdt.end_node(frame)?;
     fdt.end_node(node)
+}
+
+fn flash_banks(fdt: &mut FdtWriter) -> Result<(), Error> {
+    for (compatible, base, size) in [
+        ("mtd-rom", ROM_BASE, ROM_SIZE),
+        ("cfi-flash", FLASH_BASE, FLASH_SIZE),
+    ] {
+        let node = fdt.begin_node(&format!("flash@{base:x}"))?;
+        fdt.property_string("compatible", compatible)?;
+        fdt.property_array_u64("reg", &[base, size])?;
+        fdt.property_u32("bank-width", 4)?;
+        fdt.end_node(node)?;
+    }
+    Ok(())
 }
 
 fn pci_host(fdt: &mut FdtWriter) -> Result<(), Error> {
@@ -198,7 +216,12 @@ mod tests {
     use super::*;
 
     fn machine(gic: Version, vcpus: usize, virtio: usize) -> Topology {
-        Topology { vcpus, gic, virtio }
+        Topology {
+            vcpus,
+            gic,
+            virtio,
+            firmware: false,
+        }
     }
 
     fn contains(tree: &[u8], text: &[u8]) -> bool {
@@ -237,5 +260,11 @@ mod tests {
         assert!(contains(&tree, b"arm,gic-v3"));
         assert!(contains(&tree, b"cpu@f\0") && contains(&tree, b"cpu@100\0"));
         assert!(!contains(&tree, b"cpu@10\0"));
+        // Flash banks come with firmware.
+        assert!(!contains(&tree, b"cfi-flash"));
+        let mut with_firmware = machine(Version::V2, 1, 0);
+        with_firmware.firmware = true;
+        let tree = build(1 << 30, None, "", &seed, &with_firmware).unwrap();
+        assert!(contains(&tree, b"flash@0\0") && contains(&tree, b"flash@4000000\0"));
     }
 }

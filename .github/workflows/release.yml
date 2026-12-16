@@ -46,7 +46,8 @@ jobs:
             | sudo xargs -0r rm -f
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            binutils-aarch64-linux-gnu qemu-system-arm qemu-user-static
+            binutils-aarch64-linux-gnu qemu-efi-aarch64 qemu-system-arm \
+            qemu-user-static
 
       - run: cargo build --release --locked
 
@@ -64,6 +65,7 @@ jobs:
       - run: tools/check-host
       - run: tools/check-entry
       - run: tools/check-gicv3
+      - run: tools/check-uefi
       - run: tools/difftest
       - name: JIT differential tests (T1 x86-64)
         env:
