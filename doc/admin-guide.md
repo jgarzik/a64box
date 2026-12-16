@@ -46,12 +46,20 @@ sha256sum --ignore-missing -c SHA256SUMS
 gh attestation verify FILE --repo jgarzik/armemu
 ```
 
-To build from source:
+To build from source, let Cargo fetch a release:
+
+```bash
+cargo install --locked --git https://github.com/jgarzik/armemu --tag vVERSION
+```
+
+Or build a checkout:
 
 ```bash
 cargo build --release --locked
 install -m 755 target/release/armemu /usr/local/bin/
 ```
+
+The `armemu` crate on crates.io is a different project.
 
 ### Container image
 
