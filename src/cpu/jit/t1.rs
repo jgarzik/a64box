@@ -1541,7 +1541,8 @@ enum ColdStub {
         merge: Label,
         idx: usize,
         retired_before: i64,
-        bytes: u32,
+        size: u8,
+        data: Data,
         user: bool,
         cache: RegCache,
     },
@@ -3080,6 +3081,21 @@ impl T1Env<'_> {
                 }
             }
             Address::Register { rm, option, shift } => {
+                if option == 3
+                    && shift <= 3
+                    && (rn < 31 || !self.sp_align() || self.sp_aligned_known)
+                {
+                    let (b_rn, r_rn) = self.read_sp_reg(rn, Reg::Rdx, 0);
+                    if rm == 31 {
+                        if r_rn != Reg::Rdx {
+                            self.a.mov_rr(true, Reg::Rdx, r_rn);
+                        }
+                    } else {
+                        let (_, r_rm) = self.read_zr_reg(rm, Reg::Rcx, b_rn);
+                        self.a.lea_sib(Reg::Rdx, r_rn, r_rm, 1u8 << shift, 0);
+                    }
+                    return WritebackKind::None;
+                }
                 self.emit_base(rn, Reg::Rdx, idx, retired_before);
                 self.read_zr_into(rm, Reg::Rcx, None);
                 self.emit_extend_reg(Reg::Rcx, option, shift);
@@ -3301,6 +3317,28 @@ impl T1Env<'_> {
                 rn,
                 imm,
             } => {
+                let fits_i32 =
+                    !wide || ((imm as i64) >= i32::MIN as i64 && (imm as i64) <= i32::MAX as i64);
+                if fits_i32 && flags && rd == 31 && op == Logic::And {
+                    let (_, r_rn) = self.read_zr_reg(rn, Reg::Rax, 0);
+                    self.a.test_ri(wide, r_rn, imm as i32);
+                    self.emit_pack_eflags(FlagsKind::Logic);
+                    return false;
+                }
+                if fits_i32 && rd < 31 && rd == rn {
+                    let (b_rn, r_rn) = self.read_zr_reg(rn, Reg::Rax, 0);
+                    match op {
+                        Logic::And => self.a.and_ri(wide, r_rn, imm as i32),
+                        Logic::Orr => self.a.or_ri(wide, r_rn, imm as i32),
+                        Logic::Eor => self.a.xor_ri(wide, r_rn, imm as i32),
+                    }
+                    let slot = (b_rn != 0).then(|| b_rn.trailing_zeros() as usize);
+                    self.commit_dst_zr(rd, slot, r_rn);
+                    if flags {
+                        self.emit_pack_eflags(FlagsKind::Logic);
+                    }
+                    return false;
+                }
                 self.read_zr_into(rn, Reg::Rax, None);
                 self.emit_logic_imm_op(wide, op, Reg::Rax, imm, flags && rd == 31);
                 if flags {
@@ -4168,6 +4206,9 @@ impl T1Env<'_> {
     }
 
     fn emit_bitfield(&mut self, wide: bool, op: Bitfield, rd: u8, rn: u8, immr: u32, imms: u32) {
+        if rd == 31 {
+            return;
+        }
         let size = if wide { 64u32 } else { 32u32 };
         let ones = |count: u32| -> u64 {
             if count >= 64 {
@@ -4187,30 +4228,78 @@ impl T1Env<'_> {
         let wmask = rot_const(ones(imms + 1)) & size_mask;
         let tmask = ones((imms.wrapping_sub(immr) & (size - 1)) + 1) & size_mask;
 
-        self.read_zr_into(rn, Reg::Rax, None);
         if op == Bitfield::Unsigned {
             let combined = wmask & tmask;
-            if immr == 0 {
-                self.emit_and_u64(wide, Reg::Rax, combined);
-            } else if imms == size - 1 {
-                self.a.shr_ri(wide, Reg::Rax, immr as u8);
-            } else if imms + 1 == immr {
-                self.a.shl_ri(wide, Reg::Rax, (size - immr) as u8);
-            } else {
-                self.a.ror_ri(wide, Reg::Rax, immr as u8);
-                self.emit_and_u64(wide, Reg::Rax, combined);
+            // Direct-in-cache `UXTB` / `UXTH`.
+            if immr == 0 && (combined == 0xff || combined == 0xffff) {
+                let (b_rn, r_rn) = self.read_zr_reg(rn, Reg::Rax, 0);
+                let (s_rd, r_rd) = self.alloc_dst_zr(rd, Reg::Rax, b_rn);
+                if combined == 0xff {
+                    self.a.movzx_rr8(r_rd, r_rn);
+                } else {
+                    self.a.movzx_rr16(r_rd, r_rn);
+                }
+                self.commit_dst_zr(rd, s_rd, r_rd);
+                return;
             }
+            // Direct-in-cache `LSR #n` / `LSL #n` / `AND #imm`.
+            if immr == 0 || imms == size - 1 || imms + 1 == immr {
+                let (b_rn, r_rn) = self.read_zr_reg(rn, Reg::Rax, 0);
+                let (s_rd, r_rd) = if rd == rn {
+                    ((b_rn != 0).then(|| b_rn.trailing_zeros() as usize), r_rn)
+                } else {
+                    let (s, r) = self.alloc_dst_zr(rd, Reg::Rax, b_rn);
+                    self.a.mov_rr(wide, r, r_rn);
+                    (s, r)
+                };
+                if immr == 0 {
+                    self.emit_and_u64(wide, r_rd, combined);
+                } else if imms == size - 1 {
+                    self.a.shr_ri(wide, r_rd, immr as u8);
+                } else {
+                    self.a.shl_ri(wide, r_rd, (size - immr) as u8);
+                }
+                self.commit_dst_zr(rd, s_rd, r_rd);
+                return;
+            }
+            self.read_zr_into(rn, Reg::Rax, None);
+            self.a.ror_ri(wide, Reg::Rax, immr as u8);
+            self.emit_and_u64(wide, Reg::Rax, combined);
             self.write_zr(rd, Reg::Rax);
             return;
         }
-        if op == Bitfield::Signed && imms == size - 1 {
-            self.a.sar_ri(wide, Reg::Rax, immr as u8);
-            if !wide {
-                self.a.mov_rr(false, Reg::Rax, Reg::Rax);
+        if op == Bitfield::Signed {
+            // Direct-in-cache `SXTB` / `SXTH` / `SXTW`.
+            if immr == 0 && (imms == 7 || imms == 15 || (wide && imms == 31)) {
+                let (b_rn, r_rn) = self.read_zr_reg(rn, Reg::Rax, 0);
+                let (s_rd, r_rd) = self.alloc_dst_zr(rd, Reg::Rax, b_rn);
+                match imms {
+                    7 => self.a.movsx_rr8(wide, r_rd, r_rn),
+                    15 => self.a.movsx_rr16(wide, r_rd, r_rn),
+                    _ => self.a.movsxd_rr32(r_rd, r_rn),
+                }
+                self.commit_dst_zr(rd, s_rd, r_rd);
+                return;
             }
-            self.write_zr(rd, Reg::Rax);
-            return;
+            // Direct-in-cache `ASR #n`.
+            if imms == size - 1 {
+                let (b_rn, r_rn) = self.read_zr_reg(rn, Reg::Rax, 0);
+                let (s_rd, r_rd) = if rd == rn {
+                    ((b_rn != 0).then(|| b_rn.trailing_zeros() as usize), r_rn)
+                } else {
+                    let (s, r) = self.alloc_dst_zr(rd, Reg::Rax, b_rn);
+                    self.a.mov_rr(wide, r, r_rn);
+                    (s, r)
+                };
+                self.a.sar_ri(wide, r_rd, immr as u8);
+                if !wide && immr == 0 && rd == rn {
+                    self.a.mov_rr(false, r_rd, r_rd);
+                }
+                self.commit_dst_zr(rd, s_rd, r_rd);
+                return;
+            }
         }
+        self.read_zr_into(rn, Reg::Rax, None);
 
         self.a.mov_rr(true, Reg::Rdx, Reg::Rax);
         if immr != 0 {
@@ -4535,21 +4624,30 @@ impl T1Env<'_> {
             let d = (item.off - run.min_off) as i32;
             match item.op {
                 T1MemRunOp::Load { size, data, rt } => {
+                    let (s_rd, r_rd) = if !self.shadow && rt < 31 {
+                        self.alloc_dst_zr(rt, Reg::Rax, 0)
+                    } else {
+                        (None, Reg::Rax)
+                    };
                     match (data, size) {
-                        (Data::Zero, 0) => self.a.movzx_rm8(Reg::Rax, Reg::Rsi, d),
-                        (Data::Zero, 1) => self.a.movzx_rm16(Reg::Rax, Reg::Rsi, d),
-                        (Data::Zero, 2) => self.a.mov_rm(false, Reg::Rax, Reg::Rsi, d),
-                        (Data::Zero, _) => self.a.mov_rm(true, Reg::Rax, Reg::Rsi, d),
-                        (Data::Sign64, 0) => self.a.movsx_rm8(true, Reg::Rax, Reg::Rsi, d),
-                        (Data::Sign64, 1) => self.a.movsx_rm16(true, Reg::Rax, Reg::Rsi, d),
-                        (Data::Sign64, 2) => self.a.movsxd_rm32(Reg::Rax, Reg::Rsi, d),
-                        (Data::Sign64, _) => self.a.mov_rm(true, Reg::Rax, Reg::Rsi, d),
-                        (Data::Sign32, 0) => self.a.movsx_rm8(false, Reg::Rax, Reg::Rsi, d),
-                        (Data::Sign32, 1) => self.a.movsx_rm16(false, Reg::Rax, Reg::Rsi, d),
-                        (Data::Sign32, _) => self.a.mov_rm(false, Reg::Rax, Reg::Rsi, d),
+                        (Data::Zero, 0) => self.a.movzx_rm8(r_rd, Reg::Rsi, d),
+                        (Data::Zero, 1) => self.a.movzx_rm16(r_rd, Reg::Rsi, d),
+                        (Data::Zero, 2) => self.a.mov_rm(false, r_rd, Reg::Rsi, d),
+                        (Data::Zero, _) => self.a.mov_rm(true, r_rd, Reg::Rsi, d),
+                        (Data::Sign64, 0) => self.a.movsx_rm8(true, r_rd, Reg::Rsi, d),
+                        (Data::Sign64, 1) => self.a.movsx_rm16(true, r_rd, Reg::Rsi, d),
+                        (Data::Sign64, 2) => self.a.movsxd_rm32(r_rd, Reg::Rsi, d),
+                        (Data::Sign64, _) => self.a.mov_rm(true, r_rd, Reg::Rsi, d),
+                        (Data::Sign32, 0) => self.a.movsx_rm8(false, r_rd, Reg::Rsi, d),
+                        (Data::Sign32, 1) => self.a.movsx_rm16(false, r_rd, Reg::Rsi, d),
+                        (Data::Sign32, _) => self.a.mov_rm(false, r_rd, Reg::Rsi, d),
                         (Data::Vector, _) => unreachable!(),
                     }
-                    self.write_zr(rt, Reg::Rax);
+                    if !self.shadow && rt < 31 {
+                        self.commit_dst_zr(rt, s_rd, r_rd);
+                    } else {
+                        self.write_zr(rt, Reg::Rax);
+                    }
                 }
                 T1MemRunOp::LoadPair {
                     size,
@@ -4557,37 +4655,77 @@ impl T1Env<'_> {
                     rt,
                     rt2,
                 } => {
-                    if size == 3 {
-                        self.a.mov_rm(true, Reg::Rax, Reg::Rsi, d);
-                        self.a.mov_rm(true, Reg::Rcx, Reg::Rsi, d + 8);
-                    } else if signed {
-                        self.a.movsxd_rm32(Reg::Rax, Reg::Rsi, d);
-                        self.a.movsxd_rm32(Reg::Rcx, Reg::Rsi, d + 4);
+                    if !self.shadow && rt < 31 && rt2 < 31 && rt != rt2 {
+                        let (s1, r1) = self.alloc_dst_zr(rt, Reg::Rax, 0);
+                        let b1 = s1.map_or(0, |s| 1u8 << s);
+                        let (s2, r2) = self.alloc_dst_zr(rt2, Reg::Rcx, b1);
+                        if size == 3 {
+                            self.a.mov_rm(true, r1, Reg::Rsi, d);
+                            self.a.mov_rm(true, r2, Reg::Rsi, d + 8);
+                        } else if signed {
+                            self.a.movsxd_rm32(r1, Reg::Rsi, d);
+                            self.a.movsxd_rm32(r2, Reg::Rsi, d + 4);
+                        } else {
+                            self.a.mov_rm(false, r1, Reg::Rsi, d);
+                            self.a.mov_rm(false, r2, Reg::Rsi, d + 4);
+                        }
+                        self.commit_dst_zr(rt, s1, r1);
+                        self.commit_dst_zr(rt2, s2, r2);
                     } else {
-                        self.a.mov_rm(false, Reg::Rax, Reg::Rsi, d);
-                        self.a.mov_rm(false, Reg::Rcx, Reg::Rsi, d + 4);
+                        if size == 3 {
+                            self.a.mov_rm(true, Reg::Rax, Reg::Rsi, d);
+                            self.a.mov_rm(true, Reg::Rcx, Reg::Rsi, d + 8);
+                        } else if signed {
+                            self.a.movsxd_rm32(Reg::Rax, Reg::Rsi, d);
+                            self.a.movsxd_rm32(Reg::Rcx, Reg::Rsi, d + 4);
+                        } else {
+                            self.a.mov_rm(false, Reg::Rax, Reg::Rsi, d);
+                            self.a.mov_rm(false, Reg::Rcx, Reg::Rsi, d + 4);
+                        }
+                        self.write_zr(rt, Reg::Rax);
+                        self.write_zr(rt2, Reg::Rcx);
                     }
-                    self.write_zr(rt, Reg::Rax);
-                    self.write_zr(rt2, Reg::Rcx);
                 }
                 T1MemRunOp::Store { size, rt } => {
-                    self.read_zr_into(rt, Reg::Rax, None);
+                    let r_rt = if !self.shadow && rt < 31 {
+                        self.read_zr_reg(rt, Reg::Rax, 0).1
+                    } else {
+                        self.read_zr_into(rt, Reg::Rax, None);
+                        Reg::Rax
+                    };
                     match size {
-                        0 => self.a.mov_mr8(Reg::Rsi, d, Reg::Rax),
-                        1 => self.a.mov_mr16(Reg::Rsi, d, Reg::Rax),
-                        2 => self.a.mov_mr(false, Reg::Rsi, d, Reg::Rax),
-                        _ => self.a.mov_mr(true, Reg::Rsi, d, Reg::Rax),
+                        0 => self.a.mov_mr8(Reg::Rsi, d, r_rt),
+                        1 => self.a.mov_mr16(Reg::Rsi, d, r_rt),
+                        2 => self.a.mov_mr(false, Reg::Rsi, d, r_rt),
+                        _ => self.a.mov_mr(true, Reg::Rsi, d, r_rt),
                     }
                 }
                 T1MemRunOp::StorePair { size, rt, rt2 } => {
-                    self.read_zr_into(rt, Reg::Rax, None);
-                    self.read_zr_into(rt2, Reg::Rcx, None);
-                    if size == 3 {
-                        self.a.mov_mr(true, Reg::Rsi, d, Reg::Rax);
-                        self.a.mov_mr(true, Reg::Rsi, d + 8, Reg::Rcx);
+                    let (r1, r2) = if !self.shadow {
+                        let (b1, r1) = if rt < 31 {
+                            self.read_zr_reg(rt, Reg::Rax, 0)
+                        } else {
+                            self.a.xor_rr(false, Reg::Rax, Reg::Rax);
+                            (0, Reg::Rax)
+                        };
+                        let r2 = if rt2 < 31 {
+                            self.read_zr_reg(rt2, Reg::Rcx, b1).1
+                        } else {
+                            self.a.xor_rr(false, Reg::Rcx, Reg::Rcx);
+                            Reg::Rcx
+                        };
+                        (r1, r2)
                     } else {
-                        self.a.mov_mr(false, Reg::Rsi, d, Reg::Rax);
-                        self.a.mov_mr(false, Reg::Rsi, d + 4, Reg::Rcx);
+                        self.read_zr_into(rt, Reg::Rax, None);
+                        self.read_zr_into(rt2, Reg::Rcx, None);
+                        (Reg::Rax, Reg::Rcx)
+                    };
+                    if size == 3 {
+                        self.a.mov_mr(true, Reg::Rsi, d, r1);
+                        self.a.mov_mr(true, Reg::Rsi, d + 8, r2);
+                    } else {
+                        self.a.mov_mr(false, Reg::Rsi, d, r1);
+                        self.a.mov_mr(false, Reg::Rsi, d + 4, r2);
                     }
                 }
             }
@@ -4632,7 +4770,6 @@ impl T1Env<'_> {
     ) {
         let bytes = 1i64 << size;
         let miss_lbl = self.a.label();
-        let slow_merge = self.a.label();
         let merge_lbl = self.a.label();
         self.emit_tlb_probe(Reg::Rdx, Reg::Rax, bytes, Access::Read, user, miss_lbl);
         match (data, size) {
@@ -4651,30 +4788,14 @@ impl T1Env<'_> {
         }
         self.stubs.push(ColdStub::LoadMiss {
             lbl: miss_lbl,
-            merge: if data == Data::Zero {
-                merge_lbl
-            } else {
-                slow_merge
-            },
+            merge: merge_lbl,
             idx,
             retired_before,
-            bytes: bytes as u32,
+            size,
+            data,
             user,
             cache: self.cache,
         });
-        if data != Data::Zero {
-            self.a.jmp(merge_lbl);
-            self.a.bind(slow_merge);
-            match (data, size) {
-                (Data::Sign64, 0) => self.a.movsx_rr8(true, Reg::Rax, Reg::Rax),
-                (Data::Sign64, 1) => self.a.movsx_rr16(true, Reg::Rax, Reg::Rax),
-                (Data::Sign64, 2) => self.a.movsxd_rr32(Reg::Rax, Reg::Rax),
-                (Data::Sign32, 0) => self.a.movsx_rr8(false, Reg::Rax, Reg::Rax),
-                (Data::Sign32, 1) => self.a.movsx_rr16(false, Reg::Rax, Reg::Rax),
-                (Data::Sign32, _) => self.a.mov_rr(false, Reg::Rax, Reg::Rax),
-                _ => {}
-            }
-        }
         self.a.bind(merge_lbl);
         self.write_zr(rt, Reg::Rax);
         self.apply_writeback(wb, Reg::Rdx);
@@ -5355,19 +5476,28 @@ impl T1Env<'_> {
                     merge,
                     idx,
                     retired_before,
-                    bytes,
+                    size,
+                    data,
                     user,
                     cache,
                 } => {
                     self.a.bind(lbl);
                     cache.emit_flush_snapshot(self.a);
-                    self.a.mov_ri32(Reg::Rcx, bytes);
+                    self.a.mov_ri32(Reg::Rcx, 1u32 << size);
                     self.a.mov_ri32(Reg::Rsi, user as u32);
                     self.emit_call_tramp(self.tramp.load_miss, Reg::Rax);
                     let fault_lbl = self.a.label();
                     self.a.test_rr(true, Reg::Rax, Reg::Rax);
                     self.a.jcc_short(Cc::Ne, fault_lbl);
-                    self.a.mov_rr(true, Reg::Rax, Reg::Rcx);
+                    match (data, size) {
+                        (Data::Sign64, 0) => self.a.movsx_rr8(true, Reg::Rax, Reg::Rcx),
+                        (Data::Sign64, 1) => self.a.movsx_rr16(true, Reg::Rax, Reg::Rcx),
+                        (Data::Sign64, 2) => self.a.movsxd_rr32(Reg::Rax, Reg::Rcx),
+                        (Data::Sign32, 0) => self.a.movsx_rr8(false, Reg::Rax, Reg::Rcx),
+                        (Data::Sign32, 1) => self.a.movsx_rr16(false, Reg::Rax, Reg::Rcx),
+                        (Data::Sign32, _) => self.a.mov_rr(false, Reg::Rax, Reg::Rcx),
+                        _ => self.a.mov_rr(true, Reg::Rax, Reg::Rcx),
+                    }
                     self.a.jmp(merge);
                     self.a.bind(fault_lbl);
                     self.emit_insn_pc(Reg::Rax, idx);

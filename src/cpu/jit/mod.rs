@@ -6343,4 +6343,79 @@ mod tests {
             assert_eq!(t0.4, 1200);
         }
     }
+
+    #[test]
+    fn t1_direct_cache_bitfield_logic_imm_reg_lea_memrun_and_cold_sign_ext_match_t0() {
+        // Exercises all T1 direct-in-cache idioms in one block + cold TLB-miss
+        // sign-extended loads (`LDRSB`/`LDRSH`/`LDRSW` into `Sign64` and `Sign32`)
+        // and fused `T1MemRun` direct-cache `STP`/`LDP`/`STR`/`LDR`.
+        let prog = [
+            // 1. Direct-in-cache `Bitfield` (`UXTB`, `UXTH`, `SXTB`, `SXTH`, `SXTW`, `LSL`, `LSR`, `ASR`)
+            0x5300_1c02u32, // uxtb w2, w0
+            0x5300_3c03,    // uxth w3, w0
+            0x9340_1c04,    // sxtb x4, w0
+            0x1300_1c05,    // sxtb w5, w0
+            0x9340_3c06,    // sxth x6, w0
+            0x1300_3c07,    // sxth w7, w0
+            0x9340_7c08,    // sxtw x8, w0
+            0xd37d_f042,    // lsl x2, x2, #3 (rd == rn)
+            0xd342_fc42,    // lsr x2, x2, #2 (rd == rn)
+            0x9343_fc84,    // asr x4, x4, #3 (rd == rn)
+            0x1304_7ca5,    // asr w5, w5, #4 (32-bit rd == rn)
+            // 2. Direct-in-cache `LogicImm` (`AND`, `ORR`, `EOR`, `TST`)
+            0x9240_1c63, // and x3, x3, #0xff (rd == rn)
+            0xb240_0463, // orr x3, x3, #3 (rd == rn)
+            0xd240_0063, // eor x3, x3, #1 (rd == rn)
+            0xf240_0c7f, // tst x3, #0xf (sets NZCV)
+            0xd53b_4209, // mrs x9, nzcv
+            // 3. Fused `T1MemRun` direct-cache `STP` + `LDP` + `STR` + `LDR`
+            0xa900_0c22, // stp x2, x3, [x1]
+            0xa901_1424, // stp x4, x5, [x1, #16]
+            0xa940_2c2a, // ldp x10, x11, [x1]
+            0xa941_342c, // ldp x12, x13, [x1, #16]
+            // 4. `Address::Register` `LEA SIB` (`LSL #3` + `LSL #0`)
+            0xf86e_782f, // ldr x15, [x1, x14, lsl #3] (idx 2 -> x4!)
+            0xf82e_7826, // str x6, [x1, x14, lsl #3]
+            0xf86e_7830, // ldr x16, [x1, x14, lsl #3] (reads back x6!)
+            // 5. Cold TLB-miss sign-extended loads (`Sign64` + `Sign32` on fresh page `x17`)
+            0x3980_0231, // ldrsb x17, [x17] (negative byte -> Sign64)
+            0x79c0_0252, // ldrsh w18, [x18] (negative halfword -> Sign32)
+            0xb980_0273, // ldrsw x19, [x19] (negative word -> Sign64)
+            // PSCI_SYSTEM_OFF
+            0xd2b0_8000,
+            0xf280_0100,
+            0xd400_0002,
+        ];
+        let run = |mode: JitMode| {
+            let (mut cpu, board) = crate::cpu::tests::machine();
+            cpu.jit.mode = mode;
+            cpu.x[0] = 0xdead_beef_8080_fe85;
+            cpu.x[1] = 0x4001_0000;
+            cpu.x[14] = 2; // byte offset 16 via lsl #3
+            cpu.x[17] = 0x4002_0000;
+            cpu.x[18] = 0x4003_0000;
+            cpu.x[19] = 0x4004_0000;
+            write_words(&board, 0x4000_0000, &prog);
+            write_words(&board, 0x4002_0000, &[0x0000_0085]);
+            write_words(&board, 0x4003_0000, &[0x0000_8005]);
+            write_words(&board, 0x4004_0000, &[0x8000_0005]);
+            cpu.run(&board);
+            [
+                cpu.x[2], cpu.x[3], cpu.x[4], cpu.x[5], cpu.x[6], cpu.x[7], cpu.x[8], cpu.x[9],
+                cpu.x[10], cpu.x[11], cpu.x[12], cpu.x[13], cpu.x[15], cpu.x[16], cpu.x[17],
+                cpu.x[18], cpu.x[19],
+            ]
+        };
+        let t0 = run(JitMode::Off);
+        let t1 = run(JitMode::T1Sync);
+        let t2 = run(JitMode::Sync);
+        assert_eq!(
+            t1, t0,
+            "T1 direct-cache idioms and cold sign-ext must match T0"
+        );
+        assert_eq!(t2, t0, "T2 must match T0");
+        assert_eq!(t0[14], (-123i8) as i64 as u64);
+        assert_eq!(t0[15], ((-32763i16) as i32 as u32) as u64);
+        assert_eq!(t0[16], (0x8000_0005u32 as i32) as i64 as u64);
+    }
 }
