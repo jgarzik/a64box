@@ -1,6 +1,6 @@
 # Design
 
-armemu emulates a complete AArch64 machine on x86-64 Linux. This document
+a64box emulates a complete AArch64 machine on x86-64 Linux. This document
 gives the architecture top-down: the constraints, the layers, and for each
 layer what exists and what it is designed to become.
 [doc/roadmap.md](doc/roadmap.md) orders the remaining work.
@@ -107,14 +107,14 @@ Cryptographic Extensions `AES`/`PMULL`/`SHA1`/`SHA256`).
   and bump the page epoch. AdvSIMD words remain `Insn::Simd(u32)` and decode
   inside their executor so `Insn` stays within 16 bytes.
 - **Three outcomes.** An unallocated encoding raises the guest's undefined
-  instruction exception. An allocated encoding armemu lacks stops the
+  instruction exception. An allocated encoding a64box lacks stops the
   machine with the instruction and PC. Nothing executes as a no-op. Only
   EL1 can hit such a gap: everything EL0 can reach in this profile is
   modelled, so an unknown system register access from EL0 is undefined, and
   no instruction a guest process executes can stop the machine. Self-hosted
   debug is the one indirect route left: single-stepping or setting a
   hardware breakpoint, as `gdb` does through `ptrace`, makes the kernel
-  enable debug features armemu does not model yet, and that stops it.
+  enable debug features a64box does not model yet, and that stops it.
 - **System registers.** Registers are keyed by their packed encoding. EL0
   access rules and the EL1 trap controls apply before any side effect, and
   registers of absent extensions are undefined, matching the ID registers.
@@ -124,7 +124,7 @@ Cryptographic Extensions `AES`/`PMULL`/`SHA1`/`SHA256`).
   NaN selection and the positive default NaN, underflow detected before
   rounding, and flush-to-zero flags. Conversions, rounding, comparisons and
   estimates use integer arithmetic. The host must support FMA.
-- **Host features & crypto offload.** armemu targets `x86-64-v3` as its
+- **Host features & crypto offload.** a64box targets `x86-64-v3` as its
   baseline (verified by `host.rs` before `main`). On `neoverse-n1`,
   all 16 ARMv8.0 Crypto instructions (`AES`, `PMULL`, `SHA1`, `SHA256`) run
   through hand-coded `#[unsafe(naked)]` x86-64 hardware asm stubs
@@ -277,14 +277,14 @@ not yet lifted (rare AdvSIMD/FP forms, rare system registers and exceptions).
 Cranelift (`cranelift-codegen` / `cranelift-frontend` / `cranelift-native`,
 pure Rust) supplies register allocation and instruction selection for T2.
 It does not supply ARM semantics, precise exceptions, the MMU, exclusive
-monitors or a code-cache lifecycle. armemu owns those and uses Cranelift
+monitors or a code-cache lifecycle. a64box owns those and uses Cranelift
 as a compiler library, not as a JIT runtime.
 
 Translation architecture:
 
 - **Epoch-quiescent ping-pong W^X code cache (`WxArena`).** A bounded
   384 MiB anonymous `memfd_create` arena (or 2 MiB under
-  `ARMEMU_DEBUG=small-cache`) reserves `[0 .. 4096)` at its base for the
+  `A64BOX_DEBUG=small-cache`) reserves `[0 .. 4096)` at its base for the
   permanent shared T1 trampoline page (so every T1 block reaches trampolines
   via 5-byte PC-relative `call rel32`/`jmp rel32` patched at publish time) and
   splits the remaining space into two equal halves, each
@@ -304,7 +304,7 @@ Translation architecture:
   and check `Ram::is_code_page` so SMC, DMA writes and `IC IALLU*` invalidate
   stale code immediately. Exact-tagged per-vCPU hotness counters (`T1_THRESHOLD = 16`
   for synchronous T1 compilation, promoting eligible T1 blocks to T2 after 256 hits,
-  or `JIT_THRESHOLD = 64` when T1 is disabled via `ARMEMU_DEBUG=not1`) prevent
+  or `JIT_THRESHOLD = 64` when T1 is disabled via `A64BOX_DEBUG=not1`) prevent
   cold-block modulo collisions before handing an `Arc` of the decoded page to a
   lazily-spawned background worker pool (1–4 threads scaled to spare host cores
   beyond `vcpus`, bounded 512-job queue) without stalling the vCPU.
@@ -427,9 +427,9 @@ Translation architecture:
   `handle_fault` delivers the exception — never replaying completed stores,
   MMIO or atomics.
 - **Runtime diagnostics & debug flags.** Only two runtime environment
-  variables exist: `ARMEMU_STATS=FILE` writes per-second counters,
+  variables exist: `A64BOX_STATS=FILE` writes per-second counters,
   30-second host-time profiles, and bounded top-N fallback opcode
-  histograms (`fb_top`); `ARMEMU_DEBUG` accepts a comma-separated list of
+  histograms (`fb_top`); `A64BOX_DEBUG` accepts a comma-separated list of
   debug/test-harness flags (`nojit`, `jit-sync`, `t1-sync`, `not1`,
   `small-cache`, `perfmap`) and fails fast on unknown or conflicting flags.
 
@@ -515,7 +515,14 @@ original instruction. Changing a breakpoint invalidates all translated code,
 as `IC IALLU` does. Without breakpoints none of this costs anything, and guest
 memory never shows them.
 
-The server outlives a machine reset, and so do its breakpoints. A step that
+A watchpoint keeps its page out of the software TLB for data, so every access
+to that page takes the slow path in every tier, as one to a device does. The
+slow path compares the exact range and stops before the access, which is where
+the architecture stops and where GDB expects it. Instructions with several
+accesses check all of them first. Other pages keep their speed. KVM acceleration
+pauses while there are watchpoints, because its tables map whole pages.
+
+The server outlives a machine reset, and so do its breakpoints and watchpoints. A step that
 resets the machine, or powers its vCPU off, is reported like any other. The new
 machine then waits at its first instruction. Any other reset releases the vCPUs
 that the debugger held, because they no longer exist.
@@ -546,11 +553,11 @@ The PCI bus (`dev/pci.rs`) is bus 0 of a generic ECAM host at QEMU's addresses
 with `highmem-ecam=off`, below 4 GiB. Functions are modern-only, with no I/O
 ports, expansion ROMs, bridges or hot plug. Message interrupts go through a
 GICv2m frame under both GIC versions. Linux uses the frame under a GICv3
-without LPIs, which spares armemu an ITS and its in-memory tables. The bus
+without LPIs, which spares a64box an ITS and its in-memory tables. The bus
 master bit is stored but does not gate DMA.
 
-Block and network devices run off-CPU background worker threads (`armemu-blk`
-and `armemu-net`) driven by a pure-Rust Linux `io_uring` ring (`src/io_uring.rs`,
+Block and network devices run off-CPU background worker threads (`a64box-blk`
+and `a64box-net`) driven by a pure-Rust Linux `io_uring` ring (`src/io_uring.rs`,
 with automatic POSIX fallback only when `io_uring_setup` is denied by seccomp).
 Boot image loading (`src/loader.rs`), host console stdin (`src/console.rs`),
 raw and QCOW2 v2/v3 storage (batched `READV`/`WRITEV`, `FALLOCATE`, and
@@ -589,12 +596,12 @@ Differential tests generate random instructions and sequences, compare
 registers, memory and exceptions, and keep each minimized failure as a
 regression test. `tools/difftest` does this today for single instructions
 of every implemented class, against QEMU, on each CI run. Where the
-architecture leaves a choice, armemu makes the choice QEMU makes.
+architecture leaves a choice, a64box makes the choice QEMU makes.
 Concurrent tests accept every outcome ARM permits.
 
 ## Security
 
-armemu is a security boundary. Guest instructions, memory, addresses,
+a64box is a security boundary. Guest instructions, memory, addresses,
 firmware, device inputs and disk images are untrusted. The loader
 validates every range. Guest addresses resolve only to guest RAM or device
 dispatch. Generated code obeys W^X with validated entry targets. KVM

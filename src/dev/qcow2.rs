@@ -1218,7 +1218,7 @@ mod tests {
     use std::process::Command;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("armemu-qcow2-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("a64box-qcow2-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -1566,7 +1566,7 @@ mod tests {
             .expect("qemu-img required");
         assert!(status.success());
 
-        // Write cluster 1 (64 KiB..128 KiB) into mid_qcow via armemu's Qcow2Disk.
+        // Write cluster 1 (64 KiB..128 KiB) into mid_qcow via a64box's Qcow2Disk.
         let mid_patch: Vec<u8> = (0..65536).map(|i| ((i * 7 + 3) & 0xff) as u8).collect();
         {
             let mut mid = Qcow2Disk::open(&mid_qcow, false).unwrap();
@@ -1596,7 +1596,7 @@ mod tests {
         assert!(status.success());
 
         // Perform a cross-cluster write straddling cluster 0/1/2 (offset 64 KiB - 512, len 66560)
-        // in top_qcow, then verify both armemu reads and `qemu-img check` + `qemu-img convert`.
+        // in top_qcow, then verify both a64box reads and `qemu-img check` + `qemu-img convert`.
         let mut expected = base.clone();
         expected[65536..131072].copy_from_slice(&mid_patch);
         let top_patch: Vec<u8> = (0..66560).map(|i| ((i * 13 + 0xA5) & 0xff) as u8).collect();

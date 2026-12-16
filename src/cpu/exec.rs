@@ -918,14 +918,7 @@ impl Cpu {
                     self.reg(rt) as u128
                 };
                 if let Some(mon) = mon {
-                    let (ok, _) = self.atomic_cas(
-                        board,
-                        va,
-                        bytes,
-                        Some((mon.pa, mon.epoch)),
-                        mon.value,
-                        value,
-                    )?;
+                    let ok = self.store_exclusive(board, mon, value)?;
                     self.set_reg(rs, u64::from(!ok));
                 } else {
                     self.atomic_store_release(board, va, bytes, value, self.el == 0)?;

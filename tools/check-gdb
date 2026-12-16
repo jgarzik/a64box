@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Hold the same GDB remote protocol session with armemu and QEMU.
+"""Hold the same GDB remote protocol sessions with a64box and QEMU.
 
-The session debugs tests/gdb.S: breakpoints in both of its address spaces, on
+The first debugs tests/gdb.S: breakpoints in both of its address spaces, on
 both vCPUs and in hot code, then steps, registers, memory, an interrupt, a
-machine reset and the final power-off.
+machine reset and the final power-off. The second sets watchpoints in
+tests/watch.S, which accesses memory with every kind of instruction. With
+--gdb, GDB itself then debugs that guest as tests/gdb_session.py says.
 """
 
 import argparse
@@ -17,7 +19,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
-MACHINE = ["-M", "virt", "-cpu", "cortex-a57", "-smp", "2", "-m", "256",
+MACHINE = ["-M", "virt", "-smp", "2", "-m", "256",
            "-nodefaults", "-display", "none", "-serial", "stdio", "-S"]
 MODES = ["", "nojit", "t1-sync", "jit-sync"]
 # Both engines put the image at the offset that its header asks for.
@@ -28,10 +30,10 @@ PC, CPSR, V0 = 32, 33, 34
 PSCI_OFF, PSCI_RESET = 0x84000008, 0x84000009
 
 
-def build_image(work):
+def build_image(work, name="gdb"):
     """Returns the image and the address of each symbol."""
-    obj, image = work / "gdb.o", work / "Image"
-    subprocess.run(["aarch64-linux-gnu-as", ROOT / "tests/gdb.S", "-o", obj],
+    obj, image = work / f"{name}.o", work / f"{name}.img"
+    subprocess.run(["aarch64-linux-gnu-as", ROOT / f"tests/{name}.S", "-o", obj],
                    check=True)
     subprocess.run(["aarch64-linux-gnu-objcopy", "-O", "binary", obj, image],
                    check=True)
@@ -39,6 +41,12 @@ def build_image(work):
                            capture_output=True, text=True).stdout
     fields = (line.split() for line in names.splitlines())
     return image, {name: BASE + int(value, 16) for value, _, name in fields}
+
+
+def own_address():
+    """Every process has a loopback host to itself, so the port is free."""
+    _, a, b, c = os.getpid().to_bytes(4, "big")
+    return f"127.{a + 1}.{b}.{c}", 1234
 
 
 class Client:
@@ -170,6 +178,56 @@ def session(address, at):
     yield "exit", ask("c")
 
 
+def watch_session(address, at):
+    """Yields each stop that a watchpoint causes in one pass of the loop."""
+    gdb = Client(address)
+    ask = gdb.ask
+    loop, buffer = at["loop"], at["buffer"]
+
+    # Let the loop get hot, so that translated code has the pages cached.
+    ask("?")
+    gdb.send("vCont;c")
+    time.sleep(0.3)
+    gdb.socket.sendall(b"\x03")
+    yield "interrupt", gdb.receive()[:3]
+    ask(f"Z0,{loop:x},4")
+    ask("vCont;c")
+
+    for offset, length in [(16, 8), (23, 1), (0, 4), (64, 16)]:
+        for kind, name in [(2, "write"), (3, "read"), (4, "access")]:
+            # Both engines start the pass in the same state.
+            ask(f"M{buffer:x},60:{'00' * 96}")
+            ask("Pa=1032547698badcfe")
+            ask("vCont;s:1")
+            watch = f"{kind},{buffer + offset:x},{length:x}"
+            yield name, offset, length, ask(f"Z{watch}")
+            while gdb.register(PC) != loop:
+                hit = ask("vCont;c")
+                pc = gdb.register(PC)
+                if pc == loop:
+                    break
+                # QEMU builds a store-exclusive from a load and a store. The
+                # architecture only has the store.
+                emulated = name == "read" and pc == at["store_exclusive"]
+                if not emulated:
+                    # The access to the watched bytes has not happened yet.
+                    yield f"+{pc - loop:#x}", hit, ask(f"m{buffer + offset:x},{length:x}")
+                ask(f"z{watch}")
+                passed = ask("vCont;s:1"), hex(gdb.register(PC) - loop)
+                if not emulated:
+                    yield "past it", *passed
+                ask(f"Z{watch}")
+            ask(f"z{watch}")
+
+    # A step onto the access also reports it, and so does each new attempt.
+    ask(f"Z2,{buffer + 16:x},8")
+    yield "hit", ask("vCont;c")
+    for move in ["vCont;s:1", "vCont;c"]:
+        yield "again", ask(move), hex(gdb.register(PC) - loop)
+    gdb.send("k")
+    yield "exit", "W00"
+
+
 def threads(ask):
     found, reply = [], ask("qfThreadInfo")
     while reply.startswith("m"):
@@ -178,15 +236,13 @@ def threads(ask):
     return found
 
 
-def trace(engine, image, symbols, env=None):
-    # Every process has a loopback host to itself, so the port is free.
-    _, a, b, c = os.getpid().to_bytes(4, "big")
-    address = f"127.{a + 1}.{b}.{c}", 1234
+def trace(engine, talk, image, symbols, env=None):
+    address = own_address()
     command = engine + MACHINE + ["-gdb", "tcp:%s:%d" % address, "-kernel", image]
     lines = []
     with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL) as guest:
         try:
-            for what, *shown in session(address, symbols):
+            for what, *shown in talk(address, symbols):
                 lines.append(f"{what}: {' '.join(map(str, shown))}")
             guest.wait(10)
         except (OSError, subprocess.TimeoutExpired) as error:
@@ -196,30 +252,67 @@ def trace(engine, image, symbols, env=None):
     return lines
 
 
+SESSIONS = [("gdb", "cortex-a57", session), ("watch", "neoverse-n1", watch_session)]
+
+
+def gdb_session(gdb):
+    """Returns a session that GDB holds, in the form that `trace` expects."""
+
+    def talk(address, at):
+        Client(address).socket.close()  # Wait for the server.
+        with tempfile.TemporaryDirectory() as directory:
+            obj, program = Path(directory) / "watch.o", Path(directory) / "watch.elf"
+            subprocess.run(["aarch64-linux-gnu-as", "-g", ROOT / "tests/watch.S",
+                            "-o", obj], check=True)
+            subprocess.run(["aarch64-linux-gnu-ld", f"-Ttext={BASE:#x}", f"-e{BASE:#x}",
+                            obj, "-o", program], check=True)
+            result = subprocess.run(
+                [gdb, "-nx", "-batch", "-x", ROOT / "tests/gdb_session.py", program],
+                env=os.environ | {"ADDRESS": "%s:%d" % address}, timeout=60,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        output = result.stdout.partition("connected\n")[2]
+        # GDB names the thread only if it has seen a second one, and QEMU also
+        # lists those that are powered off.
+        for line in output.replace("Thread 1 hit ", "").splitlines():
+            yield "GDB", line
+        yield "errors", result.stderr.strip()
+        client = Client(address)
+        client.ask("?")
+        client.send("k")
+        yield "exit", "W00"
+
+    return talk
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qemu", default="qemu-system-aarch64")
-    parser.add_argument("--armemu", default=str(ROOT / "target/release/armemu"))
+    parser.add_argument("--a64box", default=str(ROOT / "target/release/a64box"))
+    parser.add_argument("--gdb", help="a GDB for AArch64, such as gdb-multiarch")
     parser.add_argument("--show", action="store_true", help="print QEMU's session")
     args = parser.parse_args()
 
     failed = False
     with tempfile.TemporaryDirectory() as directory:
-        image, symbols = build_image(Path(directory))
-        expected = trace([args.qemu, "-accel", "tcg"], image, symbols)
-        if args.show:
-            print("\n".join(expected))
-        if expected[-1] != "exit: W00":
-            sys.exit(f"the reference session ended early: {expected[-1]}")
-        for mode in MODES:
-            actual = trace([args.armemu], image, symbols,
-                           os.environ | {"ARMEMU_DEBUG": mode})
-            lines = list(difflib.unified_diff(expected, actual, "qemu", mode or "default",
-                                              lineterm="", n=1))
-            print(f"gdb/{mode or 'default'}: {'FAILED' if lines else 'ok'}"
-                  f" ({len(expected)} steps)")
-            print("\n".join(lines), end="\n" if lines else "")
-            failed |= bool(lines)
+        sessions = [(name, name, cpu, talk) for name, cpu, talk in SESSIONS]
+        if args.gdb:
+            sessions.append(("real-gdb", "watch", "neoverse-n1", gdb_session(args.gdb)))
+        for name, source, cpu, talk in sessions:
+            guest = talk, *build_image(Path(directory), source)
+            expected = trace([args.qemu, "-accel", "tcg", "-cpu", cpu], *guest)
+            if args.show:
+                print("\n".join(expected))
+            if expected[-1] != "exit: W00":
+                sys.exit(f"the reference session ended early: {expected[-1]}")
+            for mode in MODES:
+                actual = trace([args.a64box, "-cpu", cpu], *guest,
+                               os.environ | {"A64BOX_DEBUG": mode})
+                lines = list(difflib.unified_diff(expected, actual, "qemu",
+                                                  mode or "default", lineterm="", n=1))
+                print(f"{name}/{mode or 'default'}: {'FAILED' if lines else 'ok'}"
+                      f" ({len(expected)} steps)")
+                print("\n".join(lines), end="\n" if lines else "")
+                failed |= bool(lines)
     return failed
 
 

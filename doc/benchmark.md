@@ -1,6 +1,6 @@
 # Benchmarking against QEMU
 
-`tools/bench` times cold boots and checked guest workloads on armemu and on
+`tools/bench` times cold boots and checked guest workloads on a64box and on
 QEMU's TCG with matched machine configurations.
 
 ## Configuration
@@ -9,7 +9,7 @@ Both engines boot the same Ubuntu Server 26.04.1 kernel and initramfs with
 matching `-smp` (default 1, up to 8), `-cpu` (`cortex-a57` or
 `neoverse-n1`), 2048 MiB RAM, a GICv2, a serial console and the command
 line `console=ttyAMA0 break=pre-multipath quiet`. QEMU runs `virt-8.2`.
-armemu exposes fewer peripherals, so boot times compare the complete
+a64box exposes fewer peripherals, so boot times compare the complete
 configurations, device discovery included.
 
 Compare against a pinned QEMU release built with its default TCG backend.
@@ -35,8 +35,8 @@ taskset -c 2 tools/bench target/ubuntu --runs 6 \
 Each run starts a fresh process with an empty translation cache and a warm
 host file cache. Engines alternate order between rounds. Pass `--smp N`
 (1–64) to benchmark parallel workloads across vCPUs, `--cpu cortex-a57` or
-`--cpu neoverse-n1` to compare profiles, `--only qemu` or `--only armemu`
-to measure one engine, and `--armemu PATH` to select a binary.
+`--cpu neoverse-n1` to compare profiles, `--only qemu` or `--only a64box`
+to measure one engine, and `--a64box PATH` to select a binary.
 
 ## Measurements
 
@@ -54,15 +54,15 @@ Each workload includes process startup and serial command handling.
 ## Output
 
 Stdout carries one JSON line per sample, then the medians and the
-armemu-to-QEMU ratios. Stderr carries the shell transcript as evidence. The
-exit status is non-zero when any armemu median exceeds the QEMU median by
+a64box-to-QEMU ratios. Stderr carries the shell transcript as evidence. The
+exit status is non-zero when any a64box median exceeds the QEMU median by
 more than 10%.
 
 ## Hardware MMU comparison
 
 Use `--kvm` to include the x86 KVM backend. The AArch64 QEMU
 baseline on this host uses TCG. The three-way harness rotates launch order
-each round. With `--only armemu --kvm` it compares just the two armemu modes.
+each round. With `--only a64box --kvm` it compares just the two a64box modes.
 
 ```bash
 taskset -c 2 tools/bench target/ubuntu --runs 3 --kvm
@@ -80,11 +80,11 @@ a full local TLBI and barriers every 65,536 loads. This tests translation
 invalidation cost with stable descriptors. `tools/archtest --kvm` separately
 checks actual remapping and SMP shootdowns.
 
-The microbenchmark enables counters for both armemu modes and rejects a
+The microbenchmark enables counters for both a64box modes and rejects a
 KVM run with no shadow fills or fewer than 67,108,864 instructions retired
 in the VM. This prevents ring setup alone from passing the check. Compare
 `kvm_t1` and `kvm_t2` with the guest's 134,217,728 inner-loop instructions.
-For Linux workloads take a separate coverage sample with `ARMEMU_STATS`.
+For Linux workloads take a separate coverage sample with `A64BOX_STATS`.
 A KVM launch alone says little about the fraction of time spent in KVM.
 
 ## Method
@@ -92,7 +92,7 @@ A KVM launch alone says little about the fraction of time spent in KVM.
 - Compare against contemporary QEMU on equivalent configurations. Label
   separately any gain that comes from different virtual hardware or a
   different CPU feature profile.
-- Record the QEMU version and build options, armemu commit, host CPU,
+- Record the QEMU version and build options, a64box commit, host CPU,
   kernel, governor, affinity, guest image and machine settings with every
   published result.
 - Report distributions over repeated runs, with cold and warm translation
@@ -103,7 +103,7 @@ A KVM launch alone says little about the fraction of time spent in KVM.
 
 ## Elaborate A/B E2E suites (Storage, Net, FP/SIMD, CI, Alpine, PostgreSQL)
 
-Provision reusable, SHA-256 verified guest testbeds once under `~/.cache/armemu`
+Provision reusable, SHA-256 verified guest testbeds once under `~/.cache/a64box`
 (preserved across `cargo clean`):
 
 ```bash
@@ -111,14 +111,14 @@ tools/guest-prep
 ```
 
 This creates:
-- `~/.cache/armemu/alpine/` — Alpine Linux aarch64 `virt` microVM (`musl`).
-- `~/.cache/armemu/ubuntu-26.04/` — Ubuntu 26.04 LTS arm64 cloud image
+- `~/.cache/a64box/alpine/` — Alpine Linux aarch64 `virt` microVM (`musl`).
+- `~/.cache/a64box/ubuntu-26.04/` — Ubuntu 26.04 LTS arm64 cloud image
   (`base.qcow2` with `fio`, `gcc`, `numpy`, `ffmpeg`, `nginx`, `git`, `sqlite3`,
   `zstd`, `openssl`, `postgresql` pre-installed).
 
-All suites below run alternating armemu vs QEMU TCG rounds on disposable CoW
+All suites below run alternating a64box vs QEMU TCG rounds on disposable CoW
 overlays, verify exact data/oracle digests and `qemu-img check`, and fail
-non-zero if armemu is slower than QEMU on any stage:
+non-zero if a64box is slower than QEMU on any stage:
 
 - **`tools/bench-alpine`**: Alpine Linux aarch64 (`musl` libc) microVM boot,
   raw + QCOW2 SHA-256 I/O, UserNet DHCP + 16 MiB HTTP verification, Linux
@@ -151,7 +151,7 @@ tools/bench-storage --runs 2
 tools/bench-net --runs 2
 tools/bench-fp --runs 2
 tools/bench-ci --runs 2
-tools/bench-pg ~/.cache/armemu/ubuntu-26.04 --runs 2 --json-out pg-results.json
+tools/bench-pg ~/.cache/a64box/ubuntu-26.04 --runs 2 --json-out pg-results.json
 ```
 
 ## Planned workloads

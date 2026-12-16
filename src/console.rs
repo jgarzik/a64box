@@ -2,7 +2,7 @@
 //!
 //! On a terminal, stdin switches to raw mode so the guest sees every key,
 //! Ctrl-C included, and does its own echo and line editing. As in QEMU's
-//! `-nographic` mode, Ctrl-A is the escape key: Ctrl-A x leaves armemu and
+//! `-nographic` mode, Ctrl-A is the escape key: Ctrl-A x leaves a64box and
 //! Ctrl-A Ctrl-A sends one Ctrl-A. Piped input passes through untouched.
 
 use crate::io_uring::IoRing;

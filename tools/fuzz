@@ -23,8 +23,8 @@ def main():
     for r in range(args.rounds):
         seed = args.seed + r
         env = os.environ.copy()
-        env["ARMEMU_FUZZ_SEED"] = str(seed)
-        env["ARMEMU_FUZZ_SCALE"] = str(args.scale)
+        env["A64BOX_FUZZ_SEED"] = str(seed)
+        env["A64BOX_FUZZ_SCALE"] = str(args.scale)
         res = subprocess.run(
             ["cargo", "test", "--release", "--locked", "--", "fuzz_tests::"],
             env=env,

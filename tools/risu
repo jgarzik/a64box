@@ -6,9 +6,9 @@ cross-page loads/stores, LSE atomics, ARMv8 Crypto, scalar FP & AdvSIMD with
 FPCR modes, deliberate faulting aborts, and same-page SMC) and compares full
 architectural state byte-for-byte across:
   1. QEMU TCG (-cpu neoverse-n1)
-  2. armemu interpreter (ARMEMU_DEBUG=nojit)
-  3. armemu T1 x86-64 JIT (ARMEMU_DEBUG=t1-sync)
-  4. armemu Cranelift T2 JIT (ARMEMU_DEBUG=jit-sync)
+  2. a64box interpreter (A64BOX_DEBUG=nojit)
+  3. a64box T1 x86-64 JIT (A64BOX_DEBUG=t1-sync)
+  4. a64box Cranelift T2 JIT (A64BOX_DEBUG=jit-sync)
   (Add `--kvm` to also run the JIT modes with `-accel kvm`.)
 """
 
@@ -510,22 +510,22 @@ def run_engine(engine, args, blob, work, expect):
     path = work / "Image"
     path.write_bytes(blob)
     env = os.environ.copy()
-    env.pop("ARMEMU_DEBUG", None)
+    env.pop("A64BOX_DEBUG", None)
     if engine == "qemu":
         cmd = [args.qemu, "-accel", "tcg", "-machine", "virt-8.2,gic-version=2",
                "-cpu", "neoverse-n1", "-nodefaults", "-display", "none",
                "-serial", "stdio", "-m", "256", "-kernel", path]
-    elif engine == "armemu-t0":
-        env["ARMEMU_DEBUG"] = "nojit"
-        cmd = [args.armemu, "-cpu", "neoverse-n1", "-m", "256", "-kernel", path]
-    elif engine == "armemu-t1":
-        env["ARMEMU_DEBUG"] = "t1-sync"
-        cmd = [args.armemu, "-cpu", "neoverse-n1", "-m", "256", "-kernel", path]
+    elif engine == "a64box-t0":
+        env["A64BOX_DEBUG"] = "nojit"
+        cmd = [args.a64box, "-cpu", "neoverse-n1", "-m", "256", "-kernel", path]
+    elif engine == "a64box-t1":
+        env["A64BOX_DEBUG"] = "t1-sync"
+        cmd = [args.a64box, "-cpu", "neoverse-n1", "-m", "256", "-kernel", path]
         if args.kvm:
             cmd += ["-accel", "kvm"]
     else:
-        env["ARMEMU_DEBUG"] = "jit-sync"
-        cmd = [args.armemu, "-cpu", "neoverse-n1", "-m", "256", "-kernel", path]
+        env["A64BOX_DEBUG"] = "jit-sync"
+        cmd = [args.a64box, "-cpu", "neoverse-n1", "-m", "256", "-kernel", path]
         if args.kvm:
             cmd += ["-accel", "kvm"]
     try:
@@ -550,7 +550,7 @@ def state_names():
     return res
 
 
-ENGINES = ("qemu", "armemu-t0", "armemu-t1", "armemu-t2")
+ENGINES = ("qemu", "a64box-t0", "a64box-t1", "a64box-t2")
 
 
 def explain(args, runner, sets, cases, idx, work):
@@ -565,9 +565,9 @@ def explain(args, runner, sets, cases, idx, work):
     for label, q, t0, t1, t2 in zip(
         state_names(),
         states["qemu"],
-        states["armemu-t0"],
-        states["armemu-t1"],
-        states["armemu-t2"],
+        states["a64box-t0"],
+        states["a64box-t1"],
+        states["a64box-t2"],
     ):
         if not (q == t0 == t1 == t2):
             print(f"  {label:10} qemu={q:016x} t0={t0:016x} t1={t1:016x} t2={t2:016x}")
@@ -583,11 +583,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suites", nargs="*", help="suites to run; default all")
     parser.add_argument("--qemu", default="qemu-system-aarch64")
-    parser.add_argument("--armemu", default=str(ROOT / "target/release/armemu"))
+    parser.add_argument("--a64box", default=str(ROOT / "target/release/a64box"))
     parser.add_argument("--count", type=int, default=60, help="programs per suite")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--timeout", type=int, default=60)
-    parser.add_argument("--kvm", action="store_true", help="run armemu JIT with -accel kvm")
+    parser.add_argument("--kvm", action="store_true", help="run a64box JIT with -accel kvm")
     args = parser.parse_args()
 
     chosen = args.suites or list(SUITES)

@@ -1245,7 +1245,7 @@ fn structure(cpu: &mut Cpu, board: &Board, word: u32) -> Result<(), Fault> {
 }
 
 /// Classifies an AdvSIMD encoding into `(class_tag, register_masked_word)`
-/// for bounded fallback opcode profiling when `ARMEMU_STATS` is enabled.
+/// for bounded fallback opcode profiling when `A64BOX_STATS` is enabled.
 pub fn classify(word: u32) -> (&'static str, u32) {
     if word & 0xbe00_0000 == 0x0c00_0000 {
         // Structure load/store: mask Rt (0..5), Rn (5..10), and Rm (16..21) when post-index.

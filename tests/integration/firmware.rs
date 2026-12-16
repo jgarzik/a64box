@@ -1,6 +1,6 @@
 //! Boot from firmware in ROM, with variables in the flash bank.
 
-use super::common::{Asm, TempDir, armemu_env};
+use super::common::{Asm, TempDir, a64box_env};
 use std::time::Duration;
 
 const FLASH: u64 = 0x0400_0000;
@@ -70,7 +70,7 @@ fn firmware_runs_from_rom_and_keeps_variables_across_reset() {
         let drive = format!("if=pflash,format=raw,file={}", variables.display());
 
         let args = ["-m", "128", "-drive", &code, "-drive", &drive];
-        let output = armemu_env(&args, &[("ARMEMU_DEBUG", mode)], Duration::from_secs(30));
+        let output = a64box_env(&args, &[("A64BOX_DEBUG", mode)], Duration::from_secs(30));
         assert!(output.status.success(), "{mode}: {output:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout), expected, "{mode}");
         let stored = std::fs::read(&variables).unwrap();
@@ -83,7 +83,7 @@ fn variables_survive_a_reset_without_a_file() {
     let dir = TempDir::new("firmware-bios");
     let code = dir.write("code.fd", &firmware());
     let args = ["-m", "128", "-bios", code.to_str().unwrap()];
-    let output = armemu_env(&args, &[], Duration::from_secs(30));
+    let output = a64box_env(&args, &[], Duration::from_secs(30));
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(
@@ -108,7 +108,7 @@ fn rejects_unusable_images() {
         (&["-bios", large.to_str().unwrap()], "larger than a 64 MiB"),
     ];
     for (args, message) in cases {
-        let output = armemu_env(args, &[], Duration::from_secs(30));
+        let output = a64box_env(args, &[], Duration::from_secs(30));
         assert!(!output.status.success());
         let errors = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(errors.contains(message), "{errors}");

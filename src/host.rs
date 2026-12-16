@@ -17,7 +17,7 @@ const EXTENDED_ECX: u32 = 1 << 5;
 /// XCR0: the kernel saves both XMM and YMM state.
 const XCR0_AVX: u32 = 1 << 1 | 1 << 2;
 
-const REFUSAL: &str = "armemu: this host lacks x86-64-v3 CPU features\n";
+const REFUSAL: &str = "a64box: this host lacks x86-64-v3 CPU features\n";
 
 #[used]
 #[unsafe(link_section = ".preinit_array")]

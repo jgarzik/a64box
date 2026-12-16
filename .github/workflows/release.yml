@@ -16,7 +16,7 @@ jobs:
       attestations: write
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Verify tag matches Cargo.toml version
         env:
@@ -61,7 +61,8 @@ jobs:
             | sudo xargs -0r rm -f
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            binutils-aarch64-linux-gnu qemu-efi-aarch64 qemu-system-arm \
+            binutils-aarch64-linux-gnu gdb-multiarch qemu-efi-aarch64 \
+            qemu-system-arm \
             qemu-user-static rpm
 
       - run: cargo build --release --locked
@@ -70,8 +71,8 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          got="$(target/release/armemu --version)"
-          want="armemu ${TAG#v}"
+          got="$(target/release/a64box --version)"
+          want="a64box ${TAG#v}"
           if [ "${got}" != "${want}" ]; then
             echo "Expected '${want}', got '${got}'" >&2
             exit 1
@@ -81,15 +82,15 @@ jobs:
       - run: tools/check-entry
       - run: tools/check-gicv3
       - run: tools/check-uefi
-      - run: tools/check-gdb
+      - run: tools/check-gdb --gdb gdb-multiarch
       - run: tools/difftest
       - name: JIT differential tests (T1 x86-64)
         env:
-          ARMEMU_DEBUG: "t1-sync"
+          A64BOX_DEBUG: "t1-sync"
         run: tools/difftest --count 50
       - name: JIT differential tests (Cranelift T2)
         env:
-          ARMEMU_DEBUG: "jit-sync"
+          A64BOX_DEBUG: "jit-sync"
         run: tools/difftest --count 50
       - run: tools/risu --count 40
       - run: tools/archtest
@@ -101,7 +102,7 @@ jobs:
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
-            dist/armemu*
+            dist/a64box*
             dist/SHA256SUMS
 
       - name: Push the container image
@@ -113,10 +114,10 @@ jobs:
           name="ghcr.io/${GITHUB_REPOSITORY,,}"
           echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           # tools/check-packages built and tested this image.
-          docker tag armemu:check "${name}:${TAG#v}"
+          docker tag a64box:check "${name}:${TAG#v}"
           docker push "${name}:${TAG#v}"
           if [[ "${TAG}" != *-* ]]; then
-            docker tag armemu:check "${name}:latest"
+            docker tag a64box:check "${name}:latest"
             docker push "${name}:latest"
           fi
           digest="$(docker buildx imagetools inspect "${name}:${TAG#v}" \
@@ -140,7 +141,7 @@ jobs:
           if [[ "${TAG}" == *-* ]]; then
             prerelease=(--prerelease)
           fi
-          gh release create "${TAG}" dist/armemu* dist/SHA256SUMS \
+          gh release create "${TAG}" dist/a64box* dist/SHA256SUMS \
             --verify-tag \
             --title "$(cat "$RUNNER_TEMP/title")" \
             --notes-file "$RUNNER_TEMP/notes.md" \

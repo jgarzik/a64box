@@ -18,6 +18,7 @@ mod stats;
 mod sysreg;
 
 use crate::board::{Board, TLB_LOG, TlbOp};
+use crate::debug::Watchpoint;
 use crate::ram::Ram;
 use cache::DecodeCache;
 use mmu::{Access, Regime, Tlb};
@@ -37,7 +38,7 @@ pub const MASK_I: u8 = 2;
 pub enum Fault {
     /// The encoding is unallocated in this CPU profile.
     Undefined,
-    /// The encoding is allocated but armemu does not implement it.
+    /// The encoding is allocated but a64box does not implement it.
     Unimplemented,
     Svc(u16),
     Brk(u16),
@@ -66,6 +67,8 @@ pub enum Fault {
     Reset,
     /// The PC reached a debugger's breakpoint.
     Breakpoint,
+    /// The instruction is about to access what a debugger watches.
+    Watchpoint(Watchpoint),
 }
 
 /// Virtual CPU profile advertised through identification registers and
@@ -103,7 +106,7 @@ pub enum Stop {
     CpuOff,
     PowerOff,
     Reset,
-    /// The guest executed something armemu lacks.
+    /// The guest executed something a64box lacks.
     Unimplemented {
         word: u32,
         pc: u64,
@@ -151,7 +154,7 @@ const _: () = {
 };
 
 /// Cold telemetry and profiling state kept off the hot CPU cache lines.
-/// Allocated only when `ARMEMU_STATS` is configured (`Cpu::diag` is `None` in
+/// Allocated only when `A64BOX_STATS` is configured (`Cpu::diag` is `None` in
 /// production runs and on secondary vCPUs).
 struct Diagnostics {
     /// Where to append one line of counters each second.
@@ -269,6 +272,7 @@ pub struct Cpu {
     pub profile: Profile,
     /// Virtual addresses where a debugger wants to halt.
     breakpoints: Arc<[u64]>,
+    watchpoints: Arc<[Watchpoint]>,
     diag: Option<Box<Diagnostics>>,
     kvm: Option<Box<kvm::Vcpu>>,
 }
@@ -343,6 +347,7 @@ impl Cpu {
             profile: Profile::default(),
             instructions: 0,
             breakpoints: Arc::new([]),
+            watchpoints: Arc::new([]),
             diag: None,
             kvm: None,
         }
@@ -553,7 +558,8 @@ impl Cpu {
             | Fault::PowerOff
             | Fault::Reset
             | Fault::Unimplemented
-            | Fault::Breakpoint => unreachable!(),
+            | Fault::Breakpoint
+            | Fault::Watchpoint(_) => unreachable!(),
         };
         self.sys.esr = class << 26 | 1 << 25 | iss;
         if let Some(diag) = self.diag.as_deref_mut() {
@@ -768,7 +774,7 @@ impl Cpu {
         self.sync_reclaim(board);
     }
 
-    /// Formats the counter line for `ARMEMU_STATS`.
+    /// Formats the counter line for `A64BOX_STATS`.
     #[cold]
     fn format_counters(&self, diag: &Diagnostics, board: &Board) -> String {
         let (jit_n, jit_ms, jit_kb) = board.jit.stats();
@@ -877,9 +883,13 @@ impl Cpu {
             Fault::CpuOff => Err(Stop::CpuOff),
             Fault::PowerOff => Err(Stop::PowerOff),
             Fault::Reset => Err(Stop::Reset),
-            Fault::Breakpoint => {
+            Fault::Breakpoint | Fault::Watchpoint(_) => {
+                let watchpoint = match fault {
+                    Fault::Watchpoint(watchpoint) => Some(watchpoint),
+                    _ => None,
+                };
                 if let Some(debugger) = board.debugger() {
-                    debugger.trap(self.vcpu_index());
+                    debugger.trap(self.vcpu_index(), watchpoint);
                 }
                 // Let the run loop halt this vCPU.
                 self.countdown = 0;
@@ -931,7 +941,7 @@ impl Cpu {
         self.tlb_epoch = board.register_vcpu(vcpu);
         board.set_active_asid(vcpu, self.regime.asid());
         self.lse_slot = board.lse_slot_ptr(vcpu);
-        self.adopt_breakpoints(board);
+        self.adopt_traps(board);
         let stop = self.run_loop(board);
         self.lse_slot = std::ptr::null();
         self.exclusive = None;
@@ -1492,7 +1502,7 @@ impl Cpu {
                 }
                 continue;
             }
-            // T0-only fallback loop (`ARMEMU_DEBUG=nojit`).
+            // T0-only fallback loop (`A64BOX_DEBUG=nojit`).
             while self.countdown > 0 {
                 if let Err(stop) = self.step_t0(board) {
                     return Self::finish_stop(board, stop);
@@ -1717,7 +1727,7 @@ pub mod tests {
     fn unimplemented_always_stops_the_machine() {
         let (mut cpu, board) = machine();
         cpu.sys.vbar = 0x4000_8000;
-        // mrs x0, s3_0_c15_c0_0: a register armemu does not model.
+        // mrs x0, s3_0_c15_c0_0: a register a64box does not model.
         let word = 0xd538f000u32;
         board.ram.write_bytes(cpu.pc, &word.to_le_bytes()).unwrap();
         assert_eq!(

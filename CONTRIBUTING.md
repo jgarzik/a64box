@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for your interest in armemu. The project is young, so instruction
+Thanks for your interest in a64box. The project is young, so instruction
 coverage, tests against independent oracles and device work all move it
 forward. This guide serves human developers and coding agents alike.
 
@@ -10,11 +10,11 @@ other documents only when a task needs them.
 
 ## Setup
 
-armemu builds on x86-64-v3 Linux with Rust 1.96 or newer. The guest checks
+a64box builds on x86-64-v3 Linux with Rust 1.96 or newer. The guest checks
 and benchmark also need Python 3 and these Ubuntu packages.
 
 ```bash
-sudo apt install binutils-aarch64-linux-gnu qemu-efi-aarch64 \
+sudo apt install binutils-aarch64-linux-gnu gdb-multiarch qemu-efi-aarch64 \
     qemu-system-arm qemu-user-static xorriso zstd
 ```
 
@@ -33,10 +33,10 @@ tools/check-host
 tools/check-entry
 tools/check-gicv3
 tools/check-uefi
-tools/check-gdb
+tools/check-gdb --gdb gdb-multiarch
 tools/difftest
-ARMEMU_DEBUG=t1-sync tools/difftest --count 50
-ARMEMU_DEBUG=jit-sync tools/difftest --count 50
+A64BOX_DEBUG=t1-sync tools/difftest --count 50
+A64BOX_DEBUG=jit-sync tools/difftest --count 50
 tools/risu --count 40
 tools/archtest
 ```
@@ -49,23 +49,23 @@ for the JIT runs in `tools/difftest`, `tools/risu`, `tools/boot-live` and
 The debug-profile test run keeps integer overflow checks on (including the
 structured fuzz tests in `src/fuzz_tests.rs`; run `tools/fuzz` for scaled
 multi-seed fuzzing and `tools/soak target/boot` for end-to-end Linux guest
-soak testing). Guest input must never panic armemu, and an unchecked sum of
+soak testing). Guest input must never panic a64box, and an unchecked sum of
 guest-supplied values only shows up there.
 
 `tools/package` puts the release files in `target/dist`, and
 `tools/check-packages` installs them in their distributions, builds the
 container image and boots a guest with each. They need Docker and the Ubuntu
 packages `dpkg-dev` and `rpm`. Run them when you change `packaging/`, the
-documents that they install, or the libraries that armemu links.
+documents that they install, or the libraries that a64box links.
 
 `tools/check-host` runs the release binary on emulated older CPUs and checks
 that it refuses to start with a message.
 
 `tools/check-entry` assembles `tests/entry.S` and boots it on QEMU and on
-armemu. The guest checks the boot registers, the device tree magic, a
+a64box. The guest checks the boot registers, the device tree magic, a
 self-directed GIC interrupt and a stage-one translation fault with `ERET`
 recovery. It reports over the PL011 and powers down through PSCI. Pass
-`--qemu PATH` or `--armemu PATH` to select binaries.
+`--qemu PATH` or `--a64box PATH` to select binaries.
 
 `tools/check-gicv3` runs `tests/gicv3.S` on both engines with 18 vCPUs. The
 guest prints every GICv3 register it observes, and the two traces must match.
@@ -75,12 +75,14 @@ boots from flash, lists the PCI devices, stores a variable and reads it back
 after a reset. Pass `--firmware DIRECTORY` if AAVMF is not in
 `/usr/share/AAVMF`.
 
-`tools/check-gdb` holds one GDB remote protocol session with each engine while
-`tests/gdb.S` runs, and every answer must match. It needs no GDB.
+`tools/check-gdb` holds GDB remote protocol sessions with each engine, and
+every answer must match. One debugs `tests/gdb.S`. The other sets watchpoints
+in `tests/watch.S`, which accesses memory with every kind of instruction. With
+`--gdb`, a real GDB debugs that guest as `tests/gdb_session.py` says.
 
 `tools/difftest` is the instruction oracle. It draws random encodings from
 each A64 instruction class and runs every one alone, from random register
-and memory contents, on QEMU and on armemu. The bare-metal runner in
+and memory contents, on QEMU and on a64box. The bare-metal runner in
 `tests/difftest.S` hashes the general and vector registers, flags, `FPSR`,
 any exception syndrome and a memory window after each case. The tool lists
 the cases whose hashes differ with a disassembly and the differing values.
@@ -88,7 +90,7 @@ Name classes to restrict the run, and pass `--count`, `--seed` or `--list`
 to steer it. Add a class there with every new instruction group.
 
 Prepare guest boot files with `tools/guest-prep` (cached under
-`~/.cache/armemu`, preserved across `cargo clean`) or as the
+`~/.cache/a64box`, preserved across `cargo clean`) or as the
 [user guide](doc/user-guide.md) shows for an end-to-end boot.
 [doc/benchmark.md](doc/benchmark.md) describes the timed A/B comparisons with
 QEMU: `tools/bench`, `tools/bench-io-net`, `tools/bench-alpine`,
@@ -107,16 +109,16 @@ tools/boot-live target/boot ubuntu-26.04.1-live-server-arm64.iso
 ```
 
 Pass `--engine qemu` to run the same boot on the reference emulator. A unit
-that fails on armemu and not on QEMU is an emulation bug, however much it
+that fails on a64box and not on QEMU is an emulation bug, however much it
 looks like a timeout.
 
 ## Debugging
 
-- **Unimplemented instructions.** armemu always exits with the encoding,
+- **Unimplemented instructions.** a64box always exits with the encoding,
   PC and instruction count. Decode the encoding with
   `aarch64-linux-gnu-objdump`, then add the semantics with a unit test and
   a `tools/difftest` class.
-- **Statistics and profile.** Set `ARMEMU_STATS=FILE` to write one line of
+- **Statistics and profile.** Set `A64BOX_STATS=FILE` to write one line of
   counters a second: instructions, JIT compilations/executions/fallbacks,
   idle waits, interrupts, TLB misses and flushes, and exceptions by ESR
   class. Every 30 lines a `profile` line gives the share of host time
@@ -124,7 +126,7 @@ looks like a timeout.
   `fb_top` (bounded top-N unlifted fallback opcode histogram). Boot with
   `nokaslr` and resolve the addresses against the guest's `/proc/kallsyms`
   to see which kernel functions the time went to.
-- **Debug and test-harness flags.** Set `ARMEMU_DEBUG` to a comma-separated
+- **Debug and test-harness flags.** Set `A64BOX_DEBUG` to a comma-separated
   subset of `nojit` (pure T0 interpreter), `jit-sync` (synchronous T2 compile
   on first hit), `t1-sync` (synchronous T1 x86-64 compile on first hit),
   `not1` (disable T1 tier in async mode), `small-cache` (2 MiB two-half W^X
@@ -170,7 +172,7 @@ looks like a timeout.
 
 1. Bump `version` in `Cargo.toml`, refresh `Cargo.lock` (`cargo check --offline`),
    and merge through a PR with green CI on `main`.
-2. Verify `target/release/armemu --version` matches the target version.
+2. Verify `target/release/a64box --version` matches the target version.
 3. Write the release notes into an annotated tag that matches `Cargo.toml`.
    The first line becomes the title and the rest the notes. Keep Markdown
    headings with `--cleanup=verbatim`:

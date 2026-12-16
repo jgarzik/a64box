@@ -87,13 +87,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("boot", type=Path)
     parser.add_argument("--qemu", default="qemu-system-aarch64")
-    parser.add_argument("--armemu", default="target/release/armemu")
+    parser.add_argument("--a64box", default="target/release/a64box")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--smp", type=int, default=1)
     parser.add_argument("--cpu", default="cortex-a57",
                         choices=["cortex-a57", "neoverse-n1"])
-    parser.add_argument("--only", choices=["qemu", "armemu"])
-    parser.add_argument("--kvm", action="store_true", help="run armemu JIT with -accel kvm")
+    parser.add_argument("--only", choices=["qemu", "a64box"])
+    parser.add_argument("--kvm", action="store_true", help="run a64box JIT with -accel kvm")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
@@ -106,12 +106,12 @@ def main():
         "qemu": [args.qemu, "-accel", "tcg", "-machine", "virt-8.2,gic-version=2",
                  "-nodefaults", "-display", "none",
                  "-serial", "stdio"] + common,
-        "armemu": [args.armemu, "-machine", "virt", "-nographic"] + common,
+        "a64box": [args.a64box, "-machine", "virt", "-nographic"] + common,
     }
     if args.kvm:
         if args.only == "qemu":
-            parser.error("--kvm requires an armemu run")
-        commands["kvm"] = commands["armemu"] + ["-accel", "kvm"]
+            parser.error("--kvm requires an a64box run")
+        commands["kvm"] = commands["a64box"] + ["-accel", "kvm"]
     order = [args.only] if args.only else list(commands)
     if args.kvm and args.only:
         order.append("kvm")
@@ -129,9 +129,9 @@ def main():
                       for task in rows[0]} for name, rows in results.items()}
     print(json.dumps({"median_seconds": medians}))
     if not args.only:
-        ratios = {task: medians["armemu"][task] / value
+        ratios = {task: medians["a64box"][task] / value
                   for task, value in medians["qemu"].items()}
-        print(json.dumps({"armemu_over_qemu": ratios}))
+        print(json.dumps({"a64box_over_qemu": ratios}))
         if args.kvm:
             hardware = {task: medians["kvm"][task] / value
                         for task, value in medians["qemu"].items()}

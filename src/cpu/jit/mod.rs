@@ -48,7 +48,7 @@ const TRAMP_BYTES: usize = 4096;
 /// for epoch-quiescent reclamation). Demand-paged via `memfd_create` so small
 /// guests only allocate what they emit.
 const CODE_CACHE_BYTES: usize = 384 << 20;
-/// Small W^X code cache size (`ARMEMU_DEBUG=small-cache`, two 1 MiB halves) used
+/// Small W^X code cache size (`A64BOX_DEBUG=small-cache`, two 1 MiB halves) used
 /// by `tools/archtest` and `tools/soak` to exercise live SMP arena reclamation.
 const SMALL_CODE_CACHE_BYTES: usize = 2 << 20;
 
@@ -58,15 +58,15 @@ pub enum JitMode {
     /// Production default: sync T1 on warm blocks + async T2 Cranelift on hot blocks.
     #[default]
     Async,
-    /// Compile synchronously on first hit with T2 Cranelift (`ARMEMU_DEBUG=jit-sync`).
+    /// Compile synchronously on first hit with T2 Cranelift (`A64BOX_DEBUG=jit-sync`).
     Sync,
-    /// Compile synchronously on first hit with T1 x86-64 emitter (`ARMEMU_DEBUG=t1-sync`).
+    /// Compile synchronously on first hit with T1 x86-64 emitter (`A64BOX_DEBUG=t1-sync`).
     T1Sync,
-    /// Pure T0 interpreter (`ARMEMU_DEBUG=nojit`).
+    /// Pure T0 interpreter (`A64BOX_DEBUG=nojit`).
     Off,
 }
 
-/// Process-wide debug/test-harness flags parsed once from `ARMEMU_DEBUG`.
+/// Process-wide debug/test-harness flags parsed once from `A64BOX_DEBUG`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DebugFlags {
     pub jit_mode: JitMode,
@@ -77,7 +77,7 @@ pub struct DebugFlags {
 
 static DEBUG_FLAGS: OnceLock<DebugFlags> = OnceLock::new();
 
-/// Parses a comma-separated `ARMEMU_DEBUG` flag list, failing fast on unknown
+/// Parses a comma-separated `A64BOX_DEBUG` flag list, failing fast on unknown
 /// or conflicting flags so typos never silently act as no-ops.
 pub fn parse_debug_flags(spec: &str) -> Result<DebugFlags, String> {
     let mut flags = DebugFlags::default();
@@ -98,7 +98,7 @@ pub fn parse_debug_flags(spec: &str) -> Result<DebugFlags, String> {
             "perfmap" => flags.perfmap = true,
             other => {
                 return Err(format!(
-                    "unknown ARMEMU_DEBUG flag {other:?} (expected: nojit, jit-sync, t1-sync, not1, small-cache, perfmap)"
+                    "unknown A64BOX_DEBUG flag {other:?} (expected: nojit, jit-sync, t1-sync, not1, small-cache, perfmap)"
                 ));
             }
         }
@@ -106,11 +106,11 @@ pub fn parse_debug_flags(spec: &str) -> Result<DebugFlags, String> {
     let modes = (saw_nojit as u8) + (saw_sync as u8) + (saw_t1_sync as u8);
     if modes > 1 {
         return Err(
-            "conflicting ARMEMU_DEBUG flags: choose at most one of nojit, jit-sync, t1-sync".into(),
+            "conflicting A64BOX_DEBUG flags: choose at most one of nojit, jit-sync, t1-sync".into(),
         );
     }
     if saw_t1_sync && flags.no_t1 {
-        return Err("conflicting ARMEMU_DEBUG flags: t1-sync and not1".into());
+        return Err("conflicting A64BOX_DEBUG flags: t1-sync and not1".into());
     }
     flags.jit_mode = if saw_nojit {
         JitMode::Off
@@ -124,14 +124,14 @@ pub fn parse_debug_flags(spec: &str) -> Result<DebugFlags, String> {
     Ok(flags)
 }
 
-/// Reads and validates `ARMEMU_DEBUG` once at process startup.
+/// Reads and validates `A64BOX_DEBUG` once at process startup.
 pub fn init_debug_from_env() -> Result<(), String> {
-    let flags = match std::env::var_os("ARMEMU_DEBUG") {
+    let flags = match std::env::var_os("A64BOX_DEBUG") {
         None => DebugFlags::default(),
         Some(raw) => {
             let text = raw
                 .into_string()
-                .map_err(|_| "ARMEMU_DEBUG must be valid UTF-8".to_owned())?;
+                .map_err(|_| "A64BOX_DEBUG must be valid UTF-8".to_owned())?;
             parse_debug_flags(&text)?
         }
     };
@@ -209,7 +209,7 @@ impl WxArena {
     fn new(len: usize) -> std::io::Result<Self> {
         // SAFETY: standard Linux `memfd_create`, `ftruncate`, `mmap`, `close`.
         unsafe {
-            let fd = libc::memfd_create(c"armemu-jit".as_ptr(), libc::MFD_CLOEXEC);
+            let fd = libc::memfd_create(c"a64box-jit".as_ptr(), libc::MFD_CLOEXEC);
             if fd < 0 {
                 return Err(Error::last_os_error());
             }
@@ -448,7 +448,7 @@ struct JitInner {
     compiled: AtomicUsize,
     compile_ns: AtomicU64,
     used_bytes: AtomicUsize,
-    /// Optional `/tmp/perf-<pid>.map` handle when `ARMEMU_DEBUG=perfmap` is set.
+    /// Optional `/tmp/perf-<pid>.map` handle when `A64BOX_DEBUG=perfmap` is set.
     perfmap: Option<Mutex<File>>,
 }
 
@@ -469,7 +469,7 @@ fn open_perfmap() -> Option<Mutex<File>> {
 fn write_perfmap_line(w: &mut impl Write, rx_addr: usize, len: usize, phys_addr: u64, flags: u8) {
     let _ = writeln!(
         w,
-        "{rx_addr:x} {len:x} armemu_jit_{phys_addr:012x}_f{flags:02x}"
+        "{rx_addr:x} {len:x} a64box_jit_{phys_addr:012x}_f{flags:02x}"
     );
 }
 
@@ -896,7 +896,7 @@ impl JitCache {
             for i in 0..n {
                 let inner = Arc::clone(&self.inner);
                 if let Ok(h) = std::thread::Builder::new()
-                    .name(format!("armemu-jit-{i}"))
+                    .name(format!("a64box-jit-{i}"))
                     .spawn(move || inner.worker_loop())
                 {
                     workers.push(h);
@@ -2036,7 +2036,7 @@ pub(super) unsafe extern "C" fn jit_dc_zva_slow(
         let before_code = cpu.ram.code_epoch();
         let before_l1 = cpu.jit.l1.epoch();
         if let Err(fault) = cpu
-            .probe_write_ram_block(board, aligned, u)
+            .probe_write_ram_block(board, aligned, 64, u)
             .map_err(map_abort)
         {
             cpu.pending_fault = Some(fault);
@@ -2172,22 +2172,15 @@ pub(super) unsafe extern "C" fn jit_stxr(
         let before_code = cpu.ram.code_epoch();
         let before_l1 = cpu.jit.l1.epoch();
         if let Some(mon) = mon {
-            match cpu.atomic_cas(
-                board,
-                va,
-                bytes,
-                Some((mon.pa, mon.epoch)),
-                mon.value,
-                value,
-            ) {
-                Ok((true, _)) => {
+            match cpu.store_exclusive(board, mon, value) {
+                Ok(true) => {
                     if cpu.ram.code_epoch() != before_code || cpu.jit.l1.epoch() != before_l1 {
                         STATUS_SMC
                     } else {
                         STATUS_OK
                     }
                 }
-                Ok((false, _)) => STATUS_EXCL_FAIL,
+                Ok(false) => STATUS_EXCL_FAIL,
                 Err(fault) => {
                     cpu.pending_fault = Some(fault);
                     STATUS_FAULT
@@ -3153,7 +3146,7 @@ mod tests {
         write_perfmap_line(&mut buf, 0x7f12_3400_1000, 0x1a0, 0x4008_0120, 0x75);
         assert_eq!(
             String::from_utf8(buf).unwrap(),
-            "7f1234001000 1a0 armemu_jit_000040080120_f75\n"
+            "7f1234001000 1a0 a64box_jit_000040080120_f75\n"
         );
     }
 

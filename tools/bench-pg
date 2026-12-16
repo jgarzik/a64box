@@ -4,7 +4,7 @@
 Drives real host `psql` and `pgbench` over TCP (UserNet hostfwd -> guest :5432)
 against an unmodified Ubuntu aarch64 guest running PostgreSQL on a disposable
 QCOW2 CoW overlay. Exercises CPU/SMP, VirtIO-Blk (QCOW2 + WAL fsync), and
-VirtIO-Net (concurrent TCP + bulk COPY) simultaneously, comparing armemu vs
+VirtIO-Net (concurrent TCP + bulk COPY) simultaneously, comparing a64box vs
 QEMU TCG with exact data-integrity and post-reboot durability verification.
 """
 
@@ -23,10 +23,10 @@ import sys
 import time
 
 REPO = Path(__file__).resolve().parent.parent
-DEFAULT_ARMEMU = REPO / "target" / "release" / "armemu"
+DEFAULT_A64BOX = REPO / "target" / "release" / "a64box"
 DEFAULT_QEMU = "qemu-system-aarch64"
 PG_USER = "bench"
-PG_PASS = "armemu-pg-bench"
+PG_PASS = "a64box-pg-bench"
 PG_DB = "bench"
 EXPECTED_FAILED_UNITS = {"pd-mapper.service"}
 
@@ -171,8 +171,8 @@ def vm_command(
         "-netdev", netdev,
         "-device", "virtio-net-device,netdev=n0",
     ]
-    if engine == "armemu":
-        return [str(args.armemu), "-machine", "virt", "-nographic"] + common
+    if engine == "a64box":
+        return [str(args.a64box), "-machine", "virt", "-nographic"] + common
     return [
         args.qemu,
         "-accel", "tcg,thread=multi",
@@ -193,7 +193,7 @@ fi
 PGVER=$(ls /etc/postgresql | sort -V | tail -n1)
 CONF="/etc/postgresql/${{PGVER}}/main/postgresql.conf"
 HBA="/etc/postgresql/${{PGVER}}/main/pg_hba.conf"
-sudo tee "/etc/postgresql/${{PGVER}}/main/conf.d/99-armemu-bench.conf" >/dev/null <<'CFG'
+sudo tee "/etc/postgresql/${{PGVER}}/main/conf.d/99-a64box-bench.conf" >/dev/null <<'CFG'
 listen_addresses = '*'
 max_connections = 64
 shared_buffers = '512MB'
@@ -203,8 +203,8 @@ max_wal_size = '2GB'
 checkpoint_timeout = '15min'
 synchronous_commit = on
 CFG
-if ! sudo grep -q 'armemu-bench' "$HBA"; then
-  echo "host all all 10.0.2.0/24 scram-sha-256 # armemu-bench" | sudo tee -a "$HBA" >/dev/null
+if ! sudo grep -q 'a64box-bench' "$HBA"; then
+  echo "host all all 10.0.2.0/24 scram-sha-256 # a64box-bench" | sudo tee -a "$HBA" >/dev/null
 fi
 sudo systemctl enable postgresql >/dev/null 2>&1 || true
 sudo systemctl restart postgresql
@@ -298,7 +298,7 @@ def stage_copy_io(pg_port: int, rows: int) -> tuple[float, str]:
     for i in range(rows):
         grp = (i * 37) % 1000
         val = f"{((i * 13) % 10000) / 100:.2f}"
-        tag = f"armemu-row-{i:07d}-{(i * 2654435761) & 0xffffffff:08x}"
+        tag = f"a64box-row-{i:07d}-{(i * 2654435761) & 0xffffffff:08x}"
         line = f"{i},{grp},{val},{tag}\n"
         chunk.append(line)
         if len(chunk) >= 4096:
@@ -643,7 +643,7 @@ def prepare_base_image(
     )
     ssh_port, pg_port = free_port(), free_port()
     cmd = vm_command(
-        "armemu", args, guest_dir, tmp_overlay, root_uuid, ssh_port, pg_port
+        "a64box", args, guest_dir, tmp_overlay, root_uuid, ssh_port, pg_port
     )
     failed = False
     try:
@@ -709,10 +709,10 @@ def run_one(
     )
     env1 = os.environ.copy()
     env2 = os.environ.copy()
-    if engine == "armemu" and args.stats_dir:
+    if engine == "a64box" and args.stats_dir:
         args.stats_dir.mkdir(parents=True, exist_ok=True)
-        env1["ARMEMU_STATS"] = str(args.stats_dir / f"{tag}-1.stats")
-        env2["ARMEMU_STATS"] = str(args.stats_dir / f"{tag}-2.stats")
+        env1["A64BOX_STATS"] = str(args.stats_dir / f"{tag}-1.stats")
+        env2["A64BOX_STATS"] = str(args.stats_dir / f"{tag}-2.stats")
 
     timings: dict[str, float] = {}
     metrics: dict[str, float | str] = {}
@@ -900,24 +900,24 @@ def summarize(samples: list[dict]) -> dict:
         }
 
     summary: dict = {"medians": medians}
-    if "armemu" in medians and "qemu" in medians:
-        a_dig = {r["metrics"]["copy_sha256"] for r in by_eng["armemu"]}
+    if "a64box" in medians and "qemu" in medians:
+        a_dig = {r["metrics"]["copy_sha256"] for r in by_eng["a64box"]}
         q_dig = {r["metrics"]["copy_sha256"] for r in by_eng["qemu"]}
         if a_dig != q_dig:
-            raise RuntimeError(f"COPY digest mismatch armemu={a_dig} qemu={q_dig}")
-        a_ana = {r["metrics"]["analytical_md5"] for r in by_eng["armemu"]}
+            raise RuntimeError(f"COPY digest mismatch a64box={a_dig} qemu={q_dig}")
+        a_ana = {r["metrics"]["analytical_md5"] for r in by_eng["a64box"]}
         q_ana = {r["metrics"]["analytical_md5"] for r in by_eng["qemu"]}
         if a_ana != q_ana:
             raise RuntimeError(
-                f"analytical digest mismatch armemu={a_ana} qemu={q_ana}"
+                f"analytical digest mismatch a64box={a_ana} qemu={q_ana}"
             )
         speedups = {
-            k: round(medians["qemu"]["timings"][k] / medians["armemu"]["timings"][k], 3)
-            for k in medians["armemu"]["timings"]
-            if medians["armemu"]["timings"][k] > 0
+            k: round(medians["qemu"]["timings"][k] / medians["a64box"]["timings"][k], 3)
+            for k in medians["a64box"]["timings"]
+            if medians["a64box"]["timings"][k] > 0
         }
         speedups["total"] = round(
-            medians["qemu"]["total_s"] / medians["armemu"]["total_s"], 3
+            medians["qemu"]["total_s"] / medians["a64box"]["total_s"], 3
         )
         summary["speedup_vs_qemu"] = speedups
     return summary
@@ -933,9 +933,9 @@ def parse_args() -> argparse.Namespace:
                    help="Base QCOW2 image (default: <dir>/ubuntu-26.04-pg.qcow2)")
     p.add_argument("--prepare-base", type=Path, default=None,
                    help="Install & configure PostgreSQL onto a new QCOW2 base")
-    p.add_argument("--only", choices=["armemu", "qemu"], default=None)
+    p.add_argument("--only", choices=["a64box", "qemu"], default=None)
     p.add_argument("--runs", type=int, default=1)
-    p.add_argument("--armemu", type=Path, default=DEFAULT_ARMEMU)
+    p.add_argument("--a64box", type=Path, default=DEFAULT_A64BOX)
     p.add_argument("--qemu", default=DEFAULT_QEMU)
     p.add_argument("--cpu", choices=["cortex-a57", "neoverse-n1"],
                    default="neoverse-n1")
@@ -955,7 +955,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    need_qemu = args.prepare_base is None and args.only != "armemu"
+    need_qemu = args.prepare_base is None and args.only != "a64box"
     use_pgbench = require_host_tools(args.qemu, need_qemu)
     if args.prepare_base is None:
         driver = "pgbench" if use_pgbench else "concurrent-psql"
@@ -985,7 +985,7 @@ def main() -> int:
         if args.only:
             order = [args.only]
         else:
-            order = ["armemu", "qemu"] if r % 2 == 0 else ["qemu", "armemu"]
+            order = ["a64box", "qemu"] if r % 2 == 0 else ["qemu", "a64box"]
         for eng in order:
             samples.append(run_one(eng, r + 1, args, guest_dir, base, use_pgbench))
 

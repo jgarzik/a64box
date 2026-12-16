@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Automated end-to-end Linux guest functional & soak test.
 
-Boots a real aarch64 Linux kernel + initrd on armemu with:
+Boots a real aarch64 Linux kernel + initrd on a64box with:
   - -smp 4 -cpu neoverse-n1 -m 1024
-  - ARMEMU_DEBUG=small-cache (2 MiB bounded W^X ping-pong reclamation)
+  - A64BOX_DEBUG=small-cache (2 MiB bounded W^X ping-pong reclamation)
   - 2 virtio-blk drives: raw disk (io_uring) + QCOW2 CoW overlay over
     a zlib-compressed QCOW2 base (verified after shutdown with qemu-img check)
   - virtio-rng-device
@@ -51,7 +51,7 @@ def start_http_server():
     srv.settimeout(0.5)
     port = srv.getsockname()[1]
     stop = threading.Event()
-    body = b"ARMEMU_SOAK_HTTP_OK"
+    body = b"A64BOX_SOAK_HTTP_OK"
     resp = (
         f"HTTP/1.0 200 OK\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n"
     ).encode() + body
@@ -87,12 +87,12 @@ def free_port():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("boot", type=Path, help="directory containing Image and initrd")
-    parser.add_argument("--armemu", default="target/release/armemu")
+    parser.add_argument("--a64box", default="target/release/a64box")
     parser.add_argument("--smp", type=int, default=4)
-    parser.add_argument("--kvm", action="store_true", help="run armemu JIT with -accel kvm")
+    parser.add_argument("--kvm", action="store_true", help="run a64box JIT with -accel kvm")
     args = parser.parse_args()
 
-    with tempfile.TemporaryDirectory(prefix="armemu-soak-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="a64box-soak-") as tmp:
         work = Path(tmp)
         raw_path = work / "raw.img"
         base_raw = work / "base.raw"
@@ -127,9 +127,9 @@ def main():
         fwd_port = free_port()
 
         env = os.environ.copy()
-        env["ARMEMU_DEBUG"] = "small-cache"
+        env["A64BOX_DEBUG"] = "small-cache"
         cmd = [
-            args.armemu, *(["-accel", "kvm"] if args.kvm else []),
+            args.a64box, *(["-accel", "kvm"] if args.kvm else []),
             "-machine", "virt",
             "-nographic",
             "-cpu", "neoverse-n1",
@@ -219,7 +219,7 @@ def main():
                 + b"fi"
             )
             net_out = prompt(vm, net_cmd).decode(errors="replace")
-            if "\nGOT=ARMEMU_SOAK_HTTP_OK\n" not in net_out:
+            if "\nGOT=A64BOX_SOAK_HTTP_OK\n" not in net_out:
                 raise RuntimeError(f"virtio-net HTTP NAT check failed:\n{net_out}")
             print("soak/virtio-net-user    ok (ARP + IPv4 + TCP HTTP NAT verified)")
 

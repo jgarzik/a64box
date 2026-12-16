@@ -1,12 +1,12 @@
 # User guide
 
-How to boot a guest with armemu. For installation and host setup, see the
+How to boot a guest with a64box. For installation and host setup, see the
 [admin guide](admin-guide.md).
 
 ## Synopsis
 
 ```bash
-armemu -kernel Image [-initrd initrd] [-append CMDLINE] | -bios FILE
+a64box -kernel Image [-initrd initrd] [-append CMDLINE] | -bios FILE
        [-drive if=pflash,file=FILE,format=raw[,unit=0|1][,readonly=on]]
        [-m MiB|N[M|G]]
        [-drive file=FILE[,format=raw|qcow2][,if=virtio|none][,id=ID][,readonly=on]]
@@ -34,7 +34,7 @@ armemu -kernel Image [-initrd initrd] [-append CMDLINE] | -bios FILE
 | `-device OPTIONS` | Attach a VirtIO block, network or entropy device. See [Devices](#devices). |
 | `-cpu MODEL` | `cortex-a57` (default, ARMv8.0) or `neoverse-n1` (adds LSE atomics, `FEAT_PAN`, and ARMv8.0 Crypto `AES`/`PMULL`/`SHA1`/`SHA256`). |
 | `-smp SPEC` | Number of vCPUs, 1–64 (`4`, `cpus=4`, `4,cores=4,threads=1,sockets=1`). Default 1. |
-| `-accel tcg[,thread=multi]` | Default armemu JIT and software MMU. |
+| `-accel tcg[,thread=multi]` | Default a64box JIT and software MMU. |
 | `-accel kvm`, `-enable-kvm` | Hardware-assisted address translation. See [KVM acceleration](#kvm-acceleration). |
 | `-M`/`-machine virt[,gic-version=...][,accel=...]` | Virt board (accepts versioned `virt-*` aliases). GICv2 serves up to 8 vCPUs and is the default there. GICv3 (`3` or `max`) serves up to 64 and is the default above 8. |
 | `-nographic`, `-nodefaults`, `-display none`, `-serial stdio\|mon:stdio`, `-monitor none` | Accepted for drop-in QEMU headless console compatibility. |
@@ -42,11 +42,11 @@ armemu -kernel Image [-initrd initrd] [-append CMDLINE] | -bios FILE
 | `-gdb tcp:[HOST]:PORT` | Serve GDB. See [Debugging a guest](#debugging-a-guest). |
 | `-s` | Short for `-gdb tcp::1234`. |
 | `-S` | Wait for the debugger before the first instruction. |
-| `-version` | Print `armemu VERSION` and exit. |
+| `-version` | Print `a64box VERSION` and exit. |
 | `-help`, `-h` | Print command-line usage and exit. |
 
 Option names match `qemu-system-aarch64`. Any other option or value is an
-error; armemu never ignores an argument.
+error; a64box never ignores an argument.
 
 ## KVM acceleration
 
@@ -58,7 +58,7 @@ workloads can spend most of their time there. VM transitions and mapping
 churn can make this option slower. Measure your workload before choosing it.
 
 An explicit KVM request fails on initialization errors and conflicts with
-`ARMEMU_DEBUG=nojit`. Set `ARMEMU_STATS=FILE` to check vCPU 0. `kvm_t1`
+`A64BOX_DEBUG=nojit`. Set `A64BOX_STATS=FILE` to check vCPU 0. `kvm_t1`
 and `kvm_t2` count ARM instructions retired in the VM. `kvm_entries`
 counts run attempts, `kvm_fills` counts new mappings, `kvm_flush` counts
 root resets, `kvm_fallback` counts exits requesting interpretation, and
@@ -98,7 +98,7 @@ devices fit.
 
 ## Disks
 
-`-drive` takes QEMU's comma-separated options and is repeatable. armemu
+`-drive` takes QEMU's comma-separated options and is repeatable. a64box
 accepts:
 
 | Option | Meaning |
@@ -120,7 +120,7 @@ off-CPU worker thread backed by Linux `io_uring` (with automatic POSIX
 Attach a network interface with `-netdev` and `-device`:
 
 ```bash
-armemu -kernel Image -initrd initrd \
+a64box -kernel Image -initrd initrd \
     -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22 \
     -device virtio-net-pci,netdev=n0
 ```
@@ -140,7 +140,7 @@ package has the firmware. Keep a copy of the variables for each guest:
 
 ```bash
 cp /usr/share/AAVMF/AAVMF_VARS.fd vars.fd
-armemu -m 4096 -smp 4 \
+a64box -m 4096 -smp 4 \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
     -drive if=pflash,format=raw,file=vars.fd \
     -drive if=none,id=d0,format=qcow2,file=cloudimg-arm64.img \
@@ -151,14 +151,14 @@ armemu -m 4096 -smp 4 \
 The first `if=pflash` drive, or `unit=0`, is the firmware code. The guest can
 never change it, with or without `readonly=on`. The second, or `unit=1`, holds
 the variables and must be exactly 64 MiB. `-bios FILE` is another way to give
-the code. Without a variables image, they last until armemu exits.
+the code. Without a variables image, they last until a64box exits.
 
 Firmware gets a device tree but no ACPI tables, and excludes `-kernel`,
 `-initrd` and `-append`.
 
 ## Boot files
 
-The kernel must be a little-endian, 4 KiB-page arm64 `Image`. armemu unpacks
+The kernel must be a little-endian, 4 KiB-page arm64 `Image`. a64box unpacks
 a gzip `vmlinuz` and a gzip EFI zboot image itself. Unpack other forms first, such as a
 zstd zboot image or the PE wrapper around Ubuntu's `vmlinuz`.
 
@@ -168,7 +168,7 @@ live ISO after verifying its checksum. It needs `xorriso`, `zstd` and
 
 ```bash
 tools/ubuntu ubuntu-26.04.1-live-server-arm64.iso target/ubuntu
-armemu -kernel target/ubuntu/Image -initrd target/ubuntu/initrd \
+a64box -kernel target/ubuntu/Image -initrd target/ubuntu/initrd \
     -append "console=ttyAMA0 break=pre-multipath"
 ```
 
@@ -176,7 +176,7 @@ To boot the live system instead of stopping in the initramfs, attach the
 ISO as a disk and drop the `break=` argument. Give the guest 4096 MiB.
 
 ```bash
-armemu -m 4096 -kernel target/ubuntu/Image -initrd target/ubuntu/initrd \
+a64box -m 4096 -kernel target/ubuntu/Image -initrd target/ubuntu/initrd \
     -drive file=ubuntu-26.04.1-live-server-arm64.iso,format=raw,media=cdrom \
     -append "console=ttyAMA0 systemd.default_device_timeout_sec=1800"
 ```
@@ -189,16 +189,16 @@ The `systemd.` timeout argument provides extra headroom on slower hosts.
 Guest serial output goes to stdout and stdin feeds the guest. Diagnostics
 go to stderr.
 
-When stdin is a terminal, armemu puts it in raw mode: every key reaches the
+When stdin is a terminal, a64box puts it in raw mode: every key reaches the
 guest, Ctrl-C included, and the guest echoes and edits the line. Ctrl-A is
 the escape key, as in QEMU.
 
 | Keys | Effect |
 |---|---|
-| Ctrl-A x | Exit armemu. |
+| Ctrl-A x | Exit a64box. |
 | Ctrl-A Ctrl-A | Send Ctrl-A to the guest. |
 
-armemu restores the terminal when it exits. Piped input passes through
+a64box restores the terminal when it exits. Piped input passes through
 unchanged. A guest `poweroff -f` also ends the process.
 
 ## Debugging a guest
@@ -207,14 +207,16 @@ With `-s`, GDB attaches to the running machine. Add `-S` to debug from the
 first instruction:
 
 ```bash
-armemu -s -S -kernel Image -initrd initrd -append "console=ttyAMA0 nokaslr"
+a64box -s -S -kernel Image -initrd initrd -append "console=ttyAMA0 nokaslr"
 gdb-multiarch vmlinux -ex "target remote :1234" -ex "break start_kernel" -ex continue
 ```
 
 Each vCPU that is powered on appears as a thread. Breakpoints work in kernel
 and user code, also before the kernel turns on its page tables. Steps,
-registers and memory work as with QEMU. GDB can read and write RAM, but not
-device registers. Guest time stands still while the machine is halted.
+registers and memory work as with QEMU. So do `watch`, `rwatch` and `awatch`,
+and only accesses to the watched pages slow the guest down. GDB can read and
+write RAM, but not device registers. Guest time stands still while the machine
+is halted.
 
 Without a host name the server listens on the loopback interface only, unlike
 QEMU, which listens on all of them. Anyone who can connect controls the guest
@@ -224,7 +226,6 @@ so another session can continue.
 ## Limitations
 
 - Firmware gets no ACPI tables, so guests that need them do not boot.
-- The debugging server has no watchpoints. GDB steps instead, which is slow.
 - PCI has no bridges, hot plug or expansion ROMs, and only VirtIO devices.
 
 The [roadmap](roadmap.md) tracks each of these.
@@ -233,10 +234,10 @@ The [roadmap](roadmap.md) tracks each of these.
 
 | Message | Cause |
 |---|---|
-| `unsupported argument` | An option armemu does not implement. |
+| `unsupported argument` | An option a64box does not implement. |
 | `boot files exceed guest RAM` | Raise `-m`, or shrink the initramfs. |
-| `unimplemented instruction XXXXXXXX at ...` | The guest ran an instruction armemu lacks. Report the encoding. |
-| `this host lacks x86-64-v3 CPU features` | The host CPU predates x86-64-v3 (AVX2/BMI1/BMI2/FMA/LZCNT/POPCNT/SSE4.2/CX16), which armemu requires. |
+| `unimplemented instruction XXXXXXXX at ...` | The guest ran an instruction a64box lacks. Report the encoding. |
+| `this host lacks x86-64-v3 CPU features` | The host CPU predates x86-64-v3 (AVX2/BMI1/BMI2/FMA/LZCNT/POPCNT/SSE4.2/CX16), which a64box requires. |
 
-Set `ARMEMU_STATS=FILE` to record per-second counters, PC profiles and fallback
+Set `A64BOX_STATS=FILE` to record per-second counters, PC profiles and fallback
 opcode histograms when preparing a bug report.

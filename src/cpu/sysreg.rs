@@ -2,7 +2,7 @@
 //!
 //! Each register is named by the key its MRS or MSR encoding packs. Reads
 //! and writes check the exception level and the EL1 trap controls first.
-//! A register this CPU profile lacks is undefined; a register armemu has
+//! A register this CPU profile lacks is undefined; a register a64box has
 //! not modelled stops the machine rather than reading as zero.
 
 use super::decode::key;
@@ -630,7 +630,7 @@ impl Cpu {
                     },
                     other => other,
                 };
-                self.probe_write_ram_block(board, va, user)
+                self.probe_write_ram_block(board, va, ZERO_BLOCK as usize, user)
                     .map_err(map_abort)?;
                 for offset in (0..ZERO_BLOCK).step_by(16) {
                     self.store(board, va + offset, 16, 0, user)

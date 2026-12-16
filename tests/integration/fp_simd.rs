@@ -4,7 +4,7 @@
 //! workload across T0 (`nojit`), T1 (`t1-sync`), T2 (`jit-sync`), and
 //! `jit-sync,small-cache` and asserts bit-for-bit identical output & FPSR.
 
-use super::common::{Asm, TempDir, armemu_env};
+use super::common::{Asm, TempDir, a64box_env};
 use std::time::Duration;
 
 fn build_fp_simd_probe() -> Vec<u8> {
@@ -138,7 +138,7 @@ fn fp_and_simd_edge_cases_match_bit_exact_across_t0_t1_t2_and_small_cache() {
     ];
     let mut reference: Option<String> = None;
     for (label, debug_val) in modes {
-        let out = armemu_env(
+        let out = a64box_env(
             &[
                 "-m",
                 "128",
@@ -147,7 +147,7 @@ fn fp_and_simd_edge_cases_match_bit_exact_across_t0_t1_t2_and_small_cache() {
                 "-kernel",
                 kernel.to_str().unwrap(),
             ],
-            &[("ARMEMU_DEBUG", debug_val)],
+            &[("A64BOX_DEBUG", debug_val)],
             Duration::from_secs(30),
         );
         assert!(

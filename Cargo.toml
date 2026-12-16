@@ -1,15 +1,17 @@
 [package]
-name = "armemu"
+name = "a64box"
 version = "0.8.0"
 edition = "2024"
 rust-version = "1.96"
+authors = ["Jeff Garzik"]
 description = "Full-system AArch64 emulator for x86-64-v3 Linux hosts"
 license = "GPL-3.0-only"
-repository = "https://github.com/jgarzik/armemu"
+repository = "https://github.com/jgarzik/a64box"
+documentation = "https://github.com/jgarzik/a64box/blob/main/doc/user-guide.md"
 readme = "README.md"
 keywords = ["aarch64", "arm64", "emulator", "jit", "virtualization"]
 categories = ["emulators", "virtualization"]
-publish = false
+exclude = [".github/", ".config/", "AGENTS.md"]
 
 [dependencies]
 cranelift-codegen = "=0.136.7"

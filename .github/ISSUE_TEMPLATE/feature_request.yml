@@ -1,0 +1,27 @@
+name: Feature request
+description: Propose a new AArch64 feature, device, or CLI capability
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check [DESIGN.md](https://github.com/jgarzik/a64box/blob/main/DESIGN.md) and [doc/roadmap.md](https://github.com/jgarzik/a64box/blob/main/doc/roadmap.md) first to see project scope and planned work.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use case / workload
+      description: What guest OS, firmware, or workload requires this feature?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the requested AArch64 instruction/extension, device, or QEMU-compatible CLI option.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Notes / references
+      description: Relevant Arm ARM sections, VirtIO specs, or QEMU flags.

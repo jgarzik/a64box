@@ -355,7 +355,7 @@ const _: () = {
     assert!(SETS <= 256);
 };
 
-/// How often the slow paths ran, for `ARMEMU_STATS`.
+/// How often the slow paths ran, for `A64BOX_STATS`.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct TlbCounts {
     pub misses: u64,
@@ -1274,7 +1274,8 @@ impl Cpu {
                     self.tlb.mark_low_has_global();
                     return self.resolve(board, va, access, user);
                 }
-                if access != Access::Write || !self.ram.is_code_page(pfn) {
+                let watched = access != Access::Fetch && self.watches_page(va);
+                if !watched && (access != Access::Write || !self.ram.is_code_page(pfn)) {
                     // Never clear `code_pages[pfn]` or insert into the Write-TLB BEFORE the
                     // write lands in RAM (which would race with a concurrent vCPU decoding
                     // stale bytes). Callers invoke `post_ram_write_invalidate` after writing.
@@ -1293,6 +1294,21 @@ impl Cpu {
             }
             None => Err(mapping.pa),
         })
+    }
+
+    /// Resolves a data access of `size` bytes within one page. Watchpoints
+    /// come after every translation fault, as in the architecture.
+    fn resolve_data(
+        &mut self,
+        board: &Board,
+        va: u64,
+        size: usize,
+        access: Access,
+        user: bool,
+    ) -> Result<Result<*mut u8, u64>, Fault> {
+        let resolved = self.resolve(board, va, access, user)?;
+        self.check_watchpoints(va, size, access)?;
+        Ok(resolved)
     }
 
     /// Invalidates cached decode/JIT state for the page containing `host` AFTER a
@@ -1321,7 +1337,7 @@ impl Cpu {
             let high = self.load_slow(board, va.wrapping_add(room as u64), size - room, user)?;
             return Ok(low | high << (8 * room));
         }
-        match self.resolve(board, va, Access::Read, user)? {
+        match self.resolve_data(board, va, size, Access::Read, user)? {
             Ok(host) => {
                 let mut bytes = [0; 16];
                 // SAFETY: `host` points into a RAM page with `size` bytes left.
@@ -1374,7 +1390,7 @@ impl Cpu {
                 user,
             );
         }
-        match self.resolve(board, va, Access::Write, user)? {
+        match self.resolve_data(board, va, size, Access::Write, user)? {
             Ok(host) => {
                 // SAFETY: `host` points into a RAM page with `size` bytes left.
                 unsafe { std::ptr::copy_nonoverlapping(value.to_le_bytes().as_ptr(), host, size) };
@@ -1416,7 +1432,7 @@ impl Cpu {
         if self.tlb.lookup(va, Access::Read, user).is_some() {
             return Ok(());
         }
-        match self.resolve(board, va, Access::Read, user)? {
+        match self.resolve_data(board, va, size, Access::Read, user)? {
             Ok(_) => Ok(()),
             Err(pa)
                 if (0..size)
@@ -1462,7 +1478,7 @@ impl Cpu {
         if self.tlb.lookup(va, Access::Write, user).is_some() {
             return Ok(());
         }
-        match self.resolve(board, va, Access::Write, user)? {
+        match self.resolve_data(board, va, size, Access::Write, user)? {
             Ok(_) => Ok(()),
             Err(pa)
                 if (0..size)
@@ -1482,12 +1498,13 @@ impl Cpu {
         &mut self,
         board: &Board,
         va: u64,
+        size: usize,
         user: bool,
     ) -> Result<(), Fault> {
         if self.tlb.lookup(va, Access::Write, user).is_some() {
             return Ok(());
         }
-        match self.resolve(board, va, Access::Write, user)? {
+        match self.resolve_data(board, va, size, Access::Write, user)? {
             Ok(_) => Ok(()),
             Err(_) => Err(Self::abort(va, 0x21, Access::Write)),
         }
@@ -1578,7 +1595,7 @@ impl Cpu {
             let value = unsafe { atomic_load_ram(host, bytes) };
             return Ok((value, self.ram.pa_of_host_ptr(host)));
         }
-        match self.resolve(board, va, Access::Read, user)? {
+        match self.resolve_data(board, va, bytes, Access::Read, user)? {
             Ok(host) => {
                 // SAFETY: `va` is naturally aligned and mapped to a full guest RAM page.
                 let value = unsafe { atomic_load_ram(host, bytes) };
@@ -1628,7 +1645,7 @@ impl Cpu {
         let host = if let Some(host) = self.tlb.lookup(va, Access::Read, user) {
             Ok(host)
         } else {
-            self.resolve(board, va, Access::Read, user)?
+            self.resolve_data(board, va, bytes, Access::Read, user)?
         };
         match host {
             Ok(host) => {
@@ -1666,7 +1683,10 @@ impl Cpu {
         let (host, tlb_hit) = if let Some(host) = self.tlb.lookup(va, Access::Write, user) {
             (Ok(host), true)
         } else {
-            (self.resolve(board, va, Access::Write, user)?, false)
+            (
+                self.resolve_data(board, va, bytes, Access::Write, user)?,
+                false,
+            )
         };
         match host {
             Ok(host) => {
@@ -1698,6 +1718,24 @@ impl Cpu {
         }
     }
 
+    /// The store of a store-exclusive whose monitor `mon` was taken. Returns
+    /// whether it succeeded. A watchpoint stops before the instruction, so it
+    /// puts the monitor back, or the store would fail when it resumes.
+    pub(super) fn store_exclusive(
+        &mut self,
+        board: &Board,
+        mon: super::Exclusive,
+        value: u128,
+    ) -> Result<bool, Fault> {
+        let expected = Some((mon.pa, mon.epoch));
+        let bytes = usize::from(mon.bytes);
+        let result = self.atomic_cas(board, mon.va, bytes, expected, mon.value, value);
+        if matches!(result, Err(Fault::Watchpoint(_))) {
+            self.exclusive = Some(mon);
+        }
+        result.map(|(stored, _)| stored)
+    }
+
     /// Aligned atomic compare-exchange (`bytes` in 1,2,4,8,16). When `exclusive`
     /// is `Some((pa, epoch))` (`STXR`/`STXP`), fails without modifying memory if
     /// `va` now maps elsewhere or if any intervening atomic write bumped the
@@ -1717,7 +1755,11 @@ impl Cpu {
         let (host, tlb_hit) = if let Some(host) = self.tlb.lookup(va, Access::Write, user) {
             (Ok(host), true)
         } else {
-            (self.resolve(board, va, Access::Write, user)?, false)
+            let resolved = self.resolve_data(board, va, bytes, Access::Write, user)?;
+            if exclusive.is_none() {
+                self.check_watchpoints(va, bytes, Access::Read)?;
+            }
+            (resolved, false)
         };
         match host {
             Ok(host) => {
@@ -1808,7 +1850,9 @@ impl Cpu {
         let (host, tlb_hit) = if let Some(host) = self.tlb.lookup(va, Access::Write, user) {
             (Ok(host), true)
         } else {
-            (self.resolve(board, va, Access::Write, user)?, false)
+            let resolved = self.resolve_data(board, va, bytes, Access::Write, user)?;
+            self.check_watchpoints(va, bytes, Access::Read)?;
+            (resolved, false)
         };
         match host {
             Ok(host) => {
@@ -2499,7 +2543,7 @@ mod tests {
         );
         // DC ZVA targeting Device MMIO must raise Alignment Fault (0x21).
         assert_eq!(
-            cpu.probe_write_ram_block(&board, 0x0a00_0000, false),
+            cpu.probe_write_ram_block(&board, 0x0a00_0000, 64, false),
             Err(Fault::Abort {
                 va: 0x0a00_0000,
                 code: 0x21,

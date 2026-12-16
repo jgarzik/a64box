@@ -8,8 +8,8 @@
 //! 6. Linux Image loader, FDT builder, and CLI argument parser
 //!
 //! Runs deterministically in CI under `cargo test` (with overflow checks in
-//! debug mode and optimized in release). Set `ARMEMU_FUZZ_SEED` and
-//! `ARMEMU_FUZZ_SCALE` (via `tools/fuzz`) for long-running campaigns.
+//! debug mode and optimized in release). Set `A64BOX_FUZZ_SEED` and
+//! `A64BOX_FUZZ_SCALE` (via `tools/fuzz`) for long-running campaigns.
 
 use crate::board::{Board, Devices, FLASH_BASE, FLASH_SIZE, RAM_BASE, Topology};
 use crate::cli::parse;
@@ -38,7 +38,7 @@ struct Rng(u64);
 
 impl Rng {
     fn from_env(salt: u64) -> Self {
-        let base = std::env::var("ARMEMU_FUZZ_SEED")
+        let base = std::env::var("A64BOX_FUZZ_SEED")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0x5eed_cafe_1234_5678);
@@ -105,7 +105,7 @@ impl Rng {
 }
 
 fn fuzz_scale() -> usize {
-    std::env::var("ARMEMU_FUZZ_SCALE")
+    std::env::var("A64BOX_FUZZ_SCALE")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(1)
@@ -113,7 +113,7 @@ fn fuzz_scale() -> usize {
 }
 
 fn temp_file(tag: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("armemu-fuzz-{}-{tag}", std::process::id()))
+    std::env::temp_dir().join(format!("a64box-fuzz-{}-{tag}", std::process::id()))
 }
 
 #[test]
@@ -577,7 +577,7 @@ fn fuzz_loader_fdt_and_cli() {
         "unknown-device",
     ];
     for _ in 0..iters {
-        let mut argv: Vec<OsString> = vec!["armemu".into()];
+        let mut argv: Vec<OsString> = vec!["a64box".into()];
         let n = rng.range(8);
         for _ in 0..n {
             if rng.range(2) == 0 {

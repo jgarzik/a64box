@@ -100,7 +100,7 @@ pub fn resolve_stub(op: CryptoOp) -> CryptoStub {
         } else {
             sw_sha1m
         }),
-        // SSSE3 is guaranteed by armemu's x86-64-v3 baseline.
+        // SSSE3 is guaranteed by a64box's x86-64-v3 baseline.
         CryptoOp::Sha1su0 => CryptoStub::Ternary(asm_sha1su0),
         CryptoOp::Sha1su1 => CryptoStub::Unary(if std::is_x86_feature_detected!("sha") {
             asm_sha1su1

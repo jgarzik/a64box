@@ -1,6 +1,6 @@
 //! End-to-end VirtIO-net (`-netdev user` + `hostfwd`) and VirtIO-rng integration tests.
 
-use super::common::{Asm, TempDir, armemu_env, unused_address};
+use super::common::{Asm, TempDir, a64box_env, unused_address};
 use std::time::Duration;
 
 #[test]
@@ -87,7 +87,7 @@ fn virtio_net_user_mac_and_virtio_rng_entropy_work_across_tiers() {
     for debug_mode in ["nojit", "t1-sync", "jit-sync"] {
         let address = unused_address();
         let netdev = format!("user,id=n0,hostfwd=tcp:{address}-:8080");
-        let out = armemu_env(
+        let out = a64box_env(
             &[
                 "-m",
                 "128",
@@ -100,7 +100,7 @@ fn virtio_net_user_mac_and_virtio_rng_entropy_work_across_tiers() {
                 "-device",
                 "virtio-rng-device",
             ],
-            &[("ARMEMU_DEBUG", debug_mode)],
+            &[("A64BOX_DEBUG", debug_mode)],
             Duration::from_secs(30),
         );
         assert!(out.status.success(), "mode {debug_mode} failed: {out:?}");

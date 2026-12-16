@@ -3,10 +3,10 @@
 
 Assembles tests/archtest.S and executes the identical 4-vCPU binary image on:
   1. QEMU TCG (-cpu neoverse-n1 -smp 4)
-  2. armemu interpreter (ARMEMU_DEBUG=nojit)
-  3. armemu T1 x86-64 JIT (ARMEMU_DEBUG=t1-sync)
-  4. armemu Cranelift T2 JIT (ARMEMU_DEBUG=jit-sync)
-  5. armemu Cranelift T2 JIT with small code-cache reclaim (ARMEMU_DEBUG=jit-sync,small-cache)
+  2. a64box interpreter (A64BOX_DEBUG=nojit)
+  3. a64box T1 x86-64 JIT (A64BOX_DEBUG=t1-sync)
+  4. a64box Cranelift T2 JIT (A64BOX_DEBUG=jit-sync)
+  5. a64box Cranelift T2 JIT with small code-cache reclaim (A64BOX_DEBUG=jit-sync,small-cache)
   (Add `--kvm` to also run the async/T1/T2/reclaim modes with `-accel kvm`.)
 
 Verifies every test prints PASS and all engines produce identical output.
@@ -56,7 +56,7 @@ def run_one(name, cmd, env, timeout):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qemu", default="qemu-system-aarch64")
-    parser.add_argument("--armemu", default=str(ROOT / "target/release/armemu"))
+    parser.add_argument("--a64box", default=str(ROOT / "target/release/a64box"))
     parser.add_argument("--timeout", type=int, default=60)
     parser.add_argument("--kvm", action="store_true", help="also require real KVM execution")
     args = parser.parse_args()
@@ -64,38 +64,38 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         img = build_image(Path(tmp))
         base_env = os.environ.copy()
-        base_env.pop("ARMEMU_DEBUG", None)
+        base_env.pop("A64BOX_DEBUG", None)
 
         runs = [
             ("qemu", [args.qemu, "-accel", "tcg", "-machine", "virt-8.2,gic-version=2",
                       "-cpu", "neoverse-n1", "-smp", "4", "-m", "256",
                       "-nodefaults", "-display", "none", "-serial", "stdio",
                       "-kernel", str(img)], base_env),
-            ("armemu-t0", [args.armemu, "-cpu", "neoverse-n1", "-smp", "4", "-m", "256",
-                           "-kernel", str(img)], {**base_env, "ARMEMU_DEBUG": "nojit"}),
-            ("armemu-t1", [args.armemu, "-cpu", "neoverse-n1", "-smp", "4", "-m", "256",
-                           "-kernel", str(img)], {**base_env, "ARMEMU_DEBUG": "t1-sync"}),
-            ("armemu-t2", [args.armemu, "-cpu", "neoverse-n1", "-smp", "4", "-m", "256",
-                           "-kernel", str(img)], {**base_env, "ARMEMU_DEBUG": "jit-sync"}),
-            ("armemu-reclaim", [args.armemu, "-cpu", "neoverse-n1", "-smp", "4", "-m", "256",
+            ("a64box-t0", [args.a64box, "-cpu", "neoverse-n1", "-smp", "4", "-m", "256",
+                           "-kernel", str(img)], {**base_env, "A64BOX_DEBUG": "nojit"}),
+            ("a64box-t1", [args.a64box, "-cpu", "neoverse-n1", "-smp", "4", "-m", "256",
+                           "-kernel", str(img)], {**base_env, "A64BOX_DEBUG": "t1-sync"}),
+            ("a64box-t2", [args.a64box, "-cpu", "neoverse-n1", "-smp", "4", "-m", "256",
+                           "-kernel", str(img)], {**base_env, "A64BOX_DEBUG": "jit-sync"}),
+            ("a64box-reclaim", [args.a64box, "-cpu", "neoverse-n1", "-smp", "4", "-m", "256",
                                 "-kernel", str(img)],
-             {**base_env, "ARMEMU_DEBUG": "jit-sync,small-cache"}),
+             {**base_env, "A64BOX_DEBUG": "jit-sync,small-cache"}),
         ]
 
         if args.kvm:
             for label, flags in [("async", ""), ("t1", "t1-sync"), ("t2", "jit-sync"),
                                  ("reclaim", "jit-sync,small-cache")]:
-                runs.append(("kvm-" + label, [args.armemu, "-accel", "kvm", "-cpu",
+                runs.append(("kvm-" + label, [args.a64box, "-accel", "kvm", "-cpu",
                              "neoverse-n1", "-smp", "4", "-m", "256", "-kernel", str(img)],
-                             {**base_env, "ARMEMU_DEBUG": flags,
-                              "ARMEMU_STATS": str(Path(tmp) / label)}))
+                             {**base_env, "A64BOX_DEBUG": flags,
+                              "A64BOX_STATS": str(Path(tmp) / label)}))
 
         failed = False
         for name, cmd, env in runs:
             rc, out, err = run_one(name, cmd, env, args.timeout)
             ok = (rc == 0 and out == EXPECTED)
             if ok and name.startswith("kvm-"):
-                stats = Path(env["ARMEMU_STATS"]).read_text()
+                stats = Path(env["A64BOX_STATS"]).read_text()
                 tiers = {"kvm-t1": "1", "kvm-async": "12"}.get(name, "2")
                 counts = dict(re.findall(r"kvm_t([12])=(\d+)", stats))
                 retired = sum(int(counts.get(t, 0)) for t in tiers)

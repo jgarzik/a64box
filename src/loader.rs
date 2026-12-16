@@ -370,7 +370,7 @@ mod tests {
 
     #[test]
     fn loads_compressed_kernels() {
-        let dir = std::env::temp_dir().join(format!("armemu-gzip-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("a64box-gzip-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut image = header(0x80000, 4096, 2).to_vec();
         image.resize(4096, 0xbb);
@@ -389,7 +389,7 @@ mod tests {
 
     #[test]
     fn loads_files_and_tree_into_ram() {
-        let dir = std::env::temp_dir().join(format!("armemu-loader-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("a64box-loader-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (kernel, initrd) = (dir.join("Image"), dir.join("initrd"));
         let mut image = header(0x80000, 4096, 2).to_vec();

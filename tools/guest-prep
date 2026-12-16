@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Provision reproducible, SHA-256 verified guest images under ~/.cache/armemu.
+"""Provision reproducible, SHA-256 verified guest images under ~/.cache/a64box.
 
 Creates reusable read-only base images (preserved across `cargo clean`):
-  - ~/.cache/armemu/alpine/        Alpine Linux aarch64 virt (Image, initrd, alpine-virt.iso)
-  - ~/.cache/armemu/ubuntu-26.04/  Ubuntu 26.04 LTS arm64 cloud image (Image, initrd.img,
+  - ~/.cache/a64box/alpine/        Alpine Linux aarch64 virt (Image, initrd, alpine-virt.iso)
+  - ~/.cache/a64box/ubuntu-26.04/  Ubuntu 26.04 LTS arm64 cloud image (Image, initrd.img,
                                    base.qcow2 with E2E tools pre-installed, id_ed25519, root-uuid)
-  - ~/.cache/armemu/ubuntu-initrd/ Optional Ubuntu 26.04.1 initramfs boot files from local ISO
+  - ~/.cache/a64box/ubuntu-initrd/ Optional Ubuntu 26.04.1 initramfs boot files from local ISO
 """
 
 import argparse
@@ -24,8 +24,8 @@ import time
 import urllib.request
 
 REPO = Path(__file__).resolve().parent.parent
-DEFAULT_CACHE = Path.home() / ".cache" / "armemu"
-DEFAULT_ARMEMU = REPO / "target" / "release" / "armemu"
+DEFAULT_CACHE = Path.home() / ".cache" / "a64box"
+DEFAULT_A64BOX = REPO / "target" / "release" / "a64box"
 
 UBUNTU_BASE_URL = "https://cloud-images.ubuntu.com/resolute/current"
 UBUNTU_IMG = "resolute-server-cloudimg-arm64.img"
@@ -133,7 +133,7 @@ def unpack_arm64_kernel(src: Path, dst: Path) -> None:
         dst.write_bytes(_decompress_zboot(raw, src))
         return
     # UKI PE/COFF container wrapping a `.linux` zboot section (e.g. Ubuntu live ISO).
-    with tempfile.TemporaryDirectory(prefix="armemu-zboot-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="a64box-zboot-") as tmp:
         work = Path(tmp)
         payload_path = work / "payload"
         subprocess.run(
@@ -246,10 +246,10 @@ def prep_alpine(cache_dir: Path, force: bool) -> None:
 
 
 def build_cloud_init_seed(pubkey: str, out_iso: Path) -> None:
-    with tempfile.TemporaryDirectory(prefix="armemu-cidata-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="a64box-cidata-") as tmp:
         work = Path(tmp)
         (work / "meta-data").write_text(
-            "instance-id: armemu-ubuntu-2604\nlocal-hostname: armemu-ub26\n"
+            "instance-id: a64box-ubuntu-2604\nlocal-hostname: a64box-ub26\n"
         )
         (work / "user-data").write_text(
             "#cloud-config\n"
@@ -278,14 +278,14 @@ def build_cloud_init_seed(pubkey: str, out_iso: Path) -> None:
         )
 
 
-def prep_ubuntu(cache_dir: Path, armemu_bin: Path, smp: int, force: bool) -> None:
+def prep_ubuntu(cache_dir: Path, a64box_bin: Path, smp: int, force: bool) -> None:
     dest = cache_dir / "ubuntu-26.04"
     ready_files = ("Image", "initrd.img", "base.qcow2", "id_ed25519", "root-uuid")
     if not force and all((dest / f).exists() for f in ready_files):
         print(f"=== Ubuntu 26.04 base already ready at {dest} ===", file=sys.stderr)
         return
-    if not armemu_bin.exists():
-        raise SystemExit(f"armemu binary not found at {armemu_bin}; run `cargo build --release`")
+    if not a64box_bin.exists():
+        raise SystemExit(f"a64box binary not found at {a64box_bin}; run `cargo build --release`")
 
     print(f"=== Provisioning Ubuntu 26.04 LTS arm64 -> {dest} ===", file=sys.stderr)
     dest.mkdir(parents=True, exist_ok=True)
@@ -332,7 +332,7 @@ def prep_ubuntu(cache_dir: Path, armemu_bin: Path, smp: int, force: bool) -> Non
         )
         ssh_port = free_port()
         cmd = [
-            str(armemu_bin),
+            str(a64box_bin),
             "-machine", "virt",
             "-nographic",
             "-cpu", "neoverse-n1",
@@ -349,7 +349,7 @@ def prep_ubuntu(cache_dir: Path, armemu_bin: Path, smp: int, force: bool) -> Non
             "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
             "-device", "virtio-net-device,netdev=n0",
         ]
-        print(f"  booting Ubuntu 26.04 on armemu (smp={smp}) to configure base image...", file=sys.stderr)
+        print(f"  booting Ubuntu 26.04 on a64box (smp={smp}) to configure base image...", file=sys.stderr)
         with log_path.open("wb") as log_f:
             vm = subprocess.Popen(
                 cmd, stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT
@@ -370,7 +370,7 @@ sudo systemctl disable --now nginx postgresql >/dev/null 2>&1 || true
 # Configure PostgreSQL remote auth cleanly so tools/bench-pg can also reuse this base.
 PGVER=$(ls /etc/postgresql | sort -V | tail -n1)
 HBA="/etc/postgresql/${{PGVER}}/main/pg_hba.conf"
-sudo tee "/etc/postgresql/${{PGVER}}/main/conf.d/99-armemu-bench.conf" >/dev/null <<'CFG'
+sudo tee "/etc/postgresql/${{PGVER}}/main/conf.d/99-a64box-bench.conf" >/dev/null <<'CFG'
 listen_addresses = '*'
 max_connections = 64
 shared_buffers = '512MB'
@@ -380,8 +380,8 @@ max_wal_size = '2GB'
 checkpoint_timeout = '15min'
 synchronous_commit = on
 CFG
-if ! sudo grep -q 'armemu-bench' "$HBA"; then
-  echo "host all all 10.0.2.0/24 scram-sha-256 # armemu-bench" | sudo tee -a "$HBA" >/dev/null
+if ! sudo grep -q 'a64box-bench' "$HBA"; then
+  echo "host all all 10.0.2.0/24 scram-sha-256 # a64box-bench" | sudo tee -a "$HBA" >/dev/null
 fi
 sudo apt-get clean
 sudo rm -rf /var/lib/apt/lists/*
@@ -451,7 +451,7 @@ def prep_initramfs(cache_dir: Path, iso: Path, force: bool) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE)
-    parser.add_argument("--armemu", type=Path, default=DEFAULT_ARMEMU)
+    parser.add_argument("--a64box", type=Path, default=DEFAULT_A64BOX)
     parser.add_argument("--smp", type=int, default=4)
     parser.add_argument("--only", choices=["alpine", "ubuntu", "initramfs"])
     parser.add_argument(
@@ -465,7 +465,7 @@ def main() -> int:
     if args.only in (None, "alpine"):
         prep_alpine(args.cache_dir, args.force)
     if args.only in (None, "ubuntu"):
-        prep_ubuntu(args.cache_dir, args.armemu, args.smp, args.force)
+        prep_ubuntu(args.cache_dir, args.a64box, args.smp, args.force)
     if args.only == "initramfs" or (args.only is None and args.iso.exists()):
         prep_initramfs(args.cache_dir, args.iso, args.force)
     return 0

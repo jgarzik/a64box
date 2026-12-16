@@ -1,4 +1,4 @@
-//! Run-time statistics for `ARMEMU_STATS`: one line of counters a second
+//! Run-time statistics for `A64BOX_STATS`: one line of counters a second
 //! and, at intervals, a profile of where host time went in the guest.
 //!
 //! The profile samples the guest each time the CPU polls the board, which
