@@ -14,6 +14,8 @@ mod common;
 mod firmware;
 #[path = "integration/fp_simd.rs"]
 mod fp_simd;
+#[path = "integration/gdb.rs"]
+mod gdb;
 #[path = "integration/net_user.rs"]
 mod net_user;
 #[path = "integration/smp_modes.rs"]

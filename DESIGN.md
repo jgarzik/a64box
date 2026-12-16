@@ -498,6 +498,25 @@ shootdowns against each sibling vCPU's Dekker-synchronized `active_asid` and
 poll/barrier boundaries, sleeping `WFI` vCPUs re-sync on wake, and senders
 drain incoming shootdowns while waiting so concurrent shootdowns never deadlock.
 
+## Debugging
+
+`-gdb` starts a server for GDB's remote protocol (`gdb.rs`). It never touches a
+vCPU from outside. A held vCPU leaves its run loop between two instructions and
+runs the debugger's requests on its own thread (`debug.rs`, `cpu/debug.rs`).
+Meanwhile it counts as asleep, as in `WFI`, so other vCPUs can step or run
+without waiting for its shootdown acknowledgements. The generic timer stands
+still while the whole machine is halted, so a guest sees no stall.
+
+Breakpoints are virtual addresses, so they work before the guest has page
+tables. The decode cache replaces the instruction at a breakpoint's page offset
+in every page with one that no JIT tier translates. All tiers then reach the
+interpreter there, which compares the full PC and otherwise executes the
+original instruction. Changing a breakpoint invalidates all translated code,
+as `IC IALLU` does. Without breakpoints none of this costs anything, and guest
+memory never shows them.
+
+The server outlives a machine reset, and so do its breakpoints.
+
 ## Board
 
 The board exposes an interrupt controller, the generic timers, a PL011 console, a PL031

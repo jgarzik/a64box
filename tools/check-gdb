@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Hold the same GDB remote protocol session with armemu and QEMU.
+
+The session debugs tests/gdb.S: breakpoints in both of its address spaces, on
+both vCPUs and in hot code, then steps, registers, memory, an interrupt, a
+machine reset and the final power-off.
+"""
+
+import argparse
+import difflib
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent.parent
+MACHINE = ["-M", "virt", "-cpu", "cortex-a57", "-smp", "2", "-m", "256",
+           "-nodefaults", "-display", "none", "-serial", "stdio", "-S"]
+MODES = ["", "nojit", "t1-sync", "jit-sync"]
+# Both engines put the image at the offset that its header asks for.
+BASE = 0x40080000
+ALIAS = 1 << 30
+PC, CPSR, V0 = 32, 33, 34
+PSCI_OFF, PSCI_RESET = 0x84000008, 0x84000009
+
+
+def build_image(work):
+    """Returns the image and the address of each symbol."""
+    obj, image = work / "gdb.o", work / "Image"
+    subprocess.run(["aarch64-linux-gnu-as", ROOT / "tests/gdb.S", "-o", obj],
+                   check=True)
+    subprocess.run(["aarch64-linux-gnu-objcopy", "-O", "binary", obj, image],
+                   check=True)
+    names = subprocess.run(["aarch64-linux-gnu-nm", obj], check=True,
+                           capture_output=True, text=True).stdout
+    fields = (line.split() for line in names.splitlines())
+    return image, {name: BASE + int(value, 16) for value, _, name in fields}
+
+
+class Client:
+    """The client side of the protocol."""
+
+    def __init__(self, address):
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                self.socket = socket.create_connection(address, 20)
+                break
+            except ConnectionRefusedError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.02)
+        self.stream = self.socket.makefile("rb")
+
+    def send(self, body):
+        data = body.encode()
+        self.socket.sendall(b"$%s#%02x" % (data, sum(data) % 256))
+
+    def receive(self):
+        while (byte := self.stream.read(1)) != b"$":
+            if byte not in b"+" or not byte:
+                raise ConnectionError(f"unexpected {byte}")
+        body = b""
+        while (byte := self.stream.read(1)) != b"#":
+            body += byte
+        self.stream.read(2)
+        self.socket.sendall(b"+")
+        return body.decode()
+
+    def ask(self, body):
+        self.send(body)
+        return self.receive()
+
+    def register(self, number):
+        return int.from_bytes(bytes.fromhex(self.ask(f"p{number:x}")), "little")
+
+
+def session(address, at):
+    """Yields what each step showed. Both engines must agree on all of it."""
+    gdb = Client(address)
+    ask = gdb.ask
+
+    def stop(request):
+        """Moves the machine and tells where it stopped."""
+        return f"{ask(request)} pc={gdb.register(PC):#x}"
+
+    def go(symbol, offset=0):
+        """Continues to a temporary breakpoint."""
+        where = f"{at[symbol] + offset:x},4"
+        inserted = ask(f"Z0,{where}")
+        result = stop("c")
+        return f"{symbol}: {inserted} {result} {ask(f'z0,{where}')}"
+
+    ask("qSupported:swbreak+;vContSupported+")
+    yield "actions", ask("vCont?")
+    yield "halted", ask("?")[:3]
+    yield "attached", ask("qAttached")
+    yield "unknown", ask("vMustReplyEmpty")
+
+    yield "start", go("start")
+    yield "defined", go("defined")
+    # All but x0, which points to each engine's own device tree.
+    yield "registers", ask("g")[16:34 * 16 - 8]
+    for _ in range(4):
+        yield "step", stop("s")
+    yield "x7", gdb.register(7)
+    yield "cpsr", hex(gdb.register(CPSR))
+    yield "set cpsr", ask(f"P{CPSR:x}=c5030020"), hex(gdb.register(CPSR))
+    yield "set x7", ask("P7=efcdab8967452301"), ask("p7")
+    yield "set v5", ask(f"P{V0 + 5:x}={'12' * 8}{'34' * 8}"), ask(f"p{V0 + 5:x}")
+
+    ask(f"Z0,{at['start']:x},4")
+    yield "memory hides breakpoints", ask(f"m{at['start']:x},10")
+    ask(f"z0,{at['start']:x},4")
+    yield "scratch", ask(f"m{at['scratch']:x},8")
+    yield "write", ask(f"M{at['scratch']:x},4:deadbeef"), ask(f"m{at['scratch']:x},8")
+    yield "no memory", ask("m30000000000,4")
+
+    # The address does not exist until the guest builds its page tables.
+    yield "upper mapping", go("shared", ALIAS)
+    yield "calls before", gdb.register(19)
+    yield "v3", hex(gdb.register(V0 + 3))
+    yield "memory above", ask(f"m{at['scratch'] + ALIAS:x},8")
+
+    yield "second vCPU", go("secondary")
+    yield "threads", sorted(threads(ask))
+    for _ in range(3):
+        yield "step one", stop("vCont;s:2")
+    yield "x22", gdb.register(22)
+    yield "alive", ask("T1"), ask("T2"), ask("T9")
+    yield "select", ask("Hg1"), gdb.register(19)
+
+    # Let the loop get hot, so that a breakpoint has to undo its translation.
+    gdb.send("vCont;c")
+    time.sleep(0.3)
+    gdb.socket.sendall(b"\x03")
+    yield "interrupt", gdb.receive()[:3]
+    ask("Hg1")
+    yield "hot code", go("tick")
+    before = gdb.register(20)
+    yield "again", go("tick")[-40:], gdb.register(20) - before
+    yield "edit code", ask(f"M{at['tick']:x},4:940a0091"), go("tick", 4)
+    yield "edited", gdb.register(20) - before
+
+    yield "reset", ask(f"M{at['ending']:x},4:{PSCI_RESET.to_bytes(4, 'little').hex()}")
+    yield "start", go("start")
+    yield "fresh memory", ask(f"m{at['scratch']:x},8")
+    yield "one thread", "01" in threads(ask)
+    yield "running", go("tick")
+    yield "off", ask(f"M{at['ending']:x},4:{PSCI_OFF.to_bytes(4, 'little').hex()}")
+    yield "exit", ask("c")
+
+
+def threads(ask):
+    found, reply = [], ask("qfThreadInfo")
+    while reply.startswith("m"):
+        found += reply[1:].split(",")
+        reply = ask("qsThreadInfo")
+    return found
+
+
+def trace(engine, image, symbols, env=None):
+    # Every process has a loopback host to itself, so the port is free.
+    _, a, b, c = os.getpid().to_bytes(4, "big")
+    address = f"127.{a + 1}.{b}.{c}", 1234
+    command = engine + MACHINE + ["-gdb", "tcp:%s:%d" % address, "-kernel", image]
+    lines = []
+    with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL) as guest:
+        try:
+            for what, *shown in session(address, symbols):
+                lines.append(f"{what}: {' '.join(map(str, shown))}")
+            guest.wait(10)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            lines.append(f"failed: {error!r}")
+        finally:
+            guest.kill()
+    return lines
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qemu", default="qemu-system-aarch64")
+    parser.add_argument("--armemu", default=str(ROOT / "target/release/armemu"))
+    parser.add_argument("--show", action="store_true", help="print QEMU's session")
+    args = parser.parse_args()
+
+    failed = False
+    with tempfile.TemporaryDirectory() as directory:
+        image, symbols = build_image(Path(directory))
+        expected = trace([args.qemu, "-accel", "tcg"], image, symbols)
+        if args.show:
+            print("\n".join(expected))
+        if expected[-1] != "exit: W00":
+            sys.exit(f"the reference session ended early: {expected[-1]}")
+        for mode in MODES:
+            actual = trace([args.armemu], image, symbols,
+                           os.environ | {"ARMEMU_DEBUG": mode})
+            lines = list(difflib.unified_diff(expected, actual, "qemu", mode or "default",
+                                              lineterm="", n=1))
+            print(f"gdb/{mode or 'default'}: {'FAILED' if lines else 'ok'}"
+                  f" ({len(expected)} steps)")
+            print("\n".join(lines), end="\n" if lines else "")
+            failed |= bool(lines)
+    return failed
+
+
+if __name__ == "__main__":
+    sys.exit(main())

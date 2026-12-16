@@ -6,6 +6,7 @@
 
 mod cache;
 mod crypto;
+pub mod debug;
 pub mod decode;
 mod exec;
 mod fp;
@@ -63,6 +64,8 @@ pub enum Fault {
     CpuOff,
     PowerOff,
     Reset,
+    /// The PC reached a debugger's breakpoint.
+    Breakpoint,
 }
 
 /// Virtual CPU profile advertised through identification registers and
@@ -264,6 +267,8 @@ pub struct Cpu {
     timer_state: [bool; 2],
     /// Virtual CPU feature profile (`-cpu`).
     pub profile: Profile,
+    /// Virtual addresses where a debugger wants to halt.
+    breakpoints: Arc<[u64]>,
     diag: Option<Box<Diagnostics>>,
     kvm: Option<Box<kvm::Vcpu>>,
 }
@@ -337,6 +342,7 @@ impl Cpu {
             countdown: 0,
             profile: Profile::default(),
             instructions: 0,
+            breakpoints: Arc::new([]),
             diag: None,
             kvm: None,
         }
@@ -543,7 +549,11 @@ impl Cpu {
             }
             Fault::SpAlignment => (0x26, 0),
             Fault::IllegalState => (0x0e, 0),
-            Fault::CpuOff | Fault::PowerOff | Fault::Reset | Fault::Unimplemented => unreachable!(),
+            Fault::CpuOff
+            | Fault::PowerOff
+            | Fault::Reset
+            | Fault::Unimplemented
+            | Fault::Breakpoint => unreachable!(),
         };
         self.sys.esr = class << 26 | 1 << 25 | iss;
         if let Some(diag) = self.diag.as_deref_mut() {
@@ -830,8 +840,8 @@ impl Cpu {
         self.wait_pending_tlbi(board);
         loop {
             self.poll(board);
-            if self.irq || board.is_stopped() {
-                // Deliver a waking interrupt or exit before running more instructions.
+            if self.irq || board.is_stopped() || board.holds(vcpu) {
+                // Deliver a waking interrupt, halt or exit before running more instructions.
                 self.countdown = 0;
                 return;
             }
@@ -867,6 +877,14 @@ impl Cpu {
             Fault::CpuOff => Err(Stop::CpuOff),
             Fault::PowerOff => Err(Stop::PowerOff),
             Fault::Reset => Err(Stop::Reset),
+            Fault::Breakpoint => {
+                if let Some(debugger) = board.debugger() {
+                    debugger.trap(self.vcpu_index());
+                }
+                // Let the run loop halt this vCPU.
+                self.countdown = 0;
+                Ok(())
+            }
             Fault::Unimplemented => {
                 let word = self.fetch_word(board).unwrap_or(0);
                 Err(Stop::Unimplemented { word, pc: self.pc })
@@ -913,6 +931,7 @@ impl Cpu {
         self.tlb_epoch = board.register_vcpu(vcpu);
         board.set_active_asid(vcpu, self.regime.asid());
         self.lse_slot = board.lse_slot_ptr(vcpu);
+        self.adopt_breakpoints(board);
         let stop = self.run_loop(board);
         self.lse_slot = std::ptr::null();
         self.exclusive = None;
@@ -1335,6 +1354,12 @@ impl Cpu {
             self.poll(board);
             if board.is_stopped() {
                 return Stop::PowerOff;
+            }
+            if board.holds(self.vcpu_index()) {
+                if let Err(stop) = self.hold(board) {
+                    return Self::finish_stop(board, stop);
+                }
+                continue;
             }
             if self.irq && self.daif & MASK_I == 0 {
                 if board.irq_pending(self.vcpu_index()) {

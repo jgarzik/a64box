@@ -13,6 +13,8 @@ methodology live in [benchmark.md](benchmark.md).
 - **Hardware debug.** Model software step, hardware breakpoints, and
   watchpoints so `gdb` and `perf` breakpoints inside the guest work instead of
   stopping the machine.
+- **Watchpoints in the debugging server.** Implement `Z2` to `Z4`. Until then
+  GDB single-steps to watch memory.
 
 ## Selective translation and accelerator work
 

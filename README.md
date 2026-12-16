@@ -16,6 +16,7 @@ x86-64-v3 instruction, CPU feature, and Linux kernel facility directly:
 - Modern VirtIO block (`raw` and R/W `qcow2`), network (rootless `user` NAT
   and `tap`), and RNG devices backed by Linux `io_uring`.
 - Boots a kernel directly, or an unmodified cloud image through UEFI firmware.
+- Debugging of guest kernels with GDB (`-s`, `-S`).
 - Drop-in QEMU `virt` command-line compatibility.
 
 The yardstick is an unmodified Ubuntu AArch64 server running PostgreSQL

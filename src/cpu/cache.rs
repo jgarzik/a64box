@@ -53,12 +53,15 @@ impl CacheSet {
 
 pub struct DecodeCache {
     sets: Box<[CacheSet]>,
+    /// Indices into every page where [`Insn::Trap`] replaces the instruction.
+    traps: Vec<u16>,
 }
 
 impl Default for DecodeCache {
     fn default() -> Self {
         Self {
             sets: (0..CACHE_SETS).map(|_| CacheSet::empty()).collect(),
+            traps: Vec::new(),
         }
     }
 }
@@ -168,10 +171,29 @@ impl DecodeCache {
             let word = unsafe { words.add(i).read_unaligned() }.to_le();
             *dst = decode::decode(word);
         }
+        for &index in &self.traps {
+            buf[index as usize] = Insn::Trap;
+        }
         slot.pfn = pfn;
         slot.page_epoch = decode_page;
         slot.ic_all_epoch = decode_ic;
         (Arc::clone(arc), decode_code, decode_page, decode_ic)
+    }
+
+    /// Puts a trap at the page offset of each breakpoint address, and drops
+    /// the pages decoded with other traps.
+    pub fn set_traps(&mut self, breakpoints: &[u64]) {
+        let traps: Vec<u16> = breakpoints
+            .iter()
+            .map(|address| (address >> 2) as u16 & (INSNS_PER_PAGE as u16 - 1))
+            .collect();
+        if traps == self.traps {
+            return;
+        }
+        self.traps = traps;
+        for slot in self.sets.iter_mut().flat_map(|set| &mut set.ways) {
+            slot.pfn = INVALID_PFN;
+        }
     }
 
     /// Drops the cached decoded page for `pfn`, if present.

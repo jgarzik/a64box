@@ -71,6 +71,8 @@ contain. Until a security review exists:
 
 - Run each guest as an unprivileged user with no access to sensitive files.
 - Apply cgroup memory and CPU limits; armemu sets none itself.
+- Keep `-s` and `-gdb` off in production. The debugging server has no
+  authentication.
 - Do not boot kernels or initramfs images from untrusted sources on hosts
   that hold secrets.
 

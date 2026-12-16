@@ -538,6 +538,9 @@ pub enum Insn {
     Simd(u32),
 
     Undefined,
+    /// Stands in for an instruction at the page offset of a breakpoint. The
+    /// decode cache inserts it: no encoding decodes to it.
+    Trap,
 }
 
 const _: () = assert!(std::mem::size_of::<Insn>() <= 16);

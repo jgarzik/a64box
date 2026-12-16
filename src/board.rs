@@ -11,6 +11,7 @@
 
 use crate::cpu::Stop;
 use crate::cpu::jit::JitCache;
+use crate::debug::Debugger;
 use crate::dev::{
     VirtioDev,
     gic::{self, CpuMask, Gic, v2m},
@@ -75,18 +76,59 @@ pub struct Devices {
     pub flash: Option<Pflash>,
 }
 
-/// The generic timer's counter, driven by the host monotonic clock.
+/// The generic timer's counter, driven by the host monotonic clock. It stands
+/// still while a debugger halts the machine.
 pub struct Clock {
     start: Instant,
+    /// Nanoseconds that passed while halted, in earlier halts.
+    skipped: AtomicU64,
+    /// When the current halt began, in nanoseconds after `start`.
+    halted_at: AtomicU64,
 }
 
+/// [`Clock::halted_at`] of a running clock.
+const RUNNING: u64 = u64::MAX;
+
 impl Clock {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            skipped: AtomicU64::new(0),
+            halted_at: AtomicU64::new(RUNNING),
+        }
+    }
+
+    fn elapsed(&self) -> u64 {
+        self.start.elapsed().as_nanos() as u64
+    }
+
     /// Counter ticks at [`crate::cpu::TIMER_HZ`] since power-on.
     #[inline]
     pub fn now(&self) -> u64 {
         const { assert!(1_000_000_000 % crate::cpu::TIMER_HZ == 0) };
-        const NS_PER_TICK: u128 = 1_000_000_000 / crate::cpu::TIMER_HZ as u128;
-        (self.start.elapsed().as_nanos() / NS_PER_TICK) as u64
+        const NS_PER_TICK: u64 = 1_000_000_000 / crate::cpu::TIMER_HZ;
+        let halted_at = self.halted_at.load(Ordering::Relaxed);
+        let reached = match halted_at {
+            RUNNING => self.elapsed(),
+            halted_at => halted_at,
+        };
+        (reached - self.skipped.load(Ordering::Relaxed)) / NS_PER_TICK
+    }
+
+    /// Stops the counter. Both this and [`Self::resume`] need every vCPU
+    /// halted, or one could see the counter run backwards.
+    pub fn halt(&self) {
+        if self.halted_at.load(Ordering::Relaxed) == RUNNING {
+            self.halted_at.store(self.elapsed(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn resume(&self) {
+        let halted_at = self.halted_at.swap(RUNNING, Ordering::Relaxed);
+        if halted_at != RUNNING {
+            let halt = self.elapsed() - halted_at;
+            self.skipped.fetch_add(halt, Ordering::Relaxed);
+        }
     }
 }
 
@@ -279,6 +321,7 @@ pub struct Board {
     synced_code_epoch: AtomicU64,
     tlb_log: Box<[TlbLogSlot]>,
     quit: OnceLock<Arc<AtomicBool>>,
+    debugger: OnceLock<Arc<Debugger>>,
     stopped: AtomicBool,
     stop_reason: Mutex<Option<Stop>>,
 }
@@ -313,9 +356,7 @@ impl Board {
         let synced_code_epoch = AtomicU64::new(ram.code_epoch());
         Self {
             ram,
-            clock: Clock {
-                start: Instant::now(),
-            },
+            clock: Clock::new(),
             jit,
             gic: Mutex::new(Gic::new(gic_version, vcpus)),
             gic_version,
@@ -338,6 +379,7 @@ impl Board {
             synced_code_epoch,
             tlb_log: (0..TLB_LOG).map(|_| TlbLogSlot::new()).collect(),
             quit: OnceLock::new(),
+            debugger: OnceLock::new(),
             stopped: AtomicBool::new(false),
             stop_reason: Mutex::new(None),
         }
@@ -389,6 +431,21 @@ impl Board {
         if has_input {
             self.console_rx_pending.store(true, Ordering::Release);
         }
+    }
+
+    /// Lets `debugger` halt this board's vCPUs.
+    pub fn attach_debugger(&self, debugger: Arc<Debugger>) {
+        let _ = self.debugger.set(debugger);
+    }
+
+    pub fn debugger(&self) -> Option<&Debugger> {
+        self.debugger.get().map(Arc::as_ref)
+    }
+
+    /// Whether a debugger wants `vcpu` halted.
+    #[inline]
+    pub fn holds(&self, vcpu: usize) -> bool {
+        self.debugger().is_some_and(|debugger| debugger.holds(vcpu))
     }
 
     /// Detaches any live host console input channel for reuse across a PSCI reset.
@@ -734,6 +791,9 @@ impl Board {
             wake.power_cv.notify_all();
         }
         self.wake_all();
+        if let Some(debugger) = self.debugger() {
+            debugger.wake();
+        }
     }
 
     /// Takes the recorded machine stop reason, if any.

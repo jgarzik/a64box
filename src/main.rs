@@ -4,10 +4,12 @@ mod board;
 mod cli;
 mod console;
 mod cpu;
+mod debug;
 mod dev;
 mod fdt;
 #[cfg(test)]
 mod fuzz_tests;
+mod gdb;
 mod host;
 mod io_uring;
 mod loader;
@@ -107,6 +109,21 @@ fn open_devices(config: &Config) -> Result<Devices, Box<dyn Error>> {
 }
 
 fn run(config: Config) -> Result<(), Box<dyn Error>> {
+    let start = |address: &(String, u16)| {
+        let (host, port) = address;
+        gdb::Server::start(address, config.smp, config.halted)
+            .map_err(|error| format!("debugger at {host}:{port}: {error}"))
+    };
+    let server = config.gdb.as_ref().map(start).transpose()?;
+    let result = run_machines(&config, server.as_ref());
+    if let Some(server) = server {
+        server.finish(result.is_err().into());
+    }
+    result
+}
+
+/// Runs the machine, and another one after each reset.
+fn run_machines(config: &Config, server: Option<&gdb::Server>) -> Result<(), Box<dyn Error>> {
     cpu::jit::init_debug_from_env()?;
     if config.kvm && cpu::jit::debug_flags().jit_mode == cpu::jit::JitMode::Off {
         return Err("-accel kvm requires the JIT".into());
@@ -146,7 +163,7 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
         } else {
             Vec::new()
         };
-        let mut devices = open_devices(&config)?;
+        let mut devices = open_devices(config)?;
         devices.flash = flash.take();
         let topology = Topology {
             vcpus: config.smp,
@@ -178,8 +195,15 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
             .as_ref()
             .map(|f| f.try_clone().map(|c| cpu::Stats::new(Box::new(c))))
             .transpose()?;
+        if let Some(gdb::Server { debugger, .. }) = server {
+            board.attach_debugger(Arc::clone(debugger));
+            debugger.attach(Arc::clone(&board));
+        }
         let (stop, instructions) =
             cpu::run_machine(&board, entry, tree, config.cpu, stats, accelerators);
+        if let Some(gdb::Server { debugger, .. }) = server {
+            debugger.detach();
+        }
         board.poll();
         console_input = board.detach_console_input();
         flash = board.detach_flash();

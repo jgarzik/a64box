@@ -14,7 +14,7 @@ pub const USAGE: &str = "armemu -kernel Image [-initrd FILE] [-append CMDLINE] |
 [-device virtio-blk-pci|virtio-blk-device,drive=ID | virtio-net-pci|virtio-net-device,netdev=ID[,mac=..] \
 | virtio-rng-pci|virtio-rng-device [,addr=SLOT]] \
 [-M|-machine virt[,gic-version=2|3|max][,accel=tcg|kvm]] [-accel tcg[,thread=multi]|kvm] [-enable-kvm] \
-[-cpu cortex-a57|neoverse-n1] [-smp 1..=64] [-nographic] [-nodefaults] [-display none] \
+[-s | -gdb tcp:[HOST]:PORT] [-S] [-cpu cortex-a57|neoverse-n1] [-smp 1..=64] [-nographic] [-nodefaults] [-display none] \
 [-serial stdio|mon:stdio] [-monitor none] [-no-reboot] [-version] [-help]";
 const MAX_MIB: u64 = 64 << 10;
 const MAX_SMP: usize = 64;
@@ -68,6 +68,10 @@ pub enum Boot {
 pub struct Config {
     pub kvm: bool,
     pub no_reboot: bool,
+    /// Where to listen for a debugger, as a host and a port.
+    pub gdb: Option<(String, u16)>,
+    /// Wait for the debugger before the first instruction.
+    pub halted: bool,
     pub boot: Boot,
     pub mib: u64,
     pub smp: usize,
@@ -531,6 +535,8 @@ struct Options {
     kvm: Option<bool>,
     gic: Option<gic::Version>,
     no_reboot: bool,
+    gdb: Option<(String, u16)>,
+    halted: bool,
     drives: Vec<Drive>,
     netdevs: Vec<NetdevSpec>,
     devices: Vec<Device>,
@@ -579,6 +585,9 @@ impl Options {
                 });
             }
             Some("no-reboot") => self.no_reboot = true,
+            Some("s") => self.gdb = parse_gdb("tcp::1234")?,
+            Some("gdb") => self.gdb = parse_gdb(&text()?)?,
+            Some("S") => self.halted = true,
             Some("nographic" | "nodefaults") => (),
             Some("display" | "monitor") => only(option, &text()?, &["none"])?,
             Some("serial") => only(option, &text()?, &["stdio", "mon:stdio"])?,
@@ -669,6 +678,9 @@ impl Options {
         if !(128..=MAX_MIB).contains(&mib) {
             return Err(format!("expected 128–{MAX_MIB} MiB of RAM"));
         }
+        if self.halted && self.gdb.is_none() {
+            return Err("-S waits for a debugger, so it needs -s or -gdb".into());
+        }
         let boot = self.boot()?;
         let smp = self.smp.unwrap_or(1);
 
@@ -693,6 +705,8 @@ impl Options {
         Ok(Config {
             kvm: self.kvm.unwrap_or(false),
             no_reboot: self.no_reboot,
+            gdb: self.gdb,
+            halted: self.halted,
             boot,
             mib,
             smp,
@@ -704,6 +718,27 @@ impl Options {
             rngs,
         })
     }
+}
+
+/// Parses where to listen for a debugger. Without a host, that is the
+/// loopback interface: a debugger controls the guest completely.
+fn parse_gdb(text: &str) -> Result<Option<(String, u16)>, String> {
+    if text == "none" {
+        return Ok(None);
+    }
+    let error = || format!("unsupported -gdb {text:?}, expected tcp:[HOST]:PORT");
+    let mut parts = text.split(',');
+    let address = parts.next().and_then(|part| part.strip_prefix("tcp:"));
+    let (host, port) = address.and_then(|a| a.rsplit_once(':')).ok_or_else(error)?;
+    // QEMU's ways to ask for a server that does not wait for its client.
+    if !parts.all(|part| matches!(part, "server" | "server=on" | "nowait" | "wait=off")) {
+        return Err(error());
+    }
+    let host = match host {
+        "" => "127.0.0.1",
+        host => host.trim_start_matches('[').trim_end_matches(']'),
+    };
+    Ok(Some((host.into(), port.parse().map_err(|_| error())?)))
 }
 
 /// Rejects an argument that asks for something armemu does not do.
@@ -773,6 +808,8 @@ mod tests {
             Config {
                 kvm: false,
                 no_reboot: false,
+                gdb: None,
+                halted: false,
                 boot: Boot::Kernel {
                     kernel: "Image".into(),
                     initrd: Some("rd".into()),
@@ -1023,6 +1060,31 @@ mod tests {
         assert!(args(&["-drive", first, "-drive", second, "-drive", second]).is_err());
         assert!(parse_drive("if=pflash,file=a,format=qcow2").is_err());
         assert!(parse_drive("if=virtio,file=a,unit=1").is_err());
+    }
+
+    #[test]
+    fn debugger_options() {
+        let debug = |list: &[&str]| {
+            let config = run_config(&[&["-kernel", "Image"], list].concat());
+            (config.gdb, config.halted)
+        };
+        let at = |host: &str, port| Some((host.to_owned(), port));
+        assert_eq!(debug(&[]), (None, false));
+        assert_eq!(debug(&["-s", "-S"]), (at("127.0.0.1", 1234), true));
+        let full = "tcp:0.0.0.0:99,server=on,wait=off";
+        assert_eq!(debug(&["-gdb", full]), (at("0.0.0.0", 99), false));
+        assert_eq!(debug(&["-gdb", "tcp:[::1]:99"]), (at("::1", 99), false));
+        assert_eq!(debug(&["-gdb", "none"]), (None, false));
+        for bad in [
+            "stdio",
+            "tcp:1234",
+            "tcp::0x10",
+            "tcp::99999",
+            "tcp::1,wait=on",
+        ] {
+            assert!(args(&["-kernel", "Image", "-gdb", bad]).is_err(), "{bad}");
+        }
+        assert!(args(&["-kernel", "Image", "-S"]).is_err());
     }
 
     #[test]

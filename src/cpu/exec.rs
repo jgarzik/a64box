@@ -1024,6 +1024,7 @@ impl Cpu {
             }
             Insn::Simd(word) => simd::execute(self, board, word)?,
             Insn::Undefined => return Err(Fault::Undefined),
+            Insn::Trap => return self.execute_trapped(board),
         }
         self.pc = next;
         Ok(())

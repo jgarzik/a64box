@@ -18,7 +18,8 @@ armemu -kernel Image [-initrd initrd] [-append CMDLINE] | -bios FILE
        [-M|-machine virt[,gic-version=2|3|max][,accel=tcg|kvm]] [-cpu cortex-a57|neoverse-n1]
        [-smp 1..=64] [-nographic] [-nodefaults] [-display none]
        [-serial stdio|mon:stdio] [-monitor none] [-no-reboot]
-       [-accel tcg[,thread=multi]|kvm | -enable-kvm] [-version] [-help]
+       [-accel tcg[,thread=multi]|kvm | -enable-kvm]
+       [-s | -gdb tcp:[HOST]:PORT] [-S] [-version] [-help]
 ```
 
 | Option | Meaning |
@@ -38,6 +39,9 @@ armemu -kernel Image [-initrd initrd] [-append CMDLINE] | -bios FILE
 | `-M`/`-machine virt[,gic-version=...][,accel=...]` | Virt board (accepts versioned `virt-*` aliases). GICv2 serves up to 8 vCPUs and is the default there. GICv3 (`3` or `max`) serves up to 64 and is the default above 8. |
 | `-nographic`, `-nodefaults`, `-display none`, `-serial stdio\|mon:stdio`, `-monitor none` | Accepted for drop-in QEMU headless console compatibility. |
 | `-no-reboot` | Exit cleanly on PSCI `SYSTEM_RESET` instead of rebooting in place. |
+| `-gdb tcp:[HOST]:PORT` | Serve GDB. See [Debugging a guest](#debugging-a-guest). |
+| `-s` | Short for `-gdb tcp::1234`. |
+| `-S` | Wait for the debugger before the first instruction. |
 | `-version` | Print `armemu VERSION` and exit. |
 | `-help`, `-h` | Print command-line usage and exit. |
 
@@ -197,9 +201,30 @@ the escape key, as in QEMU.
 armemu restores the terminal when it exits. Piped input passes through
 unchanged. A guest `poweroff -f` also ends the process.
 
+## Debugging a guest
+
+With `-s`, GDB attaches to the running machine. Add `-S` to debug from the
+first instruction:
+
+```bash
+armemu -s -S -kernel Image -initrd initrd -append "console=ttyAMA0 nokaslr"
+gdb-multiarch vmlinux -ex "target remote :1234" -ex "break start_kernel" -ex continue
+```
+
+Each vCPU that is powered on appears as a thread. Breakpoints work in kernel
+and user code, also before the kernel turns on its page tables. Steps,
+registers and memory work as with QEMU. GDB can read and write RAM, but not
+device registers. Guest time stands still while the machine is halted.
+
+Without a host name the server listens on the loopback interface only, unlike
+QEMU, which listens on all of them. Anyone who can connect controls the guest
+completely. When GDB disconnects without `detach`, the machine stays as it is,
+so another session can continue.
+
 ## Limitations
 
 - Firmware gets no ACPI tables, so guests that need them do not boot.
+- The debugging server has no watchpoints. GDB steps instead, which is slow.
 - PCI has no bridges, hot plug or expansion ROMs, and only VirtIO devices.
 
 The [roadmap](roadmap.md) tracks each of these.

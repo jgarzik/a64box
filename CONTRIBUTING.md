@@ -33,6 +33,7 @@ tools/check-host
 tools/check-entry
 tools/check-gicv3
 tools/check-uefi
+tools/check-gdb
 tools/difftest
 ARMEMU_DEBUG=t1-sync tools/difftest --count 50
 ARMEMU_DEBUG=jit-sync tools/difftest --count 50
@@ -67,6 +68,9 @@ guest prints every GICv3 register it observes, and the two traces must match.
 boots from flash, lists the PCI devices, stores a variable and reads it back
 after a reset. Pass `--firmware DIRECTORY` if AAVMF is not in
 `/usr/share/AAVMF`.
+
+`tools/check-gdb` holds one GDB remote protocol session with each engine while
+`tests/gdb.S` runs, and every answer must match. It needs no GDB.
 
 `tools/difftest` is the instruction oracle. It draws random encodings from
 each A64 instruction class and runs every one alone, from random register
@@ -123,6 +127,9 @@ looks like a timeout.
 - **A shell inside a full boot.** Add `systemd.debug_shell=ttyAMA0` to the
   kernel command line for a root shell on the console while systemd is
   still starting, and ask the guest with `top` or `journalctl`.
+- **A debugger.** Boot with `-s -S` and attach GDB, as the
+  [user guide](doc/user-guide.md#debugging-a-guest) shows. Compare with the
+  same session on QEMU to see where the guest's path diverges.
 - **Reference behaviour.** Run the same guest under QEMU with `-machine
   virt-8.2,gic-version=2 -cpu cortex-a57`, the configuration the checks use.
 
