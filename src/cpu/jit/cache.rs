@@ -10,7 +10,7 @@ use crate::cpu::decode::Insn;
 use crate::ram::Ram;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::{BuildHasher, Hasher};
 use std::io::{Error, Write};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -179,15 +179,48 @@ fn shard_index(key: u64) -> usize {
 
 const MAX_PENDING_JOBS: usize = 512;
 
-/// One asynchronous Cranelift compilation request.
-pub struct CompileJob {
+/// Coherence metadata for one compiled guest region.
+#[derive(Clone, Copy)]
+pub struct BlockMeta {
     pub phys_addr: u64,
     pub flags: u8,
     pub pfn: usize,
     pub page_epoch: u64,
     pub ic_all_epoch: u64,
-    pub start_idx: usize,
+}
+
+impl BlockMeta {
+    /// Returns whether the guest code page and epochs still match `ram`.
+    #[inline]
+    pub fn is_coherent(&self, ram: &Ram) -> bool {
+        ram.is_code_page(self.pfn)
+            && ram.page_epoch(self.pfn) == self.page_epoch
+            && ram.ic_all_epoch() == self.ic_all_epoch
+    }
+}
+
+/// One asynchronous Cranelift compilation request.
+pub struct CompileJob {
+    pub phys_addr: u64,
+    pub page_epoch: u64,
+    pub ic_all_epoch: u64,
     pub insns: Arc<[Insn; 1024]>,
+    pub pfn: u32,
+    pub start_idx: u16,
+    pub flags: u8,
+}
+
+impl CompileJob {
+    #[inline]
+    fn meta(&self) -> BlockMeta {
+        BlockMeta {
+            phys_addr: self.phys_addr,
+            flags: self.flags,
+            pfn: self.pfn as usize,
+            page_epoch: self.page_epoch,
+            ic_all_epoch: self.ic_all_epoch,
+        }
+    }
 }
 
 /// Fast non-cryptographic `u64` hasher for internal `JitCache` shards, seeded
@@ -204,14 +237,19 @@ fn fast_hash_seed() -> u64 {
     })
 }
 
-struct FastHasher(u64);
+#[derive(Clone, Copy)]
+struct SeededFastBuildHasher(u64);
 
-impl Default for FastHasher {
+impl BuildHasher for SeededFastBuildHasher {
+    type Hasher = FastHasher;
+
     #[inline]
-    fn default() -> Self {
-        Self(fast_hash_seed())
+    fn build_hasher(&self) -> FastHasher {
+        FastHasher(self.0)
     }
 }
+
+struct FastHasher(u64);
 
 impl Hasher for FastHasher {
     #[inline]
@@ -232,8 +270,8 @@ impl Hasher for FastHasher {
     }
 }
 
-type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
-type FastSet<K> = HashSet<K, BuildHasherDefault<FastHasher>>;
+type FastMap<K, V> = HashMap<K, V, SeededFastBuildHasher>;
+type FastSet<K> = HashSet<K, SeededFastBuildHasher>;
 
 struct CompileQueue {
     jobs: VecDeque<CompileJob>,
@@ -264,22 +302,38 @@ struct VcpuJitState {
 #[repr(align(64))]
 struct AlignedEpoch(AtomicU64);
 
+/// Cache-line-isolated mutable counters kept off read-only `JitInner` lines.
+#[repr(align(64))]
+struct AlignedStats {
+    compiled: AtomicUsize,
+    compile_ns: AtomicU64,
+    used_bytes: AtomicUsize,
+}
+
+#[repr(align(64))]
+struct AlignedArenaState(Mutex<ArenaState>);
+
+#[repr(align(64))]
+struct AlignedQueue {
+    queue: Mutex<CompileQueue>,
+    cvar: Condvar,
+}
+
 pub(super) struct JitInner {
+    // Read-only after initialization.
     ram: Arc<Ram>,
     arena: WxArena,
     t1_tramp: T1Trampolines,
     pub(super) half_len: usize,
-    arena_state: Mutex<ArenaState>,
-    shards: [AlignedShard; SHARDS],
-    queue: Mutex<CompileQueue>,
-    cvar: Condvar,
-    reclaim_epoch: AlignedEpoch,
-    vcpu_states: Box<[VcpuJitState]>,
-    compiled: AtomicUsize,
-    compile_ns: AtomicU64,
-    used_bytes: AtomicUsize,
     /// Optional `/tmp/perf-<pid>.map` handle when `A64BOX_DEBUG=perfmap` is set.
     perfmap: Option<Mutex<File>>,
+    // Cache-line-isolated mutable state.
+    arena_state: AlignedArenaState,
+    queue_state: AlignedQueue,
+    reclaim_epoch: AlignedEpoch,
+    stats: AlignedStats,
+    vcpu_states: Box<[VcpuJitState]>,
+    shards: [AlignedShard; SHARDS],
 }
 
 fn open_perfmap() -> Option<Mutex<File>> {
@@ -320,14 +374,9 @@ impl JitInner {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn publish(
         &self,
-        phys_addr: u64,
-        flags: u8,
-        pfn: usize,
-        page_epoch: u64,
-        ic_all_epoch: u64,
+        meta: BlockMeta,
         machine_code: &[u8],
         tramp_relocs: &[(u32, u16)],
         tier: u8,
@@ -336,78 +385,96 @@ impl JitInner {
         if machine_code.is_empty() || machine_code.len() > self.half_len {
             return None;
         }
-        let key = block_key(phys_addr, flags);
-        let mut st = self.arena_state.lock().unwrap();
-        // Never allow T1 to downgrade a live, valid T2 Cranelift entry.
-        let rx_base = self.arena.rx.as_ptr() as usize;
-        if tier < 2 {
-            let shard = self.shards[shard_index(key)].0.read().unwrap();
-            if let Some(&existing) = shard.get(&key)
-                && existing.tier() >= 2
-                && existing.pfn as usize == pfn
-                && existing.page_epoch == page_epoch
-                && existing.ic_all_epoch == ic_all_epoch
-            {
-                // SAFETY: `existing` was published into `self.arena.rx`.
-                return Some((unsafe { existing.func(rx_base) }, existing.tier()));
+        let key = block_key(meta.phys_addr, meta.flags);
+        let (rx_addr, func) = {
+            let mut st = self.arena_state.0.lock().unwrap();
+            // Never allow T1 to downgrade a live, valid T2 Cranelift entry.
+            let rx_base = self.arena.rx.as_ptr() as usize;
+            if tier < 2 {
+                let shard = self.shards[shard_index(key)].0.read().unwrap();
+                if let Some(&existing) = shard.get(&key)
+                    && existing.tier() >= 2
+                    && existing.pfn as usize == meta.pfn
+                    && existing.page_epoch == meta.page_epoch
+                    && existing.ic_all_epoch == meta.ic_all_epoch
+                {
+                    // SAFETY: `existing` was published into `self.arena.rx`.
+                    return Some((unsafe { existing.func(rx_base) }, existing.tier()));
+                }
             }
-        }
-        let mut half_base = TRAMP_BYTES + st.active_half * self.half_len;
-        let half_end = half_base + self.half_len;
-        let mut aligned = (st.cursor + 15) & !15;
-        let mut end = aligned.checked_add(machine_code.len())?;
-        if end > half_end {
-            // Attempt epoch-quiescent flip to the inactive half of the W^X arena.
-            let cur_epoch = self.reclaim_epoch.0.load(Ordering::Acquire);
-            if !self.all_vcpus_quiesced(cur_epoch) {
-                return None;
+            let mut half_base = TRAMP_BYTES + st.active_half * self.half_len;
+            let half_end = half_base + self.half_len;
+            let mut aligned = (st.cursor + 15) & !15;
+            let mut end = aligned.checked_add(machine_code.len())?;
+            if end > half_end {
+                // Attempt epoch-quiescent flip to the inactive half of the W^X arena.
+                let cur_epoch = self.reclaim_epoch.0.load(Ordering::Acquire);
+                if !self.all_vcpus_quiesced(cur_epoch) {
+                    return None;
+                }
+                for shard in &self.shards {
+                    shard.0.write().unwrap().clear();
+                }
+                st.active_half ^= 1;
+                st.reclaims += 1;
+                half_base = TRAMP_BYTES + st.active_half * self.half_len;
+                aligned = half_base;
+                end = aligned + machine_code.len();
+                self.reclaim_epoch.0.fetch_add(1, Ordering::Release);
             }
-            for shard in &self.shards {
-                shard.0.write().unwrap().clear();
+            // SAFETY: `[aligned .. end)` lies exclusively in the quiescent active half
+            // under `self.arena_state`.
+            unsafe {
+                let dst = self.arena.rw.as_ptr().add(aligned);
+                std::ptr::copy_nonoverlapping(machine_code.as_ptr(), dst, machine_code.len());
+                for &(pos, target_off) in tramp_relocs {
+                    let pos = pos as usize;
+                    debug_assert!((target_off as usize) < TRAMP_BYTES);
+                    debug_assert!(pos + 4 <= machine_code.len());
+                    let next_off = aligned + pos + 4;
+                    let rel = i32::try_from((target_off as isize) - (next_off as isize))
+                        .expect("trampoline target out of rel32 range");
+                    std::ptr::copy_nonoverlapping(rel.to_le_bytes().as_ptr(), dst.add(pos), 4);
+                }
             }
-            st.active_half ^= 1;
-            st.reclaims += 1;
-            half_base = TRAMP_BYTES + st.active_half * self.half_len;
-            aligned = half_base;
-            end = aligned + machine_code.len();
-            self.reclaim_epoch.0.fetch_add(1, Ordering::Release);
-        }
-        // SAFETY: `[aligned .. end)` lies exclusively in the quiescent active half
-        // under `self.arena_state`.
-        unsafe {
-            let dst = self.arena.rw.as_ptr().add(aligned);
-            std::ptr::copy_nonoverlapping(machine_code.as_ptr(), dst, machine_code.len());
-            for &(pos, target_off) in tramp_relocs {
-                let pos = pos as usize;
-                debug_assert!((target_off as usize) < TRAMP_BYTES);
-                debug_assert!(pos + 4 <= machine_code.len());
-                let next_off = aligned + pos + 4;
-                let rel = i32::try_from((target_off as isize) - (next_off as isize))
-                    .expect("trampoline target out of rel32 range");
-                std::ptr::copy_nonoverlapping(rel.to_le_bytes().as_ptr(), dst.add(pos), 4);
-            }
-        }
-        st.cursor = end;
-        self.used_bytes.store(end - half_base, Ordering::Relaxed);
-        std::sync::atomic::fence(Ordering::Release);
-        // SAFETY: `rx + aligned` aliases the just-written x86-64 function in the
-        // `PROT_READ | PROT_EXEC` mapping and matches the `JitFn` SysV ABI.
-        // Hold `arena_state` across `shard.insert` (preserving `arena_state -> shards`
-        // lock order) so a concurrent arena flip cannot clear `shards` before we insert
-        // a pointer from the retired half.
-        let rx_addr = unsafe { self.arena.rx.as_ptr().add(aligned) as usize };
-        let func = unsafe { code_addr_to_fn(rx_addr) };
+            st.cursor = end;
+            self.stats
+                .used_bytes
+                .store(end - half_base, Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Release);
+            // SAFETY: `rx + aligned` aliases the just-written x86-64 function in the
+            // `PROT_READ | PROT_EXEC` mapping and matches the `JitFn` SysV ABI.
+            // Hold `arena_state` across `shard.insert` (preserving `arena_state -> shards`
+            // lock order) so a concurrent arena flip cannot clear `shards` before we insert
+            // a pointer from the retired half.
+            let rx_addr = unsafe { self.arena.rx.as_ptr().add(aligned) as usize };
+            let func = unsafe { code_addr_to_fn(rx_addr) };
+            let mut shard = self.shards[shard_index(key)].0.write().unwrap();
+            shard.insert(
+                key,
+                Entry::new(
+                    meta.pfn,
+                    aligned,
+                    tier,
+                    promotable,
+                    meta.page_epoch,
+                    meta.ic_all_epoch,
+                ),
+            );
+            (rx_addr, func)
+        };
         if let Some(perfmap) = &self.perfmap
             && let Ok(mut f) = perfmap.lock()
         {
-            write_perfmap_line(&mut *f, rx_addr, machine_code.len(), phys_addr, flags);
+            write_perfmap_line(
+                &mut *f,
+                rx_addr,
+                machine_code.len(),
+                meta.phys_addr,
+                meta.flags,
+            );
         }
-        let mut shard = self.shards[shard_index(key)].0.write().unwrap();
-        shard.insert(
-            key,
-            Entry::new(pfn, aligned, tier, promotable, page_epoch, ic_all_epoch),
-        );
-        self.compiled.fetch_add(1, Ordering::Relaxed);
+        self.stats.compiled.fetch_add(1, Ordering::Relaxed);
         Some((func, tier))
     }
 
@@ -417,7 +484,7 @@ impl JitInner {
         let mut code_buf: Vec<u8> = Vec::with_capacity(4096);
         loop {
             let job = {
-                let mut q = self.queue.lock().unwrap();
+                let mut q = self.queue_state.queue.lock().unwrap();
                 loop {
                     if q.shutdown {
                         return;
@@ -425,10 +492,11 @@ impl JitInner {
                     if let Some(job) = q.jobs.pop_front() {
                         break job;
                     }
-                    q = self.cvar.wait(q).unwrap();
+                    q = self.queue_state.cvar.wait(q).unwrap();
                 }
             };
-            let key = block_key(job.phys_addr, job.flags);
+            let meta = job.meta();
+            let key = block_key(meta.phys_addr, meta.flags);
             struct InFlightGuard<'a> {
                 queue: &'a Mutex<CompileQueue>,
                 key: u64,
@@ -440,20 +508,17 @@ impl JitInner {
                 }
             }
             let _guard = InFlightGuard {
-                queue: &self.queue,
+                queue: &self.queue_state.queue,
                 key,
             };
-            if self.ram.is_code_page(job.pfn)
-                && self.ram.page_epoch(job.pfn) == job.page_epoch
-                && self.ram.ic_all_epoch() == job.ic_all_epoch
-            {
+            if meta.is_coherent(&self.ram) {
                 let t0 = std::time::Instant::now();
                 code_buf.clear();
                 let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if let Some(c) = compiler.compile_region(
                         &job.insns,
-                        job.start_idx,
-                        job.flags,
+                        job.start_idx as usize,
+                        meta.flags,
                         self.t1_tramp.link_direct,
                         self.t1_tramp.enter_t1,
                     ) {
@@ -465,23 +530,11 @@ impl JitInner {
                 }));
                 match compiled {
                     Ok(true) => {
-                        self.compile_ns
+                        self.stats
+                            .compile_ns
                             .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                        if self.ram.is_code_page(job.pfn)
-                            && self.ram.page_epoch(job.pfn) == job.page_epoch
-                            && self.ram.ic_all_epoch() == job.ic_all_epoch
-                        {
-                            let _ = self.publish(
-                                job.phys_addr,
-                                job.flags,
-                                job.pfn,
-                                job.page_epoch,
-                                job.ic_all_epoch,
-                                &code_buf,
-                                &[],
-                                2,
-                                false,
-                            );
+                        if meta.is_coherent(&self.ram) {
+                            let _ = self.publish(meta, &code_buf, &[], 2, false);
                         }
                     }
                     Ok(false) => (),
@@ -507,11 +560,11 @@ pub struct JitCache {
 impl Drop for JitCache {
     fn drop(&mut self) {
         {
-            let mut q = self.inner.queue.lock().unwrap();
+            let mut q = self.inner.queue_state.queue.lock().unwrap();
             q.shutdown = true;
             q.jobs.clear();
         }
-        self.inner.cvar.notify_all();
+        self.inner.queue_state.cvar.notify_all();
         let workers = std::mem::take(&mut *self.workers.lock().unwrap());
         for handle in workers {
             let _ = handle.join();
@@ -551,62 +604,43 @@ impl JitCache {
         }
         std::sync::atomic::fence(Ordering::Release);
         let tramp_base = arena.rx.as_ptr() as usize;
-        let t1_tramp = T1Trampolines {
-            arena_rx_base: tramp_base,
-            enter_t1: tramp_base + offs.enter_t1_off,
-            epilogue: tramp_base,
-            epilogue_ret: tramp_base + offs.ret_off,
-            promote: tramp_base + offs.promote_off,
-            link_direct: tramp_base + offs.link_direct_off,
-            link_direct_t1: tramp_base + offs.link_direct_t1_off,
-            rsb_patch: tramp_base + offs.rsb_patch_off,
-            load_miss: tramp_base + offs.load_miss_off,
-            store_miss: tramp_base + offs.store_miss_off,
-            ldp_miss: tramp_base + offs.ldp_miss_off,
-            stp_miss: tramp_base + offs.stp_miss_off,
-            cache_maint: tramp_base + offs.cache_maint_off,
-            write_ttbr: tramp_base + offs.write_ttbr_off,
-            clock_now: tramp_base + offs.clock_now_off,
-            sync_tlb: tramp_base + offs.sync_tlb_off,
-            ldar_miss: tramp_base + offs.ldar_miss_off,
-            stlr_miss: tramp_base + offs.stlr_miss_off,
-            lse_cas_miss: tramp_base + offs.lse_cas_miss_off,
-            lse_rmw_miss: tramp_base + offs.lse_rmw_miss_off,
-        };
+        let t1_tramp = T1Trampolines::from_offsets(tramp_base, offs);
+        let hasher = SeededFastBuildHasher(fast_hash_seed());
         Ok(Self {
             inner: Arc::new(JitInner {
                 ram,
                 arena,
                 t1_tramp,
                 half_len,
-                arena_state: Mutex::new(ArenaState {
+                perfmap: open_perfmap(),
+                arena_state: AlignedArenaState(Mutex::new(ArenaState {
                     cursor: TRAMP_BYTES,
                     active_half: 0,
                     reclaims: 0,
-                }),
-                shards: std::array::from_fn(|_| {
-                    AlignedShard(RwLock::new(FastMap::with_capacity_and_hasher(
-                        64,
-                        Default::default(),
-                    )))
-                }),
-                queue: Mutex::new(CompileQueue {
-                    jobs: VecDeque::with_capacity(64),
-                    in_flight: FastSet::with_capacity_and_hasher(64, Default::default()),
-                    shutdown: false,
-                }),
-                cvar: Condvar::new(),
+                })),
+                queue_state: AlignedQueue {
+                    queue: Mutex::new(CompileQueue {
+                        jobs: VecDeque::with_capacity(64),
+                        in_flight: FastSet::with_capacity_and_hasher(64, hasher),
+                        shutdown: false,
+                    }),
+                    cvar: Condvar::new(),
+                },
                 reclaim_epoch: AlignedEpoch(AtomicU64::new(0)),
+                stats: AlignedStats {
+                    compiled: AtomicUsize::new(0),
+                    compile_ns: AtomicU64::new(0),
+                    used_bytes: AtomicUsize::new(0),
+                },
                 vcpu_states: (0..vcpus)
                     .map(|_| VcpuJitState {
                         epoch: AtomicU64::new(0),
                         active: AtomicBool::new(false),
                     })
                     .collect(),
-                compiled: AtomicUsize::new(0),
-                compile_ns: AtomicU64::new(0),
-                used_bytes: AtomicUsize::new(0),
-                perfmap: open_perfmap(),
+                shards: std::array::from_fn(|_| {
+                    AlignedShard(RwLock::new(FastMap::with_capacity_and_hasher(64, hasher)))
+                }),
             }),
             workers_started: AtomicBool::new(false),
             workers: Mutex::new(Vec::new()),
@@ -634,7 +668,7 @@ impl JitCache {
 
     #[cfg(test)]
     pub fn reclaim_count(&self) -> u64 {
-        self.inner.arena_state.lock().unwrap().reclaims
+        self.inner.arena_state.0.lock().unwrap().reclaims
     }
 
     #[inline]
@@ -648,22 +682,22 @@ impl JitCache {
     }
 
     pub fn record_compile_ns(&self, ns: u64) {
-        self.inner.compile_ns.fetch_add(ns, Ordering::Relaxed);
+        self.inner.stats.compile_ns.fetch_add(ns, Ordering::Relaxed);
     }
 
     /// Returns `(compiled_regions, compile_ms, code_cache_kib)`.
     pub fn stats(&self) -> (usize, u64, usize) {
         (
-            self.inner.compiled.load(Ordering::Relaxed),
-            self.inner.compile_ns.load(Ordering::Relaxed) / 1_000_000,
-            self.inner.used_bytes.load(Ordering::Relaxed) / 1024,
+            self.inner.stats.compiled.load(Ordering::Relaxed),
+            self.inner.stats.compile_ns.load(Ordering::Relaxed) / 1_000_000,
+            self.inner.stats.used_bytes.load(Ordering::Relaxed) / 1024,
         )
     }
 
     /// Number of compiled regions published into this cache.
     #[cfg(test)]
     pub fn compiled_count(&self) -> usize {
-        self.inner.compiled.load(Ordering::Relaxed)
+        self.inner.stats.compiled.load(Ordering::Relaxed)
     }
 
     /// Looks up a valid compiled region for `(phys_addr, flags)`, returning
@@ -676,14 +710,16 @@ impl JitCache {
     ) -> Option<(JitFn, u64, u8, bool)> {
         let key = block_key(phys_addr, flags);
         let cur_code = ram.code_epoch();
-        let cur_ic = ram.ic_all_epoch();
         let shard = self.inner.shards[shard_index(key)].0.read().unwrap();
         let &entry = shard.get(&key)?;
-        let pfn = entry.pfn as usize;
-        if entry.ic_all_epoch == cur_ic
-            && entry.page_epoch == ram.page_epoch(pfn)
-            && ram.is_code_page(pfn)
-        {
+        let meta = BlockMeta {
+            phys_addr,
+            flags,
+            pfn: entry.pfn as usize,
+            page_epoch: entry.page_epoch,
+            ic_all_epoch: entry.ic_all_epoch,
+        };
+        if meta.is_coherent(ram) {
             // SAFETY: `entry` lives in `self.inner.arena.rx`.
             let func = unsafe { entry.func(self.inner.arena.rx.as_ptr() as usize) };
             return Some((func, cur_code, entry.tier(), entry.promotable()));
@@ -709,20 +745,17 @@ impl JitCache {
     /// never stalls on Cranelift codegen.
     pub fn enqueue(&self, job: CompileJob) {
         let key = block_key(job.phys_addr, job.flags);
-        let spawn = {
-            let mut q = self.inner.queue.lock().unwrap();
+        {
+            let mut q = self.inner.queue_state.queue.lock().unwrap();
             if q.shutdown || q.jobs.len() >= MAX_PENDING_JOBS || !q.in_flight.insert(key) {
                 return;
             }
             q.jobs.push_back(job);
-            true
-        };
-        if spawn {
-            if !self.workers_started.load(Ordering::Acquire) {
-                self.start_workers();
-            }
-            self.inner.cvar.notify_one();
         }
+        if !self.workers_started.load(Ordering::Acquire) {
+            self.start_workers();
+        }
+        self.inner.queue_state.cvar.notify_one();
     }
 
     #[cold]
@@ -755,54 +788,44 @@ impl JitCache {
     /// sharded table with compilation `tier` (`1` = T1, `2` = T2), and returns
     /// `(func, actual_tier)` (`actual_tier` is `2` if a live T2 entry already
     /// existed and prevented downgrade).
-    #[allow(clippy::too_many_arguments)]
-    pub fn publish_tier_promotable(
+    pub fn publish_tier(
         &self,
-        phys_addr: u64,
-        flags: u8,
-        pfn: usize,
-        page_epoch: u64,
-        ic_all_epoch: u64,
+        meta: BlockMeta,
         machine_code: &[u8],
         tramp_relocs: &[(u32, u16)],
         tier: u8,
         promotable: bool,
     ) -> Option<(JitFn, u8)> {
-        self.inner.publish(
-            phys_addr,
-            flags,
-            pfn,
-            page_epoch,
-            ic_all_epoch,
-            machine_code,
-            tramp_relocs,
-            tier,
-            promotable,
-        )
+        self.inner
+            .publish(meta, machine_code, tramp_relocs, tier, promotable)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn publish_tier(
+    /// Validates that `slot_rx_addr` (of width `slot_bytes`, power-of-two aligned)
+    /// and `target_off` lie in the same ping-pong half of `WxArena`, returning
+    /// `Some(slot_off)` on success.
+    #[inline]
+    fn validate_same_half_slot(
         &self,
-        phys_addr: u64,
-        flags: u8,
-        pfn: usize,
-        page_epoch: u64,
-        ic_all_epoch: u64,
-        machine_code: &[u8],
-        tier: u8,
-    ) -> Option<(JitFn, u8)> {
-        self.publish_tier_promotable(
-            phys_addr,
-            flags,
-            pfn,
-            page_epoch,
-            ic_all_epoch,
-            machine_code,
-            &[],
-            tier,
-            false,
-        )
+        slot_rx_addr: usize,
+        slot_bytes: usize,
+        target_off: usize,
+    ) -> Option<usize> {
+        let rx_base = self.inner.arena.rx.as_ptr() as usize;
+        let len = self.inner.arena.len;
+        let slot_off = slot_rx_addr.checked_sub(rx_base)?;
+        if slot_off < TRAMP_BYTES
+            || target_off < TRAMP_BYTES
+            || (slot_off & (slot_bytes - 1)) != 0
+            || slot_off + slot_bytes > len
+            || target_off >= len
+        {
+            return None;
+        }
+        let half_len = self.inner.half_len;
+        if ((slot_off - TRAMP_BYTES) >= half_len) != ((target_off - TRAMP_BYTES) >= half_len) {
+            return None;
+        }
+        Some(slot_off)
     }
 
     /// Atomically patches an 8-byte-aligned `PATCH_NOP8` slot inside `WxArena`
@@ -810,27 +833,13 @@ impl JitCache {
     /// Enforces the same-half invariant (`src_half == dst_half`) so ping-pong
     /// reclamation can never leave a dangling link across arena halves.
     pub fn try_patch_direct_jump(&self, patch_rx_addr: usize, target_rx_addr: usize) -> bool {
-        let rx_base = self.inner.arena.rx.as_ptr() as usize;
-        let len = self.inner.arena.len;
-        let Some(patch_off) = patch_rx_addr.checked_sub(rx_base) else {
+        let Some(target_off) = target_rx_addr.checked_sub(self.inner.arena.rx.as_ptr() as usize)
+        else {
             return false;
         };
-        let Some(target_off) = target_rx_addr.checked_sub(rx_base) else {
+        let Some(patch_off) = self.validate_same_half_slot(patch_rx_addr, 8, target_off) else {
             return false;
         };
-        if patch_off < TRAMP_BYTES
-            || target_off < TRAMP_BYTES
-            || (patch_off & 7) != 0
-            || patch_off + 8 > len
-            || target_off >= len
-        {
-            return false;
-        }
-        if ((patch_off - TRAMP_BYTES) / self.inner.half_len)
-            != ((target_off - TRAMP_BYTES) / self.inner.half_len)
-        {
-            return false;
-        }
         let Ok(rel32) = i32::try_from((target_off as isize) - (patch_off as isize + 5)) else {
             return false;
         };
@@ -851,25 +860,10 @@ impl JitCache {
     /// (`u32::MAX` -> `target_rx_off`) inside `WxArena`, enforcing the same-half
     /// invariant so surviving blocks never cache offsets into a reclaimed half.
     pub fn try_patch_u32_slot(&self, slot_rx_addr: usize, target_rx_off: u32) -> bool {
-        let rx_base = self.inner.arena.rx.as_ptr() as usize;
-        let len = self.inner.arena.len;
-        let Some(slot_off) = slot_rx_addr.checked_sub(rx_base) else {
+        let target_off = (target_rx_off & !ENTRY_TIER2_BIT) as usize;
+        let Some(slot_off) = self.validate_same_half_slot(slot_rx_addr, 4, target_off) else {
             return false;
         };
-        let target_off = (target_rx_off & !ENTRY_TIER2_BIT) as usize;
-        if slot_off < TRAMP_BYTES
-            || target_off < TRAMP_BYTES
-            || (slot_off & 3) != 0
-            || slot_off + 4 > len
-            || target_off >= len
-        {
-            return false;
-        }
-        if ((slot_off - TRAMP_BYTES) / self.inner.half_len)
-            != ((target_off - TRAMP_BYTES) / self.inner.half_len)
-        {
-            return false;
-        }
         // SAFETY: `slot_off` is 4-byte aligned and in-bounds of `arena.rw`; the
         // calling vCPU is actively executing in `slot_off`'s half.
         unsafe {
@@ -885,25 +879,8 @@ impl JitCache {
     }
 
     /// Publishes a T2 region (convenience wrapper over [`Self::publish_tier`]).
-    #[allow(clippy::too_many_arguments)]
-    pub fn publish(
-        &self,
-        phys_addr: u64,
-        flags: u8,
-        pfn: usize,
-        page_epoch: u64,
-        ic_all_epoch: u64,
-        machine_code: &[u8],
-    ) -> Option<JitFn> {
-        self.publish_tier(
-            phys_addr,
-            flags,
-            pfn,
-            page_epoch,
-            ic_all_epoch,
-            machine_code,
-            2,
-        )
-        .map(|(f, _)| f)
+    pub fn publish(&self, meta: BlockMeta, machine_code: &[u8]) -> Option<JitFn> {
+        self.publish_tier(meta, machine_code, &[], 2, false)
+            .map(|(f, _)| f)
     }
 }

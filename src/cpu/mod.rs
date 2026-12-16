@@ -195,22 +195,10 @@ enum JitLookup {
 /// Decoded intra-page target for synchronous JIT compilation.
 struct CompileTarget<'a> {
     pc: u64,
-    pa: u64,
-    flags: u8,
-    pfn: usize,
+    meta: jit::BlockMeta,
     code_epoch: u64,
-    page_epoch: u64,
-    ic_all: u64,
     start_idx: usize,
     insns: &'a [decode::Insn; 1024],
-}
-
-impl CompileTarget<'_> {
-    fn is_fresh(&self, ram: &Ram) -> bool {
-        ram.is_code_page(self.pfn)
-            && ram.page_epoch(self.pfn) == self.page_epoch
-            && ram.ic_all_epoch() == self.ic_all
-    }
 }
 
 enum JitExitAction {
@@ -402,8 +390,8 @@ impl Cpu {
             self.invalidate_fetch();
             return;
         }
-        let masked = va & 0x00ff_ffff_ffff_f000;
-        if (self.fetch_page.va & 0x00ff_ffff_ffff_f000) == masked {
+        let masked = va & jit::TBI_PAGE_MASK;
+        if (self.fetch_page.va & jit::TBI_PAGE_MASK) == masked {
             self.fetch_page.va = EMPTY_FETCH;
         }
         self.jit.invalidate_page(va);
@@ -1074,14 +1062,17 @@ impl Cpu {
             code_epoch,
             insns: insns_arc.as_ptr(),
         };
-        let target = CompileTarget {
-            pc,
-            pa,
+        let meta = jit::BlockMeta {
+            phys_addr: pa,
             flags,
             pfn,
-            code_epoch,
             page_epoch,
-            ic_all,
+            ic_all_epoch: ic_all,
+        };
+        let target = CompileTarget {
+            pc,
+            meta,
+            code_epoch,
             start_idx,
             insns: &insns_arc,
         };
@@ -1100,12 +1091,12 @@ impl Cpu {
             }
             board.jit.enqueue(jit::CompileJob {
                 phys_addr: pa,
-                flags,
-                pfn,
                 page_epoch,
                 ic_all_epoch: ic_all,
-                start_idx,
                 insns: insns_arc,
+                pfn: pfn as u32,
+                start_idx: start_idx as u16,
+                flags,
             });
             return JitLookup::Cold;
         }
@@ -1114,27 +1105,27 @@ impl Cpu {
         let Some(code) = self.jit.compiler().compile_region(
             target.insns,
             target.start_idx,
-            target.flags,
+            target.meta.flags,
             tramp.link_direct,
             tramp.enter_t1,
         ) else {
             return JitLookup::Unlifted;
         };
         board.jit.record_compile_ns(t0.elapsed().as_nanos() as u64);
-        if !target.is_fresh(&self.ram) {
+        if !target.meta.is_coherent(&self.ram) {
             return JitLookup::Cold;
         }
-        let Some(func) = board.jit.publish(
-            target.pa,
-            target.flags,
-            target.pfn,
-            target.page_epoch,
-            target.ic_all,
-            code,
-        ) else {
+        let Some(func) = board.jit.publish(target.meta, code) else {
             return JitLookup::Cold;
         };
-        self.install_jit_hit(board, target.pc, target.flags, target.code_epoch, func, 2)
+        self.install_jit_hit(
+            board,
+            target.pc,
+            target.meta.flags,
+            target.code_epoch,
+            func,
+            2,
+        )
     }
 
     #[cold]
@@ -1142,38 +1133,33 @@ impl Cpu {
         let t0 = std::time::Instant::now();
         let tramp = board.jit.t1_trampolines();
         let promote_slot = (self.jit.mode == jit::JitMode::Async).then_some(
-            (((target.pa >> 2) ^ (target.pa >> 14)) as usize) & (jit::T1_HITS_SLOTS - 1),
+            (((target.meta.phys_addr >> 2) ^ (target.meta.phys_addr >> 14)) as usize)
+                & (jit::T1_HITS_SLOTS - 1),
         );
         let Some((code, tramp_relocs, promotable)) = self.jit.t1_compiler().compile_block_meta(
             target.insns,
             target.start_idx,
-            target.flags,
+            target.meta.flags,
             tramp,
             promote_slot,
         ) else {
             return JitLookup::Unlifted;
         };
         board.jit.record_compile_ns(t0.elapsed().as_nanos() as u64);
-        if !target.is_fresh(&self.ram) {
+        if !target.meta.is_coherent(&self.ram) {
             return JitLookup::Cold;
         }
-        let Some((func, actual_tier)) = board.jit.publish_tier_promotable(
-            target.pa,
-            target.flags,
-            target.pfn,
-            target.page_epoch,
-            target.ic_all,
-            code,
-            tramp_relocs,
-            1,
-            promotable,
-        ) else {
+        let Some((func, actual_tier)) =
+            board
+                .jit
+                .publish_tier(target.meta, code, tramp_relocs, 1, promotable)
+        else {
             return JitLookup::Cold;
         };
         self.install_jit_hit(
             board,
             target.pc,
-            target.flags,
+            target.meta.flags,
             target.code_epoch,
             func,
             actual_tier,
@@ -1521,11 +1507,13 @@ pub mod tests {
         let f = board
             .jit
             .publish(
-                pa,
-                0,
-                pfn,
-                board.ram.page_epoch(pfn),
-                board.ram.ic_all_epoch(),
+                jit::BlockMeta {
+                    phys_addr: pa,
+                    flags: 0,
+                    pfn,
+                    page_epoch: board.ram.page_epoch(pfn),
+                    ic_all_epoch: board.ram.ic_all_epoch(),
+                },
                 code,
             )
             .unwrap();

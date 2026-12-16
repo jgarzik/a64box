@@ -3,7 +3,7 @@
 use super::cache::ENTRY_TIER2_BIT;
 use super::lift::Compiler;
 use super::t1::T1Compiler;
-use super::{JitFn, JitMode, code_addr_to_fn, debug_flags};
+use super::{JitFn, JitMode, TBI_PAGE_MASK, code_addr_to_fn, debug_flags};
 
 /// Per-vCPU direct-mapped L1 block cache (zero atomics, O(1) epoch-counter flush).
 /// Laid out `#[repr(C)]` so JIT epilogues probe it inline for tail-call chaining.
@@ -39,7 +39,7 @@ pub(super) fn l1_slot_index(va: u64) -> usize {
 #[inline]
 fn page_bloom_hashes(va: u64) -> (usize, usize) {
     // Mask off top-byte TBI tag so tagged VAs hash identically to TLBI VAE1.
-    let vpn = (va & 0x00ff_ffff_ffff_f000) >> 12;
+    let vpn = (va & TBI_PAGE_MASK) >> 12;
     let h1 = (vpn as usize) & 4095;
     let h2 = ((vpn.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize) & 4095;
     (h1, h2)
@@ -54,9 +54,9 @@ pub struct JitL1 {
     /// Current `(epoch << 16) | (asid_slot << 8)` (`epoch` in `1..=65535`).
     pub epoch_shifted: u32,
     slots: Box<[L1Slot]>,
-    /// 2-hash 4096-bit Bloom filter of pages inserted since the last flush,
-    /// letting single-page `TLBI VAE1` skip wiping `JitL1` for data pages.
-    pages: [u64; 64],
+    /// Out-of-line 2-hash 4096-bit Bloom filter of pages inserted since the last
+    /// flush, keeping 512 bytes of cold filter state off `JitState`'s hot lines.
+    pages: Box<[u64; 64]>,
 }
 
 const _: () = {
@@ -82,7 +82,7 @@ impl Default for JitL1 {
             rx_base: 0,
             epoch_shifted: 1 << 16,
             slots,
-            pages: [0; 64],
+            pages: Box::new([0; 64]),
         }
     }
 }
@@ -117,13 +117,22 @@ impl JitL1 {
         if !self.may_contain_page(va) {
             return;
         }
-        let page_va = va & 0x00ff_ffff_ffff_f000;
+        let page_va = va & TBI_PAGE_MASK;
         let window = ((((va >> 12) ^ (va >> 28)) as usize) & 63) << 10;
         for slot in &mut self.slots[window..window + 1024] {
-            if (slot.va & 0x00ff_ffff_ffff_f000) == page_va {
+            if (slot.va & TBI_PAGE_MASK) == page_va {
                 slot.meta = 0;
             }
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reset_slots(&mut self, asid_bits: u32) {
+        for slot in &mut self.slots {
+            slot.meta = 0;
+        }
+        self.epoch_shifted = (1 << 16) | asid_bits;
     }
 
     #[inline]
@@ -131,14 +140,11 @@ impl JitL1 {
         let asid_bits = self.epoch_shifted & 0x0000_ff00;
         let next_epoch = self.epoch_shifted.wrapping_add(1 << 16) & 0xffff_0000;
         if next_epoch == 0 {
-            for slot in &mut self.slots {
-                slot.meta = 0;
-            }
-            self.epoch_shifted = (1 << 16) | asid_bits;
+            self.reset_slots(asid_bits);
         } else {
             self.epoch_shifted = next_epoch | asid_bits;
         }
-        self.pages = [0; 64];
+        self.pages.fill(0);
     }
 
     #[inline]
@@ -229,12 +235,12 @@ pub struct JitState {
     hot: Box<[u64]>,
     compiler: Option<Box<Compiler>>,
     t1_compiler: Option<Box<T1Compiler>>,
-    pub mode: JitMode,
-    pub no_t1: bool,
     /// Inline 4 KiB per-vCPU hit counters ticked at promotable T1 block entries
     /// (`add byte ptr [cpu + OFF_T1_HITS + slot], 16`) for deterministic
     /// T1 → T2 promotion with zero pointer chase and zero overhead in T2.
     pub t1_hits: [u8; T1_HITS_SLOTS],
+    pub mode: JitMode,
+    pub no_t1: bool,
 }
 
 impl Default for JitState {
@@ -256,9 +262,9 @@ impl Default for JitState {
             hot: vec![0u64; HOT_SLOTS].into_boxed_slice(),
             compiler: None,
             t1_compiler: None,
+            t1_hits: [0u8; T1_HITS_SLOTS],
             mode: dbg.jit_mode,
             no_t1: dbg.no_t1,
-            t1_hits: [0u8; T1_HITS_SLOTS],
         }
     }
 }
@@ -268,9 +274,9 @@ impl JitState {
     #[inline]
     pub fn invalidate_page(&mut self, va: u64) {
         self.l1.invalidate_page(va);
-        let page_va = va & 0x00ff_ffff_ffff_f000;
+        let page_va = va & TBI_PAGE_MASK;
         for entry in &mut self.rsb {
-            if (entry.ret_va & 0x00ff_ffff_ffff_f000) == page_va {
+            if (entry.ret_va & TBI_PAGE_MASK) == page_va {
                 entry.meta = 0;
             }
         }

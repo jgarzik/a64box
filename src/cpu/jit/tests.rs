@@ -13,6 +13,22 @@ use cranelift_codegen::{Context, control::ControlPlane};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use std::sync::Arc;
 
+fn test_meta(
+    phys_addr: u64,
+    flags: u8,
+    pfn: usize,
+    page_epoch: u64,
+    ic_all_epoch: u64,
+) -> BlockMeta {
+    BlockMeta {
+        phys_addr,
+        flags,
+        pfn,
+        page_epoch,
+        ic_all_epoch,
+    }
+}
+
 #[test]
 fn wx_arena_publishes_and_executes_cranelift_code_with_ram_coherency() {
     let (mut cpu, board) = machine();
@@ -55,7 +71,7 @@ fn wx_arena_publishes_and_executes_cranelift_code_with_ram_coherency() {
     let page_epoch = board.ram.page_epoch(pfn);
     let ic = board.ram.ic_all_epoch();
     let f = cache
-        .publish(pa, 0, pfn, page_epoch, ic, code.code_buffer())
+        .publish(test_meta(pa, 0, pfn, page_epoch, ic), code.code_buffer())
         .unwrap();
     assert_eq!(cache.compiled_count(), 1);
 
@@ -282,7 +298,10 @@ fn wx_arena_ping_pong_reclaims_under_churn() {
     for i in 0..8u64 {
         assert!(
             cache
-                .publish(0x4000_0000 + i * 4, 0, pfn, page_ep, ic_ep, &fake_code)
+                .publish(
+                    test_meta(0x4000_0000 + i * 4, 0, pfn, page_ep, ic_ep),
+                    &fake_code,
+                )
                 .is_some()
         );
     }
@@ -290,7 +309,7 @@ fn wx_arena_ping_pong_reclaims_under_churn() {
     // 9th publish flips cleanly from half 0 -> half 1 (epoch 0 -> 1).
     assert!(
         cache
-            .publish(0x4000_0100, 0, pfn, page_ep, ic_ep, &fake_code)
+            .publish(test_meta(0x4000_0100, 0, pfn, page_ep, ic_ep), &fake_code)
             .is_some()
     );
     assert_eq!(cache.reclaim_count(), 1);
@@ -300,7 +319,10 @@ fn wx_arena_ping_pong_reclaims_under_churn() {
     for i in 1..8u64 {
         assert!(
             cache
-                .publish(0x4000_0100 + i * 4, 0, pfn, page_ep, ic_ep, &fake_code)
+                .publish(
+                    test_meta(0x4000_0100 + i * 4, 0, pfn, page_ep, ic_ep),
+                    &fake_code,
+                )
                 .is_some()
         );
     }
@@ -308,7 +330,7 @@ fn wx_arena_ping_pong_reclaims_under_churn() {
     cache.ack_reclaim(0, 1);
     assert!(
         cache
-            .publish(0x4000_0200, 0, pfn, page_ep, ic_ep, &fake_code)
+            .publish(test_meta(0x4000_0200, 0, pfn, page_ep, ic_ep), &fake_code)
             .is_none()
     );
     assert_eq!(cache.reclaim_count(), 1);
@@ -317,7 +339,7 @@ fn wx_arena_ping_pong_reclaims_under_churn() {
     cache.ack_reclaim(1, 1);
     assert!(
         cache
-            .publish(0x4000_0200, 0, pfn, page_ep, ic_ep, &fake_code)
+            .publish(test_meta(0x4000_0200, 0, pfn, page_ep, ic_ep), &fake_code)
             .is_some()
     );
     assert_eq!(cache.reclaim_count(), 2);
@@ -989,13 +1011,13 @@ fn t1_multiblock_chaining_vec_ldst_and_monotonic_tierup() {
     let ic = board.ram.ic_all_epoch();
     let (f_t1, t1) = board
         .jit
-        .publish_tier(pa, 0, pfn, pe, ic, &[0xc3], 1)
+        .publish_tier(test_meta(pa, 0, pfn, pe, ic), &[0xc3], &[], 1, false)
         .unwrap();
     assert_eq!(t1, 1);
     assert_eq!(board.jit.lookup_tier(&board.ram, pa, 0).unwrap().2, 1);
     let (f_t2, t2) = board
         .jit
-        .publish_tier(pa, 0, pfn, pe, ic, &[0x90, 0xc3], 2)
+        .publish_tier(test_meta(pa, 0, pfn, pe, ic), &[0x90, 0xc3], &[], 2, false)
         .unwrap();
     assert_eq!(t2, 2);
     assert_ne!(f_t1 as usize, f_t2 as usize);
@@ -1003,7 +1025,7 @@ fn t1_multiblock_chaining_vec_ldst_and_monotonic_tierup() {
     // Attempting to publish T1 over live T2 returns the existing T2 function AND tier 2.
     let (kept, kept_tier) = board
         .jit
-        .publish_tier(pa, 0, pfn, pe, ic, &[0xc3], 1)
+        .publish_tier(test_meta(pa, 0, pfn, pe, ic), &[0xc3], &[], 1, false)
         .unwrap();
     assert_eq!(kept as usize, f_t2 as usize);
     assert_eq!(kept_tier, 2);
@@ -1176,9 +1198,11 @@ fn jit_direct_link_rsb_and_page_invalidation() {
     let pe = ram.page_epoch(pfn);
     let ic = ram.ic_all_epoch();
     let f0 = jit
-        .publish(0x4000_0000, 0, pfn, pe, ic, &PATCH_NOP8)
+        .publish(test_meta(0x4000_0000, 0, pfn, pe, ic), &PATCH_NOP8)
         .unwrap() as usize;
-    let f1 = jit.publish(0x4000_0004, 0, pfn, pe, ic, &[0xc3]).unwrap() as usize;
+    let f1 = jit
+        .publish(test_meta(0x4000_0004, 0, pfn, pe, ic), &[0xc3])
+        .unwrap() as usize;
     assert!(
         jit.try_patch_direct_jump(f0, f1),
         "same-half patch must succeed"
@@ -1189,7 +1213,7 @@ fn jit_direct_link_rsb_and_page_invalidation() {
     );
     // Cross-half target must be refused so ping-pong reclaim never leaves dangling links.
     let f2 = jit
-        .publish(0x4000_0008, 0, pfn, pe, ic, &PATCH_NOP8)
+        .publish(test_meta(0x4000_0008, 0, pfn, pe, ic), &PATCH_NOP8)
         .unwrap() as usize;
     assert!(
         !jit.try_patch_direct_jump(f2, rx_base + TRAMP_BYTES + half_len),
@@ -2359,7 +2383,13 @@ fn t2_patches_non_promotable_t1_rsb_slot_and_preserves_promotable_t1() {
     caller_code[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
     let (caller_fn, _) = board
         .jit
-        .publish_tier(0x4000_0000, 0, pfn, pe, ic, &caller_code, 2)
+        .publish_tier(
+            test_meta(0x4000_0000, 0, pfn, pe, ic),
+            &caller_code,
+            &[],
+            2,
+            false,
+        )
         .unwrap();
     let slot_non_promotable = (caller_fn as usize) + 8;
     let slot_promotable = (caller_fn as usize) + 12;
@@ -2367,11 +2397,23 @@ fn t2_patches_non_promotable_t1_rsb_slot_and_preserves_promotable_t1() {
     // Publish two T1 return continuations: one pure-scalar (non-promotable), one promotable.
     let (t1_scalar, _) = board
         .jit
-        .publish_tier_promotable(0x4000_0040, 0, pfn, pe, ic, &[0xc3], &[], 1, false)
+        .publish_tier(
+            test_meta(0x4000_0040, 0, pfn, pe, ic),
+            &[0xc3],
+            &[],
+            1,
+            false,
+        )
         .unwrap();
     let (t1_promotable, _) = board
         .jit
-        .publish_tier_promotable(0x4000_0080, 0, pfn, pe, ic, &[0xc3], &[], 1, true)
+        .publish_tier(
+            test_meta(0x4000_0080, 0, pfn, pe, ic),
+            &[0xc3],
+            &[],
+            1,
+            true,
+        )
         .unwrap();
 
     let meta_t2 = 2u64 << 8;
@@ -3372,9 +3414,13 @@ fn wx_arena_pc_relative_trampolines_patch_in_both_halves_and_protect_tramp_page(
     let mut f_half1 = None;
     for i in 0..400u64 {
         let pa = 0x4000_0000 + (i * 4) % 4096;
-        if let Some((f, _)) =
-            small_jit.publish_tier_promotable(pa, 0, pfn, pe, ic, &code_vec, &relocs_vec, 1, false)
-        {
+        if let Some((f, _)) = small_jit.publish_tier(
+            test_meta(pa, 0, pfn, pe, ic),
+            &code_vec,
+            &relocs_vec,
+            1,
+            false,
+        ) {
             let off = (f as usize) - small_jit.rx_base();
             if off < TRAMP_BYTES + small_jit.inner.half_len {
                 f_half0 = Some(f);

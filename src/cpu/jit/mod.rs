@@ -26,7 +26,7 @@ use super::Cpu;
 use crate::board::Board;
 use std::sync::OnceLock;
 
-pub use cache::{CompileJob, JitCache};
+pub use cache::{BlockMeta, CompileJob, JitCache};
 #[allow(unused_imports)]
 use helpers::{
     jit_atomic_rmw, jit_cache_maint_slow, jit_cas, jit_clock_now, jit_clrex, jit_crc,
@@ -44,6 +44,10 @@ pub use lift::{
 use state::{JitL1, L1Slot, RsbEntry};
 pub use state::{JitState, L1_SLOTS, RSB_SLOTS, T1_HITS_SLOTS};
 pub use t1::{T1Compiler, is_lifted as t1_is_lifted};
+
+/// Page-address mask stripping both page offset (bits 11..0) and top-byte TBI
+/// tag (bits 63..56) so tagged VAs match `TLBI VAE1`.
+pub(crate) const TBI_PAGE_MASK: u64 = 0x00ff_ffff_ffff_f000;
 
 /// Canonical x86-64 8-byte NOP (`nop dword ptr [rax + rax*1 + 0]`), used as the
 /// unpatched initial bytes of an 8-byte-aligned direct-link jump slot.
@@ -170,7 +174,8 @@ pub const STATUS_EXCL_FAIL: u64 = 3;
 /// Native x86-64 entry point for a compiled guest region.
 ///
 /// ABI: SysV AMD64 (`rdi = *mut Cpu`, `rsi = *const Board`), returning one of
-/// `EXIT_CONTINUE`, `EXIT_FALLBACK`, `EXIT_FAULT`, or `EXIT_SP_ALIGN`.
+/// `EXIT_CONTINUE`, `EXIT_FALLBACK`, `EXIT_FAULT`, `EXIT_SP_ALIGN`, or
+/// `EXIT_IRQ_YIELD`.
 pub type JitFn = unsafe extern "C" fn(*mut Cpu, *const Board) -> u64;
 
 /// Function signature for the persistent-frame T1 entry trampoline.

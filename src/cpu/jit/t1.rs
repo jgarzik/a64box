@@ -115,6 +115,35 @@ pub struct T1TrampOffsets {
     pub lse_rmw_miss_off: usize,
 }
 
+impl T1Trampolines {
+    /// Materializes permanent RX trampoline addresses from `tramp_base` and
+    /// offsets emitted by [`build_shared_trampolines`].
+    pub(super) fn from_offsets(tramp_base: usize, offs: T1TrampOffsets) -> Self {
+        Self {
+            arena_rx_base: tramp_base,
+            enter_t1: tramp_base + offs.enter_t1_off,
+            epilogue: tramp_base,
+            epilogue_ret: tramp_base + offs.ret_off,
+            promote: tramp_base + offs.promote_off,
+            link_direct: tramp_base + offs.link_direct_off,
+            link_direct_t1: tramp_base + offs.link_direct_t1_off,
+            rsb_patch: tramp_base + offs.rsb_patch_off,
+            load_miss: tramp_base + offs.load_miss_off,
+            store_miss: tramp_base + offs.store_miss_off,
+            ldp_miss: tramp_base + offs.ldp_miss_off,
+            stp_miss: tramp_base + offs.stp_miss_off,
+            cache_maint: tramp_base + offs.cache_maint_off,
+            write_ttbr: tramp_base + offs.write_ttbr_off,
+            clock_now: tramp_base + offs.clock_now_off,
+            sync_tlb: tramp_base + offs.sync_tlb_off,
+            ldar_miss: tramp_base + offs.ldar_miss_off,
+            stlr_miss: tramp_base + offs.stlr_miss_off,
+            lse_cas_miss: tramp_base + offs.lse_cas_miss_off,
+            lse_rmw_miss: tramp_base + offs.lse_rmw_miss_off,
+        }
+    }
+}
+
 /// Generates all shared permanent T1/T2 trampolines into one compact buffer (<1.5 KiB).
 pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     let mut a = Asm::with_capacity(1280);
