@@ -53,6 +53,8 @@ class Client:
                 if time.monotonic() > deadline:
                     raise
                 time.sleep(0.02)
+        # Acknowledgements and requests are separate small writes.
+        self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.stream = self.socket.makefile("rb")
 
     def send(self, body):
