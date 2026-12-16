@@ -64,6 +64,10 @@ jobs:
       - run: tools/check-host
       - run: tools/check-entry
       - run: tools/difftest
+      - name: JIT differential tests (T1 x86-64)
+        env:
+          ARMEMU_DEBUG: "t1-sync"
+        run: tools/difftest --count 50
       - name: JIT differential tests (Cranelift T2)
         env:
           ARMEMU_DEBUG: "jit-sync"
