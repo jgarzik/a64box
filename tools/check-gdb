@@ -23,6 +23,7 @@ MODES = ["", "nojit", "t1-sync", "jit-sync"]
 # Both engines put the image at the offset that its header asks for.
 BASE = 0x40080000
 ALIAS = 1 << 30
+SP = 31
 PC, CPSR, V0 = 32, 33, 34
 PSCI_OFF, PSCI_RESET = 0x84000008, 0x84000009
 
@@ -111,6 +112,14 @@ def session(address, at):
     yield "x7", gdb.register(7)
     yield "cpsr", hex(gdb.register(CPSR))
     yield "set cpsr", ask(f"P{CPSR:x}=c5030020"), hex(gdb.register(CPSR))
+    # A new mode keeps the stack pointer that the debugger sees.
+    yield "set sp", ask(f"P{SP:x}=0010000000000000"), hex(gdb.register(SP))
+    yield "EL1t", ask(f"P{CPSR:x}=c4030020"), hex(gdb.register(SP))
+    yield "EL1h", ask(f"P{CPSR:x}=c5030020"), hex(gdb.register(SP))
+    everything = ask("g")
+    ask(f"P{CPSR:x}=c4030020")
+    ask(f"P{SP:x}=0020000000000000")
+    yield "set all", ask(f"G{everything}"), ask("g") == everything
     yield "set x7", ask("P7=efcdab8967452301"), ask("p7")
     yield "set v5", ask(f"P{V0 + 5:x}={'12' * 8}{'34' * 8}"), ask(f"p{V0 + 5:x}")
 

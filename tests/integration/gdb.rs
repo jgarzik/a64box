@@ -285,6 +285,26 @@ fn four_vcpus_halt_step_and_trap_together() {
 }
 
 #[test]
+fn restoring_all_registers_keeps_the_other_stack_pointer() {
+    const SP: usize = 31;
+    let mut a = Asm::new();
+    a.emit(0xd538_4109); // mrs x9, sp_el0
+    a.b_rel(-1);
+    let guest = Guest::boot("gdb-sp", a, &[]);
+    let mut gdb = guest.connect();
+    assert_eq!(gdb.ask("vCont;s:1"), "T05thread:01;");
+    assert_eq!(gdb.ask("P1f=0030000000000000"), "OK");
+    let kernel = gdb.ask("g");
+    // EL1t uses SP_EL0.
+    assert_eq!(gdb.ask("P21=c4030000"), "OK");
+    assert_eq!(gdb.ask("P1f=0020000000000000"), "OK");
+    assert_eq!(gdb.ask(&format!("G{kernel}")), "OK");
+    assert_eq!(gdb.register(SP), 0x3000);
+    assert_eq!(gdb.ask("vCont;s:1"), "T05thread:01;");
+    assert_eq!(gdb.register(9), 0x2000);
+}
+
+#[test]
 fn a_vcpu_that_ends_its_step_by_stopping_is_reported() {
     const PSCI_OFF: u32 = 0x8400_0002;
     const PSCI_RESET: u32 = 0x8400_0009;

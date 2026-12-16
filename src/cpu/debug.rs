@@ -140,7 +140,11 @@ impl Cpu {
                 if self.profile.has_pan() {
                     self.set_pan(low >> 22 & 1 != 0);
                 }
+                // As with QEMU, the visible stack pointer stays. A debugger
+                // expects to change only the register that it writes.
+                let sp = self.sp;
                 self.set_mode(el, sp_sel);
+                self.sp = sp;
             }
             Register::V(n) => self.v[n as usize] = value,
             Register::Fpsr => self.fpsr = (low & sysreg::FPSR_MASK) as u32,

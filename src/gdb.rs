@@ -608,15 +608,20 @@ impl Session {
         let bytes = unhex(body.as_bytes())?;
         let written = self.debugger.run_on(self.vcpu, move |cpu, _| {
             let mut rest = &bytes[..];
+            let mut values = Vec::new();
             for register in (0..Register::COUNT).filter_map(Register::from_number) {
                 // A client may leave out registers at the end.
                 let Some((value, next)) = rest.split_at_checked(register.size()) else {
                     break;
                 };
-                cpu.set_register(register, little_endian(value))?;
+                values.push((register, little_endian(value)));
                 rest = next;
             }
-            Some(())
+            // PSTATE selects the stack pointer that SP means, so it goes first.
+            values.sort_by_key(|&(register, _)| register != Register::Pstate);
+            values
+                .into_iter()
+                .try_for_each(|(register, value)| cpu.set_register(register, value))
         });
         written?.map(|()| "OK".into())
     }
