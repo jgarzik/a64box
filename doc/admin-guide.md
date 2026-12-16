@@ -77,7 +77,7 @@ contain. Until a security review exists:
   that hold secrets.
 
 [DESIGN.md](../DESIGN.md) states the security model armemu is built toward.
-Security fixes target the latest `0.5.x` release; report suspected
+Security fixes target the latest `0.8.x` release; report suspected
 vulnerabilities privately via GitHub Security Advisories rather than opening a
 public issue.
 

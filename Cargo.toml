@@ -1,6 +1,6 @@
 [package]
 name = "armemu"
-version = "0.5.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.96"
 description = "Full-system AArch64 emulator for x86-64-v3 Linux hosts"
