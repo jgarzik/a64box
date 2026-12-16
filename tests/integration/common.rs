@@ -77,7 +77,6 @@ pub struct Asm {
     words: Vec<u32>,
 }
 
-#[allow(dead_code)]
 impl Asm {
     pub fn new() -> Self {
         let mut words = vec![0x1400_0010]; // b +64 over the arm64 Image header
@@ -119,10 +118,6 @@ impl Asm {
         self.emit(0x9100_0000 | ((imm12 & 0xfff) << 10) | ((rn & 31) << 5) | (rd & 31));
     }
 
-    pub fn sub_imm(&mut self, rd: u32, rn: u32, imm12: u32) {
-        self.emit(0xd100_0000 | ((imm12 & 0xfff) << 10) | ((rn & 31) << 5) | (rd & 31));
-    }
-
     pub fn subs_imm(&mut self, rd: u32, rn: u32, imm12: u32) {
         self.emit(0xf100_0000 | ((imm12 & 0xfff) << 10) | ((rn & 31) << 5) | (rd & 31));
     }
@@ -133,15 +128,6 @@ impl Asm {
 
     pub fn cmp_reg(&mut self, rn: u32, rm: u32) {
         self.emit(0xeb00_001f | ((rm & 31) << 16) | ((rn & 31) << 5));
-    }
-
-    pub fn add_reg(&mut self, rd: u32, rn: u32, rm: u32) {
-        self.emit(0x8b00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
-    }
-
-    pub fn lsr_imm(&mut self, rd: u32, rn: u32, shift: u32) {
-        // UBFM Xd, Xn, #shift, #63
-        self.emit(0xd340_fc00 | ((shift & 63) << 16) | ((rn & 31) << 5) | (rd & 31));
     }
 
     pub fn and_imm_0xf(&mut self, rd: u32, rn: u32) {
@@ -155,10 +141,6 @@ impl Asm {
 
     pub fn b_cond_rel(&mut self, cond: u32, rel_words: i32) {
         self.emit(0x5400_0000 | (((rel_words as u32) & 0x7ffff) << 5) | (cond & 0xf));
-    }
-
-    pub fn cbz_rel(&mut self, rt: u32, rel_words: i32) {
-        self.emit(0xb400_0000 | (((rel_words as u32) & 0x7ffff) << 5) | (rt & 31));
     }
 
     pub fn cbnz_rel(&mut self, rt: u32, rel_words: i32) {
@@ -195,20 +177,12 @@ impl Asm {
         self.emit(0x7940_0000 | (((byte_off / 2) & 0xfff) << 10) | ((rn & 31) << 5) | (rt & 31));
     }
 
-    pub fn ldrb_w(&mut self, rt: u32, rn: u32, byte_off: u32) {
-        self.emit(0x3940_0000 | ((byte_off & 0xfff) << 10) | ((rn & 31) << 5) | (rt & 31));
-    }
-
     pub fn strb_w(&mut self, rt: u32, rn: u32, byte_off: u32) {
         self.emit(0x3900_0000 | ((byte_off & 0xfff) << 10) | ((rn & 31) << 5) | (rt & 31));
     }
 
     pub fn dmb_sy(&mut self) {
         self.emit(0xd503_3fbf);
-    }
-
-    pub fn dsb_sy(&mut self) {
-        self.emit(0xd503_3f9f);
     }
 
     pub fn isb(&mut self) {
