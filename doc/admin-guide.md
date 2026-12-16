@@ -29,7 +29,8 @@ has it in these forms:
 |---|---|
 | `a64box_VERSION-1_amd64.deb` | Debian 12, Ubuntu 22.04, and later |
 | `a64box-VERSION-1.x86_64.rpm` | RHEL 9 and its rebuilds, Fedora |
-| `a64box-vVERSION-x86_64-unknown-linux-gnu.tar.gz` | Any other distribution |
+| `a64box-vVERSION-x86_64-unknown-linux-gnu.tar.gz` | Prebuilt binary tarball (any other distribution) |
+| `a64box-VERSION.tar.gz` | Reproducible source archive |
 | `ghcr.io/jgarzik/a64box:VERSION` | Docker |
 
 ```bash

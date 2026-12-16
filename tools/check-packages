@@ -7,10 +7,13 @@ a dependency that the distribution's base image lacks is an error.
 """
 
 import argparse
+import hashlib
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
+import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 IMAGE = "a64box:check"
@@ -48,16 +51,82 @@ def boots(dist, guest, *command):
     return passed
 
 
+def check_source_tarball(dist):
+    """Checks SHA256SUMS and verifies the reproducible source tarball."""
+    with open(ROOT / "Cargo.toml", "rb") as manifest:
+        version = tomllib.load(manifest)["package"]["version"]
+    source_name = f"a64box-{version}.tar.gz"
+    source = dist / source_name
+    if not source.is_file():
+        print(f"missing source tarball: {source}")
+        return False
+
+    sums_path = dist / "SHA256SUMS"
+    if not sums_path.is_file():
+        print(f"missing checksum file: {sums_path}")
+        return False
+    entries = {}
+    for line in sums_path.read_text().splitlines():
+        if not line.strip():
+            continue
+        digest, filename = line.split(None, 1)
+        entries[filename] = digest
+    if source_name not in entries:
+        print(f"{source_name} missing from SHA256SUMS")
+        return False
+    for filename, want in entries.items():
+        path = dist / filename
+        if not path.is_file():
+            print(f"SHA256SUMS lists missing file: {path}")
+            return False
+        got = hashlib.sha256(path.read_bytes()).hexdigest()
+        if got != want:
+            print(f"SHA256SUMS mismatch for {filename}: {got} != {want}")
+            return False
+
+    prefix = f"a64box-{version}/"
+    required = {
+        f"{prefix}Cargo.toml",
+        f"{prefix}Cargo.lock",
+        f"{prefix}LICENSE",
+        f"{prefix}README.md",
+        f"{prefix}SECURITY.md",
+        f"{prefix}src/main.rs",
+    }
+    with tarfile.open(source, "r:gz") as tar:
+        names = set(tar.getnames())
+    outside = [
+        n for n in names
+        if (n != prefix.rstrip("/") and not n.startswith(prefix))
+        or n.startswith("/")
+        or ".." in Path(n).parts
+    ]
+    if outside:
+        print(f"source tarball entries outside {prefix}: {outside[:5]}")
+        return False
+    missing = sorted(required - names)
+    if missing:
+        print(f"source tarball missing expected files: {missing}")
+        return False
+    if any(n == f"{prefix}.git" or n.startswith(f"{prefix}.git/") for n in names):
+        print("source tarball must not contain .git/")
+        return False
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist", type=Path, default=ROOT / "target/dist")
     args = parser.parse_args()
     dist = args.dist.resolve()
 
+    source_ok = check_source_tarball(dist)
+    print(f"source tarball & SHA256SUMS: {'ok' if source_ok else 'FAILED'}", flush=True)
+    failed = not source_ok
+
     subprocess.run(["docker", "build", "-q", "-t", IMAGE,
                     "-f", ROOT / "packaging/Dockerfile", dist],
                    check=True, stdout=subprocess.DEVNULL)
-    failed = False
     with tempfile.TemporaryDirectory() as directory:
         build_guest(Path(directory))
         checks = {"container image": [IMAGE, *GUEST]}
