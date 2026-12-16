@@ -22,16 +22,17 @@ use super::super::sysreg::{
     FPCR_MASK, FPSR, FPSR_MASK, IC_IVAU, NZCV, SP_EL0, SPSR_EL1, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0,
     TTBR0_EL1, TTBR1_EL1, VBAR_EL1, dczid_value,
 };
-use super::lift::{
-    ConstAdrFusion, FLAG_DZE, FLAG_EL0_VCT, FLAG_FP_ENABLED, FLAG_LSE, FLAG_SP_ALIGN, FLAG_SP_SEL,
-    FLAG_USER, OFF_BANKED_SP0, OFF_BOARD_PTR, OFF_BOARD_TLB_EPOCH, OFF_CNTV_COMPARE,
+use super::common::{
+    ConstAdrFusion, DiscoveredBlock, FLAG_DZE, FLAG_FP_ENABLED, FLAG_LSE, FLAG_SP_ALIGN, FLAG_USER,
+    MemRun, MemRunOp, OFF_BANKED_SP0, OFF_BOARD_PTR, OFF_BOARD_TLB_EPOCH, OFF_CNTV_COMPARE,
     OFF_CNTV_CONTROL, OFF_COUNTDOWN, OFF_CPU_CODE_EPOCH, OFF_CPU_IRQ, OFF_CPU_PENDING_TLB_ACK,
     OFF_CPU_TLB_EPOCH, OFF_DAIF, OFF_ELR, OFF_ESR, OFF_EXCL_ACTIVE_PTR, OFF_FAR, OFF_FPCR,
     OFF_FPSR, OFF_L1_EPOCH, OFF_L1_PTR, OFF_L1_RX_BASE, OFF_LSE_SLOT, OFF_NZCV, OFF_PC,
     OFF_RAM_CODE_EPOCH_PTR, OFF_RSB, OFF_RSB_TOP, OFF_SP, OFF_SPSR, OFF_T1_HITS, OFF_TLB_MASKS,
     OFF_TLB_TABLES, OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0, OFF_TTBR0, OFF_TTBR1, OFF_V0,
-    OFF_VBAR, OFF_X0, detect_const_or_adr_fusion, fence_absorbed_ahead,
-    insn_preserves_clean_store_buf,
+    OFF_VBAR, OFF_X0, atomic_op_code, bitfield_masks, detect_const_or_adr_fusion, detect_mem_run,
+    discover_blocks, fence_absorbed_ahead, intra_page_target, is_common_sysreg_lifted,
+    is_terminator, update_store_buf_clean,
 };
 use super::x64_asm::{Asm, Cc, Label, Reg};
 use super::{
@@ -44,7 +45,6 @@ use super::{
 const T1_MAX_BLOCKS: usize = 16;
 const T1_MAX_INSNS: usize = 256;
 const T1_MAX_DIRECT_EXITS: usize = 8;
-const T1_MAX_MEM_RUN: usize = 8;
 
 // Stack frame layout (`sub rsp, 24` after 6 callee-saved pushes -> 16B aligned).
 const FRAME_BYTES: i32 = 24;
@@ -599,48 +599,9 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
         Insn::MsrImm {
             op1: 3, op2: 6 | 7, ..
         } => !user,
-        Insn::System {
-            read: true, key, ..
-        } => match key {
-            TPIDR_EL0 | TPIDRRO_EL0 | NZCV | DCZID_EL0 => true,
-            FPCR | FPSR => fp,
-            TPIDR_EL1 | DAIF | CURRENT_EL | CNTPCT_EL0 | CNTV_TVAL_EL0 | CNTV_CTL_EL0
-            | CNTV_CVAL_EL0 | CTR_EL0 | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1
-            | TTBR0_EL1 | TTBR1_EL1 => !user,
-            CNTVCT_EL0 | CNTFRQ_EL0 => !user || (flags & FLAG_EL0_VCT != 0),
-            SP_EL0 => !user && (flags & FLAG_SP_SEL != 0),
-            _ => false,
-        },
-        Insn::System {
-            read: false, key, ..
-        } => match key {
-            TPIDR_EL0 | NZCV => true,
-            FPCR | FPSR => fp,
-            TPIDR_EL1 | TPIDRRO_EL0 | DAIF | CNTV_TVAL_EL0 | CNTV_CTL_EL0 | CNTV_CVAL_EL0
-            | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1 | TTBR0_EL1 | TTBR1_EL1
-            | DC_CVAC | DC_CVAU | DC_CIVAC | IC_IVAU => !user,
-            SP_EL0 => !user && (flags & FLAG_SP_SEL != 0),
-            _ => false,
-        },
+        Insn::System { read, key, .. } => is_common_sysreg_lifted(read, key, flags),
         _ => false,
     }
-}
-
-#[inline]
-fn is_terminator(insn: Insn) -> bool {
-    matches!(
-        insn,
-        Insn::Branch { .. }
-            | Insn::BranchReg { .. }
-            | Insn::BranchCond { .. }
-            | Insn::CompareBranch { .. }
-            | Insn::TestBranch { .. }
-            | Insn::System {
-                read: false,
-                key: TTBR0_EL1 | TTBR1_EL1 | CNTV_CTL_EL0,
-                ..
-            }
-    )
 }
 
 #[inline]
@@ -649,16 +610,6 @@ fn gpr_off(guest: u8) -> i32 {
         OFF_SP
     } else {
         OFF_X0 + (guest as i32) * 8
-    }
-}
-
-#[inline]
-fn page_target_idx(idx: usize, offset: i32) -> Option<usize> {
-    let target = (idx as isize) + ((offset as isize) >> 2);
-    if (0..1024).contains(&target) {
-        Some(target as usize)
-    } else {
-        None
     }
 }
 
@@ -692,14 +643,8 @@ fn target_kills_nzcv(insns: &[Insn; 1024], start: usize) -> bool {
     false
 }
 
-#[derive(Clone, Copy, Default)]
-struct T1Block {
-    start: usize,
-    end: usize,
-}
-
 struct T1Region {
-    blocks: [T1Block; T1_MAX_BLOCKS],
+    blocks: [DiscoveredBlock; T1_MAX_BLOCKS],
     len: usize,
     /// True if any edge in this region stops at an instruction that T2 Cranelift
     /// lifts natively (`AdvSIMD`, `FP`, `Crypto`, `CASP`/min-max LSE, `LL/SC`,
@@ -750,110 +695,16 @@ fn discover_t1_region(
         }
         is_lifted(insn, flags)
     };
-    if !lifted(insns[start_idx]) {
-        return None;
-    }
-    let mut leaders = [0usize; T1_MAX_BLOCKS];
-    leaders[0] = start_idx;
-    let mut n_leaders = 1usize;
-    let mut head = 0usize;
-    let mut visited = 0usize;
     let mut needs_t2 = false;
-
-    let push =
-        |leaders: &mut [usize; T1_MAX_BLOCKS], n: &mut usize, needs_t2: &mut bool, t: usize| {
-            if lifted(insns[t]) {
-                if *n < T1_MAX_BLOCKS && !leaders[..*n].contains(&t) {
-                    leaders[*n] = t;
-                    *n += 1;
-                }
-            } else if super::lift::is_lifted(insns[t], flags) {
-                *needs_t2 = true;
+    let (blocks, len) =
+        discover_blocks::<T1_MAX_BLOCKS, T1_MAX_INSNS>(insns, start_idx, lifted, |insn| {
+            if super::lift::is_lifted(insn, flags) {
+                needs_t2 = true;
             }
-        };
-
-    while head < n_leaders {
-        let mut idx = leaders[head];
-        head += 1;
-        while idx < 1024 && visited < T1_MAX_INSNS {
-            let insn = insns[idx];
-            if !lifted(insn) {
-                if super::lift::is_lifted(insn, flags) {
-                    needs_t2 = true;
-                }
-                break;
-            }
-            visited += 1;
-            match insn {
-                Insn::Branch {
-                    link: false,
-                    offset,
-                } => {
-                    if let Some(t) = page_target_idx(idx, offset) {
-                        push(&mut leaders, &mut n_leaders, &mut needs_t2, t);
-                    }
-                    break;
-                }
-                Insn::Branch { link: true, .. }
-                | Insn::BranchReg { .. }
-                | Insn::System {
-                    read: false,
-                    key: TTBR0_EL1 | TTBR1_EL1 | CNTV_CTL_EL0,
-                    ..
-                } => break,
-                Insn::BranchCond { offset, .. }
-                | Insn::CompareBranch { offset, .. }
-                | Insn::TestBranch { offset, .. } => {
-                    if let Some(t) = page_target_idx(idx, offset) {
-                        push(&mut leaders, &mut n_leaders, &mut needs_t2, t);
-                    }
-                    if idx + 1 < 1024 {
-                        push(&mut leaders, &mut n_leaders, &mut needs_t2, idx + 1);
-                    }
-                    break;
-                }
-                _ => {
-                    idx += 1;
-                    if idx < 1024 && leaders[..n_leaders].contains(&idx) {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    leaders[..n_leaders].sort_unstable();
-    let mut blocks = [T1Block::default(); T1_MAX_BLOCKS];
-    let mut n_blocks = 0usize;
-    let mut has_entry = false;
-    for &start in &leaders[..n_leaders] {
-        let mut idx = start;
-        let mut count = 0usize;
-        while idx < 1024 && count < T1_MAX_INSNS {
-            let insn = insns[idx];
-            if !lifted(insn) {
-                break;
-            }
-            idx += 1;
-            count += 1;
-            if is_terminator(insn) || (idx < 1024 && leaders[..n_leaders].contains(&idx)) {
-                break;
-            }
-        }
-        if idx > start {
-            if start == start_idx {
-                has_entry = true;
-            }
-            blocks[n_blocks] = T1Block { start, end: idx };
-            n_blocks += 1;
-        }
-    }
-    if !has_entry || n_blocks == 0 {
-        return None;
-    }
+        })?;
     Some(T1Region {
         blocks,
-        len: n_blocks,
+        len,
         needs_t2,
     })
 }
@@ -1034,7 +885,11 @@ const EMPTY_SLOT: u8 = u8::MAX;
 
 /// Returns `Some((used_mask, written_mask))` when `blk` is a tight self-loop
 /// whose distinct GPRs fit completely inside `cap` cache slots (and has no `Crc`).
-fn exact_fit_self_loop(insns: &[Insn; 1024], blk: T1Block, cap: usize) -> Option<(u32, u32)> {
+fn exact_fit_self_loop(
+    insns: &[Insn; 1024],
+    blk: DiscoveredBlock,
+    cap: usize,
+) -> Option<(u32, u32)> {
     let last_idx = blk.end - 1;
     let offset = match insns[last_idx] {
         Insn::Branch {
@@ -1046,7 +901,7 @@ fn exact_fit_self_loop(insns: &[Insn; 1024], blk: T1Block, cap: usize) -> Option
         | Insn::TestBranch { offset, .. } => offset,
         _ => return None,
     };
-    if page_target_idx(last_idx, offset) != Some(blk.start) {
+    if intra_page_target(last_idx, offset) != Some(blk.start) {
         return None;
     }
     let mut used = 0u32;
@@ -1280,220 +1135,6 @@ enum WritebackKind {
     Post(u8, i32),
 }
 
-#[derive(Clone, Copy)]
-enum T1MemRunOp {
-    Load {
-        size: u8,
-        data: Data,
-        rt: u8,
-    },
-    LoadPair {
-        size: u8,
-        signed: bool,
-        rt: u8,
-        rt2: u8,
-    },
-    Store {
-        size: u8,
-        rt: u8,
-    },
-    StorePair {
-        size: u8,
-        rt: u8,
-        rt2: u8,
-    },
-}
-
-#[derive(Clone, Copy)]
-struct T1MemRunItem {
-    off: i64,
-    op: T1MemRunOp,
-}
-
-#[derive(Clone, Copy)]
-struct T1MemRun {
-    is_write: bool,
-    rn: u8,
-    pre_off: i64,
-    post_off: i64,
-    min_off: i64,
-    span: i64,
-    items: [T1MemRunItem; T1_MAX_MEM_RUN],
-    len: usize,
-}
-
-/// Detects a run of 2..=`T1_MAX_MEM_RUN` consecutive same-base, same-direction
-/// integer scalar/pair loads or stores within a single 4 KiB window so they
-/// share one inline software TLB probe.
-fn detect_t1_mem_run(insns: &[Insn; 1024], start: usize, end: usize) -> Option<T1MemRun> {
-    if end - start < 2 {
-        return None;
-    }
-    let mut is_write = false;
-    let mut rn = 0u8;
-    let mut pre_off = 0i64;
-    let mut post_off = 0i64;
-    let mut min_off = i64::MAX;
-    let mut max_end = i64::MIN;
-    let mut items = [T1MemRunItem {
-        off: 0,
-        op: T1MemRunOp::Store { size: 0, rt: 31 },
-    }; T1_MAX_MEM_RUN];
-    let mut len = 0usize;
-
-    let mut idx = start;
-    while idx < end && len < T1_MAX_MEM_RUN {
-        let (w, base, addr, access_bytes, op, clobbers_base, reads_base) = match insns[idx] {
-            Insn::Load {
-                size,
-                data: data @ (Data::Zero | Data::Sign32 | Data::Sign64),
-                rt,
-                rn: r,
-                address,
-                unprivileged: false,
-            } => (
-                false,
-                r,
-                address,
-                1i64 << size,
-                T1MemRunOp::Load { size, data, rt },
-                r < 31 && rt == r,
-                false,
-            ),
-            Insn::LoadPair {
-                size: size @ (2 | 3),
-                data: data @ (Data::Zero | Data::Sign64),
-                rt,
-                rt2,
-                rn: r,
-                offset,
-                index,
-            } => (
-                false,
-                r,
-                Address::Immediate { offset, index },
-                2i64 << size,
-                T1MemRunOp::LoadPair {
-                    size,
-                    signed: data == Data::Sign64,
-                    rt,
-                    rt2,
-                },
-                r < 31 && (rt == r || rt2 == r),
-                false,
-            ),
-            Insn::Store {
-                size,
-                vector: false,
-                rt,
-                rn: r,
-                address,
-                unprivileged: false,
-            } => (
-                true,
-                r,
-                address,
-                1i64 << size,
-                T1MemRunOp::Store { size, rt },
-                false,
-                r < 31 && rt == r,
-            ),
-            Insn::StorePair {
-                size: size @ (2 | 3),
-                vector: false,
-                rt,
-                rt2,
-                rn: r,
-                offset,
-                index,
-            } => (
-                true,
-                r,
-                Address::Immediate { offset, index },
-                2i64 << size,
-                T1MemRunOp::StorePair { size, rt, rt2 },
-                false,
-                r < 31 && (rt == r || rt2 == r),
-            ),
-            _ => break,
-        };
-        let Address::Immediate { offset, index } = addr else {
-            break;
-        };
-        let off64 = offset as i64;
-        if len == 0 {
-            is_write = w;
-            rn = base;
-            let eff_off = match index {
-                Index::Offset => off64,
-                Index::Pre => {
-                    pre_off = off64;
-                    0
-                }
-                Index::Post => break, // Post-index on item 0 mutates base immediately.
-            };
-            if ((clobbers_base || reads_base) && pre_off != 0) || (rn == 31 && (pre_off & 15) != 0)
-            {
-                break;
-            }
-            min_off = eff_off;
-            max_end = eff_off + access_bytes - 1;
-            items[0] = T1MemRunItem { off: eff_off, op };
-            len = 1;
-            if clobbers_base {
-                break;
-            }
-        } else {
-            if w != is_write || base != rn {
-                break;
-            }
-            if pre_off != 0 && reads_base {
-                break;
-            }
-            let (eff_off, stop_after) = match index {
-                Index::Offset => (off64, false),
-                Index::Post => {
-                    if pre_off != 0 || clobbers_base {
-                        break;
-                    }
-                    post_off = off64;
-                    (0, true)
-                }
-                Index::Pre => break,
-            };
-            if clobbers_base && pre_off != 0 {
-                break;
-            }
-            let next_min = min_off.min(eff_off);
-            let next_max = max_end.max(eff_off + access_bytes - 1);
-            if next_max - next_min >= 4096 {
-                break;
-            }
-            min_off = next_min;
-            max_end = next_max;
-            items[len] = T1MemRunItem { off: eff_off, op };
-            len += 1;
-            if stop_after || clobbers_base {
-                break;
-            }
-        }
-        idx += 1;
-    }
-    if len < 2 {
-        return None;
-    }
-    Some(T1MemRun {
-        is_write,
-        rn,
-        pre_off,
-        post_off,
-        min_off,
-        span: max_end - min_off + 1,
-        items,
-        len,
-    })
-}
-
 enum ColdStub {
     Exit {
         lbl: Label,
@@ -1629,7 +1270,7 @@ enum ColdStub {
         idx: usize,
         retired_before: i64,
         user: bool,
-        run: T1MemRun,
+        run_idx: u16,
         cache_before: RegCache,
         cache_after: RegCache,
     },
@@ -1638,9 +1279,9 @@ enum ColdStub {
 /// Reusable single-pass T1 x86-64-v3 compiler state (one per vCPU).
 pub struct T1Compiler {
     shadow: bool,
-    last_needs_t2: bool,
     asm: Asm,
     stubs: Vec<ColdStub>,
+    mem_runs: Vec<MemRun>,
     live_after: [u32; T1_MAX_INSNS],
     blk_rw: [(u32, u32); T1_MAX_INSNS],
 }
@@ -1649,9 +1290,9 @@ impl Default for T1Compiler {
     fn default() -> Self {
         Self {
             shadow: false,
-            last_needs_t2: false,
             asm: Asm::with_capacity(4096),
             stubs: Vec::with_capacity(32),
+            mem_runs: Vec::with_capacity(8),
             live_after: [0; T1_MAX_INSNS],
             blk_rw: [(0, 0); T1_MAX_INSNS],
         }
@@ -1698,6 +1339,7 @@ impl T1Compiler {
 
         self.asm.clear();
         self.stubs.clear();
+        self.mem_runs.clear();
 
         let exit_lbl = self.asm.label();
         let mut blk_labels = [(0usize, exit_lbl); T1_MAX_BLOCKS];
@@ -1711,6 +1353,7 @@ impl T1Compiler {
             shadow: self.shadow,
             a: &mut self.asm,
             stubs: &mut self.stubs,
+            mem_runs: &mut self.mem_runs,
             insns,
             cache: RegCache::with_cap(cap),
             blk_start: start_idx,
@@ -1737,7 +1380,7 @@ impl T1Compiler {
         };
 
         let effective_promote = if region.needs_t2 { promote_slot } else { None };
-        self.last_needs_t2 = effective_promote.is_some();
+        let promotable = effective_promote.is_some();
         env.emit_prologue(effective_promote);
         // Jump straight to entry block if `start_idx` is not the lowest-address block.
         if region.blocks[0].start != start_idx {
@@ -1795,7 +1438,7 @@ impl T1Compiler {
                 env.cur_idx = idx;
                 let next = (idx + 1 < blk.end).then(|| insns[idx + 1]);
                 let retired_before = (idx - blk.start) as i64;
-                if let Some(run) = detect_t1_mem_run(insns, idx, blk.end) {
+                if let Some(run) = detect_mem_run(insns, idx, blk.end, flags, false, false) {
                     env.emit_mem_run(run, idx, retired_before);
                     if run.is_write {
                         env.store_buf_clean = false;
@@ -1832,21 +1475,7 @@ impl T1Compiler {
                 }
                 let insn = insns[idx];
                 let terminated_here = env.emit_insn(insn, idx, retired_before, block_insns);
-                match insn {
-                    Insn::Barrier(BarrierKind::DmbFull | BarrierKind::Dsb)
-                    | Insn::StoreExclusive {
-                        pair: false,
-                        exclusive: false,
-                        ..
-                    } => {}
-                    Insn::Cas { .. } | Insn::Atomic { .. } => {
-                        env.store_buf_clean = true;
-                    }
-                    _ if !insn_preserves_clean_store_buf(insn) => {
-                        env.store_buf_clean = false;
-                    }
-                    _ => {}
-                }
+                update_store_buf_clean(&mut env.store_buf_clean, insn);
                 if terminated_here {
                     terminated = true;
                     break;
@@ -1866,7 +1495,7 @@ impl T1Compiler {
         env.emit_rsb_data_slots();
 
         let (code, relocs) = self.asm.finish_with_relocs();
-        Some((code, relocs, self.last_needs_t2))
+        Some((code, relocs, promotable))
     }
 }
 
@@ -1874,6 +1503,7 @@ struct T1Env<'a> {
     shadow: bool,
     a: &'a mut Asm,
     stubs: &'a mut Vec<ColdStub>,
+    mem_runs: &'a mut Vec<MemRun>,
     insns: &'a [Insn; 1024],
     cache: RegCache,
     blk_start: usize,
@@ -2440,7 +2070,7 @@ impl T1Env<'_> {
         let cc = Self::direct_cc(kind, cond)?;
 
         let br_idx = idx + 1;
-        let taken_idx = page_target_idx(br_idx, offset);
+        let taken_idx = intra_page_target(br_idx, offset);
         let fall_idx = (blk_end < 1024).then_some(blk_end);
         // Only elide `NZCV` packing on strictly forward intra-region edges so
         // `countdown <= 0` backedge yields and region exits always expose exact
@@ -2892,7 +2522,7 @@ impl T1Env<'_> {
         emit_test: impl FnOnce(&mut Self) -> Cc,
     ) {
         let fall_idx = (br_idx + 1 < 1024).then_some(br_idx + 1);
-        let taken_idx = page_target_idx(br_idx, offset);
+        let taken_idx = intra_page_target(br_idx, offset);
         if fall_idx.is_some()
             && fall_idx == self.next_blk_start
             && let Some(t) = taken_idx
@@ -2972,7 +2602,7 @@ impl T1Env<'_> {
 
     /// Emits an edge for a relative branch at `src_idx` with byte `offset`.
     fn emit_branch_edge(&mut self, src_idx: usize, offset: i32, block_insns: i64) {
-        if let Some(t) = page_target_idx(src_idx, offset) {
+        if let Some(t) = intra_page_target(src_idx, offset) {
             if let Some(lbl) = self.find_block_label(t) {
                 self.emit_intra_region_jump(src_idx, t, lbl, block_insns);
                 return;
@@ -3679,16 +3309,16 @@ impl T1Env<'_> {
                 offset,
                 index,
             } => {
-                let keep_sp = self.sp_aligned_known
-                    && rn == 31
-                    && index != Index::Offset
-                    && (offset & 15 == 0);
                 let wb = self.emit_address(
                     rn,
                     Address::Immediate { offset, index },
                     idx,
                     retired_before,
                 );
+                let keep_sp = self.sp_aligned_known
+                    && rn == 31
+                    && index != Index::Offset
+                    && (offset & 15 == 0);
                 if data == Data::Vector {
                     self.emit_vec_load_pair(size, rt, rt2, wb, idx, retired_before);
                 } else {
@@ -3715,16 +3345,16 @@ impl T1Env<'_> {
                 offset,
                 index,
             } => {
-                let keep_sp = self.sp_aligned_known
-                    && rn == 31
-                    && index != Index::Offset
-                    && (offset & 15 == 0);
                 let wb = self.emit_address(
                     rn,
                     Address::Immediate { offset, index },
                     idx,
                     retired_before,
                 );
+                let keep_sp = self.sp_aligned_known
+                    && rn == 31
+                    && index != Index::Offset
+                    && (offset & 15 == 0);
                 if vector {
                     self.emit_vec_store_pair(size, rt, rt2, wb, idx, retired_before);
                 } else {
@@ -3744,7 +3374,7 @@ impl T1Env<'_> {
                     if idx + 1 < 1024 && super::is_lifted(self.insns[idx + 1], self.flags) {
                         self.emit_rsb_push();
                     }
-                    if let Some(t) = page_target_idx(idx, offset)
+                    if let Some(t) = intra_page_target(idx, offset)
                         && self.try_emit_direct_exit(t, block_insns)
                     {
                         return true;
@@ -3754,7 +3384,7 @@ impl T1Env<'_> {
                     self.a.mov_ri64(Reg::Rdx, EXIT_CONTINUE);
                     self.a.jmp(self.exit_lbl);
                 } else if let Some(self_lbl) = self.self_loop_lbl
-                    && page_target_idx(idx, offset) == Some(self.blk_start)
+                    && intra_page_target(idx, offset) == Some(self.blk_start)
                 {
                     self.emit_self_loop_backedge(self_lbl, block_insns);
                 } else {
@@ -3793,7 +3423,7 @@ impl T1Env<'_> {
             Insn::BranchCond { offset, cond } => {
                 if (cond & 15) >= 14 {
                     if let Some(self_lbl) = self.self_loop_lbl
-                        && page_target_idx(idx, offset) == Some(self.blk_start)
+                        && intra_page_target(idx, offset) == Some(self.blk_start)
                     {
                         self.emit_self_loop_backedge(self_lbl, block_insns);
                     } else {
@@ -3801,7 +3431,7 @@ impl T1Env<'_> {
                         self.emit_branch_edge(idx, offset, block_insns);
                     }
                 } else if let Some(self_lbl) = self.self_loop_lbl
-                    && page_target_idx(idx, offset) == Some(self.blk_start)
+                    && intra_page_target(idx, offset) == Some(self.blk_start)
                 {
                     let fall = (idx + 1 < 1024).then_some(idx + 1);
                     let exit_lbl = self.push_self_loop_exit(fall, idx + 1, block_insns, None);
@@ -3823,7 +3453,7 @@ impl T1Env<'_> {
             } => {
                 let cc = if nonzero { Cc::Ne } else { Cc::E };
                 if let Some(self_lbl) = self.self_loop_lbl
-                    && page_target_idx(idx, offset) == Some(self.blk_start)
+                    && intra_page_target(idx, offset) == Some(self.blk_start)
                 {
                     let (_, r_rt) = self.read_zr_reg(rt, Reg::Rax, 0);
                     let fall = (idx + 1 < 1024).then_some(idx + 1);
@@ -3849,7 +3479,7 @@ impl T1Env<'_> {
             } => {
                 let cc = if nonzero { Cc::B } else { Cc::Ae };
                 if let Some(self_lbl) = self.self_loop_lbl
-                    && page_target_idx(idx, offset) == Some(self.blk_start)
+                    && intra_page_target(idx, offset) == Some(self.blk_start)
                 {
                     let (_, r_rt) = self.read_zr_reg(rt, Reg::Rax, 0);
                     let fall = (idx + 1 < 1024).then_some(idx + 1);
@@ -4085,14 +3715,7 @@ impl T1Env<'_> {
                 }
                 self.emit_lse_exit();
                 self.a.bind(merge_lbl);
-                let op_code: u32 = match op {
-                    AtomicOp::Add => 0,
-                    AtomicOp::Clr => 1,
-                    AtomicOp::Eor => 2,
-                    AtomicOp::Set => 3,
-                    AtomicOp::Swp => 8,
-                    _ => unreachable!(),
-                };
+                let op_code = atomic_op_code(op) as u32;
                 self.stubs.push(ColdStub::LseRmwMiss {
                     clear_lbl,
                     miss_lbl,
@@ -4251,23 +3874,7 @@ impl T1Env<'_> {
             return;
         }
         let size = if wide { 64u32 } else { 32u32 };
-        let ones = |count: u32| -> u64 {
-            if count >= 64 {
-                u64::MAX
-            } else {
-                (1u64 << count) - 1
-            }
-        };
-        let rot_const = |v: u64| -> u64 {
-            if wide {
-                v.rotate_right(immr)
-            } else {
-                (v as u32).rotate_right(immr) as u64
-            }
-        };
-        let size_mask = ones(size);
-        let wmask = rot_const(ones(imms + 1)) & size_mask;
-        let tmask = ones((imms.wrapping_sub(immr) & (size - 1)) + 1) & size_mask;
+        let (wmask, tmask, size_mask) = bitfield_masks(immr, imms, wide);
 
         if op == Bitfield::Unsigned {
             let combined = wmask & tmask;
@@ -4605,11 +4212,11 @@ impl T1Env<'_> {
         }
     }
 
-    /// Emits a fused memory run (`2..=T1_MAX_MEM_RUN` same-base scalar/pair loads
+    /// Emits a fused memory run (`2..=MAX_MEM_RUN` same-base scalar/pair loads
     /// or stores) under one inline software TLB probe. On miss/cross-page/MMIO/SMC,
     /// `ColdStub::MemRunMiss` replays items sequentially with exact fault/writeback
     /// semantics and syncs `RegCache` before merging.
-    fn emit_mem_run(&mut self, run: T1MemRun, idx: usize, retired_before: i64) {
+    fn emit_mem_run(&mut self, run: MemRun, idx: usize, retired_before: i64) {
         let user = self.user();
         let access = if run.is_write {
             Access::Write
@@ -4618,18 +4225,20 @@ impl T1Env<'_> {
         };
         let miss_lbl = self.a.label();
         let merge_lbl = self.a.label();
+        let pre_off = run.pre_off.unwrap_or(0);
+        let post_off = run.post_off.unwrap_or(0);
 
         // Compute `rdx = va_base = old_base + pre_off` (checking SP alignment once).
         if run.rn == 31 && (!self.sp_align() || self.sp_aligned_known) {
-            if run.pre_off != 0 {
-                self.a.lea(Reg::Rdx, SP_REG, run.pre_off as i32);
+            if pre_off != 0 {
+                self.a.lea(Reg::Rdx, SP_REG, pre_off as i32);
             } else {
                 self.a.mov_rr(true, Reg::Rdx, SP_REG);
             }
         } else {
             self.emit_base(run.rn, Reg::Rdx, idx, retired_before);
-            if run.pre_off != 0 {
-                self.a.add_ri(true, Reg::Rdx, run.pre_off as i32);
+            if pre_off != 0 {
+                self.a.add_ri(true, Reg::Rdx, pre_off as i32);
             }
         }
         // In KVM the first store itself can fault after the span checks.
@@ -4637,8 +4246,8 @@ impl T1Env<'_> {
         // between the recovery snapshot and the faulting instruction.
         if self.shadow && run.is_write {
             let sources = match run.items[0].op {
-                T1MemRunOp::Store { rt, .. } => [rt, 31],
-                T1MemRunOp::StorePair { rt, rt2, .. } => [rt, rt2],
+                MemRunOp::Store { rt, .. } => [rt, 31],
+                MemRunOp::StorePair { rt, rt2, .. } => [rt, rt2],
                 _ => unreachable!(),
             };
             let (live, next_rel) = self.cur_live_and_next();
@@ -4665,7 +4274,7 @@ impl T1Env<'_> {
             self.cur_idx = idx + item_i;
             let d = (item.off - run.min_off) as i32;
             match item.op {
-                T1MemRunOp::Load { size, data, rt } => {
+                MemRunOp::Load { size, data, rt } => {
                     let (s_rd, r_rd) = if !self.shadow && rt < 31 {
                         self.alloc_dst_zr(rt, Reg::Rax, 0)
                     } else {
@@ -4691,12 +4300,13 @@ impl T1Env<'_> {
                         self.write_zr(rt, Reg::Rax);
                     }
                 }
-                T1MemRunOp::LoadPair {
+                MemRunOp::LoadPair {
                     size,
-                    signed,
+                    data,
                     rt,
                     rt2,
                 } => {
+                    let signed = data == Data::Sign64;
                     if !self.shadow && rt < 31 && rt2 < 31 && rt != rt2 {
                         let (s1, r1) = self.alloc_dst_zr(rt, Reg::Rax, 0);
                         let b1 = s1.map_or(0, |s| 1u8 << s);
@@ -4728,7 +4338,7 @@ impl T1Env<'_> {
                         self.write_zr(rt2, Reg::Rcx);
                     }
                 }
-                T1MemRunOp::Store { size, rt } => {
+                MemRunOp::Store { size, rt, .. } => {
                     let r_rt = if !self.shadow && rt < 31 {
                         self.read_zr_reg(rt, Reg::Rax, 0).1
                     } else {
@@ -4742,7 +4352,7 @@ impl T1Env<'_> {
                         _ => self.a.mov_mr(true, Reg::Rsi, d, r_rt),
                     }
                 }
-                T1MemRunOp::StorePair { size, rt, rt2 } => {
+                MemRunOp::StorePair { size, rt, rt2, .. } => {
                     let (r1, r2) = if !self.shadow {
                         let (b1, r1) = if rt < 31 {
                             self.read_zr_reg(rt, Reg::Rax, 0)
@@ -4773,11 +4383,10 @@ impl T1Env<'_> {
             }
         }
         // Apply base writeback on fast path after all memory accesses succeeded.
-        if run.pre_off != 0 || run.post_off != 0 {
-            let keep_sp =
-                self.sp_aligned_known && run.rn == 31 && ((run.pre_off + run.post_off) & 15 == 0);
-            if run.post_off != 0 {
-                self.a.add_ri(true, Reg::Rdx, run.post_off as i32);
+        if pre_off != 0 || post_off != 0 {
+            let keep_sp = self.sp_aligned_known && run.rn == 31 && ((pre_off + post_off) & 15 == 0);
+            if post_off != 0 {
+                self.a.add_ri(true, Reg::Rdx, post_off as i32);
             }
             self.write_sp(run.rn, Reg::Rdx);
             if keep_sp {
@@ -4786,13 +4395,15 @@ impl T1Env<'_> {
         }
 
         let cache_after = self.cache;
+        let run_idx = self.mem_runs.len() as u16;
+        self.mem_runs.push(run);
         self.stubs.push(ColdStub::MemRunMiss {
             lbl: miss_lbl,
             merge: merge_lbl,
             idx,
             retired_before,
             user,
-            run,
+            run_idx,
             cache_before,
             cache_after,
         });
@@ -5225,8 +4836,8 @@ impl T1Env<'_> {
     }
 
     fn emit_cold_stubs(&mut self) {
-        let stubs = std::mem::take(self.stubs);
-        for stub in stubs {
+        let mut stubs = std::mem::take(self.stubs);
+        for stub in stubs.drain(..) {
             // Returning to T0 at the first uncommitted instruction avoids
             // calling any host function from the private VM.
             let stub = if self.shadow {
@@ -5685,10 +5296,13 @@ impl T1Env<'_> {
                     idx,
                     retired_before,
                     user,
-                    run,
+                    run_idx,
                     cache_before,
                     cache_after,
                 } => {
+                    let run = self.mem_runs[run_idx as usize];
+                    let pre_off = run.pre_off.unwrap_or(0);
+                    let post_off = run.post_off.unwrap_or(0);
                     self.a.bind(lbl);
                     // Flush all pre-run dirty cache slots and preserve `va_base` (`rdx`) on stack.
                     cache_before.emit_flush_snapshot(self.a);
@@ -5697,10 +5311,10 @@ impl T1Env<'_> {
                     for (k, item) in run.items[..run.len].iter().enumerate() {
                         let cur_idx = idx + k;
                         let cur_ret = retired_before + (k as i64);
-                        let item_wb = if k == 0 && run.pre_off != 0 {
+                        let item_wb = if k == 0 && pre_off != 0 {
                             WritebackKind::Pre(run.rn)
-                        } else if k + 1 == run.len && run.post_off != 0 {
-                            WritebackKind::Post(run.rn, run.post_off as i32)
+                        } else if k + 1 == run.len && post_off != 0 {
+                            WritebackKind::Post(run.rn, post_off as i32)
                         } else {
                             WritebackKind::None
                         };
@@ -5709,7 +5323,7 @@ impl T1Env<'_> {
                             self.a.add_ri(true, Reg::Rdx, item.off as i32);
                         }
                         match item.op {
-                            T1MemRunOp::Load { size, data, rt } => {
+                            MemRunOp::Load { size, data, rt } => {
                                 self.a.mov_ri32(Reg::Rcx, 1u32 << size);
                                 self.a.mov_ri32(Reg::Rsi, user as u32);
                                 self.emit_call_tramp(self.tramp.load_miss, Reg::Rax);
@@ -5744,12 +5358,13 @@ impl T1Env<'_> {
                                 self.a.jmp(self.exit_lbl);
                                 self.a.bind(next_lbl);
                             }
-                            T1MemRunOp::LoadPair {
+                            MemRunOp::LoadPair {
                                 size,
-                                signed,
+                                data,
                                 rt,
                                 rt2,
                             } => {
+                                let signed = data == Data::Sign64;
                                 self.a.mov_ri32(Reg::Rcx, size as u32);
                                 self.a.mov_ri32(Reg::Rax, signed as u32);
                                 self.a.mov_ri32(Reg::Rsi, user as u32);
@@ -5772,7 +5387,7 @@ impl T1Env<'_> {
                                 self.a.jmp(self.exit_lbl);
                                 self.a.bind(next_lbl);
                             }
-                            T1MemRunOp::Store { size, rt } => {
+                            MemRunOp::Store { size, rt, .. } => {
                                 if rt < 31 {
                                     self.a.mov_rm(true, Reg::Rax, CPU_REG, gpr_off(rt));
                                 } else {
@@ -5785,7 +5400,7 @@ impl T1Env<'_> {
                                 self.emit_store_tramp_epilogue(next_lbl, cur_idx, cur_ret, item_wb);
                                 self.a.bind(next_lbl);
                             }
-                            T1MemRunOp::StorePair { size, rt, rt2 } => {
+                            MemRunOp::StorePair { size, rt, rt2, .. } => {
                                 if rt < 31 {
                                     self.a.mov_rm(true, Reg::Rax, CPU_REG, gpr_off(rt));
                                 } else {
@@ -5840,6 +5455,7 @@ impl T1Env<'_> {
                 }
             }
         }
+        *self.stubs = stubs;
     }
 
     fn emit_store_tramp_epilogue(
@@ -5850,13 +5466,11 @@ impl T1Env<'_> {
         wb: WritebackKind,
     ) {
         let smc_lbl = self.a.label();
-        let fault_lbl = self.a.label();
         self.a.test_rr(true, Reg::Rax, Reg::Rax);
         self.a.jcc(Cc::E, merge);
         self.a.cmp_ri(false, Reg::Rax, STATUS_SMC as i32);
         self.a.jcc_short(Cc::E, smc_lbl);
 
-        self.a.bind(fault_lbl);
         self.emit_insn_pc(Reg::Rax, idx);
         self.a.mov_ri32(Reg::Rcx, (retired_before + 1) as u32);
         self.a.mov_ri32(Reg::Rdx, EXIT_FAULT as u32);

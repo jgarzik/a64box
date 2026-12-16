@@ -2,7 +2,6 @@
 //! `CallConv::PreserveAll` cold-helper trampolines.
 
 use super::cache::{ENTRY_TIER2_BIT, WxArena};
-use super::lift;
 use super::state::T2_PROMOTE_WRAPS;
 use super::x64_asm;
 use super::{
@@ -1029,7 +1028,7 @@ fn preserve_all_table() -> &'static PreserveAllTable {
         a.call_reg(Reg::R11);
         // Saved `rdi` (`cpu_ptr`) sits at `[rsp + 256 + 6 * 8]` = `[rsp + 304]`.
         a.mov_rm(true, Reg::Rcx, Reg::Rsp, 304);
-        a.mov_mr(true, Reg::Rcx, lift::OFF_HELPER_RET, Reg::Rax);
+        a.mov_mr(true, Reg::Rcx, super::common::OFF_HELPER_RET, Reg::Rax);
 
         a.bind(restore_tail);
         for xmm in 0..16u8 {

@@ -6,7 +6,8 @@
 //! to T0 (`Fault::Undefined` before `Fault::FpDisabled`), and all lifted ops
 //! only execute when `FLAG_FP_ENABLED` is set.
 
-use super::lift::{HelperSig, InsnPos, LiftEnv, OFF_FPCR, OFF_FPSR, RegMask};
+use super::common::{InsnPos, OFF_FPCR, OFF_FPSR, OFF_V0};
+use super::lift::{HelperSig, LiftEnv, RegMask};
 use super::{
     EXIT_FALLBACK, jit_fp_binary_slow, jit_fp_cmp_slow, jit_fp_cvt_slow, jit_fp_fma_slow,
     jit_fp_sqrt_slow, jit_simd_fp_slow,
@@ -262,21 +263,20 @@ pub(super) enum ImmKind {
     Bic,
 }
 
-/// Returns `true` when `word` decodes to a guarded vector FP op that queries `fp_ctx_ok`.
-pub(super) fn uses_fp_ctx(word: u32) -> bool {
+/// Returns `true` when `op` is a guarded vector FP op that queries `fp_ctx_ok`.
+#[inline]
+pub(super) fn uses_fp_ctx(op: SimdOp) -> bool {
     matches!(
-        decode_lifted(word),
-        Some(
-            SimdOp::VecFp2Reg {
-                kind: VecFpUnaryKind::Sqrt
-                    | VecFpUnaryKind::Scvtf
-                    | VecFpUnaryKind::Ucvtf
-                    | VecFpUnaryKind::Fcvtzs
-                    | VecFpUnaryKind::Fcvtzu,
-                ..
-            } | SimdOp::VecFp3Same { .. }
-                | SimdOp::VecFpIndexed { .. }
-        )
+        op,
+        SimdOp::VecFp2Reg {
+            kind: VecFpUnaryKind::Sqrt
+                | VecFpUnaryKind::Scvtf
+                | VecFpUnaryKind::Ucvtf
+                | VecFpUnaryKind::Fcvtzs
+                | VecFpUnaryKind::Fcvtzu,
+            ..
+        } | SimdOp::VecFp3Same { .. }
+            | SimdOp::VecFpIndexed { .. }
     )
 }
 
@@ -416,7 +416,7 @@ pub(super) fn decode_lifted(word: u32) -> Option<SimdOp> {
                     index,
                     rd,
                     rn,
-                    rm: bits(word, 16, 5) as u8,
+                    rm,
                 });
             }
             if size == 0 || size == 3 {
@@ -1103,18 +1103,24 @@ pub(super) fn scan_simd_regs(op: SimdOp, read: &mut RegMask, write: &mut RegMask
     }
 }
 
-impl LiftEnv<'_, '_> {
-    /// Emits a 128-bit vector constant of type `ty`.
+impl LiftEnv<'_> {
+    /// Emits a 128-bit vector constant of type `ty`, reusing cached Cranelift
+    /// constant handles to avoid repeated `ConstantData` heap allocations.
     #[inline]
     pub(super) fn vconst_u128(&mut self, ty: Type, val: u128) -> Value {
-        let bytes = val.to_le_bytes();
-        let h = self
-            .b
-            .func
-            .dfg
-            .constants
-            .insert(ConstantData::from(bytes.as_slice()));
+        let h = self.intern_vconst(val);
         self.b.ins().vconst(ty, h)
+    }
+
+    /// Directly loads `cpu.arch.v[r]` without updating SSA `v_vars[r]`.
+    #[inline]
+    fn load_vec_from_cpu(&mut self, r: u8) -> Value {
+        self.b.ins().load(
+            I8X16,
+            MemFlagsData::trusted(),
+            self.cpu_ptr,
+            OFF_V0 + ((r & 31) as i32) * 16,
+        )
     }
 
     /// Emits a zero vector of type `ty`.
@@ -3090,8 +3096,7 @@ impl LiftEnv<'_, '_> {
             &[self.cpu_ptr, self.board_ptr, word_v],
         );
         self.refresh_fp_ctx_ixc();
-        self.reload_vec(rd);
-        let slow_out = self.get_vec(rd);
+        let slow_out = self.load_vec_from_cpu(rd);
         self.b.ins().jump(merge_blk, &[slow_out.into()]);
 
         self.b.switch_to_block(merge_blk);
@@ -3183,8 +3188,7 @@ impl LiftEnv<'_, '_> {
             &[self.cpu_ptr, self.board_ptr, word_v],
         );
         self.refresh_fp_ctx_ixc();
-        self.reload_vec(rd);
-        let slow_out = self.get_vec(rd);
+        let slow_out = self.load_vec_from_cpu(rd);
         self.b.ins().jump(merge_blk, &[slow_out.into()]);
 
         self.b.switch_to_block(merge_blk);
@@ -3271,8 +3275,7 @@ impl LiftEnv<'_, '_> {
             &[self.cpu_ptr, self.board_ptr, word_v],
         );
         self.refresh_fp_ctx_ixc();
-        self.reload_vec(rd);
-        let slow_out = self.get_vec(rd);
+        let slow_out = self.load_vec_from_cpu(rd);
         self.b.ins().jump(merge_blk, &[slow_out.into()]);
 
         self.b.switch_to_block(merge_blk);
@@ -3401,8 +3404,7 @@ impl LiftEnv<'_, '_> {
             &[self.cpu_ptr, self.board_ptr, word_v],
         );
         self.refresh_fp_ctx_ixc();
-        self.reload_vec(rd);
-        let slow_out = self.get_vec(rd);
+        let slow_out = self.load_vec_from_cpu(rd);
         self.b.ins().jump(merge_blk, &[slow_out.into()]);
 
         self.b.switch_to_block(merge_blk);
@@ -3543,10 +3545,9 @@ impl LiftEnv<'_, '_> {
 
     /// Branchlessly sets `FPSR.QC` (bit 27) when `sat` (`I8` boolean) is non-zero.
     fn set_fpsr_qc_if(&mut self, sat: Value) {
-        const QC: i64 = 1 << 27;
         let mem = MemFlagsData::trusted();
         let fpsr = self.b.ins().load(I32, mem, self.cpu_ptr, OFF_FPSR);
-        let fpsr_qc = self.b.ins().bor_imm_u(fpsr, QC);
+        let fpsr_qc = self.b.ins().bor_imm_u(fpsr, crate::cpu::simd::QC as i64);
         let updated = self.b.ins().select(sat, fpsr_qc, fpsr);
         self.b.ins().store(mem, updated, self.cpu_ptr, OFF_FPSR);
     }

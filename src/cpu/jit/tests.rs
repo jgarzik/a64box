@@ -2898,10 +2898,10 @@ fn jit_coalesces_same_block_fences_and_uses_lock_add_barrier() {
         0xf280_0100,    // movk x0, #8
         0xd400_0002,    // hvc #0
     ];
-    assert!(lift::fence_absorbed_ahead(&p1, 1, 4));
-    assert!(!lift::fence_absorbed_ahead(&p2, 1, 4));
-    assert!(!lift::fence_absorbed_ahead(&p3, 1, 4));
-    assert!(lift::insn_preserves_clean_store_buf(Insn::Barrier(
+    assert!(common::fence_absorbed_ahead(&p1, 1, 4));
+    assert!(!common::fence_absorbed_ahead(&p2, 1, 4));
+    assert!(!common::fence_absorbed_ahead(&p3, 1, 4));
+    assert!(common::insn_preserves_clean_store_buf(Insn::Barrier(
         BarrierKind::DmbLd
     )));
 

@@ -12,6 +12,7 @@
 //! counters.
 
 mod cache;
+mod common;
 mod helpers;
 mod lift;
 mod simd_lift;
@@ -27,6 +28,10 @@ use crate::board::Board;
 use std::sync::OnceLock;
 
 pub use cache::{BlockMeta, CompileJob, JitCache};
+pub use common::{
+    FLAG_CRYPTO, FLAG_DZE, FLAG_EL0_VCT, FLAG_FP_ENABLED, FLAG_LSE, FLAG_SP_ALIGN, FLAG_SP_SEL,
+    FLAG_USER,
+};
 #[allow(unused_imports)]
 use helpers::{
     jit_atomic_rmw, jit_cache_maint_slow, jit_cas, jit_clock_now, jit_clrex, jit_crc,
@@ -36,10 +41,7 @@ use helpers::{
     jit_stp_slow, jit_stxr, jit_sync_tlb, jit_sync_tlb_status, jit_vldp_slow, jit_vload_slow,
     jit_vstore_slow, jit_vstp_slow, jit_write_ttbr, preserve_all_stub,
 };
-pub use lift::{
-    Compiler, FLAG_CRYPTO, FLAG_DZE, FLAG_EL0_VCT, FLAG_FP_ENABLED, FLAG_LSE, FLAG_SP_ALIGN,
-    FLAG_SP_SEL, FLAG_USER, is_lifted,
-};
+pub use lift::{Compiler, is_lifted};
 #[allow(unused_imports)]
 use state::{JitL1, L1Slot, RsbEntry};
 pub use state::{JitState, L1_SLOTS, RSB_SLOTS, T1_HITS_SLOTS};

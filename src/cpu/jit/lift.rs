@@ -17,12 +17,24 @@ use super::super::decode::{
     Address, AtomicOp, BarrierKind, Binary, Bitfield, CryptoOp, Data, FpBinary, FpUnary, Index,
     Insn, Logic, MoveWide, Multiply, Round, Select, Shift, Unary,
 };
-use super::super::mmu::{Access, Regime};
+use super::super::mmu::Access;
 use super::super::sysreg::{
     CNTFRQ_EL0, CNTPCT_EL0, CNTV_CTL_EL0, CNTV_CVAL_EL0, CNTV_TVAL_EL0, CNTVCT_EL0, CTR, CTR_EL0,
     CURRENT_EL, DAIF, DC_CIVAC, DC_CVAC, DC_CVAU, DC_ZVA, DCZID_EL0, ELR_EL1, ESR_EL1, FAR_EL1,
-    FPCR, FPCR_MASK, FPSR, FPSR_MASK, IC_IVAU, NZCV, SP_EL0, SPSR_EL1, Sys, TPIDR_EL0, TPIDR_EL1,
-    TPIDRRO_EL0, TTBR0_EL1, TTBR1_EL1, Timer, VBAR_EL1, dczid_value,
+    FPCR, FPCR_MASK, FPSR, FPSR_MASK, IC_IVAU, NZCV, SP_EL0, SPSR_EL1, TPIDR_EL0, TPIDR_EL1,
+    TPIDRRO_EL0, TTBR0_EL1, TTBR1_EL1, VBAR_EL1, dczid_value,
+};
+use super::common::{
+    ConstAdrFusion, DiscoveredBlock, FLAG_CRYPTO, FLAG_DZE, FLAG_FP_ENABLED, FLAG_LSE,
+    FLAG_SP_ALIGN, FLAG_USER, InsnPos, MemRun, MemRunOp, OFF_BANKED_SP0, OFF_BOARD_TLB_EPOCH,
+    OFF_CNTV_COMPARE, OFF_CNTV_CONTROL, OFF_COUNTDOWN, OFF_CPU_CODE_EPOCH, OFF_CPU_IRQ,
+    OFF_CPU_PENDING_TLB_ACK, OFF_CPU_TLB_EPOCH, OFF_DAIF, OFF_ELR, OFF_ESR, OFF_EXCL_ACTIVE_PTR,
+    OFF_FAR, OFF_FPCR, OFF_FPSR, OFF_HELPER_RET, OFF_L1_EPOCH, OFF_L1_PTR, OFF_L1_RX_BASE,
+    OFF_LSE_SLOT, OFF_NZCV, OFF_PC, OFF_RAM_CODE_EPOCH_PTR, OFF_RSB, OFF_RSB_TOP, OFF_SP, OFF_SPSR,
+    OFF_TLB_MASKS, OFF_TLB_TABLES, OFF_TPIDR_EL0, OFF_TPIDR_EL1, OFF_TPIDRRO_EL0, OFF_TTBR0,
+    OFF_TTBR1, OFF_V0, OFF_VBAR, OFF_X0, atomic_op_code, bitfield_masks,
+    detect_const_or_adr_fusion, detect_mem_run, discover_blocks, fence_absorbed_ahead,
+    intra_page_target, is_common_sysreg_lifted, update_store_buf_clean,
 };
 use super::simd_lift;
 use super::{
@@ -32,34 +44,21 @@ use super::{
     jit_load_slow, jit_patch_rsb_slot, jit_store_slow, jit_stp_slow, jit_stxr, jit_sync_tlb,
     jit_vldp_slow, jit_vload_slow, jit_vstore_slow, jit_vstp_slow, jit_write_ttbr,
 };
-use crate::board::Board;
-use crate::cpu::Cpu;
 use cranelift_codegen::RelocTarget;
 use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::immediates::Imm64;
 use cranelift_codegen::ir::{
-    AbiParam, AtomicRmwOp, Block, ExtFuncData, ExternalName, FuncRef, GlobalValueData, InstBuilder,
-    MemFlagsData, SigRef, Signature, StackSlot, StackSlotData, StackSlotKind, UserExternalName,
-    Value,
+    AbiParam, AtomicRmwOp, Block, Constant, ConstantData, ExtFuncData, ExternalName, FuncRef,
+    GlobalValueData, InstBuilder, MemFlagsData, SigRef, Signature, StackSlot, StackSlotData,
+    StackSlotKind, UserExternalName, Value,
     types::{I8, I8X16, I16, I32, I64, I64X2},
 };
 use cranelift_codegen::isa::{CallConv, TargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, control::ControlPlane};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use std::mem::offset_of;
 use std::sync::{Arc, OnceLock};
-
-/// Context flags encoded into the shared JIT block key and L1 slot.
-pub const FLAG_USER: u8 = 1 << 0;
-pub const FLAG_SP_ALIGN: u8 = 1 << 1;
-pub const FLAG_FP_ENABLED: u8 = 1 << 2;
-pub const FLAG_SP_SEL: u8 = 1 << 3;
-pub const FLAG_LSE: u8 = 1 << 4;
-pub const FLAG_DZE: u8 = 1 << 5;
-pub const FLAG_CRYPTO: u8 = 1 << 6;
-pub const FLAG_EL0_VCT: u8 = 1 << 7;
 
 const MAX_BLOCKS: usize = 24;
 const MAX_INSNS: usize = 384;
@@ -73,63 +72,6 @@ const EXIT_HINT_RET: u64 = 0x10;
 const EXIT_HINT_DIRECT_BASE: u64 = 0x20;
 const NS_DIRECT_EXIT: u32 = 1;
 const NS_RSB_SLOT: u32 = 2;
-
-// Exact compile-time offsets into `#[repr(C)] Cpu` (with `ArchState` at offset 0).
-pub(super) const OFF_X0: i32 = offset_of!(Cpu, arch) as i32;
-pub(super) const OFF_SP: i32 =
-    (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, sp)) as i32;
-pub(super) const OFF_PC: i32 =
-    (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, pc)) as i32;
-pub(super) const OFF_NZCV: i32 =
-    (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, nzcv)) as i32;
-pub(super) const OFF_DAIF: i32 =
-    (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, daif)) as i32;
-pub(super) const OFF_FPCR: i32 =
-    (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, fpcr)) as i32;
-pub(super) const OFF_FPSR: i32 =
-    (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, fpsr)) as i32;
-pub(super) const OFF_V0: i32 =
-    (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, v)) as i32;
-pub(super) const OFF_TLB_MASKS: i32 = offset_of!(Cpu, tlb) as i32;
-pub(super) const OFF_TLB_TABLES: i32 = OFF_TLB_MASKS + 16;
-pub(super) const OFF_COUNTDOWN: i32 = offset_of!(Cpu, countdown) as i32;
-pub(super) const OFF_BANKED_SP0: i32 = offset_of!(Cpu, banked_sp) as i32;
-pub(super) const OFF_CPU_TLB_EPOCH: i32 = offset_of!(Cpu, tlb_epoch) as i32;
-pub(super) const OFF_CPU_PENDING_TLB_ACK: i32 = offset_of!(Cpu, pending_tlb_ack) as i32;
-pub(super) const OFF_CPU_CODE_EPOCH: i32 =
-    (offset_of!(Cpu, jit) + offset_of!(super::JitState, code_epoch)) as i32;
-pub(super) const OFF_RAM_CODE_EPOCH_PTR: i32 = offset_of!(Cpu, ram_code_epoch) as i32;
-pub(super) const OFF_EXCL_ACTIVE_PTR: i32 = offset_of!(Cpu, excl_active_vcpus) as i32;
-pub(super) const OFF_LSE_SLOT: i32 = offset_of!(Cpu, lse_slot) as i32;
-pub(super) const OFF_CPU_IRQ: i32 = offset_of!(Cpu, irq) as i32;
-pub(super) const OFF_TPIDR_EL0: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, tpidr_el0)) as i32;
-pub(super) const OFF_TPIDRRO_EL0: i32 =
-    (offset_of!(Cpu, sys) + offset_of!(Sys, tpidrro_el0)) as i32;
-pub(super) const OFF_TPIDR_EL1: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, tpidr_el1)) as i32;
-pub(super) const OFF_SPSR: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, spsr)) as i32;
-pub(super) const OFF_ELR: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, elr)) as i32;
-pub(super) const OFF_ESR: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, esr)) as i32;
-pub(super) const OFF_FAR: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, far)) as i32;
-pub(super) const OFF_VBAR: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, vbar)) as i32;
-pub(super) const OFF_CNTV_CONTROL: i32 =
-    (offset_of!(Cpu, sys) + offset_of!(Sys, cntv) + offset_of!(Timer, control)) as i32;
-pub(super) const OFF_CNTV_COMPARE: i32 =
-    (offset_of!(Cpu, sys) + offset_of!(Sys, cntv) + offset_of!(Timer, compare)) as i32;
-pub(super) const OFF_TTBR0: i32 = (offset_of!(Cpu, regime) + offset_of!(Regime, ttbr)) as i32;
-pub(super) const OFF_TTBR1: i32 = OFF_TTBR0 + 8;
-pub(super) const OFF_L1_PTR: i32 = (offset_of!(Cpu, jit) + offset_of!(super::JitState, l1)) as i32;
-pub(super) const OFF_L1_RX_BASE: i32 = OFF_L1_PTR + 8;
-pub(super) const OFF_L1_EPOCH: i32 = OFF_L1_PTR + 16;
-pub(super) const OFF_RSB_TOP: i32 =
-    (offset_of!(Cpu, jit) + offset_of!(super::JitState, rsb_top)) as i32;
-pub(super) const OFF_RSB: i32 = (offset_of!(Cpu, jit) + offset_of!(super::JitState, rsb)) as i32;
-pub(super) const OFF_T1_HITS: i32 =
-    (offset_of!(Cpu, jit) + offset_of!(super::JitState, t1_hits)) as i32;
-pub(super) const OFF_HELPER_RET: i32 =
-    (offset_of!(Cpu, jit) + offset_of!(super::JitState, helper_ret)) as i32;
-pub(super) const OFF_BOARD_PTR: i32 =
-    (offset_of!(Cpu, jit) + offset_of!(super::JitState, board_ptr)) as i32;
-pub(super) const OFF_BOARD_TLB_EPOCH: i32 = offset_of!(Board, tlb_epoch) as i32;
 
 /// Shared immutable host TargetIsa (built once per process).
 static HOST_ISA: OnceLock<Arc<dyn TargetIsa>> = OnceLock::new();
@@ -160,6 +102,9 @@ pub struct Compiler {
     /// Reused buffer for appending trailing direct-link stubs and RSB slots
     /// with zero per-compile heap allocations.
     final_buf: Vec<u8>,
+    /// Cached `(insn_idx, SimdOp)` decoded once per region during `scan_region`
+    /// so `lift_insn` never re-decodes AdvSIMD words.
+    simd_ops: Vec<(u16, simd_lift::SimdOp)>,
 }
 
 impl Default for Compiler {
@@ -169,6 +114,7 @@ impl Default for Compiler {
             ctx: Context::new(),
             fbc: FunctionBuilderContext::new(),
             final_buf: Vec::with_capacity(4096),
+            simd_ops: Vec::new(),
         }
     }
 }
@@ -178,11 +124,9 @@ impl Default for Compiler {
 pub fn is_lifted(insn: Insn, flags: u8) -> bool {
     let user = flags & FLAG_USER != 0;
     let fp = flags & FLAG_FP_ENABLED != 0;
-    let sp_sel = flags & FLAG_SP_SEL != 0;
     let lse = flags & FLAG_LSE != 0;
     let dze = flags & FLAG_DZE != 0;
     let crypto = flags & FLAG_CRYPTO != 0;
-    let el0_vct = flags & FLAG_EL0_VCT != 0;
     match insn {
         Insn::AddSubImm { .. }
         | Insn::LogicImm { .. }
@@ -246,140 +190,13 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
         Insn::LoadPair { data, .. } => data != Data::Vector || fp,
         Insn::StorePair { vector, size, .. } => (!vector && size < 4) || (vector && fp),
         Insn::System {
-            read: true, key, ..
-        } => match key {
-            TPIDR_EL0 | TPIDRRO_EL0 | NZCV | DCZID_EL0 => true,
-            FPCR | FPSR => fp,
-            TPIDR_EL1 | DAIF | CURRENT_EL | CNTPCT_EL0 | CNTV_TVAL_EL0 | CNTV_CTL_EL0
-            | CNTV_CVAL_EL0 | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1 | TTBR0_EL1
-            | TTBR1_EL1 | CTR_EL0 => !user,
-            CNTVCT_EL0 | CNTFRQ_EL0 => !user || el0_vct,
-            SP_EL0 => !user && sp_sel,
-            _ => false,
-        },
-        Insn::System {
-            read: false, key, ..
-        } => match key {
-            TPIDR_EL0 | NZCV => true,
-            FPCR | FPSR => fp,
-            TPIDR_EL1 | TPIDRRO_EL0 | DAIF | CNTV_TVAL_EL0 | CNTV_CTL_EL0 | CNTV_CVAL_EL0
-            | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1 | TTBR0_EL1 | TTBR1_EL1
-            | DC_CVAC | DC_CVAU | DC_CIVAC | IC_IVAU => !user,
-            DC_ZVA => !user || dze,
-            SP_EL0 => !user && sp_sel,
-            _ => false,
-        },
+            read: false,
+            key: DC_ZVA,
+            ..
+        } => !user || dze,
+        Insn::System { read, key, .. } => is_common_sysreg_lifted(read, key, flags),
         _ => false,
     }
-}
-
-/// Fused constant-materialization (`MOVZ`/`MOVN` + `MOVK+`) or PC-relative
-/// address (`ADRP`/`ADR` + `ADD`/`SUB imm`) sequence within one basic block.
-#[derive(Clone, Copy)]
-pub(super) enum ConstAdrFusion {
-    MoveConst { rd: u8, val: u64, consumed: usize },
-    AdrAdd { rd: u8, page: bool, add: i64 },
-}
-
-/// Detects `MOVZ`/`MOVN` + 1+ `MOVK` (same `rd < 31`) or `ADRP`/`ADR` + `ADD`/`SUB imm`
-/// (`wide`, `flags: false`, `rd2 == rd == rn < 31`) at `insns[idx..blk_end]`.
-#[inline]
-pub(super) fn detect_const_or_adr_fusion(
-    insns: &[Insn; 1024],
-    idx: usize,
-    blk_end: usize,
-) -> Option<ConstAdrFusion> {
-    if idx + 1 >= blk_end {
-        return None;
-    }
-    match insns[idx] {
-        Insn::MoveWide {
-            wide,
-            op: op @ (MoveWide::Zero | MoveWide::Inverted),
-            rd,
-            imm,
-            shift,
-        } if rd < 31 => {
-            let shifted = (imm as u64) << shift;
-            let mut val = match op {
-                MoveWide::Zero => {
-                    if wide {
-                        shifted
-                    } else {
-                        shifted & 0xffff_ffff
-                    }
-                }
-                MoveWide::Inverted => {
-                    if wide {
-                        !shifted
-                    } else {
-                        (!shifted) & 0xffff_ffff
-                    }
-                }
-                MoveWide::Keep => unreachable!(),
-            };
-            let mut consumed = 1usize;
-            while idx + consumed < blk_end {
-                if let Insn::MoveWide {
-                    wide: w2,
-                    op: MoveWide::Keep,
-                    rd: rd2,
-                    imm: imm2,
-                    shift: s2,
-                } = insns[idx + consumed]
-                    && rd2 == rd
-                {
-                    val = (val & !(0xffffu64 << s2)) | ((imm2 as u64) << s2);
-                    if !w2 {
-                        val &= 0xffff_ffff;
-                    }
-                    consumed += 1;
-                } else {
-                    break;
-                }
-            }
-            (consumed >= 2).then_some(ConstAdrFusion::MoveConst { rd, val, consumed })
-        }
-        Insn::Adr { rd, page, offset } if rd < 31 => {
-            if let Insn::AddSubImm {
-                wide: true,
-                sub,
-                flags: false,
-                rd: rd2,
-                rn: rn2,
-                imm,
-            } = insns[idx + 1]
-                && rd2 == rd
-                && rn2 == rd
-            {
-                let base = if page {
-                    (offset as i64).wrapping_shl(12)
-                } else {
-                    offset as i64
-                };
-                let delta = if sub { -(imm as i64) } else { imm as i64 };
-                Some(ConstAdrFusion::AdrAdd {
-                    rd,
-                    page,
-                    add: base.wrapping_add(delta),
-                })
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Intra-page target instruction index (`0..1024`) if `idx + offset/4` stays on
-/// the same 4 KiB page.
-#[inline]
-fn intra_page_target(idx: usize, byte_offset: i32) -> Option<usize> {
-    if byte_offset & 3 != 0 {
-        return None;
-    }
-    let target = idx as i64 + (byte_offset as i64 >> 2);
-    (0..1024).contains(&target).then_some(target as usize)
 }
 
 #[derive(Clone, Copy)]
@@ -779,11 +596,91 @@ fn scan_regs(insn: Insn, read: &mut RegMask, write: &mut RegMask) {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct DiscoveredBlock {
-    start: usize,
-    /// Exclusive end index (`start < end <= 1024`).
-    end: usize,
+/// Region-wide register liveness and prologue hoisting summary collected in a
+/// single pass over all discovered basic blocks.
+struct RegionScan {
+    read: RegMask,
+    written: RegMask,
+    has_rd: bool,
+    has_wr: bool,
+    has_fp_no_ixc: bool,
+    has_fp_ixc: bool,
+}
+
+/// Scans register masks, user-TLB read/write usage, and FP context usage in one
+/// pass while caching decoded AdvSIMD operations into `simd_ops`.
+fn scan_region(
+    insns: &[Insn; 1024],
+    blocks: &[DiscoveredBlock],
+    flags: u8,
+    simd_ops: &mut Vec<(u16, simd_lift::SimdOp)>,
+) -> RegionScan {
+    simd_ops.clear();
+    let mut read = RegMask::EMPTY;
+    let mut written = RegMask::EMPTY;
+    let (mut has_rd, mut has_wr, mut has_fp_no_ixc, mut has_fp_ixc) = (false, false, false, false);
+    let check_user_tlb = flags & FLAG_USER != 0;
+    let check_fp = flags & FLAG_FP_ENABLED != 0;
+
+    for blk in blocks {
+        for (offset, &insn) in insns[blk.start..blk.end].iter().enumerate() {
+            let idx = blk.start + offset;
+            if let Insn::Simd(word) = insn {
+                if let Some(op) = simd_lift::decode_lifted(word) {
+                    simd_ops.push((idx as u16, op));
+                    simd_lift::scan_simd_regs(op, &mut read, &mut written);
+                    if check_user_tlb && word & 0xbe00_0000 == 0x0c00_0000 {
+                        if (word >> 22) & 1 != 0 {
+                            has_rd = true;
+                        } else {
+                            has_wr = true;
+                        }
+                    }
+                    if check_fp && simd_lift::uses_fp_ctx(op) {
+                        has_fp_ixc = true;
+                    }
+                }
+                continue;
+            }
+            scan_regs(insn, &mut read, &mut written);
+            if check_user_tlb {
+                match insn {
+                    Insn::Load { .. } | Insn::LoadPair { .. } => has_rd = true,
+                    Insn::Store { .. } | Insn::StorePair { .. } => has_wr = true,
+                    _ => {}
+                }
+            }
+            if check_fp {
+                match insn {
+                    Insn::FpCompare { .. } => has_fp_no_ixc = true,
+                    Insn::FpConvert { from, to, .. } if from != 3 && to == 3 => {
+                        has_fp_no_ixc = true;
+                    }
+                    Insn::FpUnary {
+                        op: FpUnary::Sqrt, ..
+                    }
+                    | Insn::FpBinary { .. }
+                    | Insn::FpMulAdd { .. }
+                    | Insn::FpConvert { .. }
+                    | Insn::FpToInt { .. } => has_fp_ixc = true,
+                    // 32-bit int -> f64 is always exact and never queries fp_ctx_ok.
+                    Insn::IntToFp { wide, double, .. } if wide || !double => {
+                        has_fp_ixc = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    RegionScan {
+        read,
+        written,
+        has_rd,
+        has_wr,
+        has_fp_no_ixc,
+        has_fp_ixc,
+    }
 }
 
 /// Stack-allocated list of discovered basic blocks (`len <= MAX_BLOCKS`).
@@ -885,126 +782,13 @@ fn classify_nzcv_kill(insns: &[Insn; 1024], blk: DiscoveredBlock) -> NzcvKill {
 /// Discovers a bounded intra-page multi-block region starting at `start_idx`
 /// without heap allocation. Returns `None` if `insns[start_idx]` is not lifted.
 fn discover_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Option<DiscoveredRegion> {
-    if !is_lifted(insns[start_idx], flags) {
-        return None;
-    }
-    // Pass 1: BFS over reachable intra-page leaders using a fixed stack queue.
-    let mut leaders = [0usize; MAX_BLOCKS];
-    leaders[0] = start_idx;
-    let mut n_leaders = 1usize;
-    let mut head = 0usize;
-    let mut visited_insns = 0usize;
-
-    let push_leader = |leaders: &mut [usize; MAX_BLOCKS], n: &mut usize, t: usize| {
-        if *n < MAX_BLOCKS && is_lifted(insns[t], flags) && !leaders[..*n].contains(&t) {
-            leaders[*n] = t;
-            *n += 1;
-        }
-    };
-
-    while head < n_leaders {
-        let mut idx = leaders[head];
-        head += 1;
-        while idx < 1024 && visited_insns < MAX_INSNS {
-            let insn = insns[idx];
-            if !is_lifted(insn, flags) {
-                break;
-            }
-            visited_insns += 1;
-            match insn {
-                Insn::Branch {
-                    link: false,
-                    offset,
-                } => {
-                    if let Some(t) = intra_page_target(idx, offset) {
-                        push_leader(&mut leaders, &mut n_leaders, t);
-                    }
-                    break;
-                }
-                Insn::Branch { link: true, .. }
-                | Insn::BranchReg { .. }
-                | Insn::System {
-                    read: false,
-                    key: TTBR0_EL1 | TTBR1_EL1 | CNTV_CTL_EL0,
-                    ..
-                } => break,
-                Insn::BranchCond { offset, .. }
-                | Insn::CompareBranch { offset, .. }
-                | Insn::TestBranch { offset, .. } => {
-                    if let Some(t) = intra_page_target(idx, offset) {
-                        push_leader(&mut leaders, &mut n_leaders, t);
-                    }
-                    let fall = idx + 1;
-                    if fall < 1024 {
-                        push_leader(&mut leaders, &mut n_leaders, fall);
-                    }
-                    break;
-                }
-                _ => {
-                    idx += 1;
-                    if idx < 1024 && leaders[..n_leaders].contains(&idx) {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    // Pass 2: build sorted non-overlapping block spans ending at terminators,
-    // unlifted instructions, page end, or the next leader.
-    leaders[..n_leaders].sort_unstable();
-    let mut blocks = [DiscoveredBlock::default(); MAX_BLOCKS];
-    let mut n_blocks = 0usize;
-    let mut has_entry = false;
-    for &start in &leaders[..n_leaders] {
-        let mut idx = start;
-        let mut count = 0usize;
-        while idx < 1024 && count < MAX_INSNS {
-            let insn = insns[idx];
-            if !is_lifted(insn, flags) {
-                break;
-            }
-            idx += 1;
-            count += 1;
-            if matches!(
-                insn,
-                Insn::Branch { .. }
-                    | Insn::BranchCond { .. }
-                    | Insn::CompareBranch { .. }
-                    | Insn::TestBranch { .. }
-                    | Insn::BranchReg { .. }
-                    | Insn::System {
-                        read: false,
-                        key: TTBR0_EL1 | TTBR1_EL1 | CNTV_CTL_EL0,
-                        ..
-                    }
-            ) {
-                break;
-            }
-            if leaders[..n_leaders].contains(&idx) {
-                break;
-            }
-        }
-        if idx > start {
-            if start == start_idx {
-                has_entry = true;
-            }
-            blocks[n_blocks] = DiscoveredBlock { start, end: idx };
-            n_blocks += 1;
-        }
-    }
-    has_entry.then_some(DiscoveredRegion {
-        blocks,
-        len: n_blocks,
-    })
-}
-
-/// Instruction position inside a compiled region (eliminates passing
-/// `(idx, retired_before)` separately to every memory/atomic emitter).
-#[derive(Clone, Copy)]
-pub(super) struct InsnPos {
-    pub(super) idx: usize,
-    pub(super) retired_before: i64,
+    let (blocks, len) = discover_blocks::<MAX_BLOCKS, MAX_INSNS>(
+        insns,
+        start_idx,
+        |insn| is_lifted(insn, flags),
+        |_| {},
+    )?;
+    Some(DiscoveredRegion { blocks, len })
 }
 
 /// Indirect helper call signatures imported lazily into each region.
@@ -1068,81 +852,7 @@ enum PendingFlags {
     },
 }
 
-/// Returns `true` when `insns[start..blk_end]` reaches a guaranteed full
-/// Store-Load fence (`DMB SY` or `DSB`) through strictly non-faulting,
-/// non-memory, non-branching instructions. Any preceding `DMB SY` or `STLR`
-/// fence is therefore absorbed by that later fence without weakening ARMv8
-/// RCsc or fault-precise ordering.
-pub(super) fn fence_absorbed_ahead(insns: &[Insn; 1024], start: usize, blk_end: usize) -> bool {
-    for &insn in &insns[start..blk_end] {
-        match insn {
-            Insn::Barrier(BarrierKind::DmbFull | BarrierKind::Dsb) => return true,
-            Insn::AddSubImm { .. }
-            | Insn::AddSubShift { .. }
-            | Insn::AddSubExtend { .. }
-            | Insn::AddSubCarry { .. }
-            | Insn::LogicImm { .. }
-            | Insn::LogicReg { .. }
-            | Insn::MoveWide { .. }
-            | Insn::Bitfield { .. }
-            | Insn::Extract { .. }
-            | Insn::Adr { .. }
-            | Insn::Multiply { .. }
-            | Insn::Unary { .. }
-            | Insn::Binary { .. }
-            | Insn::CondSelect { .. }
-            | Insn::CondCompare { .. }
-            | Insn::Barrier(BarrierKind::DmbLd | BarrierKind::DmbSt)
-            | Insn::Hint(0)
-            | Insn::Prefetch => continue,
-            _ => return false,
-        }
-    }
-    false
-}
-
-/// Returns `true` when `insn` is guaranteed not to write guest memory, so an
-/// already-drained x86-64 store buffer (`store_buf_clean`) remains empty after
-/// `insn` completes (under x86 TSO, subsequent `DMB SY` needs no fence).
-pub(super) fn insn_preserves_clean_store_buf(insn: Insn) -> bool {
-    matches!(
-        insn,
-        Insn::AddSubImm { .. }
-            | Insn::AddSubShift { .. }
-            | Insn::AddSubExtend { .. }
-            | Insn::AddSubCarry { .. }
-            | Insn::LogicImm { .. }
-            | Insn::LogicReg { .. }
-            | Insn::MoveWide { .. }
-            | Insn::Bitfield { .. }
-            | Insn::Extract { .. }
-            | Insn::Adr { .. }
-            | Insn::Multiply { .. }
-            | Insn::Unary { .. }
-            | Insn::Binary { .. }
-            | Insn::CondSelect { .. }
-            | Insn::CondCompare { .. }
-            | Insn::Load { .. }
-            | Insn::LoadPair { .. }
-            | Insn::LoadExclusive { .. }
-            | Insn::FpUnary { .. }
-            | Insn::FpBinary { .. }
-            | Insn::FpMulAdd { .. }
-            | Insn::FpCompare { .. }
-            | Insn::FpCondCompare { .. }
-            | Insn::FpCondSelect { .. }
-            | Insn::FpImm { .. }
-            | Insn::FpConvert { .. }
-            | Insn::IntToFp { .. }
-            | Insn::FpToInt { .. }
-            | Insn::FpMoveGeneral { .. }
-            | Insn::Barrier(BarrierKind::DmbLd | BarrierKind::DmbSt)
-            | Insn::Hint(0)
-            | Insn::Prefetch
-    )
-}
-
-pub(super) struct LiftEnv<'a, 'b> {
+pub(super) struct LiftEnv<'a> {
     pub(super) b: FunctionBuilder<'a>,
     pub(super) cpu_ptr: Value,
     pub(super) board_ptr: Value,
@@ -1177,6 +887,12 @@ pub(super) struct LiftEnv<'a, 'b> {
     /// and cold FP slow paths).
     pub(super) fpcr_ok_var: Option<Variable>,
     pub(super) fp_ctx_ixc_var: Option<Variable>,
+    /// Small stack cache of interned 128-bit vector constants (`vconst_u128`)
+    /// avoiding repeated `ConstantData` heap allocations per region.
+    vconsts: [Option<(u128, Constant)>; 8],
+    n_vconsts: usize,
+    /// Pre-decoded AdvSIMD instructions for this region, sorted by `idx`.
+    simd_ops: &'a [(u16, simd_lift::SimdOp)],
     exit_blk: Block,
     sig_tail: SigRef,
     helper_cc: CallConv,
@@ -1195,10 +911,38 @@ pub(super) struct LiftEnv<'a, 'b> {
     needs_host: bool,
     /// Whether direct linking and RSB slot patching are enabled.
     enable_linking: bool,
-    _marker: std::marker::PhantomData<&'b ()>,
 }
 
-impl<'a, 'b> LiftEnv<'a, 'b> {
+impl<'a> LiftEnv<'a> {
+    #[inline]
+    pub(super) fn intern_vconst(&mut self, val: u128) -> Constant {
+        for &(k, h) in self.vconsts[..self.n_vconsts].iter().flatten() {
+            if k == val {
+                return h;
+            }
+        }
+        let bytes = val.to_le_bytes();
+        let h = self
+            .b
+            .func
+            .dfg
+            .constants
+            .insert(ConstantData::from(bytes.as_slice()));
+        if self.n_vconsts < self.vconsts.len() {
+            self.vconsts[self.n_vconsts] = Some((val, h));
+            self.n_vconsts += 1;
+        }
+        h
+    }
+
+    #[inline]
+    fn lookup_simd_op(&self, idx: usize) -> simd_lift::SimdOp {
+        let pos = self
+            .simd_ops
+            .binary_search_by_key(&(idx as u16), |&(i, _)| i)
+            .expect("non-lifted SIMD instruction reached lifter");
+        self.simd_ops[pos].1
+    }
     #[inline]
     fn sig(&mut self, kind: HelperSig) -> SigRef {
         if let Some(s) = self.sigs[kind as usize] {
@@ -1256,6 +1000,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         ptr: usize,
         args: &[Value],
     ) -> Value {
+        let (expected_args, has_ret) = sig_kind.shape();
+        debug_assert_eq!(args.len(), expected_args);
+        debug_assert!(has_ret);
         if self.shadow {
             // Only memory misses have a precise fault epilogue for T0 retry.
             // Fail compilation if another lowering starts using a host helper.
@@ -1289,6 +1036,9 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
 
     #[inline]
     pub(super) fn emit_helper_void(&mut self, sig_kind: HelperSig, ptr: usize, args: &[Value]) {
+        let (expected_args, has_ret) = sig_kind.shape();
+        debug_assert_eq!(args.len(), expected_args);
+        debug_assert!(!has_ret);
         if self.shadow {
             self.needs_host = true;
             return;
@@ -1964,9 +1714,8 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
     }
 
     fn emit_shift(&mut self, value: Value, kind: Shift, amount: u32, wide: bool) -> Value {
-        let value = self.trim(value, wide);
         if amount == 0 {
-            return value;
+            return self.trim(value, wide);
         }
         let amt = amount as i64;
         if wide {
@@ -2034,25 +1783,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         wide: bool,
     ) -> Value {
         let size = if wide { 64u32 } else { 32u32 };
-        let ones = |count: u32| -> u64 {
-            if count >= 64 {
-                u64::MAX
-            } else {
-                (1u64 << count) - 1
-            }
-        };
-        let rot_const = |v: u64| -> u64 {
-            if wide {
-                v.rotate_right(immr)
-            } else {
-                (v as u32).rotate_right(immr) as u64
-            }
-        };
-        let wmask = rot_const(ones(imms + 1));
-        let tmask = ones((imms.wrapping_sub(immr) & (size - 1)) + 1);
-        let size_mask = ones(size);
-        let wmask = wmask & size_mask;
-        let tmask = tmask & size_mask;
+        let (wmask, tmask, _) = bitfield_masks(immr, imms, wide);
 
         // Fast paths for the overwhelming majority of compiler-generated bitfields
         // (LSL, LSR, ASR, UXTB/UXTH, SXTB/SXTH/SXTW, UBFX, SBFX).
@@ -3784,41 +3515,39 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 lsb,
             } => {
                 let rn_val = self.get_reg(rn);
-                let high = self.trim(rn_val, wide);
                 let rm_val = self.get_reg(rm);
-                let low = self.trim(rm_val, wide);
-                let size = if wide { 64u32 } else { 32u32 };
                 let res = if lsb == 0 {
-                    low
+                    self.trim(rm_val, wide)
+                } else if wide {
+                    let part_lo = self.b.ins().ushr_imm_u(rm_val, lsb as i64);
+                    let part_hi = self.b.ins().ishl_imm_u(rn_val, (64 - lsb as u32) as i64);
+                    self.b.ins().bor(part_lo, part_hi)
                 } else {
-                    let s_lo = self.b.ins().iconst(I64, lsb as i64);
-                    let part_lo = self.b.ins().ushr(low, s_lo);
-                    let s_hi = self.b.ins().iconst(I64, (size - lsb as u32) as i64);
-                    let part_hi = self.b.ins().ishl(high, s_hi);
+                    let lo32 = self.b.ins().ireduce(I32, rm_val);
+                    let hi32 = self.b.ins().ireduce(I32, rn_val);
+                    let part_lo = self.b.ins().ushr_imm_u(lo32, lsb as i64);
+                    let part_hi = self.b.ins().ishl_imm_u(hi32, (32 - lsb as u32) as i64);
                     let combined = self.b.ins().bor(part_lo, part_hi);
-                    self.trim(combined, wide)
+                    self.b.ins().uextend(I64, combined)
                 };
                 self.set_reg(rd, res);
             }
             Insn::Adr { rd, page, offset } => {
                 let res = if page {
                     // All instructions in this region share the same 4 KiB page as `entry_pc`.
-                    let page_mask = self.b.ins().iconst(I64, !4095i64);
-                    let base_page = self.b.ins().band(self.entry_pc, page_mask);
+                    let base_page = self.b.ins().band_imm_u(self.entry_pc, !4095i64);
                     let add = (offset as i64).wrapping_shl(12);
                     if add == 0 {
                         base_page
                     } else {
-                        let c = self.b.ins().iconst(I64, add);
-                        self.b.ins().iadd(base_page, c)
+                        self.b.ins().iadd_imm_s(base_page, add)
                     }
                 } else {
                     let delta = ((idx as i64) - (self.start_idx as i64)) * 4 + (offset as i64);
                     if delta == 0 {
                         self.entry_pc
                     } else {
-                        let c = self.b.ins().iconst(I64, delta);
-                        self.b.ins().iadd(self.entry_pc, c)
+                        self.b.ins().iadd_imm_s(self.entry_pc, delta)
                     }
                 };
                 self.set_reg(rd, res);
@@ -4081,10 +3810,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 let b_raw = self.get_reg(rm);
                 let alt = match op {
                     Select::Plain => b_raw,
-                    Select::Increment => {
-                        let one = self.b.ins().iconst(I64, 1);
-                        self.b.ins().iadd(b_raw, one)
-                    }
+                    Select::Increment => self.b.ins().iadd_imm_s(b_raw, 1),
                     Select::Invert => self.b.ins().bnot(b_raw),
                     Select::Negate => self.b.ins().ineg(b_raw),
                 };
@@ -4144,63 +3870,77 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 rm,
             } => {
                 let rn_raw = self.get_reg(rn);
-                let a = self.trim(rn_raw, wide);
                 let rm_raw = self.get_reg(rm);
-                let b = self.trim(rm_raw, wide);
                 let res = match op {
                     Binary::Udiv => {
                         let zero = self.b.ins().iconst(I64, 0);
-                        let is_zero = self.b.ins().icmp(IntCC::Equal, b, zero);
                         let div_blk = self.b.create_block();
                         let merge_blk = self.b.create_block();
                         self.b.append_block_param(merge_blk, I64);
-                        self.b
-                            .ins()
-                            .brif(is_zero, merge_blk, &[zero.into()], div_blk, &[]);
-                        self.b.switch_to_block(div_blk);
-                        let q = if wide {
-                            self.b.ins().udiv(a, b)
+                        if wide {
+                            let is_zero = self.b.ins().icmp_imm_s(IntCC::Equal, rm_raw, 0);
+                            self.b
+                                .ins()
+                                .brif(is_zero, merge_blk, &[zero.into()], div_blk, &[]);
+                            self.b.switch_to_block(div_blk);
+                            let q = self.b.ins().udiv(rn_raw, rm_raw);
+                            self.b.ins().jump(merge_blk, &[q.into()]);
                         } else {
-                            let a32 = self.b.ins().ireduce(I32, a);
-                            let b32 = self.b.ins().ireduce(I32, b);
+                            let a32 = self.b.ins().ireduce(I32, rn_raw);
+                            let b32 = self.b.ins().ireduce(I32, rm_raw);
+                            let is_zero = self.b.ins().icmp_imm_s(IntCC::Equal, b32, 0);
+                            self.b
+                                .ins()
+                                .brif(is_zero, merge_blk, &[zero.into()], div_blk, &[]);
+                            self.b.switch_to_block(div_blk);
                             let q32 = self.b.ins().udiv(a32, b32);
-                            self.b.ins().uextend(I64, q32)
-                        };
-                        self.b.ins().jump(merge_blk, &[q.into()]);
+                            let q64 = self.b.ins().uextend(I64, q32);
+                            self.b.ins().jump(merge_blk, &[q64.into()]);
+                        }
                         self.b.switch_to_block(merge_blk);
                         self.b.block_params(merge_blk)[0]
                     }
                     Binary::Sdiv => {
                         let zero = self.b.ins().iconst(I64, 0);
-                        let is_zero = self.b.ins().icmp(IntCC::Equal, b, zero);
                         let check_ovf_blk = self.b.create_block();
                         let div_blk = self.b.create_block();
                         let merge_blk = self.b.create_block();
                         self.b.append_block_param(merge_blk, I64);
-                        self.b
-                            .ins()
-                            .brif(is_zero, merge_blk, &[zero.into()], check_ovf_blk, &[]);
-
-                        self.b.switch_to_block(check_ovf_blk);
                         if wide {
+                            let is_zero = self.b.ins().icmp_imm_s(IntCC::Equal, rm_raw, 0);
+                            self.b.ins().brif(
+                                is_zero,
+                                merge_blk,
+                                &[zero.into()],
+                                check_ovf_blk,
+                                &[],
+                            );
+                            self.b.switch_to_block(check_ovf_blk);
                             let min_v = self.b.ins().iconst(I64, i64::MIN);
-                            let neg1 = self.b.ins().iconst(I64, -1);
-                            let is_min = self.b.ins().icmp(IntCC::Equal, a, min_v);
-                            let is_neg1 = self.b.ins().icmp(IntCC::Equal, b, neg1);
+                            let is_min = self.b.ins().icmp(IntCC::Equal, rn_raw, min_v);
+                            let is_neg1 = self.b.ins().icmp_imm_s(IntCC::Equal, rm_raw, -1);
                             let ovf = self.b.ins().band(is_min, is_neg1);
                             self.b
                                 .ins()
                                 .brif(ovf, merge_blk, &[min_v.into()], div_blk, &[]);
                             self.b.switch_to_block(div_blk);
-                            let q = self.b.ins().sdiv(a, b);
+                            let q = self.b.ins().sdiv(rn_raw, rm_raw);
                             self.b.ins().jump(merge_blk, &[q.into()]);
                         } else {
-                            let a32 = self.b.ins().ireduce(I32, a);
-                            let b32 = self.b.ins().ireduce(I32, b);
-                            let min32 = self.b.ins().iconst(I32, i32::MIN as i64);
-                            let neg1 = self.b.ins().iconst(I32, -1);
-                            let is_min = self.b.ins().icmp(IntCC::Equal, a32, min32);
-                            let is_neg1 = self.b.ins().icmp(IntCC::Equal, b32, neg1);
+                            let a32 = self.b.ins().ireduce(I32, rn_raw);
+                            let b32 = self.b.ins().ireduce(I32, rm_raw);
+                            let is_zero = self.b.ins().icmp_imm_s(IntCC::Equal, b32, 0);
+                            self.b.ins().brif(
+                                is_zero,
+                                merge_blk,
+                                &[zero.into()],
+                                check_ovf_blk,
+                                &[],
+                            );
+                            self.b.switch_to_block(check_ovf_blk);
+                            let is_min =
+                                self.b.ins().icmp_imm_s(IntCC::Equal, a32, i32::MIN as i64);
+                            let is_neg1 = self.b.ins().icmp_imm_s(IntCC::Equal, b32, -1);
                             let ovf = self.b.ins().band(is_min, is_neg1);
                             let min64 = self.b.ins().iconst(I64, (i32::MIN as u32) as i64);
                             self.b
@@ -4217,14 +3957,14 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     Binary::Shift(kind) => {
                         if wide {
                             match kind {
-                                Shift::Lsl => self.b.ins().ishl(a, b),
-                                Shift::Lsr => self.b.ins().ushr(a, b),
-                                Shift::Asr => self.b.ins().sshr(a, b),
-                                Shift::Ror => self.b.ins().rotr(a, b),
+                                Shift::Lsl => self.b.ins().ishl(rn_raw, rm_raw),
+                                Shift::Lsr => self.b.ins().ushr(rn_raw, rm_raw),
+                                Shift::Asr => self.b.ins().sshr(rn_raw, rm_raw),
+                                Shift::Ror => self.b.ins().rotr(rn_raw, rm_raw),
                             }
                         } else {
-                            let a32 = self.b.ins().ireduce(I32, a);
-                            let b32 = self.b.ins().ireduce(I32, b);
+                            let a32 = self.b.ins().ireduce(I32, rn_raw);
+                            let b32 = self.b.ins().ireduce(I32, rm_raw);
                             let r32 = match kind {
                                 Shift::Lsl => self.b.ins().ishl(a32, b32),
                                 Shift::Lsr => self.b.ins().ushr(a32, b32),
@@ -4240,67 +3980,62 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         self.emit_helper_call(
                             HelperSig::R4,
                             jit_crc as *const () as usize,
-                            &[a, rm_raw, bytes, cast],
+                            &[rn_raw, rm_raw, bytes, cast],
                         )
                     }
                 };
-                let res = self.trim(res, wide);
                 self.set_reg(rd, res);
             }
             Insn::Unary { wide, op, rd, rn } => {
                 let rn_raw = self.get_reg(rn);
-                let a = self.trim(rn_raw, wide);
                 let res = match (op, wide) {
-                    (Unary::Rbit, true) => self.b.ins().bitrev(a),
+                    (Unary::Rbit, true) => self.b.ins().bitrev(rn_raw),
                     (Unary::Rbit, false) => {
-                        let a32 = self.b.ins().ireduce(I32, a);
+                        let a32 = self.b.ins().ireduce(I32, rn_raw);
                         let r32 = self.b.ins().bitrev(a32);
                         self.b.ins().uextend(I64, r32)
                     }
                     (Unary::Rev16, _) => {
+                        let a = self.trim(rn_raw, wide);
                         let mask = self.b.ins().iconst(I64, 0x00ff_00ff_00ff_00ff_u64 as i64);
-                        let s8 = self.b.ins().iconst(I64, 8);
                         let lo = self.b.ins().band(a, mask);
-                        let hi_part = self.b.ins().ishl(lo, s8);
-                        let shifted = self.b.ins().ushr(a, s8);
+                        let hi_part = self.b.ins().ishl_imm_u(lo, 8);
+                        let shifted = self.b.ins().ushr_imm_u(a, 8);
                         let lo_part = self.b.ins().band(shifted, mask);
                         self.b.ins().bor(hi_part, lo_part)
                     }
                     (Unary::Rev32, _) => {
-                        let swapped = self.b.ins().bswap(a);
-                        let s32 = self.b.ins().iconst(I64, 32);
-                        self.b.ins().rotl(swapped, s32)
+                        let swapped = self.b.ins().bswap(rn_raw);
+                        let rot = self.b.ins().rotl_imm_u(swapped, 32);
+                        self.trim(rot, wide)
                     }
-                    (Unary::Rev, true) => self.b.ins().bswap(a),
+                    (Unary::Rev, true) => self.b.ins().bswap(rn_raw),
                     (Unary::Rev, false) => {
-                        let a32 = self.b.ins().ireduce(I32, a);
+                        let a32 = self.b.ins().ireduce(I32, rn_raw);
                         let r32 = self.b.ins().bswap(a32);
                         self.b.ins().uextend(I64, r32)
                     }
-                    (Unary::Clz, true) => self.b.ins().clz(a),
+                    (Unary::Clz, true) => self.b.ins().clz(rn_raw),
                     (Unary::Clz, false) => {
-                        let a32 = self.b.ins().ireduce(I32, a);
+                        let a32 = self.b.ins().ireduce(I32, rn_raw);
                         let r32 = self.b.ins().clz(a32);
                         self.b.ins().uextend(I64, r32)
                     }
                     (Unary::Cls, true) => {
-                        let one = self.b.ins().iconst(I64, 1);
-                        let shifted = self.b.ins().sshr(a, one);
-                        let x = self.b.ins().bxor(a, shifted);
+                        let shifted = self.b.ins().sshr_imm_u(rn_raw, 1);
+                        let x = self.b.ins().bxor(rn_raw, shifted);
                         let lz = self.b.ins().clz(x);
-                        self.b.ins().isub(lz, one)
+                        self.b.ins().iadd_imm_s(lz, -1)
                     }
                     (Unary::Cls, false) => {
-                        let a32 = self.b.ins().ireduce(I32, a);
-                        let one32 = self.b.ins().iconst(I32, 1);
-                        let shifted = self.b.ins().sshr(a32, one32);
+                        let a32 = self.b.ins().ireduce(I32, rn_raw);
+                        let shifted = self.b.ins().sshr_imm_u(a32, 1);
                         let x = self.b.ins().bxor(a32, shifted);
                         let lz = self.b.ins().clz(x);
-                        let r32 = self.b.ins().isub(lz, one32);
+                        let r32 = self.b.ins().iadd_imm_s(lz, -1);
                         self.b.ins().uextend(I64, r32)
                     }
                 };
-                let res = self.trim(res, wide);
                 self.set_reg(rd, res);
             }
             Insn::Branch { link, offset } => {
@@ -4315,8 +4050,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     let target_pc = if delta == 0 {
                         self.entry_pc
                     } else {
-                        let d = self.b.ins().iconst(I64, delta);
-                        self.b.ins().iadd(self.entry_pc, d)
+                        self.b.ins().iadd_imm_s(self.entry_pc, delta)
                     };
                     let code = if let Some(t_idx) = target_idx
                         && is_lifted(insns[t_idx], self.flags)
@@ -5363,15 +5097,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                     self.b.switch_to_block(miss_blk);
                     let slot = self.out_slot();
                     let out_ptr = self.b.ins().stack_addr(I64, slot, 0);
-                    let op_code: i64 = match op {
-                        AtomicOp::Add => 0,
-                        AtomicOp::Clr => 1,
-                        AtomicOp::Eor => 2,
-                        AtomicOp::Set => 3,
-                        AtomicOp::Swp => 8,
-                        _ => unreachable!(),
-                    };
-                    let packed = (size as i64) | (op_code << 8);
+                    let packed = (size as i64) | ((atomic_op_code(op) as i64) << 8);
                     let packed_v = self.b.ins().iconst(I64, packed);
                     let status = self.emit_helper_call(
                         HelperSig::R6,
@@ -5388,18 +5114,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 } else {
                     let slot = self.out_slot();
                     let out_ptr = self.b.ins().stack_addr(I64, slot, 0);
-                    let op_code: i64 = match op {
-                        AtomicOp::Add => 0,
-                        AtomicOp::Clr => 1,
-                        AtomicOp::Eor => 2,
-                        AtomicOp::Set => 3,
-                        AtomicOp::Smax => 4,
-                        AtomicOp::Smin => 5,
-                        AtomicOp::Umax => 6,
-                        AtomicOp::Umin => 7,
-                        AtomicOp::Swp => 8,
-                    };
-                    let packed = (size as i64) | (op_code << 8);
+                    let packed = (size as i64) | ((atomic_op_code(op) as i64) << 8);
                     let packed_v = self.b.ins().iconst(I64, packed);
                     let status = self.emit_helper_call(
                         HelperSig::R6,
@@ -5526,9 +5241,8 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             } => {
                 self.lift_fp_csel(double, rd, rn, rm, cond);
             }
-            Insn::Simd(word) => {
-                let op = simd_lift::decode_lifted(word)
-                    .expect("non-lifted SIMD instruction reached lifter");
+            Insn::Simd(_) => {
+                let op = self.lookup_simd_op(pos.idx);
                 self.lift_simd(op, pos);
             }
             Insn::Hint(1 | 2) => {
@@ -5539,242 +5253,6 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         }
         false
     }
-}
-
-/// Maximum consecutive same-base memory instructions fused under one TLB probe.
-const MAX_MEM_RUN: usize = 8;
-
-#[derive(Clone, Copy)]
-enum MemRunOp {
-    Load {
-        size: u8,
-        data: Data,
-        rt: u8,
-    },
-    LoadPair {
-        size: u8,
-        data: Data,
-        rt: u8,
-        rt2: u8,
-    },
-    Store {
-        size: u8,
-        vector: bool,
-        rt: u8,
-    },
-    StorePair {
-        size: u8,
-        vector: bool,
-        rt: u8,
-        rt2: u8,
-    },
-}
-
-#[derive(Clone, Copy)]
-struct MemRunItem {
-    op: MemRunOp,
-    /// Byte offset relative to `eff_base` (post-`Pre` base if `pre_off.is_some()`).
-    off: i64,
-}
-
-struct MemRun {
-    is_write: bool,
-    rn: u8,
-    pre_off: Option<i64>,
-    post_off: Option<i64>,
-    min_off: i64,
-    span: i64,
-    items: [MemRunItem; MAX_MEM_RUN],
-    len: usize,
-}
-
-/// Decodes an immediate-offset `Load`/`LoadPair`/`Store`/`StorePair` eligible
-/// for memory-run TLB fusion into `(is_write, rn, index, offset, width, op)`.
-#[inline]
-fn decode_mem_run_insn(insn: Insn) -> Option<(bool, u8, Index, i64, i64, MemRunOp)> {
-    match insn {
-        Insn::Load {
-            size,
-            data,
-            rt,
-            rn,
-            address: Address::Immediate { offset, index },
-            unprivileged: false,
-        } => Some((
-            false,
-            rn,
-            index,
-            offset as i64,
-            1i64 << size,
-            MemRunOp::Load { size, data, rt },
-        )),
-        Insn::LoadPair {
-            size,
-            data,
-            rt,
-            rt2,
-            rn,
-            offset,
-            index,
-        } => Some((
-            false,
-            rn,
-            index,
-            offset as i64,
-            2i64 << size,
-            MemRunOp::LoadPair {
-                size,
-                data,
-                rt,
-                rt2,
-            },
-        )),
-        Insn::Store {
-            size,
-            vector,
-            rt,
-            rn,
-            address: Address::Immediate { offset, index },
-            unprivileged: false,
-        } => Some((
-            true,
-            rn,
-            index,
-            offset as i64,
-            1i64 << size,
-            MemRunOp::Store { size, vector, rt },
-        )),
-        Insn::StorePair {
-            size,
-            vector,
-            rt,
-            rt2,
-            rn,
-            offset,
-            index,
-        } => Some((
-            true,
-            rn,
-            index,
-            offset as i64,
-            2i64 << size,
-            MemRunOp::StorePair {
-                size,
-                vector,
-                rt,
-                rt2,
-            },
-        )),
-        _ => None,
-    }
-}
-
-#[inline]
-fn mem_op_touches_scalar_reg(op: MemRunOp, reg: u8) -> bool {
-    if reg >= 31 {
-        return false;
-    }
-    match op {
-        MemRunOp::Load { data, rt, .. } => data != Data::Vector && rt == reg,
-        MemRunOp::LoadPair { data, rt, rt2, .. } => {
-            data != Data::Vector && (rt == reg || rt2 == reg)
-        }
-        MemRunOp::Store { vector, rt, .. } => !vector && rt == reg,
-        MemRunOp::StorePair {
-            vector, rt, rt2, ..
-        } => !vector && (rt == reg || rt2 == reg),
-    }
-}
-
-/// Detects a run of 2..=`MAX_MEM_RUN` consecutive same-base, same-direction
-/// memory accesses within `[idx .. blk_end)` whose combined byte span fits on
-/// a single 4 KiB page (`span <= 4096`), amortizing software TLB probes across
-/// stack prologues/epilogues and struct copies while preserving exact fault,
-/// writeback, SP-alignment, and MMIO semantics on the cold miss path.
-fn detect_mem_run(insns: &[Insn; 1024], idx: usize, blk_end: usize, flags: u8) -> Option<MemRun> {
-    if idx + 1 >= blk_end {
-        return None;
-    }
-    let (is_write, rn, idx0, off0, w0, op0) = decode_mem_run_insn(insns[idx])?;
-    let (pre_off, item0_off) = match idx0 {
-        Index::Offset => (None, off0),
-        Index::Pre => {
-            // Preserve SP 16-byte alignment across subsequent accesses when SP alignment is active.
-            if rn == 31 && (flags & FLAG_SP_ALIGN) != 0 && (off0 & 15) != 0 {
-                return None;
-            }
-            // Avoid aliasing a pre-indexed non-SP base register with the stored value itself.
-            if is_write && mem_op_touches_scalar_reg(op0, rn) {
-                return None;
-            }
-            (Some(off0), 0)
-        }
-        Index::Post => return None,
-    };
-    // A load overwriting the base register terminates the run immediately (len == 1).
-    if !is_write && mem_op_touches_scalar_reg(op0, rn) {
-        return None;
-    }
-
-    let mut items = [MemRunItem {
-        op: op0,
-        off: item0_off,
-    }; MAX_MEM_RUN];
-    let mut len = 1usize;
-    let mut min_off = item0_off;
-    let mut max_end = item0_off + w0 - 1;
-    let mut post_off = None;
-
-    let max_k = (blk_end - idx).min(MAX_MEM_RUN);
-    for k in 1..max_k {
-        let Some((wk, rnk, idxk, offk, widthk, opk)) = decode_mem_run_insn(insns[idx + k]) else {
-            break;
-        };
-        if wk != is_write || rnk != rn {
-            break;
-        }
-        let (item_off, is_post) = match idxk {
-            Index::Offset => (offk, false),
-            Index::Post => (0, true),
-            Index::Pre => break,
-        };
-        if is_write && pre_off.is_some() && mem_op_touches_scalar_reg(opk, rn) {
-            break;
-        }
-        let new_min = min_off.min(item_off);
-        let new_max_end = max_end.max(item_off + widthk - 1);
-        if new_max_end - new_min + 1 > 4096 {
-            break;
-        }
-        items[len] = MemRunItem {
-            op: opk,
-            off: item_off,
-        };
-        len += 1;
-        min_off = new_min;
-        max_end = new_max_end;
-        if is_post {
-            post_off = Some(offk);
-            break;
-        }
-        if !is_write && mem_op_touches_scalar_reg(opk, rn) {
-            break;
-        }
-    }
-
-    if len < 2 {
-        return None;
-    }
-    Some(MemRun {
-        is_write,
-        rn,
-        pre_off,
-        post_off,
-        min_off,
-        span: max_end - min_off + 1,
-        items,
-        len,
-    })
 }
 
 /// Recognizes adjacent canonical ARMv8 AES round pairs inside the same basic
@@ -5837,14 +5315,11 @@ impl Compiler {
     ) -> Option<&[u8]> {
         let region = discover_region(insns, start_idx, flags)?;
 
-        // Scan registers read and written across the entire discovered region.
-        let mut read = RegMask::EMPTY;
-        let mut written = RegMask::EMPTY;
-        for blk in region.as_slice() {
-            for &insn in &insns[blk.start..blk.end] {
-                scan_regs(insn, &mut read, &mut written);
-            }
-        }
+        // Scan registers, user-TLB usage, FP context usage, and cache decoded
+        // AdvSIMD operations in one single pass over the discovered region.
+        let scan = scan_region(insns, region.as_slice(), flags, &mut self.simd_ops);
+        let read = scan.read;
+        let written = scan.written;
         let used_gpr = read.gpr | written.gpr;
         let used_vec = read.vec | written.vec;
         let used_sp = read.sp || written.sp;
@@ -5925,51 +5400,13 @@ impl Compiler {
             let cd_init = b.ins().load(I32, mem, cpu_ptr, OFF_COUNTDOWN);
             b.def_var(countdown_var, cd_init);
 
-            let (mut has_rd, mut has_wr, mut has_fp_no_ixc, mut has_fp_ixc) =
-                (false, false, false, false);
-            let check_user_tlb = flags & FLAG_USER != 0;
-            let check_fp = flags & FLAG_FP_ENABLED != 0;
-            if check_user_tlb || check_fp {
-                for blk in region.as_slice() {
-                    for &insn in &insns[blk.start..blk.end] {
-                        if check_user_tlb {
-                            match insn {
-                                Insn::Load { .. } | Insn::LoadPair { .. } => has_rd = true,
-                                Insn::Store { .. } | Insn::StorePair { .. } => has_wr = true,
-                                Insn::Simd(w) if w & 0xbe00_0000 == 0x0c00_0000 => {
-                                    if (w >> 22) & 1 != 0 {
-                                        has_rd = true;
-                                    } else {
-                                        has_wr = true;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        if check_fp {
-                            match insn {
-                                Insn::FpCompare { .. } => has_fp_no_ixc = true,
-                                Insn::FpConvert { from, to, .. } if from != 3 && to == 3 => {
-                                    has_fp_no_ixc = true;
-                                }
-                                Insn::FpUnary {
-                                    op: FpUnary::Sqrt, ..
-                                }
-                                | Insn::FpBinary { .. }
-                                | Insn::FpMulAdd { .. }
-                                | Insn::FpConvert { .. }
-                                | Insn::FpToInt { .. } => has_fp_ixc = true,
-                                // 32-bit int -> f64 is always exact and never queries fp_ctx_ok.
-                                Insn::IntToFp { wide, double, .. } if wide || !double => {
-                                    has_fp_ixc = true;
-                                }
-                                Insn::Simd(w) if simd_lift::uses_fp_ctx(w) => has_fp_ixc = true,
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
+            let RegionScan {
+                has_rd,
+                has_wr,
+                has_fp_no_ixc,
+                has_fp_ixc,
+                ..
+            } = scan;
             let user_tlb_mask =
                 (has_rd || has_wr).then(|| b.ins().load(I64, mem, cpu_ptr, OFF_TLB_MASKS));
             let user_tlb_rd =
@@ -6053,6 +5490,9 @@ impl Compiler {
                 user_tlb_wr,
                 fpcr_ok_var,
                 fp_ctx_ixc_var,
+                vconsts: [None; 8],
+                n_vconsts: 0,
+                simd_ops: &self.simd_ops,
                 exit_blk,
                 sig_tail,
                 helper_cc,
@@ -6065,7 +5505,6 @@ impl Compiler {
                 shadow: self.shadow,
                 needs_host: false,
                 enable_linking: link_tramp != 0,
-                _marker: std::marker::PhantomData,
             };
 
             for (i, blk) in region.as_slice().iter().enumerate() {
@@ -6110,21 +5549,18 @@ impl Compiler {
                             }
                             ConstAdrFusion::AdrAdd { rd, page, add } => {
                                 let res = if page {
-                                    let page_mask = env.b.ins().iconst(I64, !4095i64);
-                                    let base_page = env.b.ins().band(env.entry_pc, page_mask);
+                                    let base_page = env.b.ins().band_imm_u(env.entry_pc, !4095i64);
                                     if add == 0 {
                                         base_page
                                     } else {
-                                        let c = env.b.ins().iconst(I64, add);
-                                        env.b.ins().iadd(base_page, c)
+                                        env.b.ins().iadd_imm_s(base_page, add)
                                     }
                                 } else {
                                     let delta = ((idx as i64) - (env.start_idx as i64)) * 4 + add;
                                     if delta == 0 {
                                         env.entry_pc
                                     } else {
-                                        let c = env.b.ins().iconst(I64, delta);
-                                        env.b.ins().iadd(env.entry_pc, c)
+                                        env.b.ins().iadd_imm_s(env.entry_pc, delta)
                                     }
                                 };
                                 env.set_reg(rd, res);
@@ -6137,7 +5573,7 @@ impl Compiler {
                         idx,
                         retired_before: (idx - blk.start) as i64,
                     };
-                    if let Some(run) = detect_mem_run(insns, idx, blk.end, flags) {
+                    if let Some(run) = detect_mem_run(insns, idx, blk.end, flags, true, true) {
                         env.emit_mem_run(&run, pos);
                         if run.is_write {
                             env.store_buf_clean = false;
@@ -6148,21 +5584,7 @@ impl Compiler {
                     let insn = insns[idx];
                     let terminated_here =
                         env.lift_insn(insn, pos, block_insns, &clif_blocks, insns);
-                    match insn {
-                        Insn::Barrier(BarrierKind::DmbFull | BarrierKind::Dsb)
-                        | Insn::StoreExclusive {
-                            pair: false,
-                            exclusive: false,
-                            ..
-                        } => {}
-                        Insn::Cas { .. } | Insn::Atomic { .. } => {
-                            env.store_buf_clean = true;
-                        }
-                        _ if !insn_preserves_clean_store_buf(insn) => {
-                            env.store_buf_clean = false;
-                        }
-                        _ => {}
-                    }
+                    update_store_buf_clean(&mut env.store_buf_clean, insn);
                     if terminated_here {
                         terminated = true;
                         break;
@@ -6197,7 +5619,7 @@ impl Compiler {
                 let a = env.b.use_var(a_var);
                 let b = env.b.use_var(b_var);
                 env.emit_helper_void(
-                    HelperSig::V3,
+                    HelperSig::V4,
                     jit_lazy_nzcv as *const () as usize,
                     &[env.cpu_ptr, tag64, a, b],
                 );
