@@ -6,9 +6,10 @@
 //! the previous sample to the current exception level and, at EL1, to the
 //! current address. Slow instructions therefore weigh what they cost.
 
-use super::TIMER_HZ;
+use super::{TIMER_HZ, decode, kvm, simd};
+use crate::board::Board;
 use std::collections::HashMap;
-use std::fmt::Write as _;
+use std::fmt::{Debug, Write as _};
 use std::io::Write;
 
 /// Seconds between profiles.
@@ -147,6 +148,194 @@ impl Stats {
         self.levels = [0; 2];
         text.push('\n');
         text
+    }
+}
+
+/// Cold telemetry and profiling state kept off the hot CPU cache lines.
+/// Allocated only when `A64BOX_STATS` is configured (`Cpu::diag` is `None` in
+/// production runs and on secondary vCPUs).
+pub(super) struct Diagnostics {
+    /// Where to append one line of counters each second.
+    pub(super) stats: Stats,
+    /// Exceptions taken, by ESR class; class 64 counts interrupts.
+    pub(super) taken: [u64; 65],
+    pub(super) waits: u64,
+    pub(super) jit_execs: u64,
+    pub(super) jit_l1_misses: u64,
+    pub(super) jit_fallbacks: u64,
+    pub(super) t0_steps: u64,
+    /// Fallback histogram: [vec_ldst, fp, simd, excl, lse, barrier, sys, msr, svc_hvc_eret, wfi, hint, other].
+    fb_kinds: [u64; 12],
+}
+
+impl Diagnostics {
+    pub(super) fn new(stats: Stats) -> Self {
+        Self {
+            stats,
+            taken: [0; 65],
+            waits: 0,
+            jit_execs: 0,
+            jit_l1_misses: 0,
+            jit_fallbacks: 0,
+            t0_steps: 0,
+            fb_kinds: [0; 12],
+        }
+    }
+
+    /// Formats the counter line for `A64BOX_STATS`.
+    #[cold]
+    pub(super) fn format_counters(
+        &self,
+        instructions: u64,
+        tlb_counts: &impl Debug,
+        kvm: Option<&kvm::Vcpu>,
+        board: &Board,
+    ) -> String {
+        let (jit_n, jit_ms, jit_kb) = board.jit.stats();
+        let fb = &self.fb_kinds;
+        let mut counters = String::with_capacity(384);
+        let _ = write!(
+            counters,
+            "insns={} waits={} irqs={} jit={jit_n}({jit_ms}ms,{jit_kb}KiB) jex={} jl1m={} jfb={} t0={} fb=[vld={},fp={},simd={},excl={},lse={},bar={},sys={},msr={},exc={},wfi={},hnt={},oth={}] {:?}",
+            instructions,
+            self.waits,
+            self.taken[64],
+            self.jit_execs,
+            self.jit_l1_misses,
+            self.jit_fallbacks,
+            self.t0_steps,
+            fb[0],
+            fb[1],
+            fb[2],
+            fb[3],
+            fb[4],
+            fb[5],
+            fb[6],
+            fb[7],
+            fb[8],
+            fb[9],
+            fb[10],
+            fb[11],
+            tlb_counts,
+        );
+        for (class, &count) in self.taken[..64].iter().enumerate() {
+            if count != 0 {
+                let _ = write!(counters, " ec{class:02x}={count}");
+            }
+        }
+        if let Some(kvm) = kvm {
+            counters.push_str(&kvm.counters());
+        }
+        counters
+    }
+
+    #[cold]
+    pub(super) fn record_fallback_kind(&mut self, insn: decode::Insn) {
+        let idx = match insn {
+            decode::Insn::Load { .. }
+            | decode::Insn::Store { .. }
+            | decode::Insn::LoadPair { .. }
+            | decode::Insn::StorePair { .. } => 0,
+            decode::Insn::FpUnary { op, double, .. } => {
+                let tag = match (op, double) {
+                    (decode::FpUnary::Mov, false) => "fp:fmov.s",
+                    (decode::FpUnary::Mov, true) => "fp:fmov.d",
+                    (decode::FpUnary::Abs, false) => "fp:fabs.s",
+                    (decode::FpUnary::Abs, true) => "fp:fabs.d",
+                    (decode::FpUnary::Neg, false) => "fp:fneg.s",
+                    (decode::FpUnary::Neg, true) => "fp:fneg.d",
+                    (decode::FpUnary::Sqrt, false) => "fp:fsqrt.s",
+                    (decode::FpUnary::Sqrt, true) => "fp:fsqrt.d",
+                    (_, false) => "fp:frint.s",
+                    (_, true) => "fp:frint.d",
+                };
+                self.stats.record_fb_op(tag, 0);
+                1
+            }
+            decode::Insn::FpBinary { op, double, .. } => {
+                let tag = match (op, double) {
+                    (decode::FpBinary::Add, false) => "fp:fadd.s",
+                    (decode::FpBinary::Add, true) => "fp:fadd.d",
+                    (decode::FpBinary::Sub, false) => "fp:fsub.s",
+                    (decode::FpBinary::Sub, true) => "fp:fsub.d",
+                    (decode::FpBinary::Mul, false) => "fp:fmul.s",
+                    (decode::FpBinary::Mul, true) => "fp:fmul.d",
+                    (decode::FpBinary::NegMul, false) => "fp:fnmul.s",
+                    (decode::FpBinary::NegMul, true) => "fp:fnmul.d",
+                    (decode::FpBinary::Div, false) => "fp:fdiv.s",
+                    (decode::FpBinary::Div, true) => "fp:fdiv.d",
+                    (decode::FpBinary::Max, _) => "fp:fmax",
+                    (decode::FpBinary::Min, _) => "fp:fmin",
+                    (decode::FpBinary::MaxNum, _) => "fp:fmaxnm",
+                    (decode::FpBinary::MinNum, _) => "fp:fminnm",
+                };
+                self.stats.record_fb_op(tag, 0);
+                1
+            }
+            decode::Insn::FpMulAdd { double, .. } => {
+                self.stats
+                    .record_fb_op(if double { "fp:fmadd.d" } else { "fp:fmadd.s" }, 0);
+                1
+            }
+            decode::Insn::FpCompare { double, .. } => {
+                self.stats
+                    .record_fb_op(if double { "fp:fcmp.d" } else { "fp:fcmp.s" }, 0);
+                1
+            }
+            decode::Insn::FpCondCompare { .. } => {
+                self.stats.record_fb_op("fp:fccmp", 0);
+                1
+            }
+            decode::Insn::FpCondSelect { .. } => {
+                self.stats.record_fb_op("fp:fcsel", 0);
+                1
+            }
+            decode::Insn::FpImm { .. } => {
+                self.stats.record_fb_op("fp:fmov.imm", 0);
+                1
+            }
+            decode::Insn::FpConvert { .. } => {
+                self.stats.record_fb_op("fp:fcvt", 0);
+                1
+            }
+            decode::Insn::FpToInt { .. } => {
+                self.stats.record_fb_op("fp:fcvti", 0);
+                1
+            }
+            decode::Insn::IntToFp { .. } => {
+                self.stats.record_fb_op("fp:icvtf", 0);
+                1
+            }
+            decode::Insn::FpMoveGeneral { .. } => {
+                self.stats.record_fb_op("fp:fmov.gpr", 0);
+                1
+            }
+            decode::Insn::Simd(word) => {
+                let (tag, masked) = simd::classify(word);
+                self.stats.record_fb_op(tag, masked);
+                2
+            }
+            decode::Insn::LoadExclusive { .. }
+            | decode::Insn::StoreExclusive { .. }
+            | decode::Insn::Clrex => 3,
+            decode::Insn::Cas { .. } | decode::Insn::Atomic { .. } => 4,
+            decode::Insn::Barrier(_) => 5,
+            decode::Insn::System { key, read, .. } => {
+                self.stats
+                    .record_fb_op(if read { "sys:mrs" } else { "sys:msr" }, key as u32);
+                6
+            }
+            decode::Insn::MsrImm { .. } => 7,
+            decode::Insn::Svc(_)
+            | decode::Insn::Hvc(_)
+            | decode::Insn::Smc(_)
+            | decode::Insn::Brk(_)
+            | decode::Insn::Eret => 8,
+            decode::Insn::Wfi => 9,
+            decode::Insn::Hint(_) => 10,
+            _ => 11,
+        };
+        self.fb_kinds[idx] += 1;
     }
 }
 

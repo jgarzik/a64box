@@ -491,22 +491,18 @@ impl Cpu {
             CSSELR_EL1 => self.sys.csselr = value,
             SCTLR_EL1 => {
                 self.regime.sctlr = value;
-                self.tlb.flush();
-                board.set_low_has_global(self.vcpu_index(), false);
-                self.invalidate_fetch();
+                self.flush_tlb_all(board);
             }
             ACTLR_EL1 => self.sys.actlr = value,
             CPACR_EL1 => self.sys.cpacr = value & 3 << 20,
             TTBR0_EL1 | TTBR1_EL1 => self.write_ttbr(board, (k & 1) as usize, value),
             TCR_EL1 => {
                 self.regime.tcr = value;
-                self.tlb.flush();
-                board.set_low_has_global(self.vcpu_index(), false);
+                self.flush_tlb_all(board);
                 let asid = self.regime.asid();
                 let _ = self.tlb.switch(asid);
                 board.set_active_asid(self.vcpu_index(), asid);
                 self.sync_tlb(board);
-                self.invalidate_fetch();
                 self.jit.l1.set_asid_slot(self.tlb.current_set());
             }
             SPSR_EL1 => self.sys.spsr = value,
@@ -693,9 +689,7 @@ impl Cpu {
                 };
             }
             (0, 8, 3 | 7, 0) => {
-                self.tlb.flush();
-                board.set_low_has_global(self.vcpu_index(), false);
-                self.invalidate_fetch();
+                self.flush_tlb_all(board);
                 if crm == 3 {
                     self.queue_tlb_shootdown(board, TlbOp::All);
                 }
