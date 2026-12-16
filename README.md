@@ -9,7 +9,7 @@ x86-64-v3 instruction, CPU feature, and Linux kernel facility directly:
 
 - Cranelift-based x86-64 JIT with native NEON/FP/Crypto lowering and a
   reference interpreter oracle.
-- Optional experimental x86 KVM shadow page tables for translated memory
+- Optional x86 KVM shadow page tables for translated memory
   loops, with the software MMU retained as the default.
 - Guest SMP (1–64 vCPUs, GICv2 or GICv3) with precise exceptions, architectural memory
   ordering, and `cortex-a57` / `neoverse-n1` CPU profiles.

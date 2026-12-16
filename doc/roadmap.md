@@ -20,9 +20,9 @@ methodology live in [benchmark.md](benchmark.md).
 
 - **AdvSIMD / FP tail.** Lift remaining AdvSIMD/FP edge-case forms only when
   `fb_top` profiling identifies hot workloads.
-- **KVM shadow acceleration.** Expand experimental `-accel kvm` beyond
-  single-page memory loops only where measured workload coverage and VM
-  transition cost justify it.
+- **KVM shadow acceleration.** Expand `-accel kvm` beyond single-page memory
+  loops only where measured workload coverage and VM transition cost justify
+  it.
 
 ## Production hardening
 

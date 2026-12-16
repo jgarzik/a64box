@@ -35,7 +35,7 @@ armemu -kernel Image [-initrd initrd] [-append CMDLINE] | -bios FILE
 | `-cpu MODEL` | `cortex-a57` (default, ARMv8.0) or `neoverse-n1` (adds LSE atomics, `FEAT_PAN`, and ARMv8.0 Crypto `AES`/`PMULL`/`SHA1`/`SHA256`). |
 | `-smp SPEC` | Number of vCPUs, 1–64 (`4`, `cpus=4`, `4,cores=4,threads=1,sockets=1`). Default 1. |
 | `-accel tcg[,thread=multi]` | Default armemu JIT and software MMU. |
-| `-accel kvm`, `-enable-kvm` | Experimental hardware-assisted address translation. |
+| `-accel kvm`, `-enable-kvm` | Hardware-assisted address translation. See [KVM acceleration](#kvm-acceleration). |
 | `-M`/`-machine virt[,gic-version=...][,accel=...]` | Virt board (accepts versioned `virt-*` aliases). GICv2 serves up to 8 vCPUs and is the default there. GICv3 (`3` or `max`) serves up to 64 and is the default above 8. |
 | `-nographic`, `-nodefaults`, `-display none`, `-serial stdio\|mon:stdio`, `-monitor none` | Accepted for drop-in QEMU headless console compatibility. |
 | `-no-reboot` | Exit cleanly on PSCI `SYSTEM_RESET` instead of rebooting in place. |
@@ -48,7 +48,7 @@ armemu -kernel Image [-initrd initrd] [-append CMDLINE] | -bios FILE
 Option names match `qemu-system-aarch64`. Any other option or value is an
 error; armemu never ignores an argument.
 
-## Experimental KVM acceleration
+## KVM acceleration
 
 On x86-64 Linux, KVM runs translated x86 code for selected single-page
 memory loops. Both profiles and all vCPU counts retain the

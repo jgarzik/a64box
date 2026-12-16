@@ -13,7 +13,7 @@ the [user guide](user-guide.md).
 - Rust 1.96 or newer (2024 edition).
 - The default accelerator needs no privileges or KVM. TAP networking
   requires a pre-configured TAP device.
-- Experimental `-accel kvm` requires an x86 KVM host with virtualization
+- `-accel kvm` requires an x86 KVM host with virtualization
   enabled and read/write access to `/dev/kvm`. Use the distribution's KVM
   group permissions. Each vCPU reserves another 8 MiB for the monitor,
   code, stack and shadow page tables, plus host-side cache metadata.

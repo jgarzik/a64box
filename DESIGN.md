@@ -42,7 +42,7 @@ layer what exists and what it is designed to become.
          +--------------+---------------+
                         |
   guest memory: software TLB [exists]
-                KVM shadow tables [experimental], fastmem [planned]
+                KVM shadow tables [optional], fastmem [planned]
                         |
   board: GICv2/GICv3, timers, PL011, PL031, PSCI, VirtIO-MMIO, PCI Express
          (blk raw/qcow2 via io_uring, net user/tap, rng), firmware flash [exists]
