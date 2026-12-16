@@ -369,6 +369,13 @@ impl UserNet {
         self.rx_queue.pop_front()
     }
 
+    /// Returns undelivered RX frames back to the front of the queue in original order.
+    pub fn requeue_rx(&mut self, frames: impl DoubleEndedIterator<Item = RxFrame>) {
+        for frame in frames.rev() {
+            self.rx_queue.push_front(frame);
+        }
+    }
+
     /// Polls host sockets/listeners and returns the next Ethernet frame for the guest.
     #[cfg(test)]
     pub fn recv_frame(&mut self, out: &mut [u8]) -> Option<usize> {

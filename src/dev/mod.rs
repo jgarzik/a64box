@@ -9,6 +9,7 @@ pub mod pl011;
 pub mod pl031;
 pub mod qcow2;
 pub mod virtio;
+pub mod virtio_blk;
 pub mod virtio_net;
 pub mod virtio_pci;
 pub mod virtio_rng;
