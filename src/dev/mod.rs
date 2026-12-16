@@ -3,19 +3,22 @@
 pub mod gic;
 pub mod net_tap;
 pub mod net_user;
+pub mod pci;
+pub mod pflash;
 pub mod pl011;
 pub mod pl031;
 pub mod qcow2;
 pub mod virtio;
 pub mod virtio_net;
+pub mod virtio_pci;
 pub mod virtio_rng;
 
 use crate::ram::Ram;
-use virtio::VirtioBlock;
+use virtio::{Interrupts, VirtioBlock};
 use virtio_net::VirtioNet;
 use virtio_rng::VirtioRng;
 
-/// One VirtIO-MMIO device attached to a board transport slot.
+/// One VirtIO device, on either transport.
 pub enum VirtioDev {
     Block(VirtioBlock),
     Net(VirtioNet),
@@ -29,6 +32,49 @@ impl VirtioDev {
             Self::Block(dev) => dev.interrupt(),
             Self::Net(dev) => dev.interrupt(),
             Self::Rng(dev) => dev.interrupt(),
+        }
+    }
+
+    pub fn interrupts_mut(&mut self) -> &mut Interrupts {
+        match self {
+            Self::Block(dev) => &mut dev.mmio.interrupts,
+            Self::Net(dev) => &mut dev.mmio.interrupts,
+            Self::Rng(dev) => &mut dev.mmio.interrupts,
+        }
+    }
+
+    /// The VirtIO device type.
+    pub fn device_id(&self) -> u32 {
+        match self {
+            Self::Block(dev) => dev.mmio.device_id,
+            Self::Net(dev) => dev.mmio.device_id,
+            Self::Rng(dev) => dev.mmio.device_id,
+        }
+    }
+
+    pub fn queue_count(&self) -> usize {
+        match self {
+            Self::Block(dev) => dev.mmio.queues.len(),
+            Self::Net(dev) => dev.mmio.queues.len(),
+            Self::Rng(dev) => dev.mmio.queues.len(),
+        }
+    }
+
+    /// The PCI class code that QEMU gives this device.
+    pub fn pci_class(&self) -> u32 {
+        match self {
+            Self::Block(_) => 0x01_00_00,
+            Self::Net(_) => 0x02_00_00,
+            Self::Rng(_) => 0x00_ff_00,
+        }
+    }
+
+    /// Reads a register for the PCI transport. See [`virtio::VirtioMmio::read_back`].
+    pub fn read_back(&self, offset: u64) -> u32 {
+        match self {
+            Self::Block(dev) => dev.mmio.read_back(offset, dev.features()),
+            Self::Net(dev) => dev.mmio.read_back(offset, dev.features()),
+            Self::Rng(dev) => dev.mmio.read_back(offset, dev.features()),
         }
     }
 

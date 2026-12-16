@@ -11,10 +11,12 @@ x86-64-v3 instruction, CPU feature, and Linux kernel facility directly:
   reference interpreter oracle.
 - Optional experimental x86 KVM shadow page tables for translated memory
   loops, with the software MMU retained as the default.
-- Guest SMP (1–8 vCPUs) with precise exceptions, architectural memory
+- Guest SMP (1–64 vCPUs, GICv2 or GICv3) with precise exceptions, architectural memory
   ordering, and `cortex-a57` / `neoverse-n1` CPU profiles.
 - Modern VirtIO block (`raw` and R/W `qcow2`), network (rootless `user` NAT
   and `tap`), and RNG devices backed by Linux `io_uring`.
+- Boots a kernel directly, or an unmodified cloud image through UEFI firmware.
+- Debugging of guest kernels with GDB (`-s`, `-S`).
 - Drop-in QEMU `virt` command-line compatibility.
 
 The yardstick is an unmodified Ubuntu AArch64 server running PostgreSQL
@@ -38,7 +40,7 @@ under mixed load for months.
 ## Quick start
 
 Install Rust 1.96 or newer (or download a verified tarball from GitHub
-Releases), then build and boot an uncompressed arm64 `Image` with an
+Releases), then build and boot an arm64 `Image` with an
 initramfs:
 
 ```bash

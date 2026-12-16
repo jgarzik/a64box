@@ -9,6 +9,7 @@ use super::decode::{
 };
 use super::{Cpu, Fault, fp, simd};
 use crate::board::Board;
+use crate::dev::gic::cpu_at;
 
 const N: u8 = 8;
 const Z: u8 = 4;
@@ -202,6 +203,13 @@ unsafe fn crc32c_hw(value: u32, data: u64, bytes: u32) -> u32 {
     }
 }
 
+/// The CRC-32 (IEEE 802.3) that gzip trailers use.
+pub fn crc32(data: &[u8]) -> u32 {
+    !data
+        .iter()
+        .fold(!0, |value, &byte| crc_sw(value, byte as u64, 1, false))
+}
+
 fn crc_sw(mut value: u32, data: u64, bytes: u32, castagnoli: bool) -> u32 {
     let table = if castagnoli {
         &CRC32C_TABLE
@@ -284,7 +292,7 @@ impl Cpu {
                 let target = mask(self.x[1]);
                 let entry = mask(self.x[2]);
                 let context = mask(self.x[3]);
-                if let Ok(id) = usize::try_from(target) {
+                if let Some(id) = cpu_at(target) {
                     match board.cpu_on(id, entry, context) {
                         Ok(()) => PSCI_SUCCESS,
                         Err(true) => PSCI_ALREADY_ON,
@@ -300,10 +308,7 @@ impl Cpu {
                 } else {
                     self.x[1]
                 };
-                match usize::try_from(target)
-                    .ok()
-                    .and_then(|id| board.cpu_is_on(id))
-                {
+                match cpu_at(target).and_then(|id| board.cpu_is_on(id)) {
                     Some(true) => 0,  // ON
                     Some(false) => 1, // OFF
                     None => PSCI_INVALID_PARAMETERS,
@@ -1019,6 +1024,7 @@ impl Cpu {
             }
             Insn::Simd(word) => simd::execute(self, board, word)?,
             Insn::Undefined => return Err(Fault::Undefined),
+            Insn::Trap => return self.execute_trapped(board),
         }
         self.pc = next;
         Ok(())

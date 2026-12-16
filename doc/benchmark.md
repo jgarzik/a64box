@@ -34,7 +34,7 @@ taskset -c 2 tools/bench target/ubuntu --runs 6 \
 
 Each run starts a fresh process with an empty translation cache and a warm
 host file cache. Engines alternate order between rounds. Pass `--smp N`
-(1–8) to benchmark parallel workloads across vCPUs, `--cpu cortex-a57` or
+(1–64) to benchmark parallel workloads across vCPUs, `--cpu cortex-a57` or
 `--cpu neoverse-n1` to compare profiles, `--only qemu` or `--only armemu`
 to measure one engine, and `--armemu PATH` to select a binary.
 

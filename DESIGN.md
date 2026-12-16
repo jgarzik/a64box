@@ -10,13 +10,14 @@ layer what exists and what it is designed to become.
 - **One host.** x86-64-v3 Linux (AVX, AVX2, BMI1/2, F16C, FMA, LZCNT, MOVBE,
   POPCNT, SSE4.2, CMPXCHG16B) is the baseline host, permanently. The build
   enables `-C target-cpu=x86-64-v3` in `.cargo/config.toml` and fails on
-  non-Linux/non-x86-64 targets; startup checks verify x86-64-v3 features.
+  non-Linux/non-x86-64 targets. An assembly check in `.preinit_array`
+  (`host.rs`) refuses an older CPU before any compiled Rust code runs.
 - **Unmodified guests.** Stock kernels, firmware and distributions run
   without patches. The board follows QEMU's `virt` machine.
 - **Correctness first.** No optimization drops a semantic obligation. A
   fast path that is unsafe or architecturally wrong is rejected even when
   it wins a benchmark.
-- **SMP.** Runs 1 to 8 concurrent vCPUs on GICv2 (one host thread per vCPU)
+- **SMP.** Runs 1 to 64 concurrent vCPUs (one host thread per vCPU)
   with lock-free shared guest RAM, fine-grained device locks and
   coordinated cross-vCPU invalidation.
 - **Bounded resources.** Guests run for months. Every cache and queue has
@@ -43,9 +44,8 @@ layer what exists and what it is designed to become.
   guest memory: software TLB [exists]
                 KVM shadow tables [experimental], fastmem [planned]
                         |
-  board: GICv2, timers, PL011, PL031, PSCI, 8-slot VirtIO-MMIO
-         (blk raw/qcow2 via io_uring, net user/tap, rng) [exists]
-         GICv3, PCI, UEFI [planned]
+  board: GICv2/GICv3, timers, PL011, PL031, PSCI, VirtIO-MMIO, PCI Express
+         (blk raw/qcow2 via io_uring, net user/tap, rng), firmware flash [exists]
                         |
                 x86-64-v3 Linux host
 ```
@@ -67,9 +67,21 @@ Execution follows the
 [arm64 boot protocol](https://docs.kernel.org/arch/arm64/booting.html):
 EL1, MMU off, tree address in `x0`.
 
+With firmware (`-bios` or `if=pflash`) the boot CPU instead starts at address
+0, in a 64 MiB ROM, and the tree sits at the start of RAM where firmware for
+QEMU's `virt` machine looks for it. The ROM extends the RAM mapping and shares
+its page numbering, so firmware runs through the TLB, the decode cache and the
+JIT like any other code. Only the read and fetch paths resolve ROM addresses.
+Writes, DMA and the KVM accelerator never get a pointer to it.
+
+A second 64 MiB bank (`dev/pflash.rs`) holds firmware variables behind the
+Intel flash command set. It is a device, so every access to it dispatches to
+the board. Changes go through to the image file at once. There is no `fw_cfg`
+and no ACPI: firmware describes the machine to the guest by device tree.
+
 ## CPU core
 
-The core implements A64 at EL0 and EL1 for 1 to 8 processing elements and
+The core implements A64 at EL0 and EL1 for 1 to 64 processing elements and
 supports two selectable virtual CPU profiles: `cortex-a57` (default,
 ARMv8.0 with FP, AdvSIMD and CRC32) and `neoverse-n1` (adds ARMv8.1 LSE
 atomics, `FEAT_PAN` with selective EL1 data-TLB invalidation, and ARMv8.0
@@ -113,7 +125,7 @@ Cryptographic Extensions `AES`/`PMULL`/`SHA1`/`SHA256`).
   rounding, and flush-to-zero flags. Conversions, rounding, comparisons and
   estimates use integer arithmetic. The host must support FMA.
 - **Host features & crypto offload.** armemu targets `x86-64-v3` as its
-  baseline (verified at startup by `cpu::host_supported()`). On `neoverse-n1`,
+  baseline (verified by `host.rs` before `main`). On `neoverse-n1`,
   all 16 ARMv8.0 Crypto instructions (`AES`, `PMULL`, `SHA1`, `SHA256`) run
   through hand-coded `#[unsafe(naked)]` x86-64 hardware asm stubs
   (`AES-NI`, `PCLMULQDQ`, `SHA-NI`) selected once at JIT compile time, with
@@ -442,7 +454,7 @@ model beyond a hash.
 
 ## SMP
 
-Each vCPU runs on its own host OS thread (1 to 8 vCPUs on GICv2, brought
+Each vCPU runs on its own host OS thread (1 to 64 vCPUs, brought
 up and offlined via PSCI `CPU_ON`/`CPU_OFF`), with its own architectural
 state, MMU context, software TLB, decode cache and exclusive reservation.
 `Board` is `Send + Sync` with lock-free guest RAM (`Arc<Ram>`), monotonic
@@ -486,13 +498,56 @@ shootdowns against each sibling vCPU's Dekker-synchronized `active_asid` and
 poll/barrier boundaries, sleeping `WFI` vCPUs re-sync on wake, and senders
 drain incoming shootdowns while waiting so concurrent shootdowns never deadlock.
 
+## Debugging
+
+`-gdb` starts a server for GDB's remote protocol (`gdb.rs`). It never touches a
+vCPU from outside. A held vCPU leaves its run loop between two instructions and
+runs the debugger's requests on its own thread (`debug.rs`, `cpu/debug.rs`).
+Meanwhile it counts as asleep, as in `WFI`, so other vCPUs can step or run
+without waiting for its shootdown acknowledgements. The generic timer stands
+still while the whole machine is halted, so a guest sees no stall.
+
+Breakpoints are virtual addresses, so they work before the guest has page
+tables. The decode cache replaces the instruction at a breakpoint's page offset
+in every page with one that no JIT tier translates. All tiers then reach the
+interpreter there, which compares the full PC and otherwise executes the
+original instruction. Changing a breakpoint invalidates all translated code,
+as `IC IALLU` does. Without breakpoints none of this costs anything, and guest
+memory never shows them.
+
+The server outlives a machine reset, and so do its breakpoints. A step that
+resets the machine, or powers its vCPU off, is reported like any other. The new
+machine then waits at its first instruction. Any other reset releases the vCPUs
+that the debugger held, because they no longer exist.
+
 ## Board
 
-The board exposes a GICv2, the generic timers, a PL011 console, a PL031
-real-time clock that follows host time, an 8-slot VirtIO-MMIO v2 bus
-(`virtio-blk-device`, `virtio-net-device`, `virtio-rng-device`), and PSCI
-over `HVC` for SMP bring-up, power-off, and reset. The device tree describes
-exactly the devices present.
+The board exposes an interrupt controller, the generic timers, a PL011 console, a PL031
+real-time clock that follows host time, 32 VirtIO-MMIO v2 transports, a PCI
+Express root bus, and PSCI over `HVC` for SMP bring-up, power-off, and reset.
+The device tree describes exactly the devices present.
+
+The interrupt controller is a GICv2 for up to 8 vCPUs or a GICv3 for up to
+64, the width of the per-vCPU bit masks. Both models (`dev/gic/`) build on
+one `Bank` of 32 interrupts and differ in routing and CPU interface. GICv3
+puts 16 vCPUs in each affinity cluster as QEMU does, has one security state,
+and has neither LPIs nor an ITS. It delivers group 1 as IRQ. The core takes no
+FIQs, so a guest that enables group 0 stops the machine.
+
+VirtIO block, network and entropy devices attach to either transport. The PCI
+transport (`dev/virtio_pci.rs`) translates its common configuration into
+VirtIO-MMIO register accesses, so each device model and the virtqueue state
+machine exist once. A device records why it interrupts (`Interrupts`), and the
+transport turns that into a line or into MSI-X messages. It does so while
+holding the device lock, because a level computed under the lock and applied
+after it could overwrite a newer one.
+
+The PCI bus (`dev/pci.rs`) is bus 0 of a generic ECAM host at QEMU's addresses
+with `highmem-ecam=off`, below 4 GiB. Functions are modern-only, with no I/O
+ports, expansion ROMs, bridges or hot plug. Message interrupts go through a
+GICv2m frame under both GIC versions. Linux uses the frame under a GICv3
+without LPIs, which spares armemu an ITS and its in-memory tables. The bus
+master bit is stored but does not gate DMA.
 
 Block and network devices run off-CPU background worker threads (`armemu-blk`
 and `armemu-net`) driven by a pure-Rust Linux `io_uring` ring (`src/io_uring.rs`,
@@ -516,7 +571,7 @@ and unparks the CPU thread, so input never blocks the CPU loop and never
 waits for it. Devices are plain structs that the board dispatches to by
 address range, with no dynamic dispatch on the access path.
 
-The target is a versioned QEMU `virt` baseline: GICv3, VirtIO block and
+The target is a versioned QEMU `virt` baseline: VirtIO block and
 network over MMIO and PCI, raw and QCOW2 images, UEFI firmware, user-mode
 networking and TAP. Supported QEMU command lines work after substituting
 the executable; unsupported options fail with a clear error. Device

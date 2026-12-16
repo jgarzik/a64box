@@ -14,7 +14,8 @@ armemu builds on x86-64-v3 Linux with Rust 1.96 or newer. The guest checks
 and benchmark also need Python 3 and these Ubuntu packages.
 
 ```bash
-sudo apt install binutils-aarch64-linux-gnu qemu-system-arm xorriso zstd
+sudo apt install binutils-aarch64-linux-gnu qemu-efi-aarch64 \
+    qemu-system-arm qemu-user-static xorriso zstd
 ```
 
 ## Build and test
@@ -28,7 +29,11 @@ cargo clippy --release --locked --all-targets -- -D warnings
 cargo test --release --locked
 cargo test --locked
 cargo build --release --locked
+tools/check-host
 tools/check-entry
+tools/check-gicv3
+tools/check-uefi
+tools/check-gdb
 tools/difftest
 ARMEMU_DEBUG=t1-sync tools/difftest --count 50
 ARMEMU_DEBUG=jit-sync tools/difftest --count 50
@@ -47,11 +52,25 @@ multi-seed fuzzing and `tools/soak target/boot` for end-to-end Linux guest
 soak testing). Guest input must never panic armemu, and an unchecked sum of
 guest-supplied values only shows up there.
 
+`tools/check-host` runs the release binary on emulated older CPUs and checks
+that it refuses to start with a message.
+
 `tools/check-entry` assembles `tests/entry.S` and boots it on QEMU and on
 armemu. The guest checks the boot registers, the device tree magic, a
 self-directed GIC interrupt and a stage-one translation fault with `ERET`
 recovery. It reports over the PL011 and powers down through PSCI. Pass
 `--qemu PATH` or `--armemu PATH` to select binaries.
+
+`tools/check-gicv3` runs `tests/gicv3.S` on both engines with 18 vCPUs. The
+guest prints every GICv3 register it observes, and the two traces must match.
+
+`tools/check-uefi` holds the same UEFI shell session on both engines: EDK2
+boots from flash, lists the PCI devices, stores a variable and reads it back
+after a reset. Pass `--firmware DIRECTORY` if AAVMF is not in
+`/usr/share/AAVMF`.
+
+`tools/check-gdb` holds one GDB remote protocol session with each engine while
+`tests/gdb.S` runs, and every answer must match. It needs no GDB.
 
 `tools/difftest` is the instruction oracle. It draws random encodings from
 each A64 instruction class and runs every one alone, from random register
@@ -108,6 +127,9 @@ looks like a timeout.
 - **A shell inside a full boot.** Add `systemd.debug_shell=ttyAMA0` to the
   kernel command line for a root shell on the console while systemd is
   still starting, and ask the guest with `top` or `journalctl`.
+- **A debugger.** Boot with `-s -S` and attach GDB, as the
+  [user guide](doc/user-guide.md#debugging-a-guest) shows. Compare with the
+  same session on QEMU to see where the guest's path diverges.
 - **Reference behaviour.** Run the same guest under QEMU with `-machine
   virt-8.2,gic-version=2 -cpu cortex-a57`, the configuration the checks use.
 
@@ -117,7 +139,7 @@ looks like a timeout.
 - Keep `unsafe` ring-fenced to five boundaries: guest RAM raw-pointer access
   (`ram.rs`, `cpu/mmu.rs`, `cpu/cache.rs`, `cpu/mod.rs`), W^X JIT
   emission/dispatch/helpers (`cpu/jit/mod.rs`, `cpu/mod.rs`), host x86-64 ISA asm (`cpu/crypto.rs`, `cpu/fp.rs`,
-  `cpu/exec.rs`), Linux syscalls (`cpu/kvm/mod.rs`, `io_uring.rs`, `console.rs`, `loader.rs`,
+  `cpu/exec.rs`, `host.rs`), Linux syscalls (`cpu/kvm/mod.rs`, `io_uring.rs`, `console.rs`, `loader.rs`,
   `dev/net_tap.rs`, `dev/net_user.rs`, `dev/virtio.rs`), and DMA scatter-gather
   (`dev/virtio.rs`, `dev/qcow2.rs`). Keep decoders, lifters, and pure device
   logic 100% safe Rust, prefer typed function pointers over `transmute`, and

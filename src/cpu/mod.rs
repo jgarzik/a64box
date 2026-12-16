@@ -6,6 +6,7 @@
 
 mod cache;
 mod crypto;
+pub mod debug;
 pub mod decode;
 mod exec;
 mod fp;
@@ -25,7 +26,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use sysreg::Sys;
 
-pub use fp::host_supported;
+pub use exec::crc32;
 pub use stats::Stats;
 
 /// PSTATE.I within DAIF, in SPSR layout shifted down by six.
@@ -63,6 +64,8 @@ pub enum Fault {
     CpuOff,
     PowerOff,
     Reset,
+    /// The PC reached a debugger's breakpoint.
+    Breakpoint,
 }
 
 /// Virtual CPU profile advertised through identification registers and
@@ -264,6 +267,8 @@ pub struct Cpu {
     timer_state: [bool; 2],
     /// Virtual CPU feature profile (`-cpu`).
     pub profile: Profile,
+    /// Virtual addresses where a debugger wants to halt.
+    breakpoints: Arc<[u64]>,
     diag: Option<Box<Diagnostics>>,
     kvm: Option<Box<kvm::Vcpu>>,
 }
@@ -293,7 +298,7 @@ impl Cpu {
     pub fn new(ram: Arc<Ram>, pc: u64, x0: u64) -> Self {
         let mut x = [0; 31];
         x[0] = x0;
-        let ram_pages = (ram.len() as usize).div_ceil(4096);
+        let ram_pages = ram.pages();
         let ram_code_epoch = ram.code_epoch_ptr();
         let excl_active_vcpus = ram.excl_active_vcpus_ptr();
         Self {
@@ -337,6 +342,7 @@ impl Cpu {
             countdown: 0,
             profile: Profile::default(),
             instructions: 0,
+            breakpoints: Arc::new([]),
             diag: None,
             kvm: None,
         }
@@ -543,7 +549,11 @@ impl Cpu {
             }
             Fault::SpAlignment => (0x26, 0),
             Fault::IllegalState => (0x0e, 0),
-            Fault::CpuOff | Fault::PowerOff | Fault::Reset | Fault::Unimplemented => unreachable!(),
+            Fault::CpuOff
+            | Fault::PowerOff
+            | Fault::Reset
+            | Fault::Unimplemented
+            | Fault::Breakpoint => unreachable!(),
         };
         self.sys.esr = class << 26 | 1 << 25 | iss;
         if let Some(diag) = self.diag.as_deref_mut() {
@@ -736,13 +746,26 @@ impl Cpu {
         }
         board.poll();
         self.irq = board.irq_pending(vcpu);
+        self.sync_reclaim(board);
+        self.sync_code_epoch();
+    }
+
+    /// Drops links to JIT code that other vCPUs agreed to reclaim.
+    fn sync_reclaim(&mut self, board: &Board) {
         let reclaim = board.jit.reclaim_epoch();
         if self.jit.reclaim_epoch != reclaim {
             self.jit.l1.invalidate();
             self.jit.reclaim_epoch = reclaim;
-            board.jit.ack_reclaim(vcpu, reclaim);
+            board.jit.ack_reclaim(self.vcpu_index(), reclaim);
         }
-        self.sync_code_epoch();
+    }
+
+    /// Ends a [`Board::set_sleeping`] period, catching up with the shootdowns
+    /// and code reclamation that did not wait for this vCPU.
+    fn leave_sleep(&mut self, board: &Board) {
+        board.set_sleeping(self.vcpu_index(), false);
+        self.sync_tlb(board);
+        self.sync_reclaim(board);
     }
 
     /// Formats the counter line for `ARMEMU_STATS`.
@@ -817,8 +840,8 @@ impl Cpu {
         self.wait_pending_tlbi(board);
         loop {
             self.poll(board);
-            if self.irq || board.is_stopped() {
-                // Deliver a waking interrupt or exit before running more instructions.
+            if self.irq || board.is_stopped() || board.holds(vcpu) {
+                // Deliver a waking interrupt, halt or exit before running more instructions.
                 self.countdown = 0;
                 return;
             }
@@ -831,20 +854,12 @@ impl Cpu {
                 .map(|t| t.compare.wrapping_sub(now))
                 .min();
             // Mark sleeping before parking so cross-vCPU TLBI shootdowns and
-            // W^X code-cache reclamation do not wait on a parked vCPU; re-sync
-            // TLB and JIT reclaim epoch immediately after waking.
+            // W^X code-cache reclamation do not wait on a parked vCPU.
             // (`Board::set_sleeping` also updates `JitCache::set_vcpu_active`.)
             board.set_sleeping(vcpu, true);
             self.sync_tlb(board);
             if board.irq_pending(vcpu) || board.is_stopped() {
-                board.set_sleeping(vcpu, false);
-                self.sync_tlb(board);
-                let reclaim = board.jit.reclaim_epoch();
-                if self.jit.reclaim_epoch != reclaim {
-                    self.jit.l1.invalidate();
-                    self.jit.reclaim_epoch = reclaim;
-                    board.jit.ack_reclaim(vcpu, reclaim);
-                }
+                self.leave_sleep(board);
                 self.irq = board.irq_pending(vcpu);
                 self.countdown = 0;
                 return;
@@ -852,14 +867,7 @@ impl Cpu {
             board.wait(deadline.map(|ticks| {
                 std::time::Duration::from_nanos(ticks.saturating_mul(1_000_000_000 / TIMER_HZ))
             }));
-            board.set_sleeping(vcpu, false);
-            self.sync_tlb(board);
-            let reclaim = board.jit.reclaim_epoch();
-            if self.jit.reclaim_epoch != reclaim {
-                self.jit.l1.invalidate();
-                self.jit.reclaim_epoch = reclaim;
-                board.jit.ack_reclaim(vcpu, reclaim);
-            }
+            self.leave_sleep(board);
         }
     }
 
@@ -869,6 +877,14 @@ impl Cpu {
             Fault::CpuOff => Err(Stop::CpuOff),
             Fault::PowerOff => Err(Stop::PowerOff),
             Fault::Reset => Err(Stop::Reset),
+            Fault::Breakpoint => {
+                if let Some(debugger) = board.debugger() {
+                    debugger.trap(self.vcpu_index());
+                }
+                // Let the run loop halt this vCPU.
+                self.countdown = 0;
+                Ok(())
+            }
             Fault::Unimplemented => {
                 let word = self.fetch_word(board).unwrap_or(0);
                 Err(Stop::Unimplemented { word, pc: self.pc })
@@ -915,6 +931,7 @@ impl Cpu {
         self.tlb_epoch = board.register_vcpu(vcpu);
         board.set_active_asid(vcpu, self.regime.asid());
         self.lse_slot = board.lse_slot_ptr(vcpu);
+        self.adopt_breakpoints(board);
         let stop = self.run_loop(board);
         self.lse_slot = std::ptr::null();
         self.exclusive = None;
@@ -1337,6 +1354,12 @@ impl Cpu {
             self.poll(board);
             if board.is_stopped() {
                 return Stop::PowerOff;
+            }
+            if board.holds(self.vcpu_index()) {
+                if let Err(stop) = self.hold(board) {
+                    return Self::finish_stop(board, stop);
+                }
+                continue;
             }
             if self.irq && self.daif & MASK_I == 0 {
                 if board.irq_pending(self.vcpu_index()) {

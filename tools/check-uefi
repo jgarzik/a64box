@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Compare a UEFI shell session on armemu and QEMU.
+
+EDK2 boots from flash to its shell, lists the PCI devices, stores a variable
+and resets. The second boot reads the variable back and powers off.
+"""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import difflib
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent.parent
+MACHINE = ["-M", "virt", "-cpu", "cortex-a57", "-m", "512", "-nodefaults",
+           "-display", "none", "-serial", "stdio"]
+MODES = ["", "nojit", "t1-sync", "jit-sync"]
+TIMEOUT = 120
+
+# The global namespace takes only the names in the UEFI specification.
+VARIABLE = "ArmemuTest -guid 12345678-1234-1234-1234-123456789abc"
+# Text to wait for, then the keys to send.
+SESSION = [
+    ("startup.nsh", "\x1b"),
+    ("Shell>", "pci\r"),
+    ("Shell>", "map -r\r"),
+    ("Shell>", f"setvar {VARIABLE} -nv -bs -rt =0x1234\r"),
+    ("Shell>", "reset\r"),
+    ("startup.nsh", "\x1b"),
+    ("Shell>", f"setvar {VARIABLE}\r"),
+    ("Shell>", "reset -s\r"),
+]
+
+
+def converse(guest):
+    """Holds the session with a running guest and returns all its output."""
+    deadline = time.monotonic() + TIMEOUT
+    output, seen = b"", 0
+    steps = iter(SESSION)
+    step = next(steps)
+    while select.select([guest.stdout], [], [], deadline - time.monotonic())[0]:
+        data = os.read(guest.stdout.fileno(), 65536)
+        if not data:
+            return output
+        output += data
+        while step and (at := output.find(step[0].encode(), seen)) >= 0:
+            seen = at + len(step[0])
+            guest.stdin.write(step[1].encode())
+            guest.stdin.flush()
+            step = next(steps, None)
+    sys.exit(f"{guest.args[0]} timed out, waiting for {step}:\n"
+             + output.decode(errors="replace"))
+
+
+def clean(output):
+    """Drops terminal control sequences and the shell's countdown."""
+    text = re.sub(r"\x1b\[[0-9;=?]*[A-Za-z]", "", output.decode(errors="replace"))
+    lines = text.replace("\r", "").splitlines()
+    return [line.rstrip() for line in lines if "startup.nsh" not in line]
+
+
+def trace(engine, directory, firmware, block_device, env=None):
+    directory.mkdir()
+    variables, disk = directory / "vars.fd", directory / "disk.img"
+    shutil.copyfile(firmware / "AAVMF_VARS.fd", variables)
+    disk.write_bytes(bytes(1 << 20))
+    drives = [
+        f"if=pflash,format=raw,readonly=on,file={firmware / 'AAVMF_CODE.fd'}",
+        f"if=pflash,format=raw,file={variables}",
+        f"if=none,id=d0,format=raw,file={disk}",
+    ]
+    command = engine + MACHINE + ["-device", block_device]
+    for drive in drives:
+        command += ["-drive", drive]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          env=env) as guest:
+        try:
+            output = converse(guest)
+        finally:
+            if sys.exc_info()[0]:
+                guest.kill()
+    if guest.returncode != 0:
+        sys.exit(f"{engine[0]} exited with {guest.returncode}")
+    return clean(output)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qemu", default="qemu-system-aarch64")
+    parser.add_argument("--armemu", default=str(ROOT / "target/release/armemu"))
+    parser.add_argument("--firmware", type=Path, default=Path("/usr/share/AAVMF"),
+                        help="directory with AAVMF_CODE.fd and AAVMF_VARS.fd")
+    parser.add_argument("--show", action="store_true", help="print QEMU's session")
+    args = parser.parse_args()
+
+    device = "virtio-blk-pci,drive=d0"
+    failed = False
+    with tempfile.TemporaryDirectory() as name, ThreadPoolExecutor() as pool:
+        work = Path(name)
+        # armemu's devices have no legacy interface.
+        reference = pool.submit(trace, [args.qemu, "-accel", "tcg"], work / "qemu",
+                                args.firmware, device + ",disable-legacy=on")
+        runs = {mode or "default": pool.submit(
+            trace, [args.armemu], work / (mode or "default"), args.firmware, device,
+            os.environ | {"ARMEMU_DEBUG": mode}) for mode in MODES}
+
+        expected = reference.result()
+        if args.show:
+            print("\n".join(expected))
+        if not any("ArmemuTest - 0002 Bytes" in line for line in expected):
+            sys.exit("the reference session did not read its variable back")
+        for mode, run in runs.items():
+            lines = list(difflib.unified_diff(expected, run.result(), "qemu", mode,
+                                              lineterm="", n=1))
+            print(f"uefi/{mode}: {'FAILED' if lines else 'ok'}")
+            print("\n".join(lines), end="\n" if lines else "")
+            failed |= bool(lines)
+    return failed
+
+
+if __name__ == "__main__":
+    sys.exit(main())

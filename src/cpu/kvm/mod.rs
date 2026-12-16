@@ -351,6 +351,10 @@ impl Vcpu {
         }
         let pa = mapping.pa;
         let Some(pfn) = ram.pfn(pa) else { return false };
+        // The VM maps RAM but not ROM.
+        if ram.page_ptr(pa).is_none() {
+            return false;
+        }
         if write && ram.is_code_page(pfn) {
             return false;
         }

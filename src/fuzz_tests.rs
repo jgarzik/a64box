@@ -4,18 +4,21 @@
 //! 2. VirtIO-MMIO rings & descriptors (`blk`, `net`, `rng`)
 //! 3. QCOW2 v2/v3 parser, L1/L2/refcount walker, and compressed cluster decoder
 //! 4. `UserNet` Ethernet/ARP/IPv4/ICMP/DHCP/DNS/UDP/TCP parser
-//! 5. Platform MMIO (`GICv2`, `PL011`, `PL031`, `Board` bus)
+//! 5. Platform MMIO (`GICv2`, `GICv3`, `PL011`, `PL031`, flash, `Board` bus)
 //! 6. Linux Image loader, FDT builder, and CLI argument parser
 //!
 //! Runs deterministically in CI under `cargo test` (with overflow checks in
 //! debug mode and optimized in release). Set `ARMEMU_FUZZ_SEED` and
 //! `ARMEMU_FUZZ_SCALE` (via `tools/fuzz`) for long-running campaigns.
 
-use crate::board::{Board, RAM_BASE};
+use crate::board::{Board, Devices, FLASH_BASE, FLASH_SIZE, RAM_BASE, Topology};
+use crate::cli::parse;
+use crate::cpu::decode::key;
 use crate::cpu::decode::{Insn, decode};
 use crate::dev::VirtioDev;
-use crate::dev::gic::Gic;
+use crate::dev::gic::{Gic, Version};
 use crate::dev::net_user::UserNet;
+use crate::dev::pflash::Pflash;
 use crate::dev::pl011::Pl011;
 use crate::dev::pl031::Pl031;
 use crate::dev::qcow2::Qcow2Disk;
@@ -24,7 +27,6 @@ use crate::dev::virtio_net::{NetBackend, VirtioNet};
 use crate::dev::virtio_rng::VirtioRng;
 use crate::fdt;
 use crate::loader;
-use crate::parse;
 use crate::ram::Ram;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
@@ -383,8 +385,12 @@ fn fuzz_platform_mmio() {
     let mut rng = Rng::from_env(5);
     let iters = 10_000 * fuzz_scale();
     let ram = Arc::new(Ram::new(RAM_BASE, 1 << 20).unwrap());
-    let board = Board::new(ram, 4, None);
-    let mut gic = Gic::new(4);
+    let devices = Devices {
+        flash: Some(Pflash::blank()),
+        ..Devices::default()
+    };
+    let board = Board::with_devices(ram, Version::V2, 4, devices);
+    let mut gics = [Version::V2, Version::V3].map(|version| Gic::new(version, 4));
     let mut uart = Pl011::default();
     let mut rtc = Pl031::default();
 
@@ -395,8 +401,16 @@ fn fuzz_platform_mmio() {
 
         // Direct device MMIO fuzzing
         let g_off = (rng.next_u64() & 0x1_1fff) & !3;
-        let _ = gic.read(vcpu, g_off, size);
-        gic.write(vcpu, g_off, size, val);
+        let redistributor = 0xa_0000 + (rng.next_u64() & 0x7_fffc);
+        let interface = key(3, 0, 12, 8 + rng.range(5) as u32, rng.range(8) as u32);
+        for gic in &mut gics {
+            for offset in [g_off, redistributor] {
+                let _ = gic.read(vcpu, offset, size);
+                gic.write(vcpu, offset, size, val);
+            }
+            let _ = gic.read_interface(vcpu, interface);
+            let _ = gic.write_interface(vcpu, interface, val);
+        }
 
         let u_off = (rng.next_u64() & 0xfff) & !3;
         let _ = uart.read(u_off);
@@ -405,6 +419,19 @@ fn fuzz_platform_mmio() {
         let r_off = (rng.next_u64() & 0xfff) & !3;
         let _ = rtc.read(r_off, 1_000_000);
         rtc.write(r_off, val, 1_000_000);
+
+        // Flash commands mean something only in sequence, so mostly send those.
+        let commands = [
+            0x10, 0x20, 0x40, 0x50, 0x60, 0x70, 0x90, 0x98, 0xd0, 0xe8, 0xff,
+        ];
+        let command = match rng.range(4) {
+            0 => val,
+            1 => rng.range(8) as u64,
+            _ => commands[rng.range(commands.len())] * 0x1_0001,
+        };
+        let f_addr = FLASH_BASE + rng.next_u64() % (FLASH_SIZE + 8) - 4;
+        let _ = board.read(vcpu, f_addr, size.min(4));
+        let _ = board.write(vcpu, f_addr, size.min(4), command);
 
         // Full board MMIO bus fuzzing across all device regions & unmapped gaps
         let base = match rng.range(6) {
@@ -422,11 +449,67 @@ fn fuzz_platform_mmio() {
 }
 
 #[test]
+fn fuzz_pci_configuration_bars_and_messages() {
+    use crate::dev::pci::{self, PciBus, tests::FakeHost};
+
+    let mut rng = Rng::from_env(8);
+    let ram = Ram::new(RAM_BASE, 1 << 20).unwrap();
+    let host = FakeHost::default();
+    let disk_path = temp_file("pci-fuzz-disk.img");
+    for _ in 0..40 * fuzz_scale() {
+        std::fs::write(&disk_path, vec![0u8; 4096]).unwrap();
+        let disk = VirtioBlock::new(File::open(&disk_path).unwrap(), true).unwrap();
+        let bus = PciBus::new(vec![
+            (1, VirtioDev::Block(disk)),
+            (9, VirtioDev::Rng(Default::default())),
+        ]);
+        let mut bases = [pci::MEMORY_BASE; 2];
+        for _ in 0..400 {
+            // Mostly aim at decoded registers, sometimes anywhere.
+            let slot = [1u64, 9, 2][rng.range(3)] << 15;
+            let pa = match rng.range(5) {
+                0 | 1 => pci::ECAM_BASE + slot + rng.range(0x80) as u64,
+                2 | 3 => bases[rng.range(2)] + rng.range(0x5000) as u64,
+                _ => pci::MEMORY_BASE + rng.next_u32() as u64 % 0x3000_0000,
+            };
+            let size = 1 << rng.range(3);
+            if rng.range(2) == 0 {
+                bus.read(pa, size, &host);
+            } else {
+                let value = match rng.range(3) {
+                    0 => rng.next_u32() as u64,
+                    1 => rng.range(16) as u64,
+                    _ => RAM_BASE + (rng.range(1 << 20) as u64 & !15),
+                };
+                bus.write(pa, size, value, &ram, &host);
+            }
+            // Map the BARs often enough that memory accesses land in them.
+            if rng.range(16) == 0 {
+                let bar = rng.range(2);
+                bases[bar] = pci::MEMORY_BASE + (rng.range(16) as u64) * 0x4000;
+                let at = pci::ECAM_BASE + slot;
+                bus.write(at + 0x10 + 4 * bar as u64, 4, bases[bar], &ram, &host);
+                bus.write(at + 4, 2, 6, &ram, &host);
+            }
+        }
+        host.messages.lock().unwrap().clear();
+    }
+    let _ = std::fs::remove_file(&disk_path);
+}
+
+#[test]
 fn fuzz_loader_fdt_and_cli() {
     let mut rng = Rng::from_env(6);
     let iters = 500 * fuzz_scale();
     let ram = Ram::new(RAM_BASE, 4 << 20).unwrap();
     let img_path = temp_file("loader-fuzz.img");
+
+    let mut machine = Topology {
+        vcpus: 1,
+        gic: Version::V2,
+        virtio: 1,
+        firmware: false,
+    };
 
     // 1. Mutated Linux arm64 Image headers into loader::load
     let mut valid_hdr = vec![0u8; 128];
@@ -443,15 +526,26 @@ fn fuzz_loader_fdt_and_cli() {
             let mut f = File::create(&img_path).unwrap();
             f.write_all(&blob).unwrap();
         }
-        let _ = loader::load(&ram, &img_path, None, "console=ttyAMA0", 1, 1);
+        let _ = loader::load(&ram, &img_path, None, "console=ttyAMA0", &machine);
     }
     let _ = std::fs::remove_file(&img_path);
 
     // 2. FDT builder edge configurations
     let seed = [0x42u8; 40];
-    for vcpus in [1, 2, 4, 8] {
-        for virtio in [0, 1, 4, 8] {
-            let dtb = fdt::build(64 << 20, None, "console=ttyAMA0", &seed, virtio, vcpus).unwrap();
+    for (gic, vcpus) in [
+        (Version::V2, 1),
+        (Version::V2, 8),
+        (Version::V3, 1),
+        (Version::V3, 64),
+    ] {
+        for virtio in [0, 1, 8, 32] {
+            machine = Topology {
+                vcpus,
+                gic,
+                virtio,
+                firmware: virtio % 2 == 0,
+            };
+            let dtb = fdt::build(64 << 20, None, "console=ttyAMA0", &seed, &machine).unwrap();
             assert!(dtb.len() >= 40);
             assert_eq!(&dtb[0..4], &0xd00d_feed_u32.to_be_bytes());
         }
@@ -478,6 +572,8 @@ fn fuzz_loader_fdt_and_cli() {
         "virtio-net-device,netdev=n0,mac=52:54:00:12:34:56",
         "virtio-net-device,netdev=n0,mac=zz:zz",
         "virtio-rng-device",
+        "virtio-rng-pci,addr=3",
+        "virtio-blk-pci,drive=d0,addr=1f",
         "unknown-device",
     ];
     for _ in 0..iters {

@@ -6,36 +6,44 @@ How to boot a guest with armemu. For installation and host setup, see the
 ## Synopsis
 
 ```bash
-armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB|N[M|G]]
+armemu -kernel Image [-initrd initrd] [-append CMDLINE] | -bios FILE
+       [-drive if=pflash,file=FILE,format=raw[,unit=0|1][,readonly=on]]
+       [-m MiB|N[M|G]]
        [-drive file=FILE[,format=raw|qcow2][,if=virtio|none][,id=ID][,readonly=on]]
        [-netdev user,id=ID[,hostfwd=tcp|udp:[ADDR]:HPORT-[GADDR]:GPORT]
         | tap,id=ID,ifname=IF|fd=N]
-       [-device virtio-blk-device,drive=ID | virtio-net-device,netdev=ID[,mac=...]
-        | virtio-rng-device]
-       [-M|-machine virt[,gic-version=2][,accel=tcg|kvm]] [-cpu cortex-a57|neoverse-n1]
-       [-smp 1..=8] [-nographic] [-nodefaults] [-display none]
+       [-device virtio-blk-pci|virtio-blk-device,drive=ID
+        | virtio-net-pci|virtio-net-device,netdev=ID[,mac=...]
+        | virtio-rng-pci|virtio-rng-device]
+       [-M|-machine virt[,gic-version=2|3|max][,accel=tcg|kvm]] [-cpu cortex-a57|neoverse-n1]
+       [-smp 1..=64] [-nographic] [-nodefaults] [-display none]
        [-serial stdio|mon:stdio] [-monitor none] [-no-reboot]
-       [-accel tcg[,thread=multi]|kvm | -enable-kvm] [--version] [--help]
+       [-accel tcg[,thread=multi]|kvm | -enable-kvm]
+       [-s | -gdb tcp:[HOST]:PORT] [-S] [-version] [-help]
 ```
 
 | Option | Meaning |
 |---|---|
-| `-kernel FILE` | Uncompressed arm64 Linux `Image`. Required. |
+| `-kernel FILE` | arm64 Linux `Image`: raw, gzip or gzip EFI zboot. Required without firmware. |
+| `-bios FILE` | Firmware to boot instead of a kernel. See [UEFI firmware](#uefi-firmware). |
 | `-initrd FILE` | Initial ramdisk. |
 | `-append TEXT` | Kernel command line. Default `console=ttyAMA0`. |
 | `-m SIZE` | Guest RAM, 128 MiB–64 GiB (`2048`, `2048M`, `4G`, `size=4G`). Default 2048 MiB. |
-| `-drive OPTIONS` | Disk image (`raw` or R/W `qcow2` v2/v3) on a VirtIO block device. Repeatable (up to 8 total VirtIO devices). |
+| `-drive OPTIONS` | Disk image (`raw` or R/W `qcow2` v2/v3) on a VirtIO block device. Repeatable. |
 | `-netdev OPTIONS` | Network backend: rootless `user` (`10.0.2.0/24` NAT + `hostfwd`) or Linux `tap` (`ifname=`/`fd=`). |
-| `-device OPTIONS` | Attach `virtio-blk-device`, `virtio-net-device`, or `virtio-rng-device` to the 8-slot VirtIO-MMIO bus. |
+| `-device OPTIONS` | Attach a VirtIO block, network or entropy device. See [Devices](#devices). |
 | `-cpu MODEL` | `cortex-a57` (default, ARMv8.0) or `neoverse-n1` (adds LSE atomics, `FEAT_PAN`, and ARMv8.0 Crypto `AES`/`PMULL`/`SHA1`/`SHA256`). |
-| `-smp SPEC` | Number of vCPUs, 1–8 (`4`, `cpus=4`, `4,cores=4,threads=1,sockets=1`; GICv2). Default 1. |
+| `-smp SPEC` | Number of vCPUs, 1–64 (`4`, `cpus=4`, `4,cores=4,threads=1,sockets=1`). Default 1. |
 | `-accel tcg[,thread=multi]` | Default armemu JIT and software MMU. |
 | `-accel kvm`, `-enable-kvm` | Experimental hardware-assisted address translation. |
-| `-M`/`-machine virt[,gic-version=2][,accel=...]` | Virt board (accepts versioned `virt-*` aliases). |
+| `-M`/`-machine virt[,gic-version=...][,accel=...]` | Virt board (accepts versioned `virt-*` aliases). GICv2 serves up to 8 vCPUs and is the default there. GICv3 (`3` or `max`) serves up to 64 and is the default above 8. |
 | `-nographic`, `-nodefaults`, `-display none`, `-serial stdio\|mon:stdio`, `-monitor none` | Accepted for drop-in QEMU headless console compatibility. |
 | `-no-reboot` | Exit cleanly on PSCI `SYSTEM_RESET` instead of rebooting in place. |
-| `--version`, `-version` | Print `armemu VERSION` and exit. |
-| `--help` | Print command-line usage and exit. |
+| `-gdb tcp:[HOST]:PORT` | Serve GDB. See [Debugging a guest](#debugging-a-guest). |
+| `-s` | Short for `-gdb tcp::1234`. |
+| `-S` | Wait for the debugger before the first instruction. |
+| `-version` | Print `armemu VERSION` and exit. |
+| `-help`, `-h` | Print command-line usage and exit. |
 
 Option names match `qemu-system-aarch64`. Any other option or value is an
 error; armemu never ignores an argument.
@@ -43,7 +51,7 @@ error; armemu never ignores an argument.
 ## Experimental KVM acceleration
 
 On x86-64 Linux, KVM runs translated x86 code for selected single-page
-memory loops. Both profiles and all 1–8 vCPU configurations retain the
+memory loops. Both profiles and all vCPU counts retain the
 same ARM CPU and devices. Code outside these loops, atomics, and accesses
 requiring special handling continue through the software engine. Linux
 workloads can spend most of their time there. VM transitions and mapping
@@ -60,29 +68,48 @@ root resets, `kvm_fallback` counts exits requesting interpretation, and
 
 | Component | Provided |
 |---|---|
-| CPU | 1–8 cores (`cortex-a57` ARMv8.0 or `neoverse-n1` + LSE atomics, `FEAT_PAN`, AES/PMULL/SHA1/SHA256); FP, AdvSIMD, CRC32; EL0/EL1; 4 KiB pages |
-| Interrupts | GICv2 |
+| CPU | 1–64 cores (`cortex-a57` ARMv8.0 or `neoverse-n1` + LSE atomics, `FEAT_PAN`, AES/PMULL/SHA1/SHA256); FP, AdvSIMD, CRC32; EL0/EL1; 4 KiB pages |
+| Interrupts | GICv2, or GICv3 with system registers (no LPIs or ITS) |
 | Timers | ARM generic timers on host wall-clock time |
 | Console | PL011 at `ttyAMA0` |
 | Clock | PL031 real-time clock that follows host time |
-| Storage | Multi-drive VirtIO block devices over MMIO (`raw` and R/W `qcow2` v2/v3 with zlib compression and backing CoW, via `io_uring`) |
-| Network | VirtIO-net over MMIO via `io_uring`, with rootless `-netdev user` (ARP/IPv4/ICMP/DHCP/DNS/TCP+UDP NAT, WScale, `CSUM`/`TSO4`, `hostfwd`) or Linux `-netdev tap` |
-| Entropy | VirtIO-RNG (`/dev/hwrng`) via `-device virtio-rng-device` |
+| PCI | One PCI Express root bus with 31 device slots, MSI-X and INTx |
+| Firmware | 64 MiB of ROM and a 64 MiB flash bank for variables, with `-bios` or `if=pflash` |
+| Storage | Multi-drive VirtIO block devices over MMIO or PCI (`raw` and R/W `qcow2` v2/v3 with zlib compression and backing CoW, via `io_uring`) |
+| Network | VirtIO-net over MMIO or PCI via `io_uring`, with rootless `-netdev user` (ARP/IPv4/ICMP/DHCP/DNS/TCP+UDP NAT, WScale, `CSUM`/`TSO4`, `hostfwd`) or Linux `-netdev tap` |
+| Entropy | VirtIO-RNG (`/dev/hwrng`) via `-device virtio-rng-pci` or `virtio-rng-device` |
 | Power | PSCI `CPU_ON`/`CPU_OFF`/`AFFINITY_INFO` for SMP, plus power-off and reset |
+
+## Devices
+
+Each VirtIO device comes in two models that differ only in how they attach:
+
+| PCI model | MMIO model | Options |
+|---|---|---|
+| `virtio-blk-pci` | `virtio-blk-device` | `drive=ID` |
+| `virtio-net-pci` | `virtio-net-device` | `netdev=ID`, `mac=ADDRESS` |
+| `virtio-rng-pci` | `virtio-rng-device` | |
+
+As in QEMU, a name without a suffix such as `virtio-blk` means the PCI model.
+The PCI models also take `addr=SLOT`, a hexadecimal device number from 1 to
+1f, and `bus=pcie.0`. Without `addr=`, devices fill the free slots in order.
+Guests usually number disks and interfaces by slot. Up to 31 PCI and 32 MMIO
+devices fit.
 
 ## Disks
 
-`-drive` takes QEMU's comma-separated options (repeatable, up to 8 total
-VirtIO devices across block, net and rng). armemu accepts:
+`-drive` takes QEMU's comma-separated options and is repeatable. armemu
+accepts:
 
 | Option | Meaning |
 |---|---|
 | `file=FILE` | The image. Required. |
 | `format=raw\|qcow2` | Raw image (default) or QCOW2 v2/v3 (R/W, zlib-compressed clusters, backing CoW overlays). |
-| `if=virtio` | Attach to a VirtIO block slot immediately. The default. |
-| `if=none,id=ID` | Declare only; attach with `-device virtio-blk-device,drive=ID`. |
+| `if=virtio` | Attach as a VirtIO-MMIO disk. The default. QEMU attaches it to PCI instead. |
+| `if=none,id=ID` | Declare only; attach with `-device virtio-blk-pci,drive=ID` or `virtio-blk-device`. |
 | `readonly=on` | Open the image read-only and tell the guest. |
 | `media=cdrom` | Same as `readonly=on`. |
+| `if=pflash` | Firmware code or variables. See [UEFI firmware](#uefi-firmware). |
 
 The guest sees drives as `/dev/vda`, `/dev/vdb`, etc. Block I/O runs on an
 off-CPU worker thread backed by Linux `io_uring` (with automatic POSIX
@@ -90,12 +117,12 @@ off-CPU worker thread backed by Linux `io_uring` (with automatic POSIX
 
 ## Networking
 
-Attach a network interface with `-netdev` and `-device virtio-net-device`:
+Attach a network interface with `-netdev` and `-device`:
 
 ```bash
 armemu -kernel Image -initrd initrd \
     -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22 \
-    -device virtio-net-device,netdev=n0
+    -device virtio-net-pci,netdev=n0
 ```
 
 - `user`: rootless virtual LAN (`10.0.2.0/24`, guest DHCP `10.0.2.15`,
@@ -105,11 +132,35 @@ armemu -kernel Image -initrd initrd \
 - `tap,id=ID,ifname=tap0` (or `fd=N`): attaches to a pre-configured Linux
   TAP interface (`IFF_TAP | IFF_NO_PI`) driven by `io_uring`.
 
+## UEFI firmware
+
+Firmware finds the boot loader on the disk, so an unmodified cloud image boots
+without extracting its kernel. On Ubuntu and Debian the `qemu-efi-aarch64`
+package has the firmware. Keep a copy of the variables for each guest:
+
+```bash
+cp /usr/share/AAVMF/AAVMF_VARS.fd vars.fd
+armemu -m 4096 -smp 4 \
+    -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
+    -drive if=pflash,format=raw,file=vars.fd \
+    -drive if=none,id=d0,format=qcow2,file=cloudimg-arm64.img \
+    -device virtio-blk-pci,drive=d0 \
+    -netdev user,id=n0 -device virtio-net-pci,netdev=n0
+```
+
+The first `if=pflash` drive, or `unit=0`, is the firmware code. The guest can
+never change it, with or without `readonly=on`. The second, or `unit=1`, holds
+the variables and must be exactly 64 MiB. `-bios FILE` is another way to give
+the code. Without a variables image, they last until armemu exits.
+
+Firmware gets a device tree but no ACPI tables, and excludes `-kernel`,
+`-initrd` and `-append`.
+
 ## Boot files
 
-The kernel must be a little-endian, 4 KiB-page arm64 `Image`. A compressed
-`vmlinuz` or an EFI zboot image fails with
-`expected an uncompressed arm64 Linux Image`; decompress it first.
+The kernel must be a little-endian, 4 KiB-page arm64 `Image`. armemu unpacks
+a gzip `vmlinuz` and a gzip EFI zboot image itself. Unpack other forms first, such as a
+zstd zboot image or the PE wrapper around Ubuntu's `vmlinuz`.
 
 `tools/ubuntu` extracts both files from the Ubuntu Server 26.04.1 arm64
 live ISO after verifying its checksum. It needs `xorriso`, `zstd` and
@@ -150,10 +201,31 @@ the escape key, as in QEMU.
 armemu restores the terminal when it exits. Piped input passes through
 unchanged. A guest `poweroff -f` also ends the process.
 
+## Debugging a guest
+
+With `-s`, GDB attaches to the running machine. Add `-S` to debug from the
+first instruction:
+
+```bash
+armemu -s -S -kernel Image -initrd initrd -append "console=ttyAMA0 nokaslr"
+gdb-multiarch vmlinux -ex "target remote :1234" -ex "break start_kernel" -ex continue
+```
+
+Each vCPU that is powered on appears as a thread. Breakpoints work in kernel
+and user code, also before the kernel turns on its page tables. Steps,
+registers and memory work as with QEMU. GDB can read and write RAM, but not
+device registers. Guest time stands still while the machine is halted.
+
+Without a host name the server listens on the loopback interface only, unlike
+QEMU, which listens on all of them. Anyone who can connect controls the guest
+completely. When GDB disconnects without `detach`, the machine stays as it is,
+so another session can continue.
+
 ## Limitations
 
-- Up to 8 vCPUs (GICv2), up to 8 VirtIO-MMIO devices, direct-kernel boot only
-  (no UEFI/PCI yet).
+- Firmware gets no ACPI tables, so guests that need them do not boot.
+- The debugging server has no watchpoints. GDB steps instead, which is slow.
+- PCI has no bridges, hot plug or expansion ROMs, and only VirtIO devices.
 
 The [roadmap](roadmap.md) tracks each of these.
 

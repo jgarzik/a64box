@@ -22,7 +22,7 @@ checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
 name = "armemu"
-version = "0.5.0"
+version = "0.8.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",

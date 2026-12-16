@@ -35,20 +35,20 @@ install -m 755 target/release/armemu /usr/local/bin/
 ## Resource use
 
 - **Memory.** Guest RAM is one private anonymous mapping of the `-m` size,
-  populated on first touch. Budget the full size plus bounded emulator
+  populated on first touch. Firmware adds up to 128 MiB. Budget the full size plus bounded emulator
   caches: up to ~40 MiB per vCPU lazily allocated for the decode cache,
   software TLB and `JitL1`, plus a bounded dual-mapped ping-pong W^X JIT code
   cache (384 MiB, demand-paged and automatically reclaimed across quiescent
   epochs).
-- **CPU.** One host thread per online vCPU (`-smp 1..=8`) consumes a core
+- **CPU.** One host thread per online vCPU (`-smp 1..=64`) consumes a core
   while busy and sleeps in `WFI` when idle. 1 to 4 lazily-spawned
   background compiler threads (scaled to spare host cores beyond `vcpus`)
   translate hot blocks asynchronously. Each
   attached VirtIO block or network device runs one dedicated `io_uring`
   worker thread (`armemu-blk` / `armemu-net`), and one thread reads stdin
   via `io_uring`.
-- **Files.** The kernel and initramfs are read once at start and closed.
-  Writable `-drive` images and `ARMEMU_STATS` logs are the only files
+- **Files.** The kernel, initramfs and firmware code are read at each guest
+  boot and closed. Writable `-drive` images and `ARMEMU_STATS` logs are the only files
   armemu writes.
 - **Entropy.** Each launch reads 40 bytes from Linux `getrandom(2)`.
 
@@ -71,11 +71,13 @@ contain. Until a security review exists:
 
 - Run each guest as an unprivileged user with no access to sensitive files.
 - Apply cgroup memory and CPU limits; armemu sets none itself.
+- Keep `-s` and `-gdb` off in production. The debugging server has no
+  authentication.
 - Do not boot kernels or initramfs images from untrusted sources on hosts
   that hold secrets.
 
 [DESIGN.md](../DESIGN.md) states the security model armemu is built toward.
-Security fixes target the latest `0.5.x` release; report suspected
+Security fixes target the latest `0.8.x` release; report suspected
 vulnerabilities privately via GitHub Security Advisories rather than opening a
 public issue.
 

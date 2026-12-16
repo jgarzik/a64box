@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Check that armemu refuses a host CPU older than x86-64-v3 with a message.
+
+The whole binary is compiled for x86-64-v3, so the check must run before any
+compiled Rust code. QEMU user-mode emulation supplies the older CPUs.
+"""
+
+import argparse
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+REFUSAL = "armemu: this host lacks x86-64-v3 CPU features"
+# Nehalem lacks AVX. SandyBridge has AVX but lacks AVX2, BMI and FMA.
+TOO_OLD = ("Nehalem", "SandyBridge")
+SUPPORTED = ("Haswell",)
+
+
+def find_emulator():
+    for name in ("qemu-x86_64-static", "qemu-x86_64"):
+        if path := shutil.which(name):
+            return path
+    sys.exit("check-host: install qemu-user-static")
+
+
+def version_on(emulator, cpu, armemu):
+    command = [emulator, "-cpu", cpu, armemu, "--version"]
+    return subprocess.run(command, capture_output=True, text=True, timeout=60)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--armemu", default=ROOT / "target/release/armemu")
+    args = parser.parse_args()
+    emulator = find_emulator()
+
+    failed = False
+    for cpu in TOO_OLD + SUPPORTED:
+        run = version_on(emulator, cpu, args.armemu)
+        if cpu in SUPPORTED:
+            passed = run.returncode == 0 and run.stdout.startswith("armemu ")
+        else:
+            passed = run.returncode == 1 and REFUSAL in run.stderr
+        print(f"{cpu}: {'ok' if passed else 'FAILED'}")
+        if not passed:
+            print(f"  exit {run.returncode}: {run.stderr.strip()}")
+            failed = True
+    return failed
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1013,7 +1013,7 @@ impl Regime {
 ///
 /// # Safety
 /// `ptr` must point to 16 writable, 16-byte-aligned bytes of guest RAM and
-/// the host must support `cmpxchg16b` (checked at startup by `host_supported`).
+/// the host must support `cmpxchg16b` (checked at startup by `crate::host`).
 #[inline]
 pub unsafe fn cas128(ptr: *mut u128, expected: u128, new: u128) -> Result<u128, u128> {
     let mut exp_lo = expected as u64;
@@ -1243,8 +1243,8 @@ impl Cpu {
         }
     }
 
-    /// Resolves `va` to a host pointer for RAM, or a physical address for
-    /// anything else, filling the TLB on the way.
+    /// Resolves `va` to a host pointer for RAM and for reads of ROM, or a
+    /// physical address for anything else, filling the TLB on the way.
     #[cold]
     pub(super) fn resolve(
         &mut self,
@@ -1258,7 +1258,11 @@ impl Cpu {
             .walk_mapping(|pa| self.ram.read_u64(pa), va, access, user)
             .map_err(|code| Self::abort(va, code, access))?;
         self.tlb.counts.misses += 1;
-        Ok(match self.ram.page_ptr(mapping.pa) {
+        let page = match access {
+            Access::Write => self.ram.page_ptr(mapping.pa),
+            _ => self.ram.readable_page_ptr(mapping.pa),
+        };
+        Ok(match page {
             Some(page) => {
                 let pfn = self.ram.pfn_of_host_ptr(page);
                 // If this is the first global (`nG=0`) low-half translation since
@@ -2454,10 +2458,12 @@ mod tests {
         let ram = std::sync::Arc::new(crate::ram::Ram::new(0x4000_0000, 1 << 16).unwrap());
         let board = Board::with_devices(
             std::sync::Arc::clone(&ram),
+            crate::dev::gic::Version::V2,
             1,
-            vec![crate::dev::VirtioDev::Rng(
-                crate::dev::virtio_rng::VirtioRng::default(),
-            )],
+            crate::board::Devices {
+                mmio: vec![crate::dev::VirtioDev::Rng(Default::default())],
+                ..Default::default()
+            },
         );
         let mut cpu = Cpu::new(ram, 0x4000_0000, 0);
         // 8-byte store straddling the end of VirtIO slot 0 (0x0a00_0000..0x0a00_0200)

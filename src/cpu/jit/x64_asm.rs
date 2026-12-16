@@ -3,8 +3,6 @@
 //! All encoding is 100% safe Rust into a `Vec<u8>`, published into the shared
 //! dual-mapped W^X arena by [`super::JitCache`].
 
-#![allow(dead_code)]
-
 /// x86-64 general-purpose register encoding (`0..=15`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -121,7 +119,7 @@ impl Asm {
 
     /// Recorded `(disp32_pos, tramp_offset)` pairs for direct PC-relative
     /// trampoline `call`/`jmp` instructions patched at arena publish time.
-    #[inline]
+    #[cfg(test)]
     pub fn tramp_relocs(&self) -> &[(usize, u16)] {
         &self.tramp_relocs
     }
@@ -282,6 +280,7 @@ impl Asm {
         self.u8(0xc3);
     }
 
+    #[cfg(test)]
     pub fn nop(&mut self) {
         self.u8(0x90);
     }
@@ -946,18 +945,6 @@ impl Asm {
 
     pub fn ror_ri(&mut self, wide: bool, dst: Reg, amt: u8) {
         self.shift_ri(wide, 1, dst, amt);
-    }
-
-    pub fn shl_cl(&mut self, wide: bool, dst: Reg) {
-        self.shift_cl(wide, 4, dst);
-    }
-
-    pub fn shr_cl(&mut self, wide: bool, dst: Reg) {
-        self.shift_cl(wide, 5, dst);
-    }
-
-    pub fn sar_cl(&mut self, wide: bool, dst: Reg) {
-        self.shift_cl(wide, 7, dst);
     }
 
     pub fn ror_cl(&mut self, wide: bool, dst: Reg) {

@@ -6,17 +6,15 @@ methodology live in [benchmark.md](benchmark.md).
 
 ## Guest boot and hardware expansion
 
-- **UEFI and VirtIO-PCI.** Add UEFI firmware boot (`pflash`) and a VirtIO-PCI
-  transport so untouched cloud images, BSDs, and U-Boot boot directly without
-  extracting `-kernel`/`-initrd`, and lift the 8-device VirtIO-MMIO limit.
-- **Larger SMP and page granules.** Add GICv3 (for >8 vCPUs) and the 16 KiB
-  and 64 KiB translation granules.
+- **Page granules.** Add the 16 KiB and 64 KiB translation granules.
 
 ## Guest debugging
 
 - **Hardware debug.** Model software step, hardware breakpoints, and
   watchpoints so `gdb` and `perf` breakpoints inside the guest work instead of
   stopping the machine.
+- **Watchpoints in the debugging server.** Implement `Z2` to `Z4`. Until then
+  GDB single-steps to watch memory.
 
 ## Selective translation and accelerator work
 
