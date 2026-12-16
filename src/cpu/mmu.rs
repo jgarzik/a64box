@@ -1718,6 +1718,24 @@ impl Cpu {
         }
     }
 
+    /// The store of a store-exclusive whose monitor `mon` was taken. Returns
+    /// whether it succeeded. A watchpoint stops before the instruction, so it
+    /// puts the monitor back, or the store would fail when it resumes.
+    pub(super) fn store_exclusive(
+        &mut self,
+        board: &Board,
+        mon: super::Exclusive,
+        value: u128,
+    ) -> Result<bool, Fault> {
+        let expected = Some((mon.pa, mon.epoch));
+        let bytes = usize::from(mon.bytes);
+        let result = self.atomic_cas(board, mon.va, bytes, expected, mon.value, value);
+        if matches!(result, Err(Fault::Watchpoint(_))) {
+            self.exclusive = Some(mon);
+        }
+        result.map(|(stored, _)| stored)
+    }
+
     /// Aligned atomic compare-exchange (`bytes` in 1,2,4,8,16). When `exclusive`
     /// is `Some((pa, epoch))` (`STXR`/`STXP`), fails without modifying memory if
     /// `va` now maps elsewhere or if any intervening atomic write bumped the

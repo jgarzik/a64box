@@ -2172,22 +2172,15 @@ pub(super) unsafe extern "C" fn jit_stxr(
         let before_code = cpu.ram.code_epoch();
         let before_l1 = cpu.jit.l1.epoch();
         if let Some(mon) = mon {
-            match cpu.atomic_cas(
-                board,
-                va,
-                bytes,
-                Some((mon.pa, mon.epoch)),
-                mon.value,
-                value,
-            ) {
-                Ok((true, _)) => {
+            match cpu.store_exclusive(board, mon, value) {
+                Ok(true) => {
                     if cpu.ram.code_epoch() != before_code || cpu.jit.l1.epoch() != before_l1 {
                         STATUS_SMC
                     } else {
                         STATUS_OK
                     }
                 }
-                Ok((false, _)) => STATUS_EXCL_FAIL,
+                Ok(false) => STATUS_EXCL_FAIL,
                 Err(fault) => {
                     cpu.pending_fault = Some(fault);
                     STATUS_FAULT

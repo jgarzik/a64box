@@ -406,6 +406,47 @@ fn a_watchpoint_stops_the_vcpu_that_accesses() {
 }
 
 #[test]
+fn a_store_exclusive_succeeds_after_its_watchpoint() {
+    const WATCHED: u64 = 0x4100_0000;
+    for mode in ["nojit", "t1-sync", "jit-sync", ""] {
+        let mut a = Asm::new();
+        a.mov_imm64(1, WATCHED);
+        a.emit(0xc85f_7c20); // ldxr x0, [x1]
+        a.add_imm(0, 0, 1);
+        let store = 0x4000_0000 + 4 * a.pos() as u64;
+        a.emit(0xc802_7c20); // stxr w2, x0, [x1]
+        a.b_rel(-3);
+        let guest = Guest::boot_in_mode("gdb-exclusive", a, &[], mode);
+        let mut gdb = guest.connect();
+        let watch = format!("2,{WATCHED:x},8");
+        let hit = format!("T05thread:01;watch:{WATCHED:x};");
+        let mut last = 0;
+        for round in 0..20 {
+            assert_eq!(gdb.ask(&format!("Z{watch}")), "OK");
+            assert_eq!(gdb.ask("vCont;c"), hit, "{mode} {round}");
+            assert_eq!(gdb.register(PC), store, "{mode} {round}");
+            let count = gdb.register(0);
+            assert!(count > last, "{mode} {round}");
+            // GDB removes the watchpoint and steps. The store must succeed, or
+            // a guest that retries never gets past it.
+            assert_eq!(gdb.ask(&format!("z{watch}")), "OK");
+            assert_eq!(gdb.ask("vCont;s:1"), "T05thread:01;", "{mode} {round}");
+            assert_eq!(gdb.register(2), 0, "{mode} {round}");
+            let bytes = gdb.ask(&format!("m{WATCHED:x},8"));
+            let stored = u64::from_str_radix(&bytes, 16).unwrap().swap_bytes();
+            assert_eq!(stored, count, "{mode} {round}");
+            last = count;
+            // Let the guest run freely, so that it also gets to compiled code.
+            if round % 5 == 4 {
+                gdb.send("vCont;c");
+                std::thread::sleep(Duration::from_millis(10));
+                assert!(gdb.interrupt().starts_with("T02"), "{mode} {round}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_busy_port_is_an_error() {
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("tcp::{}", taken.local_addr().unwrap().port());
