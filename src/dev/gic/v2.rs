@@ -103,6 +103,13 @@ impl GicV2 {
             .is_some_and(|bank| bank.set_level(spi % 32, level))
     }
 
+    /// Latches `spi` pending until a vCPU acknowledges it.
+    pub fn signal_shared(&mut self, spi: usize) {
+        if let Some(bank) = self.spis.get_mut(spi / 32) {
+            set_bit(&mut bank.latched, spi % 32, true);
+        }
+    }
+
     /// The vCPUs that `GICD_ITARGETSR` routes `spi` to.
     #[inline]
     pub fn spi_targets(&self, spi: usize) -> CpuMask {

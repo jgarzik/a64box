@@ -13,8 +13,8 @@ mod io_uring;
 mod loader;
 mod ram;
 
-use board::{Board, RAM_BASE, Topology};
-use cli::{Action, Config, Drive, DriveFormat, NetdevSpec};
+use board::{Board, Devices, RAM_BASE, Topology};
+use cli::{Action, Config, Drive, DriveFormat, NetdevSpec, Transport};
 use cpu::Stop;
 use dev::{
     VirtioDev,
@@ -61,6 +61,29 @@ fn open_drive(drive: &Drive) -> Result<VirtioBlock, Box<dyn Error>> {
     }
 }
 
+fn open_devices(config: &Config) -> Result<Devices, Box<dyn Error>> {
+    let mut devices = Devices::default();
+    let mut attach = |transport, device| match transport {
+        Transport::Mmio => devices.mmio.push(device),
+        Transport::Pci(slot) => devices.pci.push((slot, device)),
+    };
+    for drive in &config.drives {
+        attach(drive.transport, VirtioDev::Block(open_drive(drive)?));
+    }
+    for net_dev in &config.net_devices {
+        let mut netdevs = config.netdevs.iter();
+        let spec = netdevs
+            .find(|netdev| netdev.id() == net_dev.netdev)
+            .expect("validated netdev id");
+        let device = open_net(spec, net_dev.mac)?;
+        attach(net_dev.transport, VirtioDev::Net(device));
+    }
+    for &transport in &config.rngs {
+        attach(transport, VirtioDev::Rng(VirtioRng::default()));
+    }
+    Ok(devices)
+}
+
 fn run(config: Config) -> Result<(), Box<dyn Error>> {
     cpu::jit::init_debug_from_env()?;
     if config.kvm && cpu::jit::debug_flags().jit_mode == cpu::jit::JitMode::Off {
@@ -93,22 +116,7 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
         } else {
             Vec::new()
         };
-        let mut devices =
-            Vec::with_capacity(config.drives.len() + config.net_devices.len() + config.rng_count);
-        for drive in &config.drives {
-            devices.push(VirtioDev::Block(open_drive(drive)?));
-        }
-        for net_dev in &config.net_devices {
-            let spec = config
-                .netdevs
-                .iter()
-                .find(|n| n.id() == net_dev.netdev)
-                .expect("validated netdev id");
-            devices.push(VirtioDev::Net(open_net(spec, net_dev.mac)?));
-        }
-        for _ in 0..config.rng_count {
-            devices.push(VirtioDev::Rng(VirtioRng::default()));
-        }
+        let devices = open_devices(&config)?;
         let (entry, tree) = loader::load(
             &ram,
             &config.kernel,
@@ -117,7 +125,7 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
             &Topology {
                 vcpus: config.smp,
                 gic: config.gic,
-                virtio: devices.len(),
+                virtio: devices.mmio.len(),
             },
         )?;
         let board = Arc::new(Board::with_devices(

@@ -175,6 +175,13 @@ impl GicV3 {
             .is_some_and(|bank| bank.set_level(spi % 32, level))
     }
 
+    /// Latches `spi` pending until a vCPU acknowledges it.
+    pub fn signal_shared(&mut self, spi: usize) {
+        if let Some(bank) = self.spis.get_mut(spi / 32) {
+            set_bit(&mut bank.latched, spi % 32, true);
+        }
+    }
+
     /// The vCPU that `GICD_IROUTER` names for `spi`, if it exists.
     fn routed_cpu(&self, spi: usize) -> Option<usize> {
         let route = *self.routes.get(spi)?;

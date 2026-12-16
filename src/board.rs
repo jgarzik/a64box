@@ -6,14 +6,15 @@
 //! [`Board`] is `Send + Sync` and shared across vCPU threads as `Arc<Board>`:
 //! guest RAM, wall clock, per-vCPU IRQ-pending indicators, and shutdown state
 //! are lock-free, while each MMIO device has its own mutex. Lock order is
-//! strictly acyclic (`device -> gic -> wake.thread`) so device state updates
+//! strictly acyclic (`device -> PCI delivery -> gic -> wake.thread`) so device state updates
 //! and GIC SPI line updates execute atomically without races or deadlocks.
 
 use crate::cpu::Stop;
 use crate::cpu::jit::JitCache;
 use crate::dev::{
     VirtioDev,
-    gic::{self, CpuMask, Gic},
+    gic::{self, CpuMask, Gic, v2m},
+    pci::{self, PciBus},
     pl011::Pl011,
     pl031::Pl031,
     virtio::{DeviceWorker, InterruptSink, VirtioBlock},
@@ -29,6 +30,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const RAM_BASE: u64 = 0x4000_0000;
 pub const GIC_BASE: u64 = 0x0800_0000;
+/// Where devices write to raise message-signalled interrupts.
+pub const V2M_BASE: u64 = 0x0802_0000;
 pub const UART_BASE: u64 = 0x0900_0000;
 pub const UART_SIZE: u64 = 0x1000;
 /// Shared peripheral interrupt number of the UART.
@@ -40,8 +43,8 @@ pub const RTC_SPI: usize = 2;
 pub const VIRTIO_BASE: u64 = 0x0a00_0000;
 pub const VIRTIO_SIZE: u64 = 0x200;
 pub const VIRTIO_SPI: usize = 16;
-/// Maximum VirtIO-MMIO devices attached to the virt board (`0x0a00_0000..0x0a00_1000`).
-pub const MAX_VIRTIO: usize = 8;
+/// VirtIO-MMIO transports on the virt board.
+pub const MAX_VIRTIO: usize = 32;
 
 /// The parts of the machine that the command line can vary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +53,15 @@ pub struct Topology {
     pub gic: gic::Version,
     /// Attached VirtIO-MMIO devices.
     pub virtio: usize,
+}
+
+/// The VirtIO devices to attach.
+#[derive(Default)]
+pub struct Devices {
+    /// Devices on the MMIO transports, in slot order.
+    pub mmio: Vec<VirtioDev>,
+    /// Devices on PCI bus 0 with their device numbers, 1 to 31.
+    pub pci: Vec<(usize, VirtioDev)>,
 }
 
 /// The generic timer's counter, driven by the host monotonic clock.
@@ -239,6 +251,7 @@ pub struct Board {
     uart: Mutex<UartState>,
     rtc: Mutex<Pl031>,
     virtio: Box<[Arc<Mutex<VirtioDev>>]>,
+    pci: PciBus,
     device_workers: Mutex<Vec<DeviceWorker>>,
     /// Lock-free hints avoiding device mutexes on every `poll()` tick.
     uart_dirty: AtomicBool,
@@ -259,7 +272,10 @@ pub struct Board {
 impl Board {
     #[cfg(test)]
     pub fn new(ram: Arc<Ram>, vcpus: usize, disk: Option<VirtioBlock>) -> Self {
-        let devices = disk.into_iter().map(VirtioDev::Block).collect();
+        let devices = Devices {
+            mmio: disk.into_iter().map(VirtioDev::Block).collect(),
+            pci: Vec::new(),
+        };
         Self::with_devices(ram, gic::Version::V2, vcpus, devices)
     }
 
@@ -267,15 +283,16 @@ impl Board {
         ram: Arc<Ram>,
         gic_version: gic::Version,
         vcpus: usize,
-        devices: Vec<VirtioDev>,
+        devices: Devices,
     ) -> Self {
         assert!(
-            devices.len() <= MAX_VIRTIO,
+            devices.mmio.len() <= MAX_VIRTIO,
             "virtio device count exceeds MAX_VIRTIO ({MAX_VIRTIO})"
         );
         let jit =
             JitCache::new(Arc::clone(&ram), vcpus).expect("failed to allocate W^X JIT code cache");
         let virtio = devices
+            .mmio
             .into_iter()
             .map(|dev| Arc::new(Mutex::new(dev)))
             .collect();
@@ -295,6 +312,7 @@ impl Board {
             }),
             rtc: Mutex::new(Pl031::default()),
             virtio,
+            pci: PciBus::new(devices.pci),
             device_workers: Mutex::new(Vec::new()),
             uart_dirty: AtomicBool::new(false),
             console_rx_pending: AtomicBool::new(false),
@@ -309,35 +327,41 @@ impl Board {
         }
     }
 
-    /// Starts asynchronous host I/O worker threads for VirtIO devices that
-    /// benefit from off-CPU I/O (such as `io_uring`-backed `VirtioBlock` and `VirtioNet`).
+    /// Starts host I/O threads for the block and network devices.
     pub fn start_io_workers(self: &Arc<Self>) {
-        let mut workers = self.device_workers.lock().unwrap();
-        for (slot_idx, dev_arc) in self.virtio.iter().enumerate() {
-            let kind = match &*dev_arc.lock().unwrap() {
-                VirtioDev::Block(_) => 1,
-                VirtioDev::Net(_) => 2,
-                VirtioDev::Rng(_) => 0,
-            };
-            if kind == 0 {
-                continue;
-            }
+        for (slot, device) in self.virtio.iter().enumerate() {
             let weak_board = Arc::downgrade(self);
-            let spi = VIRTIO_SPI + slot_idx;
-            let irq_cb: InterruptSink = Arc::new(move |interrupts| {
-                if let Some(board) = weak_board.upgrade() {
-                    board.set_shared_irq(spi, interrupts.line());
-                }
-            });
-            let worker = if kind == 1 {
-                VirtioBlock::start_worker(Arc::clone(dev_arc), Arc::clone(&self.ram), irq_cb)
-            } else {
-                VirtioNet::start_worker(Arc::clone(dev_arc), Arc::clone(&self.ram), irq_cb)
-            };
-            if let Some(w) = worker {
-                workers.push(w);
-            }
+            self.start_worker(
+                device,
+                Arc::new(move |interrupts| {
+                    if let Some(board) = weak_board.upgrade() {
+                        board.set_shared_irq(VIRTIO_SPI + slot, interrupts.line());
+                    }
+                }),
+            );
         }
+        for (index, function) in self.pci.functions().iter().enumerate() {
+            let weak_board = Arc::downgrade(self);
+            self.start_worker(
+                function.device(),
+                Arc::new(move |interrupts| {
+                    if let Some(board) = weak_board.upgrade() {
+                        board.pci.functions()[index].deliver(interrupts, &*board);
+                    }
+                }),
+            );
+        }
+    }
+
+    fn start_worker(&self, device: &Arc<Mutex<VirtioDev>>, sink: InterruptSink) {
+        let (ram, shared) = (Arc::clone(&self.ram), Arc::clone(device));
+        let start = match &*device.lock().unwrap() {
+            VirtioDev::Block(_) => VirtioBlock::start_worker,
+            VirtioDev::Net(_) => VirtioNet::start_worker,
+            VirtioDev::Rng(_) => return,
+        };
+        let worker = start(shared, ram, sink);
+        self.device_workers.lock().unwrap().extend(worker);
     }
 
     /// Attaches an optional host console input channel (e.g. `None` if piped stdin
@@ -766,6 +790,13 @@ impl Board {
         }
     }
 
+    /// Raises a message-signalled shared interrupt.
+    fn signal_shared_irq(&self, spi: usize) {
+        let mut gic = self.gic.lock().unwrap();
+        gic.signal_shared(spi);
+        self.refresh_irq_mask(&gic, gic.spi_targets(spi));
+    }
+
     /// Redirects console output.
     #[cfg(test)]
     pub fn set_output(&self, output: Box<dyn Write + Send>) {
@@ -820,6 +851,8 @@ impl Board {
             || pa.wrapping_sub(UART_BASE) < UART_SIZE
             || pa.wrapping_sub(RTC_BASE) < RTC_SIZE
             || self.virtio_slot(pa).is_some()
+            || PciBus::decodes(pa)
+            || pa.wrapping_sub(V2M_BASE) < v2m::SIZE
     }
 
     /// Reads a device register on behalf of `vcpu`. `None` means nothing decodes the address.
@@ -852,6 +885,10 @@ impl Board {
             Some(value)
         } else if let Some((slot, offset)) = self.virtio_slot(pa) {
             Some(self.virtio[slot].lock().unwrap().read(offset, size))
+        } else if PciBus::decodes(pa) {
+            Some(self.pci.read(pa, size, self))
+        } else if pa.wrapping_sub(V2M_BASE) < v2m::SIZE {
+            Some(v2m::read(pa - V2M_BASE) as u64)
         } else {
             None
         }
@@ -889,6 +926,12 @@ impl Board {
             let after = dev.interrupt();
             if after != before {
                 self.set_shared_irq(VIRTIO_SPI + slot, after);
+            }
+        } else if PciBus::decodes(pa) {
+            self.pci.write(pa, size, value, &self.ram, self);
+        } else if pa.wrapping_sub(V2M_BASE) < v2m::SIZE {
+            if let Some(spi) = v2m::write(pa - V2M_BASE, value as u32) {
+                self.signal_shared_irq(spi);
             }
         } else {
             return None;
@@ -935,6 +978,25 @@ impl Board {
         // unparks this thread.
         let limit = Duration::from_millis(100);
         std::thread::park_timeout(timeout.map_or(limit, |t| t.min(limit)));
+    }
+}
+
+impl pci::Host for Board {
+    /// A message is a memory write. The GICv2m frame turns it into an
+    /// interrupt, and anywhere else it is ordinary DMA.
+    fn message(&self, address: u64, data: u32) {
+        if let Some(offset) = address.checked_sub(V2M_BASE).filter(|&at| at < v2m::SIZE) {
+            if let Some(spi) = v2m::write(offset, data) {
+                self.signal_shared_irq(spi);
+            }
+        } else {
+            // A write that misses RAM reaches nothing.
+            let _ = self.ram.write_bytes(address, &data.to_le_bytes());
+        }
+    }
+
+    fn line(&self, pin: usize, level: bool) {
+        self.set_shared_irq(pci::INTX_SPI + pin, level);
     }
 }
 
@@ -1054,7 +1116,25 @@ mod tests {
         assert_eq!(board.read(0, 0x1000, 4), None);
         assert_eq!(board.write(0, UART_BASE + UART_SIZE, 4, 0), None);
         assert!(board.read(0, GIC_BASE + 0x1_fffc, 4).is_some());
-        assert_eq!(board.read(0, GIC_BASE + 0x2_0000, 4), None);
+        assert_eq!(board.read(0, GIC_BASE + 0x2_1000, 4), None);
+    }
+
+    #[test]
+    fn message_writes_raise_interrupts() {
+        const MESSAGE: u64 = V2M_BASE + 0x40;
+        for version in [gic::Version::V2, gic::Version::V3] {
+            let board = Board::with_devices(ram(), version, 1, Devices::default());
+            let pending = || board.read(0, GIC_BASE + 0x208, 4).unwrap();
+            board.write(0, MESSAGE, 4, 81).unwrap();
+            assert_eq!(pending(), 1 << 17);
+            // Devices take the same path. Out-of-range IDs do nothing.
+            pci::Host::message(&board, MESSAGE, 82);
+            pci::Host::message(&board, MESSAGE, 1);
+            assert_eq!(pending(), 3 << 17);
+            // Elsewhere a message is a plain memory write.
+            pci::Host::message(&board, RAM_BASE + 64, 0x1234);
+            assert_eq!(board.ram.read_u16(RAM_BASE + 64), Some(0x1234));
+        }
     }
 
     #[test]

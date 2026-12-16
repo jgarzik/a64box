@@ -2,7 +2,7 @@
 
 use crate::board::MAX_VIRTIO;
 use crate::cpu::Profile;
-use crate::dev::{gic, net_user::HostFwd};
+use crate::dev::{gic, net_user::HostFwd, pci};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -10,7 +10,8 @@ pub const VERSION: &str = concat!("armemu ", env!("CARGO_PKG_VERSION"));
 pub const USAGE: &str = "armemu -kernel Image [-initrd FILE] [-append CMDLINE] [-m MiB|N[M|G]] \
 [-drive file=FILE,format=raw|qcow2,if=virtio|none[,id=ID][,readonly=on]] \
 [-netdev user,id=ID[,hostfwd=tcp|udp::H-:G] | tap,id=ID,ifname=NAME|fd=N] \
-[-device virtio-blk-device,drive=ID | virtio-net-device,netdev=ID[,mac=..] | virtio-rng-device] \
+[-device virtio-blk-pci|virtio-blk-device,drive=ID | virtio-net-pci|virtio-net-device,netdev=ID[,mac=..] \
+| virtio-rng-pci|virtio-rng-device [,addr=SLOT]] \
 [-M|-machine virt[,gic-version=2|3|max][,accel=tcg|kvm]] [-accel tcg[,thread=multi]|kvm] [-enable-kvm] \
 [-cpu cortex-a57|neoverse-n1] [-smp 1..=64] [-nographic] [-nodefaults] [-display none] \
 [-serial stdio|mon:stdio] [-monitor none] [-no-reboot] [-version] [-help]";
@@ -32,10 +33,19 @@ impl NetdevSpec {
     }
 }
 
+/// Where a VirtIO device attaches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    Mmio,
+    /// The device number on PCI bus 0.
+    Pci(usize),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct NetDeviceSpec {
     pub netdev: String,
     pub mac: [u8; 6],
+    pub transport: Transport,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -52,7 +62,8 @@ pub struct Config {
     pub drives: Vec<Drive>,
     pub netdevs: Vec<NetdevSpec>,
     pub net_devices: Vec<NetDeviceSpec>,
-    pub rng_count: usize,
+    /// One entropy device for each element.
+    pub rngs: Vec<Transport>,
 }
 
 /// Parses a QEMU `-m` memory size (`2048`, `2048M`, `2G`, `size=4G`) into MiB.
@@ -228,6 +239,7 @@ pub struct Drive {
     pub read_only: bool,
     /// `if=none`: attached by a `-device` naming this identifier.
     pub detached: Option<String>,
+    pub transport: Transport,
 }
 
 /// Parses a QEMU `-drive` option list.
@@ -255,6 +267,7 @@ fn parse_drive(text: &str) -> Result<Drive, String> {
         format,
         read_only,
         detached: detached.then_some(id),
+        transport: Transport::Mmio,
     })
 }
 
@@ -346,7 +359,20 @@ fn properties(list: &str) -> impl Iterator<Item = (&str, &str)> {
 
 /// A parsed `-device` option.
 #[derive(Debug, PartialEq, Eq)]
-enum Device {
+struct Device {
+    front_end: FrontEnd,
+    bus: Bus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bus {
+    Mmio,
+    /// The slot is the next free one unless `addr=` names it.
+    Pci(Option<usize>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FrontEnd {
     Block {
         drive: String,
     },
@@ -359,28 +385,72 @@ enum Device {
 
 fn parse_device(text: &str) -> Result<Device, String> {
     let (model, list) = text.split_once(',').unwrap_or((text, ""));
+    // Without a suffix QEMU picks the PCI model.
+    let (kind, mut bus) = if let Some(kind) = model.strip_suffix("-device") {
+        (kind, Bus::Mmio)
+    } else {
+        (model.strip_suffix("-pci").unwrap_or(model), Bus::Pci(None))
+    };
     let (mut drive, mut netdev, mut mac) = (None, None, None);
     for (key, value) in properties(list) {
-        match (model, key) {
+        match (kind, key) {
             (_, "id") if !value.is_empty() => (),
-            ("virtio-blk-device", "drive") => drive = Some(value.to_owned()),
-            ("virtio-net-device", "netdev") => netdev = Some(value.to_owned()),
-            ("virtio-net-device", "mac") => mac = Some(parse_mac(value)?),
+            (_, "addr") if bus != Bus::Mmio => bus = Bus::Pci(Some(parse_slot(value)?)),
+            (_, "bus") if bus != Bus::Mmio && value == "pcie.0" => (),
+            ("virtio-blk", "drive") => drive = Some(value.to_owned()),
+            ("virtio-net", "netdev") => netdev = Some(value.to_owned()),
+            ("virtio-net", "mac") => mac = Some(parse_mac(value)?),
             _ => return Err(format!("unsupported option {key:?} in -device {text:?}")),
         }
     }
     let missing = |key| format!("-device {model} needs {key}=ID");
-    match model {
-        "virtio-blk-device" => Ok(Device::Block {
+    let front_end = match kind {
+        "virtio-blk" => FrontEnd::Block {
             drive: drive.ok_or_else(|| missing("drive"))?,
-        }),
-        "virtio-net-device" => Ok(Device::Net {
+        },
+        "virtio-net" => FrontEnd::Net {
             netdev: netdev.ok_or_else(|| missing("netdev"))?,
             mac,
-        }),
-        "virtio-rng-device" => Ok(Device::Rng),
-        _ => Err(format!("unsupported device {text:?}")),
+        },
+        "virtio-rng" => FrontEnd::Rng,
+        _ => return Err(format!("unsupported device {text:?}")),
+    };
+    Ok(Device { front_end, bus })
+}
+
+/// Parses a PCI address, which QEMU writes as hexadecimal `SLOT[.FUNCTION]`.
+fn parse_slot(text: &str) -> Result<usize, String> {
+    let slot = text.strip_suffix(".0").unwrap_or(text);
+    let digits = slot.strip_prefix("0x").unwrap_or(slot);
+    usize::from_str_radix(digits, 16)
+        .ok()
+        .filter(|slot| (1..pci::SLOTS).contains(slot))
+        .ok_or_else(|| format!("invalid PCI address {text:?}, expected 1 to 1f"))
+}
+
+/// Gives every PCI device a slot. Explicit addresses win, and the others take
+/// the lowest free slots in order.
+fn assign_transports(devices: &[Device]) -> Result<Vec<Transport>, String> {
+    let mut used = [false; pci::SLOTS];
+    used[0] = true;
+    for device in devices {
+        if let Bus::Pci(Some(slot)) = device.bus
+            && std::mem::replace(&mut used[slot], true)
+        {
+            return Err(format!("two devices have the PCI address {slot:#x}"));
+        }
     }
+    let mut assign = |device: &Device| match device.bus {
+        Bus::Mmio => Ok(Transport::Mmio),
+        Bus::Pci(Some(slot)) => Ok(Transport::Pci(slot)),
+        Bus::Pci(None) => {
+            let free = used.iter().position(|used| !used);
+            let slot = free.ok_or("no PCI slot is free")?;
+            used[slot] = true;
+            Ok(Transport::Pci(slot))
+        }
+    };
+    devices.iter().map(&mut assign).collect()
 }
 
 /// Requires each back end to have a distinct ID and exactly one front end.
@@ -495,23 +565,24 @@ impl Options {
         let netdevs: Vec<&str> = self.netdevs.iter().map(NetdevSpec::id).collect();
         let (mut drive_users, mut netdev_users) = (Vec::new(), Vec::new());
         for device in &self.devices {
-            match device {
-                Device::Block { drive } => drive_users.push(drive.as_str()),
-                Device::Net { netdev, .. } => netdev_users.push(netdev.as_str()),
-                Device::Rng => (),
+            match &device.front_end {
+                FrontEnd::Block { drive } => drive_users.push(drive.as_str()),
+                FrontEnd::Net { netdev, .. } => netdev_users.push(netdev.as_str()),
+                FrontEnd::Rng => (),
             }
         }
         check_pairs("drive", &detached, &drive_users)?;
         check_pairs("netdev", &netdevs, &netdev_users)?;
 
+        let on_mmio = |device: &&Device| device.bus == Bus::Mmio;
         let attached = self.drives.len() - detached.len();
-        if attached + self.devices.len() > MAX_VIRTIO {
-            return Err(format!("at most {MAX_VIRTIO} VirtIO devices are supported"));
+        if attached + self.devices.iter().filter(on_mmio).count() > MAX_VIRTIO {
+            return Err(format!("at most {MAX_VIRTIO} VirtIO-MMIO devices fit"));
         }
         Ok(())
     }
 
-    fn finish(self) -> Result<Config, String> {
+    fn finish(mut self) -> Result<Config, String> {
         let mib = self.mib.unwrap_or(2048);
         let cmdline = self.cmdline.unwrap_or_else(|| "console=ttyAMA0".into());
         if !(128..=MAX_MIB).contains(&mib) || cmdline.len() >= 2048 {
@@ -522,15 +593,21 @@ impl Options {
         let smp = self.smp.unwrap_or(1);
 
         let mut net_devices = Vec::new();
-        let mut rng_count = 0;
-        for device in self.devices {
-            match device {
-                Device::Block { .. } => (),
-                Device::Net { netdev, mac } => {
-                    let mac = mac.unwrap_or_else(|| default_mac(net_devices.len()));
-                    net_devices.push(NetDeviceSpec { netdev, mac });
+        let mut rngs = Vec::new();
+        let transports = assign_transports(&self.devices)?;
+        for (device, transport) in self.devices.into_iter().zip(transports) {
+            match device.front_end {
+                FrontEnd::Block { drive } => {
+                    let mut drives = self.drives.iter_mut();
+                    let drive = drives.find(|d| d.detached.as_ref() == Some(&drive));
+                    drive.expect("checked drive id").transport = transport;
                 }
-                Device::Rng => rng_count += 1,
+                FrontEnd::Net { netdev, mac } => net_devices.push(NetDeviceSpec {
+                    netdev,
+                    mac: mac.unwrap_or_else(|| default_mac(net_devices.len())),
+                    transport,
+                }),
+                FrontEnd::Rng => rngs.push(transport),
             }
         }
         Ok(Config {
@@ -546,7 +623,7 @@ impl Options {
             drives: self.drives,
             netdevs: self.netdevs,
             net_devices,
-            rng_count,
+            rngs,
         })
     }
 }
@@ -628,7 +705,7 @@ mod tests {
                 drives: Vec::new(),
                 netdevs: Vec::new(),
                 net_devices: Vec::new(),
-                rng_count: 0,
+                rngs: Vec::new(),
             }
         );
         let minimal = run_config(&["-kernel", "Image"]);
@@ -757,7 +834,8 @@ mod tests {
                 path: "disk.img".into(),
                 format: DriveFormat::Raw,
                 read_only: false,
-                detached: None
+                detached: None,
+                transport: Transport::Mmio,
             })
         );
         assert_eq!(
@@ -766,7 +844,8 @@ mod tests {
                 path: "cloud.qcow2".into(),
                 format: DriveFormat::Qcow2,
                 read_only: false,
-                detached: None
+                detached: None,
+                transport: Transport::Mmio,
             })
         );
         assert!(drive("file=a.iso,media=cdrom").unwrap().read_only);
@@ -808,7 +887,7 @@ mod tests {
             "virtio-rng-device,id=rng0",
         ]);
         assert_eq!(multi.drives.len(), 2);
-        assert_eq!(multi.rng_count, 1);
+        assert_eq!(multi.rngs, [Transport::Mmio]);
 
         // User-mode networking with hostfwd and TAP networking CLI parsing.
         let net = run_config(&[
@@ -828,6 +907,38 @@ mod tests {
         assert_eq!(net.net_devices[0].mac, [0x52, 0x54, 0x00, 0x01, 0x02, 0x03]);
         assert!(args(&["-kernel", "Image", "-netdev", "user,id=n0"]).is_err());
         assert!(args(&["-kernel", "Image", "-device", "virtio-net-device,netdev=n0"]).is_err());
+    }
+
+    #[test]
+    fn pci_devices_get_slots() {
+        let drive = ["-kernel", "Image", "-drive", "file=a.img,if=none,id=d0"];
+        let config = |devices: &[&str]| {
+            let options = devices.iter().flat_map(|device| ["-device", device]);
+            let list: Vec<&str> = drive.into_iter().chain(options).collect();
+            args(&list).map(|action| match action {
+                Action::Run(config) => *config,
+                other => panic!("expected Action::Run, got {other:?}"),
+            })
+        };
+        let blk = "virtio-blk-pci,drive=d0";
+        let mixed = config(&["virtio-rng", blk, "virtio-rng-pci,bus=pcie.0,addr=0x1.0"]).unwrap();
+        assert_eq!(mixed.drives[0].transport, Transport::Pci(3));
+        assert_eq!(mixed.rngs, [Transport::Pci(2), Transport::Pci(1)]);
+
+        for bad in [
+            &[blk, "virtio-rng-pci,addr=0"][..],
+            &[blk, "virtio-rng-pci,addr=20"],
+            &[blk, "virtio-rng-pci,addr=1.1"],
+            &[blk, "virtio-rng-device,addr=1"],
+            &[blk, "virtio-rng-pci,addr=4", "virtio-rng-pci,addr=4"],
+            &[blk, "virtio-gpu-pci"],
+        ] {
+            assert!(config(bad).is_err(), "{bad:?}");
+        }
+        // One slot is the host bridge, and the disk takes another.
+        let many = |n| [&[blk][..], &vec!["virtio-rng-pci"; n]].concat();
+        assert!(config(&many(30)).is_ok());
+        assert!(config(&many(31)).is_err());
     }
 
     #[test]

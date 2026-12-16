@@ -113,7 +113,7 @@ impl NetBackend {
 }
 
 pub struct VirtioNet {
-    mmio: VirtioMmio<2>,
+    pub(super) mmio: VirtioMmio<2>,
     mac: [u8; 6],
     supports_offload: bool,
     /// Owned here in synchronous test mode, or moved to the worker thread.
@@ -144,7 +144,7 @@ impl VirtioNet {
         }
     }
 
-    fn features(&self) -> u64 {
+    pub(super) fn features(&self) -> u64 {
         let mut f = FEATURE_VERSION_1 | FEATURE_MAC | FEATURE_STATUS;
         if self.supports_offload {
             f |= FEATURE_CSUM | FEATURE_GUEST_CSUM | FEATURE_GUEST_TSO4 | FEATURE_HOST_TSO4;

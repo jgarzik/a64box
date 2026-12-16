@@ -2456,9 +2456,10 @@ mod tests {
             std::sync::Arc::clone(&ram),
             crate::dev::gic::Version::V2,
             1,
-            vec![crate::dev::VirtioDev::Rng(
-                crate::dev::virtio_rng::VirtioRng::default(),
-            )],
+            crate::board::Devices {
+                mmio: vec![crate::dev::VirtioDev::Rng(Default::default())],
+                pci: Vec::new(),
+            },
         );
         let mut cpu = Cpu::new(ram, 0x4000_0000, 0);
         // 8-byte store straddling the end of VirtIO slot 0 (0x0a00_0000..0x0a00_0200)

@@ -15,7 +15,7 @@ const CHUNK_LEN: usize = 4096;
 const MAX_RNG_REQUEST: usize = 65536;
 
 pub struct VirtioRng {
-    mmio: VirtioMmio<1>,
+    pub(super) mmio: VirtioMmio<1>,
     segments: Vec<(u64, usize, bool)>,
 }
 
@@ -34,12 +34,16 @@ impl VirtioRng {
         self.mmio.interrupt()
     }
 
+    pub(super) fn features(&self) -> u64 {
+        FEATURE_VERSION_1
+    }
+
     pub fn read(&self, offset: u64, size: usize) -> u64 {
-        self.mmio.read(offset, size, FEATURE_VERSION_1, &[])
+        self.mmio.read(offset, size, self.features(), &[])
     }
 
     pub fn write(&mut self, offset: u64, value: u64, ram: &Ram) {
-        if self.mmio.write(offset, value, FEATURE_VERSION_1) == Some(0) {
+        if self.mmio.write(offset, value, self.features()) == Some(0) {
             self.notify(ram);
         }
     }

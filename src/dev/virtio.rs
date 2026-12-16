@@ -23,6 +23,30 @@ const FEATURE_READ_ONLY: u64 = 1 << 5;
 const FEATURE_FLUSH: u64 = 1 << 9;
 pub const FEATURE_VERSION_1: u64 = 1 << 32;
 
+/// VirtIO-MMIO register offsets. The PCI transport translates to them.
+pub mod register {
+    pub const DEVICE_FEATURES: u64 = 0x010;
+    pub const DEVICE_FEATURES_SELECT: u64 = 0x014;
+    pub const DRIVER_FEATURES: u64 = 0x020;
+    pub const DRIVER_FEATURES_SELECT: u64 = 0x024;
+    pub const QUEUE_SELECT: u64 = 0x030;
+    pub const QUEUE_SIZE_MAX: u64 = 0x034;
+    pub const QUEUE_SIZE: u64 = 0x038;
+    pub const QUEUE_READY: u64 = 0x044;
+    pub const QUEUE_NOTIFY: u64 = 0x050;
+    pub const INTERRUPT_STATUS: u64 = 0x060;
+    pub const INTERRUPT_ACK: u64 = 0x064;
+    pub const STATUS: u64 = 0x070;
+    /// Queue addresses are 64 bits wide, low half first.
+    pub const QUEUE_DESCRIPTORS: u64 = 0x080;
+    pub const QUEUE_DESCRIPTORS_HIGH: u64 = 0x084;
+    pub const QUEUE_AVAILABLE: u64 = 0x090;
+    pub const QUEUE_AVAILABLE_HIGH: u64 = 0x094;
+    pub const QUEUE_USED: u64 = 0x0a0;
+    pub const QUEUE_USED_HIGH: u64 = 0x0a4;
+    pub const CONFIG: u64 = 0x100;
+}
+
 const AVAIL_NO_INTERRUPT: u16 = 1;
 
 pub const STATUS_DRIVER_OK: u32 = 4;
@@ -192,6 +216,17 @@ impl Interrupts {
         self.causes |= 1 << Self::CONFIG_CAUSE;
     }
 
+    /// Reads and clears the status, as the PCI status register does.
+    pub fn take_status(&mut self) -> u32 {
+        std::mem::take(self).status
+    }
+
+    /// Takes the causes to send as messages. The status bits stay set, so a
+    /// driver that polls them still sees them.
+    pub fn take_causes(&mut self) -> u32 {
+        std::mem::take(&mut self.causes)
+    }
+
     fn acknowledge(&mut self, status: u32) {
         self.status &= !status;
         if self.status == 0 {
@@ -211,7 +246,7 @@ pub type InterruptSink = Arc<dyn Fn(&mut Interrupts) + Send + Sync>;
 
 /// Shared VirtIO-MMIO v2 register file with `N` split virtqueues.
 pub struct VirtioMmio<const N: usize> {
-    device_id: u32,
+    pub device_id: u32,
     queue_max: u32,
     pub status: u32,
     features_select: [u32; 2],
@@ -264,8 +299,8 @@ impl<const N: usize> VirtioMmio<N> {
     }
 
     pub fn read(&self, offset: u64, size: usize, features: u64, config: &[u8]) -> u64 {
-        if offset >= 0x100 {
-            let start = (offset - 0x100) as usize;
+        if offset >= register::CONFIG {
+            let start = (offset - register::CONFIG) as usize;
             return (0..size).fold(0, |value, i| {
                 value | (*config.get(start + i).unwrap_or(&0) as u64) << (8 * i)
             });
@@ -276,42 +311,73 @@ impl<const N: usize> VirtioMmio<N> {
             0x004 => 2,
             0x008 => self.device_id,
             0x00c => VENDOR,
-            0x010 => match self.features_select[0] {
+            register::DEVICE_FEATURES => match self.features_select[0] {
                 0 => features as u32,
                 1 => (features >> 32) as u32,
                 _ => 0,
             },
-            0x034 => q.map_or(0, |_| self.queue_max),
-            0x044 => q.map_or(0, |q| q.ready as u32),
-            0x060 => self.interrupts.status,
-            0x070 => self.status,
+            register::QUEUE_SIZE_MAX => q.map_or(0, |_| self.queue_max),
+            register::QUEUE_READY => q.map_or(0, |q| q.ready as u32),
+            register::INTERRUPT_STATUS => self.interrupts.status,
+            register::STATUS => self.status,
             _ => 0,
         }) as u64
     }
 
+    /// Reads a register through the PCI transport, where the registers that
+    /// are write-only over MMIO can be read back too.
+    pub fn read_back(&self, offset: u64, features: u64) -> u32 {
+        let queue = self.queues.get(self.queue_select as usize);
+        let address = |field: fn(&Virtqueue) -> u64| {
+            let value = queue.map_or(0, field);
+            (value >> if offset & 4 != 0 { 32 } else { 0 }) as u32
+        };
+        match offset {
+            register::DEVICE_FEATURES_SELECT => self.features_select[0],
+            register::DRIVER_FEATURES_SELECT => self.features_select[1],
+            register::DRIVER_FEATURES => match self.features_select[1] {
+                0 => self.driver_features as u32,
+                1 => (self.driver_features >> 32) as u32,
+                _ => 0,
+            },
+            register::QUEUE_SELECT => self.queue_select,
+            // A queue has its maximum size until the driver picks another.
+            register::QUEUE_SIZE => queue.map_or(0, |q| match q.size {
+                0 => self.queue_max,
+                size => size,
+            }),
+            register::QUEUE_DESCRIPTORS | register::QUEUE_DESCRIPTORS_HIGH => {
+                address(|q| q.descriptors)
+            }
+            register::QUEUE_AVAILABLE | register::QUEUE_AVAILABLE_HIGH => address(|q| q.available),
+            register::QUEUE_USED | register::QUEUE_USED_HIGH => address(|q| q.used),
+            _ => self.read(offset, 4, features, &[]) as u32,
+        }
+    }
+
     /// Applies an MMIO write and returns `Some(queue_idx)` when the guest
-    /// notified a valid queue (`offset == 0x050`).
+    /// notified a valid queue.
     pub fn write(&mut self, offset: u64, value: u64, features: u64) -> Option<usize> {
         let value = value as u32;
         let high = offset & 4 != 0;
         let qsel = self.queue_select as usize;
         match offset {
-            0x014 => self.features_select[0] = value,
-            0x024 => self.features_select[1] = value,
-            0x020 if self.features_select[1] < 2 => low_high(
+            register::DEVICE_FEATURES_SELECT => self.features_select[0] = value,
+            register::DRIVER_FEATURES_SELECT => self.features_select[1] = value,
+            register::DRIVER_FEATURES if self.features_select[1] < 2 => low_high(
                 &mut self.driver_features,
                 self.features_select[1] == 1,
                 value,
             ),
-            0x030 => self.queue_select = value,
-            0x038 => {
+            register::QUEUE_SELECT => self.queue_select = value,
+            register::QUEUE_SIZE => {
                 if let Some(q) = self.queues.get_mut(qsel)
                     && !q.ready
                 {
                     q.size = value;
                 }
             }
-            0x044 => {
+            register::QUEUE_READY => {
                 if let Some(q) = self.queues.get_mut(qsel) {
                     let was_ready = q.ready;
                     let size = q.size;
@@ -321,30 +387,30 @@ impl<const N: usize> VirtioMmio<N> {
                     }
                 }
             }
-            0x050 if (value as usize) < N => return Some(value as usize),
-            0x064 => self.interrupts.acknowledge(value),
-            0x070 if value == 0 => self.reset(),
-            0x070 => {
+            register::QUEUE_NOTIFY if (value as usize) < N => return Some(value as usize),
+            register::INTERRUPT_ACK => self.interrupts.acknowledge(value),
+            register::STATUS if value == 0 => self.reset(),
+            register::STATUS => {
                 let accepted = self.driver_features & !features == 0
                     && self.driver_features & FEATURE_VERSION_1 != 0;
                 let refused = if accepted { 0 } else { STATUS_FEATURES_OK };
                 self.status = value & !refused | self.status & STATUS_NEEDS_RESET;
             }
-            0x080 | 0x084 => {
+            register::QUEUE_DESCRIPTORS | register::QUEUE_DESCRIPTORS_HIGH => {
                 if let Some(q) = self.queues.get_mut(qsel)
                     && !q.ready
                 {
                     low_high(&mut q.descriptors, high, value);
                 }
             }
-            0x090 | 0x094 => {
+            register::QUEUE_AVAILABLE | register::QUEUE_AVAILABLE_HIGH => {
                 if let Some(q) = self.queues.get_mut(qsel)
                     && !q.ready
                 {
                     low_high(&mut q.available, high, value);
                 }
             }
-            0x0a0 | 0x0a4 => {
+            register::QUEUE_USED | register::QUEUE_USED_HIGH => {
                 if let Some(q) = self.queues.get_mut(qsel)
                     && !q.ready
                 {
@@ -586,7 +652,7 @@ impl Drop for DeviceWorker {
 }
 
 pub struct VirtioBlock {
-    mmio: VirtioMmio<1>,
+    pub(super) mmio: VirtioMmio<1>,
     sectors: u64,
     read_only: bool,
     /// Backend is owned here in synchronous mode, or moved to the async worker thread.
@@ -618,7 +684,7 @@ impl VirtioBlock {
         }
     }
 
-    fn features(&self) -> u64 {
+    pub(super) fn features(&self) -> u64 {
         FEATURE_VERSION_1
             | FEATURE_SEG_MAX
             | FEATURE_FLUSH
@@ -645,7 +711,7 @@ impl VirtioBlock {
 
     pub fn write(&mut self, offset: u64, value: u64, ram: &Ram) {
         let features = self.features();
-        let is_reset = offset == 0x070 && (value as u32) == 0;
+        let is_reset = offset == register::STATUS && (value as u32) == 0;
         if self.mmio.write(offset, value, features) == Some(0) {
             self.notify(ram);
         }

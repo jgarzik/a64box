@@ -2,10 +2,16 @@
 
 use crate::board::{
     GIC_BASE, MAX_VIRTIO, RAM_BASE, RTC_BASE, RTC_SIZE, RTC_SPI, Topology, UART_BASE, UART_SIZE,
-    UART_SPI, VIRTIO_BASE, VIRTIO_SIZE, VIRTIO_SPI,
+    UART_SPI, V2M_BASE, VIRTIO_BASE, VIRTIO_SIZE, VIRTIO_SPI,
 };
-use crate::dev::gic::{Version, affinity};
+use crate::dev::gic::{Version, affinity, v2m};
+use crate::dev::pci;
 use vm_fdt::{Error, FdtWriter};
+
+/// Node handles.
+const GIC: u32 = 1;
+const CLOCK: u32 = 2;
+const V2M: u32 = 3;
 
 pub fn build(
     ram: u64,
@@ -25,7 +31,7 @@ pub fn build(
     fdt.property_string("model", "linux,dummy-virt")?;
     fdt.property_u32("#address-cells", 2)?;
     fdt.property_u32("#size-cells", 2)?;
-    fdt.property_u32("interrupt-parent", 1)?;
+    fdt.property_u32("interrupt-parent", GIC)?;
 
     let node = fdt.begin_node("chosen")?;
     fdt.property_string("bootargs", args)?;
@@ -83,7 +89,7 @@ pub fn build(
     fdt.end_node(node)?;
 
     let node = fdt.begin_node("apb-pclk")?;
-    fdt.property_phandle(2)?;
+    fdt.property_phandle(CLOCK)?;
     fdt.property_string("compatible", "fixed-clock")?;
     fdt.property_u32("#clock-cells", 0)?;
     fdt.property_u32("clock-frequency", 24_000_000)?;
@@ -93,7 +99,7 @@ pub fn build(
     fdt.property("compatible", b"arm,pl011\0arm,primecell\0")?;
     fdt.property_array_u64("reg", &[UART_BASE, UART_SIZE])?;
     fdt.property_array_u32("interrupts", &[0, UART_SPI as u32, 4])?;
-    fdt.property_array_u32("clocks", &[2, 2])?;
+    fdt.property_array_u32("clocks", &[CLOCK, CLOCK])?;
     fdt.property("clock-names", b"uartclk\0apb_pclk\0")?;
     fdt.end_node(node)?;
 
@@ -101,7 +107,7 @@ pub fn build(
     fdt.property("compatible", b"arm,pl031\0arm,primecell\0")?;
     fdt.property_array_u64("reg", &[RTC_BASE, RTC_SIZE])?;
     fdt.property_array_u32("interrupts", &[0, RTC_SPI as u32, 4])?;
-    fdt.property_u32("clocks", 2)?;
+    fdt.property_u32("clocks", CLOCK)?;
     fdt.property_string("clock-names", "apb_pclk")?;
     fdt.end_node(node)?;
 
@@ -115,6 +121,7 @@ pub fn build(
         fdt.property_null("dma-coherent")?;
         fdt.end_node(node)?;
     }
+    pci_host(&mut fdt)?;
     fdt.end_node(root)?;
     fdt.finish()
 }
@@ -127,12 +134,62 @@ fn interrupt_controller(fdt: &mut FdtWriter, machine: &Topology) -> Result<(), E
     let [(_, distributor), (offset, size)] = machine.gic.regions(machine.vcpus);
 
     let node = fdt.begin_node("intc@8000000")?;
-    fdt.property_phandle(1)?;
+    fdt.property_phandle(GIC)?;
     fdt.property_string("compatible", compatible)?;
     fdt.property_array_u64("reg", &[GIC_BASE, distributor, GIC_BASE + offset, size])?;
     fdt.property_null("interrupt-controller")?;
     fdt.property_u32("#interrupt-cells", 3)?;
-    fdt.property_u32("#address-cells", 0)?;
+    fdt.property_u32("#address-cells", 2)?;
+    fdt.property_u32("#size-cells", 2)?;
+    fdt.property_null("ranges")?;
+
+    let frame = fdt.begin_node("v2m@8020000")?;
+    fdt.property_phandle(V2M)?;
+    fdt.property_string("compatible", "arm,gic-v2m-frame")?;
+    fdt.property_null("msi-controller")?;
+    fdt.property_array_u64("reg", &[V2M_BASE, v2m::SIZE])?;
+    fdt.end_node(frame)?;
+    fdt.end_node(node)
+}
+
+fn pci_host(fdt: &mut FdtWriter) -> Result<(), Error> {
+    let cells = |value: u64| [(value >> 32) as u32, value as u32];
+    // Each range is a PCI address, a CPU address and a size.
+    const PORTS: u32 = 0x0100_0000;
+    const MEMORY: u32 = 0x0200_0000;
+    let mut ranges = Vec::new();
+    for (space, bus, cpu, size) in [
+        (PORTS, 0, pci::PORT_BASE, pci::PORT_SIZE),
+        (MEMORY, pci::MEMORY_BASE, pci::MEMORY_BASE, pci::MEMORY_SIZE),
+    ] {
+        ranges.push(space);
+        ranges.extend([bus, cpu, size].into_iter().flat_map(cells));
+    }
+
+    // The map covers four slots, because the rotation repeats after that.
+    let mut map = Vec::new();
+    for slot in 0..pci::INTX_PINS {
+        for pin in 0..pci::INTX_PINS {
+            let spi = pci::INTX_SPI + (slot + pin) % pci::INTX_PINS;
+            map.extend([(slot as u32) << 11, 0, 0, pin as u32 + 1]);
+            map.extend([GIC, 0, 0, 0, spi as u32, 4]);
+        }
+    }
+
+    let node = fdt.begin_node("pcie@10000000")?;
+    fdt.property_string("compatible", "pci-host-ecam-generic")?;
+    fdt.property_string("device_type", "pci")?;
+    fdt.property_u32("#address-cells", 3)?;
+    fdt.property_u32("#size-cells", 2)?;
+    fdt.property_u32("#interrupt-cells", 1)?;
+    fdt.property_array_u64("reg", &[pci::ECAM_BASE, pci::ECAM_SIZE])?;
+    fdt.property_array_u32("bus-range", &[0, pci::BUSES - 1])?;
+    fdt.property_u32("linux,pci-domain", 0)?;
+    fdt.property_null("dma-coherent")?;
+    fdt.property_array_u32("ranges", &ranges)?;
+    fdt.property_array_u32("interrupt-map-mask", &[3 << 11, 0, 0, 7])?;
+    fdt.property_array_u32("interrupt-map", &map)?;
+    fdt.property_array_u32("msi-map", &[0, V2M, 0, 0x1_0000])?;
     fdt.end_node(node)
 }
 
@@ -154,7 +211,7 @@ mod tests {
         let initrd = Some(0x4800_0000..0x4900_0000);
         let tree = build(1 << 30, initrd, "quiet", &seed, &machine(Version::V2, 4, 0)).unwrap();
         assert_eq!(tree[..4], [0xd0, 0x0d, 0xfe, 0xed]);
-        let expected: [&[u8]; 8] = [
+        let expected: [&[u8]; 10] = [
             b"model\0",
             b"arm,pl011",
             b"arm,pl031",
@@ -163,6 +220,8 @@ mod tests {
             b"enable-method",
             b"quiet",
             b"linux,initrd-end",
+            b"arm,gic-v2m-frame",
+            b"pci-host-ecam-generic",
         ];
         assert!(expected.iter().all(|text| contains(&tree, text)));
         assert!(!contains(&tree, b"virtio,mmio"));

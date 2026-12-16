@@ -5,6 +5,7 @@
 
 mod bank;
 mod v2;
+pub mod v2m;
 mod v3;
 
 use v2::GicV2;
@@ -98,6 +99,14 @@ impl Gic {
         match self {
             Self::V2(gic) => gic.set_shared(spi, level),
             Self::V3(gic) => gic.set_shared(spi, level),
+        }
+    }
+
+    /// Latches `spi` pending, as a message does.
+    pub fn signal_shared(&mut self, spi: usize) {
+        match self {
+            Self::V2(gic) => gic.signal_shared(spi),
+            Self::V3(gic) => gic.signal_shared(spi),
         }
     }
 

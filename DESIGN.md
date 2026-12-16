@@ -44,9 +44,9 @@ layer what exists and what it is designed to become.
   guest memory: software TLB [exists]
                 KVM shadow tables [experimental], fastmem [planned]
                         |
-  board: GICv2/GICv3, timers, PL011, PL031, PSCI, 8-slot VirtIO-MMIO
+  board: GICv2/GICv3, timers, PL011, PL031, PSCI, VirtIO-MMIO, PCI Express
          (blk raw/qcow2 via io_uring, net user/tap, rng) [exists]
-         PCI, UEFI [planned]
+         UEFI [planned]
                         |
                 x86-64-v3 Linux host
 ```
@@ -490,10 +490,9 @@ drain incoming shootdowns while waiting so concurrent shootdowns never deadlock.
 ## Board
 
 The board exposes an interrupt controller, the generic timers, a PL011 console, a PL031
-real-time clock that follows host time, an 8-slot VirtIO-MMIO v2 bus
-(`virtio-blk-device`, `virtio-net-device`, `virtio-rng-device`), and PSCI
-over `HVC` for SMP bring-up, power-off, and reset. The device tree describes
-exactly the devices present.
+real-time clock that follows host time, 32 VirtIO-MMIO v2 transports, a PCI
+Express root bus, and PSCI over `HVC` for SMP bring-up, power-off, and reset.
+The device tree describes exactly the devices present.
 
 The interrupt controller is a GICv2 for up to 8 vCPUs or a GICv3 for up to
 64, the width of the per-vCPU bit masks. Both models (`dev/gic/`) build on
@@ -501,6 +500,21 @@ one `Bank` of 32 interrupts and differ in routing and CPU interface. GICv3
 puts 16 vCPUs in each affinity cluster as QEMU does, has one security state,
 and has neither LPIs nor an ITS. It delivers group 1 as IRQ. The core takes no
 FIQs, so a guest that enables group 0 stops the machine.
+
+VirtIO block, network and entropy devices attach to either transport. The PCI
+transport (`dev/virtio_pci.rs`) translates its common configuration into
+VirtIO-MMIO register accesses, so each device model and the virtqueue state
+machine exist once. A device records why it interrupts (`Interrupts`), and the
+transport turns that into a line or into MSI-X messages. It does so while
+holding the device lock, because a level computed under the lock and applied
+after it could overwrite a newer one.
+
+The PCI bus (`dev/pci.rs`) is bus 0 of a generic ECAM host at QEMU's addresses
+with `highmem-ecam=off`, below 4 GiB. Functions are modern-only, with no I/O
+ports, expansion ROMs, bridges or hot plug. Message interrupts go through a
+GICv2m frame under both GIC versions. Linux uses the frame under a GICv3
+without LPIs, which spares armemu an ITS and its in-memory tables. The bus
+master bit is stored but does not gate DMA.
 
 Block and network devices run off-CPU background worker threads (`armemu-blk`
 and `armemu-net`) driven by a pure-Rust Linux `io_uring` ring (`src/io_uring.rs`,

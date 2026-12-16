@@ -431,6 +431,55 @@ fn fuzz_platform_mmio() {
 }
 
 #[test]
+fn fuzz_pci_configuration_bars_and_messages() {
+    use crate::dev::pci::{self, PciBus, tests::FakeHost};
+
+    let mut rng = Rng::from_env(8);
+    let ram = Ram::new(RAM_BASE, 1 << 20).unwrap();
+    let host = FakeHost::default();
+    let disk_path = temp_file("pci-fuzz-disk.img");
+    for _ in 0..40 * fuzz_scale() {
+        std::fs::write(&disk_path, vec![0u8; 4096]).unwrap();
+        let disk = VirtioBlock::new(File::open(&disk_path).unwrap(), true).unwrap();
+        let bus = PciBus::new(vec![
+            (1, VirtioDev::Block(disk)),
+            (9, VirtioDev::Rng(Default::default())),
+        ]);
+        let mut bases = [pci::MEMORY_BASE; 2];
+        for _ in 0..400 {
+            // Mostly aim at decoded registers, sometimes anywhere.
+            let slot = [1u64, 9, 2][rng.range(3)] << 15;
+            let pa = match rng.range(5) {
+                0 | 1 => pci::ECAM_BASE + slot + rng.range(0x80) as u64,
+                2 | 3 => bases[rng.range(2)] + rng.range(0x5000) as u64,
+                _ => pci::MEMORY_BASE + rng.next_u32() as u64 % 0x3000_0000,
+            };
+            let size = 1 << rng.range(3);
+            if rng.range(2) == 0 {
+                bus.read(pa, size, &host);
+            } else {
+                let value = match rng.range(3) {
+                    0 => rng.next_u32() as u64,
+                    1 => rng.range(16) as u64,
+                    _ => RAM_BASE + (rng.range(1 << 20) as u64 & !15),
+                };
+                bus.write(pa, size, value, &ram, &host);
+            }
+            // Map the BARs often enough that memory accesses land in them.
+            if rng.range(16) == 0 {
+                let bar = rng.range(2);
+                bases[bar] = pci::MEMORY_BASE + (rng.range(16) as u64) * 0x4000;
+                let at = pci::ECAM_BASE + slot;
+                bus.write(at + 0x10 + 4 * bar as u64, 4, bases[bar], &ram, &host);
+                bus.write(at + 4, 2, 6, &ram, &host);
+            }
+        }
+        host.messages.lock().unwrap().clear();
+    }
+    let _ = std::fs::remove_file(&disk_path);
+}
+
+#[test]
 fn fuzz_loader_fdt_and_cli() {
     let mut rng = Rng::from_env(6);
     let iters = 500 * fuzz_scale();
@@ -470,7 +519,7 @@ fn fuzz_loader_fdt_and_cli() {
         (Version::V3, 1),
         (Version::V3, 64),
     ] {
-        for virtio in [0, 1, 4, 8] {
+        for virtio in [0, 1, 8, 32] {
             machine = Topology { vcpus, gic, virtio };
             let dtb = fdt::build(64 << 20, None, "console=ttyAMA0", &seed, &machine).unwrap();
             assert!(dtb.len() >= 40);
@@ -499,6 +548,8 @@ fn fuzz_loader_fdt_and_cli() {
         "virtio-net-device,netdev=n0,mac=52:54:00:12:34:56",
         "virtio-net-device,netdev=n0,mac=zz:zz",
         "virtio-rng-device",
+        "virtio-rng-pci,addr=3",
+        "virtio-blk-pci,drive=d0,addr=1f",
         "unknown-device",
     ];
     for _ in 0..iters {

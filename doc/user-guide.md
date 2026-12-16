@@ -10,8 +10,9 @@ armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB|N[M|G]]
        [-drive file=FILE[,format=raw|qcow2][,if=virtio|none][,id=ID][,readonly=on]]
        [-netdev user,id=ID[,hostfwd=tcp|udp:[ADDR]:HPORT-[GADDR]:GPORT]
         | tap,id=ID,ifname=IF|fd=N]
-       [-device virtio-blk-device,drive=ID | virtio-net-device,netdev=ID[,mac=...]
-        | virtio-rng-device]
+       [-device virtio-blk-pci|virtio-blk-device,drive=ID
+        | virtio-net-pci|virtio-net-device,netdev=ID[,mac=...]
+        | virtio-rng-pci|virtio-rng-device]
        [-M|-machine virt[,gic-version=2|3|max][,accel=tcg|kvm]] [-cpu cortex-a57|neoverse-n1]
        [-smp 1..=64] [-nographic] [-nodefaults] [-display none]
        [-serial stdio|mon:stdio] [-monitor none] [-no-reboot]
@@ -24,9 +25,9 @@ armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB|N[M|G]]
 | `-initrd FILE` | Initial ramdisk. |
 | `-append TEXT` | Kernel command line. Default `console=ttyAMA0`. |
 | `-m SIZE` | Guest RAM, 128 MiB–64 GiB (`2048`, `2048M`, `4G`, `size=4G`). Default 2048 MiB. |
-| `-drive OPTIONS` | Disk image (`raw` or R/W `qcow2` v2/v3) on a VirtIO block device. Repeatable (up to 8 total VirtIO devices). |
+| `-drive OPTIONS` | Disk image (`raw` or R/W `qcow2` v2/v3) on a VirtIO block device. Repeatable. |
 | `-netdev OPTIONS` | Network backend: rootless `user` (`10.0.2.0/24` NAT + `hostfwd`) or Linux `tap` (`ifname=`/`fd=`). |
-| `-device OPTIONS` | Attach `virtio-blk-device`, `virtio-net-device`, or `virtio-rng-device` to the 8-slot VirtIO-MMIO bus. |
+| `-device OPTIONS` | Attach a VirtIO block, network or entropy device. See [Devices](#devices). |
 | `-cpu MODEL` | `cortex-a57` (default, ARMv8.0) or `neoverse-n1` (adds LSE atomics, `FEAT_PAN`, and ARMv8.0 Crypto `AES`/`PMULL`/`SHA1`/`SHA256`). |
 | `-smp SPEC` | Number of vCPUs, 1–64 (`4`, `cpus=4`, `4,cores=4,threads=1,sockets=1`). Default 1. |
 | `-accel tcg[,thread=multi]` | Default armemu JIT and software MMU. |
@@ -65,22 +66,39 @@ root resets, `kvm_fallback` counts exits requesting interpretation, and
 | Timers | ARM generic timers on host wall-clock time |
 | Console | PL011 at `ttyAMA0` |
 | Clock | PL031 real-time clock that follows host time |
-| Storage | Multi-drive VirtIO block devices over MMIO (`raw` and R/W `qcow2` v2/v3 with zlib compression and backing CoW, via `io_uring`) |
-| Network | VirtIO-net over MMIO via `io_uring`, with rootless `-netdev user` (ARP/IPv4/ICMP/DHCP/DNS/TCP+UDP NAT, WScale, `CSUM`/`TSO4`, `hostfwd`) or Linux `-netdev tap` |
-| Entropy | VirtIO-RNG (`/dev/hwrng`) via `-device virtio-rng-device` |
+| PCI | One PCI Express root bus with 31 device slots, MSI-X and INTx |
+| Storage | Multi-drive VirtIO block devices over MMIO or PCI (`raw` and R/W `qcow2` v2/v3 with zlib compression and backing CoW, via `io_uring`) |
+| Network | VirtIO-net over MMIO or PCI via `io_uring`, with rootless `-netdev user` (ARP/IPv4/ICMP/DHCP/DNS/TCP+UDP NAT, WScale, `CSUM`/`TSO4`, `hostfwd`) or Linux `-netdev tap` |
+| Entropy | VirtIO-RNG (`/dev/hwrng`) via `-device virtio-rng-pci` or `virtio-rng-device` |
 | Power | PSCI `CPU_ON`/`CPU_OFF`/`AFFINITY_INFO` for SMP, plus power-off and reset |
+
+## Devices
+
+Each VirtIO device comes in two models that differ only in how they attach:
+
+| PCI model | MMIO model | Options |
+|---|---|---|
+| `virtio-blk-pci` | `virtio-blk-device` | `drive=ID` |
+| `virtio-net-pci` | `virtio-net-device` | `netdev=ID`, `mac=ADDRESS` |
+| `virtio-rng-pci` | `virtio-rng-device` | |
+
+As in QEMU, a name without a suffix such as `virtio-blk` means the PCI model.
+The PCI models also take `addr=SLOT`, a hexadecimal device number from 1 to
+1f, and `bus=pcie.0`. Without `addr=`, devices fill the free slots in order.
+Guests usually number disks and interfaces by slot. Up to 31 PCI and 32 MMIO
+devices fit.
 
 ## Disks
 
-`-drive` takes QEMU's comma-separated options (repeatable, up to 8 total
-VirtIO devices across block, net and rng). armemu accepts:
+`-drive` takes QEMU's comma-separated options and is repeatable. armemu
+accepts:
 
 | Option | Meaning |
 |---|---|
 | `file=FILE` | The image. Required. |
 | `format=raw\|qcow2` | Raw image (default) or QCOW2 v2/v3 (R/W, zlib-compressed clusters, backing CoW overlays). |
-| `if=virtio` | Attach to a VirtIO block slot immediately. The default. |
-| `if=none,id=ID` | Declare only; attach with `-device virtio-blk-device,drive=ID`. |
+| `if=virtio` | Attach as a VirtIO-MMIO disk. The default. QEMU attaches it to PCI instead. |
+| `if=none,id=ID` | Declare only; attach with `-device virtio-blk-pci,drive=ID` or `virtio-blk-device`. |
 | `readonly=on` | Open the image read-only and tell the guest. |
 | `media=cdrom` | Same as `readonly=on`. |
 
@@ -90,12 +108,12 @@ off-CPU worker thread backed by Linux `io_uring` (with automatic POSIX
 
 ## Networking
 
-Attach a network interface with `-netdev` and `-device virtio-net-device`:
+Attach a network interface with `-netdev` and `-device`:
 
 ```bash
 armemu -kernel Image -initrd initrd \
     -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22 \
-    -device virtio-net-device,netdev=n0
+    -device virtio-net-pci,netdev=n0
 ```
 
 - `user`: rootless virtual LAN (`10.0.2.0/24`, guest DHCP `10.0.2.15`,
@@ -152,7 +170,8 @@ unchanged. A guest `poweroff -f` also ends the process.
 
 ## Limitations
 
-- Up to 8 VirtIO-MMIO devices, direct-kernel boot only (no UEFI/PCI yet).
+- Direct-kernel boot only (no UEFI yet).
+- PCI has no bridges, hot plug or expansion ROMs, and only VirtIO devices.
 
 The [roadmap](roadmap.md) tracks each of these.
 

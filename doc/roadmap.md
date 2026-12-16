@@ -6,9 +6,8 @@ methodology live in [benchmark.md](benchmark.md).
 
 ## Guest boot and hardware expansion
 
-- **UEFI and VirtIO-PCI.** Add UEFI firmware boot (`pflash`) and a VirtIO-PCI
-  transport so untouched cloud images, BSDs, and U-Boot boot directly without
-  extracting `-kernel`/`-initrd`, and lift the 8-device VirtIO-MMIO limit.
+- **UEFI.** Add UEFI firmware boot (`pflash`) so untouched cloud images, BSDs,
+  and U-Boot boot directly without extracting `-kernel`/`-initrd`.
 - **Page granules.** Add the 16 KiB and 64 KiB translation granules.
 
 ## Guest debugging
