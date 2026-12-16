@@ -20,13 +20,15 @@ jobs:
             | sudo xargs -0r rm -f
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            binutils-aarch64-linux-gnu qemu-system-arm qemu-utils
+            binutils-aarch64-linux-gnu qemu-system-arm qemu-user-static \
+            qemu-utils
       - run: cargo fmt --check
       - run: cargo clippy --release --locked --all-targets -- -D warnings
       - run: cargo test --release --locked
       - name: Test with overflow checks
         run: cargo test --locked
       - run: cargo build --release --locked
+      - run: tools/check-host
       - run: tools/check-entry
       - run: tools/difftest
       - name: JIT differential tests (T1 x86-64)

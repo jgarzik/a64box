@@ -14,7 +14,8 @@ armemu builds on x86-64-v3 Linux with Rust 1.96 or newer. The guest checks
 and benchmark also need Python 3 and these Ubuntu packages.
 
 ```bash
-sudo apt install binutils-aarch64-linux-gnu qemu-system-arm xorriso zstd
+sudo apt install binutils-aarch64-linux-gnu qemu-system-arm \
+    qemu-user-static xorriso zstd
 ```
 
 ## Build and test
@@ -28,6 +29,7 @@ cargo clippy --release --locked --all-targets -- -D warnings
 cargo test --release --locked
 cargo test --locked
 cargo build --release --locked
+tools/check-host
 tools/check-entry
 tools/difftest
 ARMEMU_DEBUG=t1-sync tools/difftest --count 50
@@ -46,6 +48,9 @@ structured fuzz tests in `src/fuzz_tests.rs`; run `tools/fuzz` for scaled
 multi-seed fuzzing and `tools/soak target/boot` for end-to-end Linux guest
 soak testing). Guest input must never panic armemu, and an unchecked sum of
 guest-supplied values only shows up there.
+
+`tools/check-host` runs the release binary on emulated older CPUs and checks
+that it refuses to start with a message.
 
 `tools/check-entry` assembles `tests/entry.S` and boots it on QEMU and on
 armemu. The guest checks the boot registers, the device tree magic, a
@@ -117,7 +122,7 @@ looks like a timeout.
 - Keep `unsafe` ring-fenced to five boundaries: guest RAM raw-pointer access
   (`ram.rs`, `cpu/mmu.rs`, `cpu/cache.rs`, `cpu/mod.rs`), W^X JIT
   emission/dispatch/helpers (`cpu/jit/mod.rs`, `cpu/mod.rs`), host x86-64 ISA asm (`cpu/crypto.rs`, `cpu/fp.rs`,
-  `cpu/exec.rs`), Linux syscalls (`cpu/kvm/mod.rs`, `io_uring.rs`, `console.rs`, `loader.rs`,
+  `cpu/exec.rs`, `host.rs`), Linux syscalls (`cpu/kvm/mod.rs`, `io_uring.rs`, `console.rs`, `loader.rs`,
   `dev/net_tap.rs`, `dev/net_user.rs`, `dev/virtio.rs`), and DMA scatter-gather
   (`dev/virtio.rs`, `dev/qcow2.rs`). Keep decoders, lifters, and pure device
   logic 100% safe Rust, prefer typed function pointers over `transmute`, and

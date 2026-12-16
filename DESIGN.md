@@ -10,7 +10,8 @@ layer what exists and what it is designed to become.
 - **One host.** x86-64-v3 Linux (AVX, AVX2, BMI1/2, F16C, FMA, LZCNT, MOVBE,
   POPCNT, SSE4.2, CMPXCHG16B) is the baseline host, permanently. The build
   enables `-C target-cpu=x86-64-v3` in `.cargo/config.toml` and fails on
-  non-Linux/non-x86-64 targets; startup checks verify x86-64-v3 features.
+  non-Linux/non-x86-64 targets. An assembly check in `.preinit_array`
+  (`host.rs`) refuses an older CPU before any compiled Rust code runs.
 - **Unmodified guests.** Stock kernels, firmware and distributions run
   without patches. The board follows QEMU's `virt` machine.
 - **Correctness first.** No optimization drops a semantic obligation. A
@@ -113,7 +114,7 @@ Cryptographic Extensions `AES`/`PMULL`/`SHA1`/`SHA256`).
   rounding, and flush-to-zero flags. Conversions, rounding, comparisons and
   estimates use integer arithmetic. The host must support FMA.
 - **Host features & crypto offload.** armemu targets `x86-64-v3` as its
-  baseline (verified at startup by `cpu::host_supported()`). On `neoverse-n1`,
+  baseline (verified by `host.rs` before `main`). On `neoverse-n1`,
   all 16 ARMv8.0 Crypto instructions (`AES`, `PMULL`, `SHA1`, `SHA256`) run
   through hand-coded `#[unsafe(naked)]` x86-64 hardware asm stubs
   (`AES-NI`, `PCLMULQDQ`, `SHA-NI`) selected once at JIT compile time, with

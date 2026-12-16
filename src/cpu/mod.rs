@@ -25,7 +25,6 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use sysreg::Sys;
 
-pub use fp::host_supported;
 pub use stats::Stats;
 
 /// PSTATE.I within DAIF, in SPSR layout shifted down by six.

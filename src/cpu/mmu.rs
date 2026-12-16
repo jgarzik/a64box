@@ -1013,7 +1013,7 @@ impl Regime {
 ///
 /// # Safety
 /// `ptr` must point to 16 writable, 16-byte-aligned bytes of guest RAM and
-/// the host must support `cmpxchg16b` (checked at startup by `host_supported`).
+/// the host must support `cmpxchg16b` (checked at startup by `crate::host`).
 #[inline]
 pub unsafe fn cas128(ptr: *mut u128, expected: u128, new: u128) -> Result<u128, u128> {
     let mut exp_lo = expected as u64;

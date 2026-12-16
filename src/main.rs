@@ -7,6 +7,7 @@ mod dev;
 mod fdt;
 #[cfg(test)]
 mod fuzz_tests;
+mod host;
 mod io_uring;
 mod loader;
 mod ram;
@@ -589,9 +590,6 @@ fn open_drive(drive: &Drive) -> Result<VirtioBlock, Box<dyn Error>> {
 
 fn run(config: Config) -> Result<(), Box<dyn Error>> {
     cpu::jit::init_debug_from_env()?;
-    if !cpu::host_supported() {
-        return Err("this host lacks x86-64-v3 CPU features required by armemu".into());
-    }
     if config.kvm && cpu::jit::debug_flags().jit_mode == cpu::jit::JitMode::Off {
         return Err("-accel kvm requires the JIT".into());
     }
