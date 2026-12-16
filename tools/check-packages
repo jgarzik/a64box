@@ -21,7 +21,7 @@ DISTRIBUTIONS = {
     "debian:12": "dpkg -i /dist/*.deb",
     "debian:13": "dpkg -i /dist/*.deb",
     "rockylinux/rockylinux:9": DNF,
-    "fedora:latest": DNF,
+    "fedora:45": DNF,
 }
 GUEST = ["-kernel", "/guest/Image", "-initrd", "/guest/initrd", "-m", "256"]
 
