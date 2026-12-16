@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -267,4 +267,13 @@ pub fn hello_image(text: &[u8]) -> Vec<u8> {
     a.print_str(text);
     a.psci_power_off();
     a.build()
+}
+
+/// An address that no other test uses. Each process has its own loopback
+/// host: a free port of a shared host could be taken before armemu binds it.
+pub fn unused_address() -> String {
+    static PORT: AtomicU16 = AtomicU16::new(1234);
+    let [_, a, b, c] = std::process::id().to_be_bytes();
+    let port = PORT.fetch_add(1, Ordering::Relaxed);
+    format!("127.{}.{b}.{c}:{port}", a + 1)
 }

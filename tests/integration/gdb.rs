@@ -1,24 +1,14 @@
 //! The debugging server. `tools/check-gdb` compares it with QEMU's.
 
-use super::common::{Asm, TempDir};
+use super::common::{Asm, TempDir, unused_address};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 /// Where the kernel's first instruction after its header is.
 const ENTRY: u64 = 0x4000_0040;
 const PC: usize = 32;
-
-/// An address that no other test uses. Each process has its own loopback
-/// host: a free port of a shared host could be taken before armemu binds it.
-fn unused_address() -> String {
-    static PORT: AtomicU16 = AtomicU16::new(1234);
-    let [_, a, b, c] = std::process::id().to_be_bytes();
-    let port = PORT.fetch_add(1, Ordering::Relaxed);
-    format!("127.{}.{b}.{c}:{port}", a + 1)
-}
 
 struct Guest {
     child: Child,

@@ -1,13 +1,7 @@
 //! End-to-end VirtIO-net (`-netdev user` + `hostfwd`) and VirtIO-rng integration tests.
 
-use super::common::{Asm, TempDir, armemu_env};
-use std::net::TcpListener;
+use super::common::{Asm, TempDir, armemu_env, unused_address};
 use std::time::Duration;
-
-fn free_port() -> u16 {
-    let sock = TcpListener::bind("127.0.0.1:0").unwrap();
-    sock.local_addr().unwrap().port()
-}
 
 #[test]
 fn virtio_net_user_mac_and_virtio_rng_entropy_work_across_tiers() {
@@ -91,8 +85,8 @@ fn virtio_net_user_mac_and_virtio_rng_entropy_work_across_tiers() {
     let kernel = dir.write("net_rng.img", &a.build());
     let mut entropies = Vec::new();
     for debug_mode in ["nojit", "t1-sync", "jit-sync"] {
-        let port = free_port();
-        let netdev = format!("user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:8080");
+        let address = unused_address();
+        let netdev = format!("user,id=n0,hostfwd=tcp:{address}-:8080");
         let out = armemu_env(
             &[
                 "-m",
