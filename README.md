@@ -11,8 +11,9 @@ x86-64-v3 instruction, CPU feature, and Linux kernel facility directly:
   reference interpreter oracle.
 - Optional x86 KVM shadow page tables for translated memory
   loops, with the software MMU retained as the default.
-- Guest SMP (1–64 vCPUs, GICv2 or GICv3) with precise exceptions, architectural memory
-  ordering, and `cortex-a57` / `neoverse-n1` CPU profiles.
+- Guest SMP (1–64 vCPUs, GICv2 or GICv3) with precise exceptions,
+  architectural memory ordering, and `cortex-a57` / `neoverse-n1` CPU
+  profiles.
 - Modern VirtIO block (`raw` and R/W `qcow2`), network (rootless `user` NAT
   and `tap`), and RNG devices backed by Linux `io_uring`.
 - Boots a kernel directly, or an unmodified cloud image through UEFI firmware.
@@ -39,9 +40,12 @@ under mixed load for months.
 
 ## Quick start
 
-Install Rust 1.96 or newer (or download a verified tarball from GitHub
-Releases), then build and boot an arm64 `Image` with an
-initramfs:
+Each [release](https://github.com/jgarzik/armemu/releases) has a `.deb`, an
+`.rpm` and a tarball, and there is a container image at
+`ghcr.io/jgarzik/armemu`. See the [admin guide](doc/admin-guide.md#install).
+
+To build from source, install Rust 1.96 or newer. Then boot an arm64 `Image`
+with an initramfs:
 
 ```bash
 cargo build --release --locked

@@ -1,0 +1,31 @@
+# tools/package fills in this file. The binary is already built and stripped.
+%global debug_package %{{nil}}
+%global __os_install_post %{{nil}}
+%global _build_id_links none
+%global _buildhost armemu
+%global _binary_payload w19.zstdio
+%global use_source_date_epoch_as_buildtime 1
+%global clamp_mtime_to_source_date_epoch 1
+
+Name: armemu
+Version: {version}
+Release: 1
+Summary: Full-system AArch64 emulator
+License: GPL-3.0-only
+URL: https://github.com/jgarzik/armemu
+Suggests: edk2-aarch64
+Suggests: qemu-img
+
+%description
+armemu runs AArch64 Linux and UEFI guests on x86-64 Linux hosts. It accepts
+the command lines of qemu-system-aarch64 for the virt machine.
+
+The processor must support x86-64-v3 (AVX2, BMI2, FMA).
+
+%install
+cp -a {tree}/. %{{buildroot}}
+
+%files
+/usr/bin/armemu
+%doc /usr/share/doc/armemu
+%license /usr/share/licenses/armemu

@@ -19,11 +19,32 @@ the [user guide](user-guide.md).
   code, stack and shadow page tables, plus host-side cache metadata.
   The hardware tests run automatically when the device can be opened.
 
-## Build and install
+## Install
 
-armemu is a single binary that links only the system C libraries and needs no
-runtime files. Pre-built x86-64-v3 Linux tarballs on GitHub Releases ship with
-`SHA256SUMS` and GitHub build provenance attestations (`gh attestation verify`).
+armemu is a single binary that links only glibc 2.34 or newer and libgcc, and
+needs no runtime files. Each [release](https://github.com/jgarzik/armemu/releases)
+has it in these forms:
+
+| Form | For |
+|---|---|
+| `armemu_VERSION-1_amd64.deb` | Debian 12, Ubuntu 22.04, and later |
+| `armemu-VERSION-1.x86_64.rpm` | RHEL 9 and its rebuilds, Fedora |
+| `armemu-vVERSION-x86_64-unknown-linux-gnu.tar.gz` | Any other distribution |
+| `ghcr.io/jgarzik/armemu:VERSION` | Docker |
+
+```bash
+sudo apt install ./armemu_VERSION-1_amd64.deb
+sudo dnf install ./armemu-VERSION-1.x86_64.rpm
+```
+
+The RPM has no GPG signature, so `rpm -i` refuses it on current Fedora. `dnf`
+accepts a local file. Check any download against `SHA256SUMS`, and its origin
+with GitHub's build provenance:
+
+```bash
+sha256sum --ignore-missing -c SHA256SUMS
+gh attestation verify FILE --repo jgarzik/armemu
+```
 
 To build from source:
 
@@ -31,6 +52,24 @@ To build from source:
 cargo build --release --locked
 install -m 755 target/release/armemu /usr/local/bin/
 ```
+
+### Container image
+
+The image starts in `/work`, so mount the directory with the guest's files
+there. `--user` keeps new files yours.
+
+```bash
+docker run --rm -it --user "$(id -u):$(id -g)" -v "$PWD:/work" \
+    ghcr.io/jgarzik/armemu:VERSION -kernel Image -initrd initrd -nographic
+```
+
+- Add `--device /dev/kvm` for `-accel kvm`. With `--user`, also add
+  `--group-add` with the group ID that owns the device.
+- Docker's default seccomp profile blocks `io_uring`. armemu then uses
+  ordinary system calls for disks and networking.
+- Inside a container, `-s` listens on the container's own loopback interface.
+  Use `-gdb tcp:0.0.0.0:1234` with `-p 127.0.0.1:1234:1234`, and name
+  `0.0.0.0` in `hostfwd` in the same way.
 
 ## Resource use
 

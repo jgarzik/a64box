@@ -14,6 +14,7 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+      packages: write
     steps:
       - uses: actions/checkout@v4
 
@@ -26,6 +27,20 @@ jobs:
             echo "Tag ${TAG} does not match Cargo.toml version v${pkg_ver}" >&2
             exit 1
           fi
+
+      - name: Read the release notes from the tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          # The checkout replaces an annotated tag with its commit.
+          git fetch --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          if [ "$(git cat-file -t "${TAG}")" != tag ]; then
+            echo "Tag ${TAG} is not annotated" >&2
+            exit 1
+          fi
+          git tag -l --format='%(contents:subject)' "${TAG}" > "$RUNNER_TEMP/title"
+          git tag -l --format='%(contents:body)' "${TAG}" > "$RUNNER_TEMP/notes.md"
+          grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"
 
       - name: Check runtime sources
         run: |
@@ -47,7 +62,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             binutils-aarch64-linux-gnu qemu-efi-aarch64 qemu-system-arm \
-            qemu-user-static
+            qemu-user-static rpm
 
       - run: cargo build --release --locked
 
@@ -79,24 +94,42 @@ jobs:
       - run: tools/risu --count 40
       - run: tools/archtest
 
-      - name: Package release tarball and SHA256SUMS
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          dir="armemu-${TAG}-x86_64-unknown-linux-gnu"
-          mkdir -p "dist/${dir}"
-          install -m 755 target/release/armemu "dist/${dir}/armemu"
-          cp -p LICENSE README.md "dist/${dir}/"
-          tar -C dist -czf "dist/${dir}.tar.gz" "${dir}"
-          (cd dist && sha256sum "${dir}.tar.gz" > SHA256SUMS)
-          ls -lh dist/
+      - run: tools/package --out dist
+      - run: tools/check-packages --dist dist
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
-            dist/armemu-*.tar.gz
+            dist/armemu*
             dist/SHA256SUMS
+
+      - name: Push the container image
+        id: image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          name="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          # tools/check-packages built and tested this image.
+          docker tag armemu:check "${name}:${TAG#v}"
+          docker push "${name}:${TAG#v}"
+          if [[ "${TAG}" != *-* ]]; then
+            docker tag armemu:check "${name}:latest"
+            docker push "${name}:latest"
+          fi
+          digest="$(docker buildx imagetools inspect "${name}:${TAG#v}" \
+            --format '{{.Manifest.Digest}}')"
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest the container image
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
 
       - name: Publish GitHub Release
         env:
@@ -107,9 +140,8 @@ jobs:
           if [[ "${TAG}" == *-* ]]; then
             prerelease=(--prerelease)
           fi
-          gh release create "${TAG}" \
-            "dist/armemu-${TAG}-x86_64-unknown-linux-gnu.tar.gz" \
-            "dist/SHA256SUMS" \
+          gh release create "${TAG}" dist/armemu* dist/SHA256SUMS \
             --verify-tag \
-            --generate-notes \
+            --title "$(cat "$RUNNER_TEMP/title")" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
             "${prerelease[@]}"
