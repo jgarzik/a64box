@@ -13,7 +13,7 @@ use crate::cpu::Stop;
 use crate::cpu::jit::JitCache;
 use crate::dev::{
     VirtioDev,
-    gic::Gic,
+    gic::{CpuMask, Gic},
     pl011::Pl011,
     pl031::Pl031,
     virtio::{DeviceWorker, VirtioBlock},
@@ -726,7 +726,7 @@ impl Board {
         }
     }
 
-    fn refresh_irq_mask(&self, gic: &Gic, mut mask: u8) {
+    fn refresh_irq_mask(&self, gic: &Gic, mut mask: CpuMask) {
         let max_vcpus = self.wakes.len();
         while mask != 0 {
             let vcpu = mask.trailing_zeros() as usize;
@@ -785,7 +785,7 @@ impl Board {
             // Acknowledging an SPI via GICC_IAR marks it active globally, so refresh
             // all targeted vCPUs' IRQ hints to avoid leaving siblings with stale state.
             if offset == 0x1_000c && (32..1023).contains(&value) {
-                let mask = gic.spi_targets(value as usize - 32) | (1u8 << vcpu);
+                let mask = gic.spi_targets(value as usize - 32) | (1 << vcpu);
                 self.refresh_irq_mask(&gic, mask);
             } else {
                 self.refresh_vcpu_irq(&gic, vcpu);
