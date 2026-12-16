@@ -126,10 +126,7 @@ next:
     ldp x28, x29, [sp, #224]
     ldr x30, [sp, #240]
     add sp, sp, #0x1000
-slot:
-    nop                             // instruction under test
-    b 5f                            // fell through
-    b 6f                            // branched to slot + 8
+    b slot
 5:  sub sp, sp, #0x400
     stp x0, x1, [sp]
     mov x0, #0
@@ -242,9 +239,6 @@ fatal:
     b done
 
 .ltorg
-.balign 8
-cur: .quad 0
-exc: .quad 0, 0
 
 .balign 2048
 vectors:
@@ -271,5 +265,13 @@ vectors:
     .balign 128
     .endr
 
+.balign 4096
+slot:
+    nop                             // instruction under test (isolated page for SMC)
+    b 5b                            // fell through
+    b 6b                            // branched to slot + 8
+.balign 4096
+cur: .quad 0
+exc: .quad 0, 0
 .balign 16
 data:

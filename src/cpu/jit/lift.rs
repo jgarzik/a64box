@@ -19,17 +19,18 @@ use super::super::decode::{
 };
 use super::super::mmu::{Access, Regime};
 use super::super::sysreg::{
-    CNTFRQ_EL0, CNTPCT_EL0, CNTVCT_EL0, CTR, CTR_EL0, CURRENT_EL, DAIF, DC_ZVA, DCZID_EL0, ELR_EL1,
-    ESR_EL1, FAR_EL1, NZCV, SP_EL0, SPSR_EL1, Sys, TPIDR_EL0, TPIDR_EL1, TPIDRRO_EL0, TTBR0_EL1,
-    TTBR1_EL1, VBAR_EL1, dczid_value,
+    CNTFRQ_EL0, CNTPCT_EL0, CNTV_CTL_EL0, CNTV_CVAL_EL0, CNTV_TVAL_EL0, CNTVCT_EL0, CTR, CTR_EL0,
+    CURRENT_EL, DAIF, DC_CIVAC, DC_CVAC, DC_CVAU, DC_ZVA, DCZID_EL0, ELR_EL1, ESR_EL1, FAR_EL1,
+    FPCR, FPCR_MASK, FPSR, FPSR_MASK, IC_IVAU, NZCV, SP_EL0, SPSR_EL1, Sys, TPIDR_EL0, TPIDR_EL1,
+    TPIDRRO_EL0, TTBR0_EL1, TTBR1_EL1, Timer, VBAR_EL1, dczid_value,
 };
 use super::simd_lift;
 use super::{
     EXIT_CONTINUE, EXIT_FALLBACK, EXIT_FAULT, EXIT_IRQ_YIELD, EXIT_SP_ALIGN, L1_SLOTS, PATCH_NOP8,
-    RSB_SLOTS, STATUS_EXCL_FAIL, STATUS_SMC, jit_atomic_rmw, jit_cas, jit_clock_now, jit_clrex,
-    jit_crc, jit_dc_zva_slow, jit_lazy_nzcv, jit_ldp_slow, jit_ldxr, jit_load_slow,
-    jit_patch_rsb_slot, jit_store_slow, jit_stp_slow, jit_stxr, jit_sync_tlb, jit_vldp_slow,
-    jit_vload_slow, jit_vstore_slow, jit_vstp_slow,
+    RSB_SLOTS, STATUS_EXCL_FAIL, STATUS_SMC, jit_atomic_rmw, jit_cache_maint_slow, jit_cas,
+    jit_clock_now, jit_clrex, jit_crc, jit_dc_zva_slow, jit_lazy_nzcv, jit_ldp_slow, jit_ldxr,
+    jit_load_slow, jit_patch_rsb_slot, jit_store_slow, jit_stp_slow, jit_stxr, jit_sync_tlb,
+    jit_vldp_slow, jit_vload_slow, jit_vstore_slow, jit_vstp_slow, jit_write_ttbr,
 };
 use crate::board::Board;
 use crate::cpu::Cpu;
@@ -38,7 +39,7 @@ use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::immediates::Imm64;
 use cranelift_codegen::ir::{
-    AbiParam, Block, ExtFuncData, ExternalName, FuncRef, GlobalValueData, InstBuilder,
+    AbiParam, AtomicRmwOp, Block, ExtFuncData, ExternalName, FuncRef, GlobalValueData, InstBuilder,
     MemFlagsData, SigRef, Signature, StackSlot, StackSlotData, StackSlotKind, UserExternalName,
     Value,
     types::{I8, I8X16, I16, I32, I64, I64X2},
@@ -81,7 +82,8 @@ pub(super) const OFF_PC: i32 =
     (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, pc)) as i32;
 pub(super) const OFF_NZCV: i32 =
     (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, nzcv)) as i32;
-const OFF_DAIF: i32 = (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, daif)) as i32;
+pub(super) const OFF_DAIF: i32 =
+    (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, daif)) as i32;
 pub(super) const OFF_FPCR: i32 =
     (offset_of!(Cpu, arch) + offset_of!(crate::cpu::ArchState, fpcr)) as i32;
 pub(super) const OFF_FPSR: i32 =
@@ -92,12 +94,14 @@ pub(super) const OFF_TLB_MASKS: i32 = offset_of!(Cpu, tlb) as i32;
 pub(super) const OFF_TLB_TABLES: i32 = OFF_TLB_MASKS + 16;
 pub(super) const OFF_COUNTDOWN: i32 = offset_of!(Cpu, countdown) as i32;
 pub(super) const OFF_BANKED_SP0: i32 = offset_of!(Cpu, banked_sp) as i32;
-const OFF_CPU_TLB_EPOCH: i32 = offset_of!(Cpu, tlb_epoch) as i32;
-const OFF_CPU_PENDING_TLB_ACK: i32 = offset_of!(Cpu, pending_tlb_ack) as i32;
-const OFF_CPU_CODE_EPOCH: i32 =
+pub(super) const OFF_CPU_TLB_EPOCH: i32 = offset_of!(Cpu, tlb_epoch) as i32;
+pub(super) const OFF_CPU_PENDING_TLB_ACK: i32 = offset_of!(Cpu, pending_tlb_ack) as i32;
+pub(super) const OFF_CPU_CODE_EPOCH: i32 =
     (offset_of!(Cpu, jit) + offset_of!(super::JitState, code_epoch)) as i32;
-const OFF_RAM_CODE_EPOCH_PTR: i32 = offset_of!(Cpu, ram_code_epoch) as i32;
-const OFF_CPU_IRQ: i32 = offset_of!(Cpu, irq) as i32;
+pub(super) const OFF_RAM_CODE_EPOCH_PTR: i32 = offset_of!(Cpu, ram_code_epoch) as i32;
+pub(super) const OFF_EXCL_ACTIVE_PTR: i32 = offset_of!(Cpu, excl_active_vcpus) as i32;
+pub(super) const OFF_LSE_SLOT: i32 = offset_of!(Cpu, lse_slot) as i32;
+pub(super) const OFF_CPU_IRQ: i32 = offset_of!(Cpu, irq) as i32;
 pub(super) const OFF_TPIDR_EL0: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, tpidr_el0)) as i32;
 pub(super) const OFF_TPIDRRO_EL0: i32 =
     (offset_of!(Cpu, sys) + offset_of!(Sys, tpidrro_el0)) as i32;
@@ -107,6 +111,10 @@ pub(super) const OFF_ELR: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, elr)) as
 pub(super) const OFF_ESR: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, esr)) as i32;
 pub(super) const OFF_FAR: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, far)) as i32;
 pub(super) const OFF_VBAR: i32 = (offset_of!(Cpu, sys) + offset_of!(Sys, vbar)) as i32;
+pub(super) const OFF_CNTV_CONTROL: i32 =
+    (offset_of!(Cpu, sys) + offset_of!(Sys, cntv) + offset_of!(Timer, control)) as i32;
+pub(super) const OFF_CNTV_COMPARE: i32 =
+    (offset_of!(Cpu, sys) + offset_of!(Sys, cntv) + offset_of!(Timer, compare)) as i32;
 pub(super) const OFF_TTBR0: i32 = (offset_of!(Cpu, regime) + offset_of!(Regime, ttbr)) as i32;
 pub(super) const OFF_TTBR1: i32 = OFF_TTBR0 + 8;
 pub(super) const OFF_L1_PTR: i32 = (offset_of!(Cpu, jit) + offset_of!(super::JitState, l1)) as i32;
@@ -119,7 +127,9 @@ pub(super) const OFF_T1_HITS: i32 =
     (offset_of!(Cpu, jit) + offset_of!(super::JitState, t1_hits)) as i32;
 pub(super) const OFF_HELPER_RET: i32 =
     (offset_of!(Cpu, jit) + offset_of!(super::JitState, helper_ret)) as i32;
-const OFF_BOARD_TLB_EPOCH: i32 = offset_of!(Board, tlb_epoch) as i32;
+pub(super) const OFF_BOARD_PTR: i32 =
+    (offset_of!(Cpu, jit) + offset_of!(super::JitState, board_ptr)) as i32;
+pub(super) const OFF_BOARD_TLB_EPOCH: i32 = offset_of!(Board, tlb_epoch) as i32;
 
 /// Shared immutable host TargetIsa (built once per process).
 static HOST_ISA: OnceLock<Arc<dyn TargetIsa>> = OnceLock::new();
@@ -239,8 +249,10 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
             read: true, key, ..
         } => match key {
             TPIDR_EL0 | TPIDRRO_EL0 | NZCV | DCZID_EL0 => true,
-            TPIDR_EL1 | DAIF | CURRENT_EL | CNTPCT_EL0 | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1
-            | VBAR_EL1 | TTBR0_EL1 | TTBR1_EL1 | CTR_EL0 => !user,
+            FPCR | FPSR => fp,
+            TPIDR_EL1 | DAIF | CURRENT_EL | CNTPCT_EL0 | CNTV_TVAL_EL0 | CNTV_CTL_EL0
+            | CNTV_CVAL_EL0 | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1 | TTBR0_EL1
+            | TTBR1_EL1 | CTR_EL0 => !user,
             CNTVCT_EL0 | CNTFRQ_EL0 => !user || el0_vct,
             SP_EL0 => !user && sp_sel,
             _ => false,
@@ -249,14 +261,113 @@ pub fn is_lifted(insn: Insn, flags: u8) -> bool {
             read: false, key, ..
         } => match key {
             TPIDR_EL0 | NZCV => true,
-            TPIDR_EL1 | TPIDRRO_EL0 | DAIF | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1 => {
-                !user
-            }
+            FPCR | FPSR => fp,
+            TPIDR_EL1 | TPIDRRO_EL0 | DAIF | CNTV_TVAL_EL0 | CNTV_CTL_EL0 | CNTV_CVAL_EL0
+            | SPSR_EL1 | ELR_EL1 | ESR_EL1 | FAR_EL1 | VBAR_EL1 | TTBR0_EL1 | TTBR1_EL1
+            | DC_CVAC | DC_CVAU | DC_CIVAC | IC_IVAU => !user,
             DC_ZVA => !user || dze,
             SP_EL0 => !user && sp_sel,
             _ => false,
         },
         _ => false,
+    }
+}
+
+/// Fused constant-materialization (`MOVZ`/`MOVN` + `MOVK+`) or PC-relative
+/// address (`ADRP`/`ADR` + `ADD`/`SUB imm`) sequence within one basic block.
+#[derive(Clone, Copy)]
+pub(super) enum ConstAdrFusion {
+    MoveConst { rd: u8, val: u64, consumed: usize },
+    AdrAdd { rd: u8, page: bool, add: i64 },
+}
+
+/// Detects `MOVZ`/`MOVN` + 1+ `MOVK` (same `rd < 31`) or `ADRP`/`ADR` + `ADD`/`SUB imm`
+/// (`wide`, `flags: false`, `rd2 == rd == rn < 31`) at `insns[idx..blk_end]`.
+#[inline]
+pub(super) fn detect_const_or_adr_fusion(
+    insns: &[Insn; 1024],
+    idx: usize,
+    blk_end: usize,
+) -> Option<ConstAdrFusion> {
+    if idx + 1 >= blk_end {
+        return None;
+    }
+    match insns[idx] {
+        Insn::MoveWide {
+            wide,
+            op: op @ (MoveWide::Zero | MoveWide::Inverted),
+            rd,
+            imm,
+            shift,
+        } if rd < 31 => {
+            let shifted = (imm as u64) << shift;
+            let mut val = match op {
+                MoveWide::Zero => {
+                    if wide {
+                        shifted
+                    } else {
+                        shifted & 0xffff_ffff
+                    }
+                }
+                MoveWide::Inverted => {
+                    if wide {
+                        !shifted
+                    } else {
+                        (!shifted) & 0xffff_ffff
+                    }
+                }
+                MoveWide::Keep => unreachable!(),
+            };
+            let mut consumed = 1usize;
+            while idx + consumed < blk_end {
+                if let Insn::MoveWide {
+                    wide: w2,
+                    op: MoveWide::Keep,
+                    rd: rd2,
+                    imm: imm2,
+                    shift: s2,
+                } = insns[idx + consumed]
+                    && rd2 == rd
+                {
+                    val = (val & !(0xffffu64 << s2)) | ((imm2 as u64) << s2);
+                    if !w2 {
+                        val &= 0xffff_ffff;
+                    }
+                    consumed += 1;
+                } else {
+                    break;
+                }
+            }
+            (consumed >= 2).then_some(ConstAdrFusion::MoveConst { rd, val, consumed })
+        }
+        Insn::Adr { rd, page, offset } if rd < 31 => {
+            if let Insn::AddSubImm {
+                wide: true,
+                sub,
+                flags: false,
+                rd: rd2,
+                rn: rn2,
+                imm,
+            } = insns[idx + 1]
+                && rd2 == rd
+                && rn2 == rd
+            {
+                let base = if page {
+                    (offset as i64).wrapping_shl(12)
+                } else {
+                    offset as i64
+                };
+                let delta = if sub { -(imm as i64) } else { imm as i64 };
+                Some(ConstAdrFusion::AdrAdd {
+                    rd,
+                    page,
+                    add: base.wrapping_add(delta),
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -810,7 +921,13 @@ fn discover_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Option<
                     }
                     break;
                 }
-                Insn::Branch { link: true, .. } | Insn::BranchReg { .. } => break,
+                Insn::Branch { link: true, .. }
+                | Insn::BranchReg { .. }
+                | Insn::System {
+                    read: false,
+                    key: TTBR0_EL1 | TTBR1_EL1 | CNTV_CTL_EL0,
+                    ..
+                } => break,
                 Insn::BranchCond { offset, .. }
                 | Insn::CompareBranch { offset, .. }
                 | Insn::TestBranch { offset, .. } => {
@@ -856,6 +973,11 @@ fn discover_region(insns: &[Insn; 1024], start_idx: usize, flags: u8) -> Option<
                     | Insn::CompareBranch { .. }
                     | Insn::TestBranch { .. }
                     | Insn::BranchReg { .. }
+                    | Insn::System {
+                        read: false,
+                        key: TTBR0_EL1 | TTBR1_EL1 | CNTV_CTL_EL0,
+                        ..
+                    }
             ) {
                 break;
             }
@@ -896,6 +1018,7 @@ pub(super) enum HelperSig {
     R5 = 5,
     R6 = 6,
     R3 = 7,
+    V4 = 8,
 }
 
 impl HelperSig {
@@ -910,6 +1033,7 @@ impl HelperSig {
             Self::R5 => (5, true),
             Self::R6 => (6, true),
             Self::R3 => (3, true),
+            Self::V4 => (4, false),
         }
     }
 }
@@ -944,6 +1068,80 @@ enum PendingFlags {
     },
 }
 
+/// Returns `true` when `insns[start..blk_end]` reaches a guaranteed full
+/// Store-Load fence (`DMB SY` or `DSB`) through strictly non-faulting,
+/// non-memory, non-branching instructions. Any preceding `DMB SY` or `STLR`
+/// fence is therefore absorbed by that later fence without weakening ARMv8
+/// RCsc or fault-precise ordering.
+pub(super) fn fence_absorbed_ahead(insns: &[Insn; 1024], start: usize, blk_end: usize) -> bool {
+    for &insn in &insns[start..blk_end] {
+        match insn {
+            Insn::Barrier(BarrierKind::DmbFull | BarrierKind::Dsb) => return true,
+            Insn::AddSubImm { .. }
+            | Insn::AddSubShift { .. }
+            | Insn::AddSubExtend { .. }
+            | Insn::AddSubCarry { .. }
+            | Insn::LogicImm { .. }
+            | Insn::LogicReg { .. }
+            | Insn::MoveWide { .. }
+            | Insn::Bitfield { .. }
+            | Insn::Extract { .. }
+            | Insn::Adr { .. }
+            | Insn::Multiply { .. }
+            | Insn::Unary { .. }
+            | Insn::Binary { .. }
+            | Insn::CondSelect { .. }
+            | Insn::CondCompare { .. }
+            | Insn::Barrier(BarrierKind::DmbLd | BarrierKind::DmbSt)
+            | Insn::Hint(0)
+            | Insn::Prefetch => continue,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Returns `true` when `insn` is guaranteed not to write guest memory, so an
+/// already-drained x86-64 store buffer (`store_buf_clean`) remains empty after
+/// `insn` completes (under x86 TSO, subsequent `DMB SY` needs no fence).
+pub(super) fn insn_preserves_clean_store_buf(insn: Insn) -> bool {
+    matches!(
+        insn,
+        Insn::AddSubImm { .. }
+            | Insn::AddSubShift { .. }
+            | Insn::AddSubExtend { .. }
+            | Insn::AddSubCarry { .. }
+            | Insn::LogicImm { .. }
+            | Insn::LogicReg { .. }
+            | Insn::MoveWide { .. }
+            | Insn::Bitfield { .. }
+            | Insn::Extract { .. }
+            | Insn::Adr { .. }
+            | Insn::Multiply { .. }
+            | Insn::Unary { .. }
+            | Insn::Binary { .. }
+            | Insn::CondSelect { .. }
+            | Insn::CondCompare { .. }
+            | Insn::Load { .. }
+            | Insn::LoadPair { .. }
+            | Insn::LoadExclusive { .. }
+            | Insn::FpUnary { .. }
+            | Insn::FpBinary { .. }
+            | Insn::FpMulAdd { .. }
+            | Insn::FpCompare { .. }
+            | Insn::FpCondCompare { .. }
+            | Insn::FpCondSelect { .. }
+            | Insn::FpImm { .. }
+            | Insn::FpConvert { .. }
+            | Insn::IntToFp { .. }
+            | Insn::FpToInt { .. }
+            | Insn::FpMoveGeneral { .. }
+            | Insn::Barrier(BarrierKind::DmbLd | BarrierKind::DmbSt)
+            | Insn::Hint(0)
+            | Insn::Prefetch
+    )
+}
+
 pub(super) struct LiftEnv<'a, 'b> {
     pub(super) b: FunctionBuilder<'a>,
     pub(super) cpu_ptr: Value,
@@ -955,6 +1153,10 @@ pub(super) struct LiftEnv<'a, 'b> {
     v_vars: [Option<Variable>; 32],
     sp_var: Option<Variable>,
     sp_aligned_known: bool,
+    /// True when a full x86 Store-Load barrier has already drained the local
+    /// store buffer in this basic block with no intervening guest stores.
+    store_buf_clean: bool,
+    blk_end: usize,
     nzcv_var: Option<Variable>,
     /// Cross-block lazy NZCV state `(tag: I8, a: I64, b: I64)` allocated only in
     /// regions with an `NzcvKill::ExceptFault` block (typically loop headers with
@@ -970,10 +1172,15 @@ pub(super) struct LiftEnv<'a, 'b> {
     user_tlb_mask: Option<Value>,
     user_tlb_rd: Option<Value>,
     user_tlb_wr: Option<Value>,
+    /// Region-hoisted `FPCR == 0` SSA variable (updated on `MSR FPCR`) and
+    /// sticky `FPCR == 0 && FPSR.IXC != 0` SSA variable (refreshed on `MSR FPCR`/`FPSR`
+    /// and cold FP slow paths).
+    pub(super) fpcr_ok_var: Option<Variable>,
+    pub(super) fp_ctx_ixc_var: Option<Variable>,
     exit_blk: Block,
     sig_tail: SigRef,
     helper_cc: CallConv,
-    sigs: [Option<SigRef>; 8],
+    sigs: [Option<SigRef>; 9],
     pa_sigs: [Option<SigRef>; 7],
     /// Direct intra-page exit targets (`(target_idx, FuncRef)`), capped at `MAX_DIRECT_EXITS`.
     direct_exits: [(usize, Option<FuncRef>); MAX_DIRECT_EXITS],
@@ -3217,13 +3424,33 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         }
     }
 
-    /// Emits an inline TLB/code-epoch staleness check (with an optional full
-    /// host memory fence for `Barrier`). On mismatch, calls `jit_sync_tlb` and
-    /// exits cleanly past the instruction so subsequent fetches re-validate.
-    fn emit_sync_epochs(&mut self, idx: usize, pos: InsnPos, fence: bool) {
+    /// Emits a full x86-64 Store-Load barrier (`lock add dword ptr [rsp + disp], 0`)
+    /// against this vCPU's private L1d-hot stack slot, avoiding `mfence`'s full
+    /// pipeline serialization stall while draining the store buffer for ARMv8
+    /// `DMB SY`, `DSB`, and RCsc `STLR`.
+    fn emit_store_load_fence(&mut self) {
+        let slot = self.out_slot();
+        let addr = self.b.ins().stack_addr(I64, slot, 0);
+        let zero = self.b.ins().iconst(I32, 0);
+        let _ = self
+            .b
+            .ins()
+            .atomic_rmw(I32, MemFlagsData::trusted(), AtomicRmwOp::Add, addr, zero);
+    }
+
+    /// Emits an inline TLB/code-epoch staleness check (with optional full
+    /// Store-Load fence and `pending_tlb_ack` check). On mismatch, calls
+    /// `jit_sync_tlb` and exits cleanly past the instruction.
+    fn emit_sync_epochs(
+        &mut self,
+        idx: usize,
+        pos: InsnPos,
+        emit_fence: bool,
+        check_pending: bool,
+    ) {
         let mem = MemFlagsData::trusted();
-        if fence {
-            self.b.ins().fence();
+        if emit_fence {
+            self.emit_store_load_fence();
         }
         let local_tlb = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_CPU_TLB_EPOCH);
         let global_tlb = self
@@ -3242,7 +3469,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
         let global_code = self.b.ins().load(I64, mem, code_ptr, 0);
         let code_stale = self.b.ins().icmp(IntCC::NotEqual, local_code, global_code);
         let mut stale = self.b.ins().bor(tlb_stale, code_stale);
-        if fence {
+        if check_pending {
             let pending = self
                 .b
                 .ins()
@@ -4297,6 +4524,53 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         jit_clock_now as *const () as usize,
                         &[self.board_ptr],
                     ),
+                    CNTV_CVAL_EL0 => {
+                        if self.shadow {
+                            self.needs_host = true;
+                        }
+                        self.b.ins().load(I64, mem, self.cpu_ptr, OFF_CNTV_COMPARE)
+                    }
+                    CNTV_CTL_EL0 => {
+                        let now = self.emit_helper_call(
+                            HelperSig::R1,
+                            jit_clock_now as *const () as usize,
+                            &[self.board_ptr],
+                        );
+                        let cmp = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_CNTV_COMPARE);
+                        let fired = self
+                            .b
+                            .ins()
+                            .icmp(IntCC::UnsignedGreaterThanOrEqual, now, cmp);
+                        let fired64 = self.b.ins().uextend(I64, fired);
+                        let istatus = self.b.ins().ishl_imm_u(fired64, 2);
+                        let ctl = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_CNTV_CONTROL);
+                        self.b.ins().bor(ctl, istatus)
+                    }
+                    CNTV_TVAL_EL0 => {
+                        let now = self.emit_helper_call(
+                            HelperSig::R1,
+                            jit_clock_now as *const () as usize,
+                            &[self.board_ptr],
+                        );
+                        let cmp = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_CNTV_COMPARE);
+                        let diff = self.b.ins().isub(cmp, now);
+                        let lo = self.b.ins().ireduce(I32, diff);
+                        self.b.ins().uextend(I64, lo)
+                    }
+                    FPCR => {
+                        if self.shadow {
+                            self.needs_host = true;
+                        }
+                        let v = self.b.ins().load(I32, mem, self.cpu_ptr, OFF_FPCR);
+                        self.b.ins().uextend(I64, v)
+                    }
+                    FPSR => {
+                        if self.shadow {
+                            self.needs_host = true;
+                        }
+                        let v = self.b.ins().load(I32, mem, self.cpu_ptr, OFF_FPSR);
+                        self.b.ins().uextend(I64, v)
+                    }
                     CNTFRQ_EL0 => self.b.ins().iconst(I64, TIMER_HZ as i64),
                     DCZID_EL0 => {
                         let dczid = dczid_value(self.user(), self.flags & FLAG_DZE != 0);
@@ -4313,6 +4587,40 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             } => {
                 let mem = MemFlagsData::trusted();
                 match key {
+                    DC_CVAC | DC_CVAU | DC_CIVAC => {
+                        let va = self.get_reg(rt);
+                        let hit_blk = self.b.create_block();
+                        self.b.append_block_param(hit_blk, I64);
+                        let miss_blk = self.b.create_block();
+                        let merge_blk = self.b.create_block();
+                        self.b.set_cold_block(miss_blk);
+                        self.emit_tlb_probe(va, 1, Access::Read, false, hit_blk, miss_blk);
+
+                        self.b.switch_to_block(hit_blk);
+                        self.b.ins().jump(merge_blk, &[]);
+
+                        self.b.switch_to_block(miss_blk);
+                        let is_ic = self.b.ins().iconst(I64, 0);
+                        let status = self.emit_helper_call(
+                            HelperSig::R4,
+                            jit_cache_maint_slow as *const () as usize,
+                            &[self.cpu_ptr, self.board_ptr, va, is_ic],
+                        );
+                        self.emit_store_slow_epilogue(status, None, pos, merge_blk);
+                        self.b.switch_to_block(merge_blk);
+                    }
+                    IC_IVAU => {
+                        let va = self.get_reg(rt);
+                        let merge_blk = self.b.create_block();
+                        let is_ic = self.b.ins().iconst(I64, 1);
+                        let status = self.emit_helper_call(
+                            HelperSig::R4,
+                            jit_cache_maint_slow as *const () as usize,
+                            &[self.cpu_ptr, self.board_ptr, va, is_ic],
+                        );
+                        self.emit_store_slow_epilogue(status, None, pos, merge_blk);
+                        self.b.switch_to_block(merge_blk);
+                    }
                     DC_ZVA => {
                         let va = self.get_reg(rt);
                         let aligned = self.b.ins().band_imm_s(va, !63i64);
@@ -4349,6 +4657,92 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         let new_daif = self.b.ins().ireduce(I8, masked);
                         self.b.ins().store(mem, new_daif, self.cpu_ptr, OFF_DAIF);
                         self.emit_irq_unmask_exit(new_daif, pos);
+                    }
+                    TTBR0_EL1 | TTBR1_EL1 => {
+                        let val = self.get_reg(rt);
+                        let which = self.b.ins().iconst(I64, (key & 1) as i64);
+                        self.emit_helper_void(
+                            HelperSig::V4,
+                            jit_write_ttbr as *const () as usize,
+                            &[self.cpu_ptr, self.board_ptr, which, val],
+                        );
+                        let next_pc = self.insn_pc(idx + 1);
+                        self.emit_exit(next_pc, pos.retired_before + 1, EXIT_CONTINUE);
+                        return true;
+                    }
+                    CNTV_CTL_EL0 => {
+                        if self.shadow {
+                            self.needs_host = true;
+                        }
+                        let val = self.get_reg(rt);
+                        let masked = self.b.ins().band_imm_u(val, 3);
+                        self.b
+                            .ins()
+                            .store(mem, masked, self.cpu_ptr, OFF_CNTV_CONTROL);
+                        let next_pc = self.insn_pc(idx + 1);
+                        self.emit_exit(next_pc, pos.retired_before + 1, EXIT_IRQ_YIELD);
+                        return true;
+                    }
+                    CNTV_CVAL_EL0 | CNTV_TVAL_EL0 => {
+                        if self.shadow {
+                            self.needs_host = true;
+                        }
+                        let val = self.get_reg(rt);
+                        let cmp = if key == CNTV_CVAL_EL0 {
+                            val
+                        } else {
+                            let now = self.emit_helper_call(
+                                HelperSig::R1,
+                                jit_clock_now as *const () as usize,
+                                &[self.board_ptr],
+                            );
+                            let lo = self.b.ins().ireduce(I32, val);
+                            let delta = self.b.ins().sextend(I64, lo);
+                            self.b.ins().iadd(now, delta)
+                        };
+                        self.b.ins().store(mem, cmp, self.cpu_ptr, OFF_CNTV_COMPARE);
+                        // Only yield to `poll_board` when the virtual timer is currently
+                        // enabled and unmasked (`control & 3 == 1`); otherwise changing
+                        // `compare` cannot change `Timer::fired()`.
+                        let ctl = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_CNTV_CONTROL);
+                        let ctl_bits = self.b.ins().band_imm_u(ctl, 3);
+                        let active = self.b.ins().icmp_imm_s(IntCC::Equal, ctl_bits, 1);
+                        let yield_blk = self.b.create_block();
+                        let cont_blk = self.b.create_block();
+                        self.b.set_cold_block(yield_blk);
+                        self.b.ins().brif(active, yield_blk, &[], cont_blk, &[]);
+                        self.b.switch_to_block(yield_blk);
+                        let next_pc = self.insn_pc(idx + 1);
+                        self.emit_exit(next_pc, pos.retired_before + 1, EXIT_IRQ_YIELD);
+                        self.b.switch_to_block(cont_blk);
+                    }
+                    FPCR => {
+                        if self.shadow {
+                            self.needs_host = true;
+                        }
+                        let val = self.get_reg(rt);
+                        let masked = self.b.ins().band_imm_u(val, FPCR_MASK as i64);
+                        let v32 = self.b.ins().ireduce(I32, masked);
+                        self.b.ins().store(mem, v32, self.cpu_ptr, OFF_FPCR);
+                        if let Some(var) = self.fpcr_ok_var {
+                            let ok = self.b.ins().icmp_imm_s(IntCC::Equal, v32, 0);
+                            self.b.def_var(var, ok);
+                        }
+                        if self.fp_ctx_ixc_var.is_some() {
+                            self.refresh_fp_ctx_ixc();
+                        }
+                    }
+                    FPSR => {
+                        if self.shadow {
+                            self.needs_host = true;
+                        }
+                        let val = self.get_reg(rt);
+                        let masked = self.b.ins().band_imm_u(val, FPSR_MASK as i64);
+                        let v32 = self.b.ins().ireduce(I32, masked);
+                        self.b.ins().store(mem, v32, self.cpu_ptr, OFF_FPSR);
+                        if self.fp_ctx_ixc_var.is_some() {
+                            self.refresh_fp_ctx_ixc();
+                        }
                     }
                     _ => {
                         let val = self.get_reg(rt);
@@ -4411,13 +4805,18 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 // reordering.
                 BarrierKind::DmbLd | BarrierKind::DmbSt => {}
                 BarrierKind::DmbFull => {
-                    self.b.ins().fence();
+                    if !self.store_buf_clean && !fence_absorbed_ahead(insns, idx + 1, self.blk_end)
+                    {
+                        self.emit_store_load_fence();
+                        self.store_buf_clean = true;
+                    }
                 }
                 BarrierKind::Dsb => {
-                    self.emit_sync_epochs(idx, pos, true);
+                    self.emit_sync_epochs(idx, pos, !self.store_buf_clean, true);
+                    self.store_buf_clean = true;
                 }
                 BarrierKind::Isb => {
-                    self.emit_sync_epochs(idx, pos, false);
+                    self.emit_sync_epochs(idx, pos, false, false);
                 }
             },
             Insn::Clrex => {
@@ -4569,8 +4968,13 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                         self.b.ins().store(mem, v1, host, 0);
                     }
                 }
-                // Preserve ARMv8 RCsc ordering between STLR and subsequent LDAR.
-                self.b.ins().fence();
+                // Preserve ARMv8 RCsc ordering between STLR and subsequent LDAR
+                // unless an upcoming `DMB SY`/`DSB` in this same basic block
+                // unconditionally absorbs the Store-Load fence before any load.
+                let absorbed = fence_absorbed_ahead(insns, idx + 1, self.blk_end);
+                if !absorbed {
+                    self.emit_store_load_fence();
+                }
                 self.b.ins().jump(merge_blk, &[]);
 
                 self.b.switch_to_block(miss_blk);
@@ -4584,6 +4988,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 self.emit_store_slow_epilogue(status, None, pos, merge_blk);
 
                 self.b.switch_to_block(merge_blk);
+                self.store_buf_clean = !absorbed;
             }
             Insn::StoreExclusive {
                 size,
@@ -4687,34 +5092,151 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 rn,
             } => {
                 let va = self.emit_base(rn, pos);
-                let slot = self.out_slot();
                 let exp0 = self.get_reg(rs);
                 let new0 = self.get_reg(rt);
-                self.b.ins().stack_store(I64, exp0, slot, 0);
-                self.b.ins().stack_store(I64, new0, slot, 16);
-                if pair {
-                    let exp1 = self.get_reg(rs + 1);
-                    let new1 = self.get_reg(rt + 1);
-                    self.b.ins().stack_store(I64, exp1, slot, 8);
-                    self.b.ins().stack_store(I64, new1, slot, 24);
-                }
-                let exp_ptr = self.b.ins().stack_addr(I64, slot, 0);
-                let new_ptr = self.b.ins().stack_addr(I64, slot, 16);
-                let packed = (size as i64) | ((pair as i64) << 8);
-                let packed_v = self.b.ins().iconst(I64, packed);
-                let status = self.emit_helper_call(
-                    HelperSig::R6,
-                    jit_cas as *const () as usize,
-                    &[self.cpu_ptr, self.board_ptr, va, packed_v, exp_ptr, new_ptr],
-                );
-                self.emit_status_with_commit(status, pos, |this| {
-                    let old0 = this.b.ins().stack_load(I64, I64, slot, 0);
-                    this.set_reg(rs, old0);
-                    if pair {
-                        let old1 = this.b.ins().stack_load(I64, I64, slot, 8);
-                        this.set_reg(rs + 1, old1);
+                if !pair && !self.shadow {
+                    let bytes = 1i64 << size;
+                    let user = self.user();
+                    let hit_blk = self.b.create_block();
+                    self.b.append_block_param(hit_blk, I64);
+                    let miss_blk = self.b.create_block();
+                    self.b.set_cold_block(miss_blk);
+                    let merge_blk = self.b.create_block();
+
+                    if size >= 1 {
+                        let probe_blk = self.b.create_block();
+                        let low = self.b.ins().band_imm_u(va, bytes - 1);
+                        let aligned = self.b.ins().icmp_imm_s(IntCC::Equal, low, 0);
+                        self.b.ins().brif(aligned, probe_blk, &[], miss_blk, &[]);
+                        self.b.switch_to_block(probe_blk);
                     }
-                });
+                    self.emit_tlb_probe(va, 1, Access::Write, user, hit_blk, miss_blk);
+
+                    self.b.switch_to_block(hit_blk);
+                    let host = self.b.block_params(hit_blk)[0];
+                    let mem = MemFlagsData::trusted();
+                    let lse_slot = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_LSE_SLOT);
+                    let has_slot = self.b.ins().icmp_imm_s(IntCC::NotEqual, lse_slot, 0);
+                    let enter_blk = self.b.create_block();
+                    let check_blk = self.b.create_block();
+                    self.b.ins().brif(has_slot, enter_blk, &[], check_blk, &[]);
+
+                    self.b.switch_to_block(enter_blk);
+                    let wild = self.b.ins().iconst(I64, -1);
+                    let _ = self
+                        .b
+                        .ins()
+                        .atomic_rmw(I64, mem, AtomicRmwOp::Xchg, lse_slot, wild);
+                    self.b.ins().jump(check_blk, &[]);
+
+                    self.b.switch_to_block(check_blk);
+                    let excl_ptr = self
+                        .b
+                        .ins()
+                        .load(I64, mem, self.cpu_ptr, OFF_EXCL_ACTIVE_PTR);
+                    let excl_active = self.b.ins().load(I64, mem, excl_ptr, 0);
+                    let no_excl = self.b.ins().icmp_imm_s(IntCC::Equal, excl_active, 0);
+                    let fast_blk = self.b.create_block();
+                    let clear_miss_blk = self.b.create_block();
+                    self.b.set_cold_block(clear_miss_blk);
+                    self.b
+                        .ins()
+                        .brif(no_excl, fast_blk, &[], clear_miss_blk, &[]);
+
+                    self.b.switch_to_block(clear_miss_blk);
+                    let clear_store_blk = self.b.create_block();
+                    self.b.set_cold_block(clear_store_blk);
+                    self.b
+                        .ins()
+                        .brif(has_slot, clear_store_blk, &[], miss_blk, &[]);
+                    self.b.switch_to_block(clear_store_blk);
+                    let zero64 = self.b.ins().iconst(I64, 0);
+                    self.b.ins().store(mem, zero64, lse_slot, 0);
+                    self.b.ins().jump(miss_blk, &[]);
+
+                    self.b.switch_to_block(fast_blk);
+                    let old_val = match size {
+                        0 => {
+                            let e = self.b.ins().ireduce(I8, exp0);
+                            let n = self.b.ins().ireduce(I8, new0);
+                            let o = self.b.ins().atomic_cas(mem, host, e, n);
+                            self.b.ins().uextend(I64, o)
+                        }
+                        1 => {
+                            let e = self.b.ins().ireduce(I16, exp0);
+                            let n = self.b.ins().ireduce(I16, new0);
+                            let o = self.b.ins().atomic_cas(mem, host, e, n);
+                            self.b.ins().uextend(I64, o)
+                        }
+                        2 => {
+                            let e = self.b.ins().ireduce(I32, exp0);
+                            let n = self.b.ins().ireduce(I32, new0);
+                            let o = self.b.ins().atomic_cas(mem, host, e, n);
+                            self.b.ins().uextend(I64, o)
+                        }
+                        _ => self.b.ins().atomic_cas(mem, host, exp0, new0),
+                    };
+                    let exit_slot_blk = self.b.create_block();
+                    let fast_done_blk = self.b.create_block();
+                    self.b
+                        .ins()
+                        .brif(has_slot, exit_slot_blk, &[], fast_done_blk, &[]);
+                    self.b.switch_to_block(exit_slot_blk);
+                    let zero64 = self.b.ins().iconst(I64, 0);
+                    self.b.ins().store(mem, zero64, lse_slot, 0);
+                    self.b.ins().jump(fast_done_blk, &[]);
+
+                    self.b.switch_to_block(fast_done_blk);
+                    self.set_reg(rs, old_val);
+                    self.b.ins().jump(merge_blk, &[]);
+
+                    self.b.switch_to_block(miss_blk);
+                    let slot = self.out_slot();
+                    self.b.ins().stack_store(I64, exp0, slot, 0);
+                    self.b.ins().stack_store(I64, new0, slot, 16);
+                    let exp_ptr = self.b.ins().stack_addr(I64, slot, 0);
+                    let new_ptr = self.b.ins().stack_addr(I64, slot, 16);
+                    let packed_v = self.b.ins().iconst(I64, size as i64);
+                    let status = self.emit_helper_call(
+                        HelperSig::R6,
+                        jit_cas as *const () as usize,
+                        &[self.cpu_ptr, self.board_ptr, va, packed_v, exp_ptr, new_ptr],
+                    );
+                    self.emit_status_with_commit(status, pos, |this| {
+                        let old0 = this.b.ins().stack_load(I64, I64, slot, 0);
+                        this.set_reg(rs, old0);
+                    });
+                    self.b.ins().jump(merge_blk, &[]);
+
+                    self.b.switch_to_block(merge_blk);
+                } else {
+                    let slot = self.out_slot();
+                    self.b.ins().stack_store(I64, exp0, slot, 0);
+                    self.b.ins().stack_store(I64, new0, slot, 16);
+                    if pair {
+                        let exp1 = self.get_reg(rs + 1);
+                        let new1 = self.get_reg(rt + 1);
+                        self.b.ins().stack_store(I64, exp1, slot, 8);
+                        self.b.ins().stack_store(I64, new1, slot, 24);
+                    }
+                    let exp_ptr = self.b.ins().stack_addr(I64, slot, 0);
+                    let new_ptr = self.b.ins().stack_addr(I64, slot, 16);
+                    let packed = (size as i64) | ((pair as i64) << 8);
+                    let packed_v = self.b.ins().iconst(I64, packed);
+                    let status = self.emit_helper_call(
+                        HelperSig::R6,
+                        jit_cas as *const () as usize,
+                        &[self.cpu_ptr, self.board_ptr, va, packed_v, exp_ptr, new_ptr],
+                    );
+                    self.emit_status_with_commit(status, pos, |this| {
+                        let old0 = this.b.ins().stack_load(I64, I64, slot, 0);
+                        this.set_reg(rs, old0);
+                        if pair {
+                            let old1 = this.b.ins().stack_load(I64, I64, slot, 8);
+                            this.set_reg(rs + 1, old1);
+                        }
+                    });
+                }
             }
             Insn::Atomic {
                 size,
@@ -4725,30 +5247,170 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
             } => {
                 let va = self.emit_base(rn, pos);
                 let operand = self.get_reg(rs);
-                let slot = self.out_slot();
-                let out_ptr = self.b.ins().stack_addr(I64, slot, 0);
-                let op_code: i64 = match op {
-                    AtomicOp::Add => 0,
-                    AtomicOp::Clr => 1,
-                    AtomicOp::Eor => 2,
-                    AtomicOp::Set => 3,
-                    AtomicOp::Smax => 4,
-                    AtomicOp::Smin => 5,
-                    AtomicOp::Umax => 6,
-                    AtomicOp::Umin => 7,
-                    AtomicOp::Swp => 8,
+                let rmw_op = match op {
+                    AtomicOp::Add => Some(AtomicRmwOp::Add),
+                    AtomicOp::Clr => Some(AtomicRmwOp::And),
+                    AtomicOp::Eor => Some(AtomicRmwOp::Xor),
+                    AtomicOp::Set => Some(AtomicRmwOp::Or),
+                    AtomicOp::Swp => Some(AtomicRmwOp::Xchg),
+                    _ => None,
                 };
-                let packed = (size as i64) | (op_code << 8);
-                let packed_v = self.b.ins().iconst(I64, packed);
-                let status = self.emit_helper_call(
-                    HelperSig::R6,
-                    jit_atomic_rmw as *const () as usize,
-                    &[self.cpu_ptr, self.board_ptr, va, packed_v, operand, out_ptr],
-                );
-                self.emit_status_with_commit(status, pos, |this| {
-                    let old = this.b.ins().stack_load(I64, I64, slot, 0);
-                    this.set_reg(rt, old);
-                });
+                if let Some(rmw_op) = rmw_op
+                    && !self.shadow
+                {
+                    let bytes = 1i64 << size;
+                    let user = self.user();
+                    let hit_blk = self.b.create_block();
+                    self.b.append_block_param(hit_blk, I64);
+                    let miss_blk = self.b.create_block();
+                    self.b.set_cold_block(miss_blk);
+                    let merge_blk = self.b.create_block();
+
+                    if size >= 1 {
+                        let probe_blk = self.b.create_block();
+                        let low = self.b.ins().band_imm_u(va, bytes - 1);
+                        let aligned = self.b.ins().icmp_imm_s(IntCC::Equal, low, 0);
+                        self.b.ins().brif(aligned, probe_blk, &[], miss_blk, &[]);
+                        self.b.switch_to_block(probe_blk);
+                    }
+                    self.emit_tlb_probe(va, 1, Access::Write, user, hit_blk, miss_blk);
+
+                    self.b.switch_to_block(hit_blk);
+                    let host = self.b.block_params(hit_blk)[0];
+                    let mem = MemFlagsData::trusted();
+                    let lse_slot = self.b.ins().load(I64, mem, self.cpu_ptr, OFF_LSE_SLOT);
+                    let has_slot = self.b.ins().icmp_imm_s(IntCC::NotEqual, lse_slot, 0);
+                    let enter_blk = self.b.create_block();
+                    let check_blk = self.b.create_block();
+                    self.b.ins().brif(has_slot, enter_blk, &[], check_blk, &[]);
+
+                    self.b.switch_to_block(enter_blk);
+                    let wild = self.b.ins().iconst(I64, -1);
+                    let _ = self
+                        .b
+                        .ins()
+                        .atomic_rmw(I64, mem, AtomicRmwOp::Xchg, lse_slot, wild);
+                    self.b.ins().jump(check_blk, &[]);
+
+                    self.b.switch_to_block(check_blk);
+                    let excl_ptr = self
+                        .b
+                        .ins()
+                        .load(I64, mem, self.cpu_ptr, OFF_EXCL_ACTIVE_PTR);
+                    let excl_active = self.b.ins().load(I64, mem, excl_ptr, 0);
+                    let no_excl = self.b.ins().icmp_imm_s(IntCC::Equal, excl_active, 0);
+                    let fast_blk = self.b.create_block();
+                    let clear_miss_blk = self.b.create_block();
+                    self.b.set_cold_block(clear_miss_blk);
+                    self.b
+                        .ins()
+                        .brif(no_excl, fast_blk, &[], clear_miss_blk, &[]);
+
+                    self.b.switch_to_block(clear_miss_blk);
+                    let clear_store_blk = self.b.create_block();
+                    self.b.set_cold_block(clear_store_blk);
+                    self.b
+                        .ins()
+                        .brif(has_slot, clear_store_blk, &[], miss_blk, &[]);
+                    self.b.switch_to_block(clear_store_blk);
+                    let zero64 = self.b.ins().iconst(I64, 0);
+                    self.b.ins().store(mem, zero64, lse_slot, 0);
+                    self.b.ins().jump(miss_blk, &[]);
+
+                    self.b.switch_to_block(fast_blk);
+                    let eff = if matches!(op, AtomicOp::Clr) {
+                        self.b.ins().bnot(operand)
+                    } else {
+                        operand
+                    };
+                    let old_opt = match size {
+                        0 => {
+                            let v = self.b.ins().ireduce(I8, eff);
+                            let o = self.b.ins().atomic_rmw(I8, mem, rmw_op, host, v);
+                            (rt < 31).then(|| self.b.ins().uextend(I64, o))
+                        }
+                        1 => {
+                            let v = self.b.ins().ireduce(I16, eff);
+                            let o = self.b.ins().atomic_rmw(I16, mem, rmw_op, host, v);
+                            (rt < 31).then(|| self.b.ins().uextend(I64, o))
+                        }
+                        2 => {
+                            let v = self.b.ins().ireduce(I32, eff);
+                            let o = self.b.ins().atomic_rmw(I32, mem, rmw_op, host, v);
+                            (rt < 31).then(|| self.b.ins().uextend(I64, o))
+                        }
+                        _ => {
+                            let o = self.b.ins().atomic_rmw(I64, mem, rmw_op, host, eff);
+                            (rt < 31).then_some(o)
+                        }
+                    };
+                    let exit_slot_blk = self.b.create_block();
+                    let fast_done_blk = self.b.create_block();
+                    self.b
+                        .ins()
+                        .brif(has_slot, exit_slot_blk, &[], fast_done_blk, &[]);
+                    self.b.switch_to_block(exit_slot_blk);
+                    let zero64 = self.b.ins().iconst(I64, 0);
+                    self.b.ins().store(mem, zero64, lse_slot, 0);
+                    self.b.ins().jump(fast_done_blk, &[]);
+
+                    self.b.switch_to_block(fast_done_blk);
+                    if let Some(old_val) = old_opt {
+                        self.set_reg(rt, old_val);
+                    }
+                    self.b.ins().jump(merge_blk, &[]);
+
+                    self.b.switch_to_block(miss_blk);
+                    let slot = self.out_slot();
+                    let out_ptr = self.b.ins().stack_addr(I64, slot, 0);
+                    let op_code: i64 = match op {
+                        AtomicOp::Add => 0,
+                        AtomicOp::Clr => 1,
+                        AtomicOp::Eor => 2,
+                        AtomicOp::Set => 3,
+                        AtomicOp::Swp => 8,
+                        _ => unreachable!(),
+                    };
+                    let packed = (size as i64) | (op_code << 8);
+                    let packed_v = self.b.ins().iconst(I64, packed);
+                    let status = self.emit_helper_call(
+                        HelperSig::R6,
+                        jit_atomic_rmw as *const () as usize,
+                        &[self.cpu_ptr, self.board_ptr, va, packed_v, operand, out_ptr],
+                    );
+                    self.emit_status_with_commit(status, pos, |this| {
+                        let old = this.b.ins().stack_load(I64, I64, slot, 0);
+                        this.set_reg(rt, old);
+                    });
+                    self.b.ins().jump(merge_blk, &[]);
+
+                    self.b.switch_to_block(merge_blk);
+                } else {
+                    let slot = self.out_slot();
+                    let out_ptr = self.b.ins().stack_addr(I64, slot, 0);
+                    let op_code: i64 = match op {
+                        AtomicOp::Add => 0,
+                        AtomicOp::Clr => 1,
+                        AtomicOp::Eor => 2,
+                        AtomicOp::Set => 3,
+                        AtomicOp::Smax => 4,
+                        AtomicOp::Smin => 5,
+                        AtomicOp::Umax => 6,
+                        AtomicOp::Umin => 7,
+                        AtomicOp::Swp => 8,
+                    };
+                    let packed = (size as i64) | (op_code << 8);
+                    let packed_v = self.b.ins().iconst(I64, packed);
+                    let status = self.emit_helper_call(
+                        HelperSig::R6,
+                        jit_atomic_rmw as *const () as usize,
+                        &[self.cpu_ptr, self.board_ptr, va, packed_v, operand, out_ptr],
+                    );
+                    self.emit_status_with_commit(status, pos, |this| {
+                        let old = this.b.ins().stack_load(I64, I64, slot, 0);
+                        this.set_reg(rt, old);
+                    });
+                }
             }
             Insn::Crypto { op, rd, rn, rm } => {
                 self.flush_vec(rd);
@@ -4870,7 +5532,7 @@ impl<'a, 'b> LiftEnv<'a, 'b> {
                 self.lift_simd(op, pos);
             }
             Insn::Hint(1 | 2) => {
-                self.emit_sync_epochs(idx, pos, false);
+                self.emit_sync_epochs(idx, pos, false, false);
             }
             Insn::Hint(_) | Insn::Prefetch => (),
             _ => unreachable!("non-lifted instruction reached lifter"),
@@ -5263,21 +5925,47 @@ impl Compiler {
             let cd_init = b.ins().load(I32, mem, cpu_ptr, OFF_COUNTDOWN);
             b.def_var(countdown_var, cd_init);
 
-            let (mut has_rd, mut has_wr) = (false, false);
-            if flags & FLAG_USER != 0 {
+            let (mut has_rd, mut has_wr, mut has_fp_no_ixc, mut has_fp_ixc) =
+                (false, false, false, false);
+            let check_user_tlb = flags & FLAG_USER != 0;
+            let check_fp = flags & FLAG_FP_ENABLED != 0;
+            if check_user_tlb || check_fp {
                 for blk in region.as_slice() {
                     for &insn in &insns[blk.start..blk.end] {
-                        match insn {
-                            Insn::Load { .. } | Insn::LoadPair { .. } => has_rd = true,
-                            Insn::Store { .. } | Insn::StorePair { .. } => has_wr = true,
-                            Insn::Simd(w) if w & 0xbe00_0000 == 0x0c00_0000 => {
-                                if (w >> 22) & 1 != 0 {
-                                    has_rd = true;
-                                } else {
-                                    has_wr = true;
+                        if check_user_tlb {
+                            match insn {
+                                Insn::Load { .. } | Insn::LoadPair { .. } => has_rd = true,
+                                Insn::Store { .. } | Insn::StorePair { .. } => has_wr = true,
+                                Insn::Simd(w) if w & 0xbe00_0000 == 0x0c00_0000 => {
+                                    if (w >> 22) & 1 != 0 {
+                                        has_rd = true;
+                                    } else {
+                                        has_wr = true;
+                                    }
                                 }
+                                _ => {}
                             }
-                            _ => {}
+                        }
+                        if check_fp {
+                            match insn {
+                                Insn::FpCompare { .. } => has_fp_no_ixc = true,
+                                Insn::FpConvert { from, to, .. } if from != 3 && to == 3 => {
+                                    has_fp_no_ixc = true;
+                                }
+                                Insn::FpUnary {
+                                    op: FpUnary::Sqrt, ..
+                                }
+                                | Insn::FpBinary { .. }
+                                | Insn::FpMulAdd { .. }
+                                | Insn::FpConvert { .. }
+                                | Insn::FpToInt { .. } => has_fp_ixc = true,
+                                // 32-bit int -> f64 is always exact and never queries fp_ctx_ok.
+                                Insn::IntToFp { wide, double, .. } if wide || !double => {
+                                    has_fp_ixc = true;
+                                }
+                                Insn::Simd(w) if simd_lift::uses_fp_ctx(w) => has_fp_ixc = true,
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -5288,6 +5976,24 @@ impl Compiler {
                 has_rd.then(|| b.ins().load(I64, mem, cpu_ptr, OFF_TLB_TABLES + 3 * 8));
             let user_tlb_wr =
                 has_wr.then(|| b.ins().load(I64, mem, cpu_ptr, OFF_TLB_TABLES + 4 * 8));
+            let fpcr_ok_tmp = (has_fp_no_ixc || has_fp_ixc).then(|| {
+                let fpcr = b.ins().load(I32, mem, cpu_ptr, OFF_FPCR);
+                b.ins().icmp_imm_s(IntCC::Equal, fpcr, 0)
+            });
+            let fpcr_ok_var = has_fp_no_ixc.then(|| {
+                let var = b.declare_var(I8);
+                b.def_var(var, fpcr_ok_tmp.unwrap());
+                var
+            });
+            let fp_ctx_ixc_var = has_fp_ixc.then(|| {
+                let fpsr = b.ins().load(I32, mem, cpu_ptr, OFF_FPSR);
+                let ixc = b.ins().band_imm_u(fpsr, super::super::fp::IXC as i64);
+                let ixc_ok = b.ins().icmp_imm_s(IntCC::NotEqual, ixc, 0);
+                let ctx_ixc = b.ins().band(fpcr_ok_tmp.unwrap(), ixc_ok);
+                let var = b.declare_var(I8);
+                b.def_var(var, ctx_ixc);
+                var
+            });
 
             // Create a single shared exit epilogue block `(next_pc, extra_retired, code)`
             // so register and counter flushes are emitted once per region.
@@ -5334,6 +6040,8 @@ impl Compiler {
                 v_vars,
                 sp_var,
                 sp_aligned_known: false,
+                store_buf_clean: false,
+                blk_end: 0,
                 nzcv_var,
                 lazy_nzcv,
                 pending_flags: PendingFlags::None,
@@ -5343,10 +6051,12 @@ impl Compiler {
                 user_tlb_mask,
                 user_tlb_rd,
                 user_tlb_wr,
+                fpcr_ok_var,
+                fp_ctx_ixc_var,
                 exit_blk,
                 sig_tail,
                 helper_cc,
-                sigs: [None; 8],
+                sigs: [None; 9],
                 pa_sigs: [None; 7],
                 direct_exits: [(0, None); MAX_DIRECT_EXITS],
                 n_direct_exits: 0,
@@ -5362,6 +6072,8 @@ impl Compiler {
                 env.b.switch_to_block(clif_blocks.entries[i].1);
                 env.pending_flags = PendingFlags::None;
                 env.sp_aligned_known = false;
+                env.store_buf_clean = false;
+                env.blk_end = blk.end;
                 let block_insns = (blk.end - blk.start) as i64;
                 let mut terminated = false;
                 let mut idx = blk.start;
@@ -5389,16 +6101,69 @@ impl Compiler {
                         idx += 2;
                         continue;
                     }
+                    if let Some(fused) = detect_const_or_adr_fusion(insns, idx, blk.end) {
+                        match fused {
+                            ConstAdrFusion::MoveConst { rd, val, consumed } => {
+                                let res = env.b.ins().iconst(I64, val as i64);
+                                env.set_reg(rd, res);
+                                idx += consumed;
+                            }
+                            ConstAdrFusion::AdrAdd { rd, page, add } => {
+                                let res = if page {
+                                    let page_mask = env.b.ins().iconst(I64, !4095i64);
+                                    let base_page = env.b.ins().band(env.entry_pc, page_mask);
+                                    if add == 0 {
+                                        base_page
+                                    } else {
+                                        let c = env.b.ins().iconst(I64, add);
+                                        env.b.ins().iadd(base_page, c)
+                                    }
+                                } else {
+                                    let delta = ((idx as i64) - (env.start_idx as i64)) * 4 + add;
+                                    if delta == 0 {
+                                        env.entry_pc
+                                    } else {
+                                        let c = env.b.ins().iconst(I64, delta);
+                                        env.b.ins().iadd(env.entry_pc, c)
+                                    }
+                                };
+                                env.set_reg(rd, res);
+                                idx += 2;
+                            }
+                        }
+                        continue;
+                    }
                     let pos = InsnPos {
                         idx,
                         retired_before: (idx - blk.start) as i64,
                     };
                     if let Some(run) = detect_mem_run(insns, idx, blk.end, flags) {
                         env.emit_mem_run(&run, pos);
+                        if run.is_write {
+                            env.store_buf_clean = false;
+                        }
                         idx += run.len;
                         continue;
                     }
-                    if env.lift_insn(insns[idx], pos, block_insns, &clif_blocks, insns) {
+                    let insn = insns[idx];
+                    let terminated_here =
+                        env.lift_insn(insn, pos, block_insns, &clif_blocks, insns);
+                    match insn {
+                        Insn::Barrier(BarrierKind::DmbFull | BarrierKind::Dsb)
+                        | Insn::StoreExclusive {
+                            pair: false,
+                            exclusive: false,
+                            ..
+                        } => {}
+                        Insn::Cas { .. } | Insn::Atomic { .. } => {
+                            env.store_buf_clean = true;
+                        }
+                        _ if !insn_preserves_clean_store_buf(insn) => {
+                            env.store_buf_clean = false;
+                        }
+                        _ => {}
+                    }
+                    if terminated_here {
                         terminated = true;
                         break;
                     }

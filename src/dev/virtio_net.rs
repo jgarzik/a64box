@@ -274,6 +274,7 @@ impl VirtioNet {
 
     fn drain_tx(&mut self, ram: &Ram, backend: &mut NetBackend) -> Option<()> {
         let mut buf = Vec::with_capacity(2048);
+        let old_used = self.mmio.queues[1].used_index;
         let limit = (self.mmio.queues[1].size as usize).min(MAX_TX_BATCH);
         let mut count = 0usize;
         while count < limit {
@@ -282,8 +283,10 @@ impl VirtioNet {
             };
             backend.send_frame(&buf[NET_HDR_LEN..]);
             self.mmio.queues[1].push_used(ram, head, 0)?;
-            self.mmio.interrupts |= 1;
             count += 1;
+        }
+        if self.mmio.queues[1].should_notify_guest(ram, old_used)? {
+            self.mmio.interrupts |= 1;
         }
         Some(())
     }
@@ -345,7 +348,6 @@ impl VirtioNet {
         }
         let used_len = u32::try_from(written).ok()?;
         self.mmio.queues[0].push_used(ram, head, used_len)?;
-        self.mmio.interrupts |= 1;
         Some(RxOutcome::Delivered)
     }
 
@@ -354,6 +356,7 @@ impl VirtioNet {
         if avail == 0 {
             return Some(());
         }
+        let old_used = self.mmio.queues[0].used_index;
         let mut batch = Vec::with_capacity(avail);
         let mut tap_scratch = [0u8; 2048];
         backend.poll_rx_batch(avail, &mut batch, &mut tap_scratch);
@@ -362,6 +365,9 @@ impl VirtioNet {
                 RxOutcome::Delivered => {}
                 RxOutcome::NoBuffer | RxOutcome::Undersized => break,
             }
+        }
+        if self.mmio.queues[0].should_notify_guest(ram, old_used)? {
+            self.mmio.interrupts |= 1;
         }
         Some(())
     }
@@ -409,32 +415,42 @@ fn net_worker_loop(
             let crate::dev::VirtioDev::Net(net) = &mut *guard else {
                 return;
             };
-            let mut tx_raised = false;
+            let old_tx_used = net.mmio.queues[1].used_index;
+            let mut tx_failed = false;
             while tx_frames.len() < MAX_TX_BATCH {
                 match net.pop_tx_frame(&ram, &mut tx_scratch) {
                     Some(Some(head)) => {
                         tx_frames.push(tx_scratch[NET_HDR_LEN..].to_vec());
-                        if net.mmio.queues[1].push_used(&ram, head, 0).is_some() {
-                            net.mmio.interrupts |= 1;
-                            tx_raised = true;
-                        } else {
+                        if net.mmio.queues[1].push_used(&ram, head, 0).is_none() {
                             net.mmio.fail();
-                            tx_raised = true;
+                            tx_failed = true;
                             break;
                         }
                     }
                     Some(None) => break,
                     None => {
                         net.mmio.fail();
-                        tx_raised = true;
+                        tx_failed = true;
                         break;
                     }
                 }
             }
             // Update GIC level while holding `slot.lock()` (matching `Board::write`'s
             // `slot -> gic` lock order) so a concurrent `INTERRUPT_ACK` cannot race.
-            if tx_raised {
+            if tx_failed {
                 irq_cb(net.mmio.interrupt());
+            } else if net.mmio.queues[1].used_index != old_tx_used {
+                match net.mmio.queues[1].should_notify_guest(&ram, old_tx_used) {
+                    Some(true) => {
+                        net.mmio.interrupts |= 1;
+                        irq_cb(true);
+                    }
+                    Some(false) => {}
+                    None => {
+                        net.mmio.fail();
+                        irq_cb(net.mmio.interrupt());
+                    }
+                }
             }
             (
                 net.rx_avail_count(&ram).min(64),
@@ -465,13 +481,13 @@ fn net_worker_loop(
                 // Device reset occurred while polling outside the lock; discard stale RX batch.
                 rx_had_space = false;
             } else {
-                let mut batch_raised = false;
+                let old_rx_used = net.mmio.queues[0].used_index;
+                let mut rx_failed = false;
                 let mut undersized = false;
                 for frame in &rx_batch {
                     match net.deliver_rx_frame(&ram, &frame.hdr, &frame.data) {
                         Some(RxOutcome::Delivered) => {
                             delivered += 1;
-                            batch_raised = true;
                         }
                         Some(RxOutcome::NoBuffer) => break,
                         Some(RxOutcome::Undersized) => {
@@ -480,14 +496,26 @@ fn net_worker_loop(
                         }
                         None => {
                             net.mmio.fail();
-                            batch_raised = true;
+                            rx_failed = true;
                             break;
                         }
                     }
                 }
                 rx_had_space = !undersized && net.rx_avail_count(&ram) > 0;
-                if batch_raised {
+                if rx_failed {
                     irq_cb(net.mmio.interrupt());
+                } else if net.mmio.queues[0].used_index != old_rx_used {
+                    match net.mmio.queues[0].should_notify_guest(&ram, old_rx_used) {
+                        Some(true) => {
+                            net.mmio.interrupts |= 1;
+                            irq_cb(true);
+                        }
+                        Some(false) => {}
+                        None => {
+                            net.mmio.fail();
+                            irq_cb(net.mmio.interrupt());
+                        }
+                    }
                 }
             }
         } else {

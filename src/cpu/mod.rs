@@ -239,6 +239,11 @@ pub struct Cpu {
     ram: Arc<Ram>,
     /// Pointer to `ram.code_epoch` for inline JIT barrier checks.
     pub(super) ram_code_epoch: *const std::sync::atomic::AtomicU64,
+    /// Pointer to `ram.excl_active_vcpus` for inline JIT LSE Dekker checks.
+    pub(super) excl_active_vcpus: *const std::sync::atomic::AtomicU64,
+    /// Pointer to this vCPU's `board.wakes[vcpu].lse_slot` while running SMP
+    /// (`null` on single-vCPU or outside `Cpu::run`).
+    pub(super) lse_slot: *const std::sync::atomic::AtomicU64,
     /// Reservation marked by the last exclusive load.
     pub(super) exclusive: Option<Exclusive>,
     /// Warm `Ram::excl_monitors` bucket where this vCPU's holder bit is currently set
@@ -290,6 +295,7 @@ impl Cpu {
         x[0] = x0;
         let ram_pages = (ram.len() as usize).div_ceil(4096);
         let ram_code_epoch = ram.code_epoch_ptr();
+        let excl_active_vcpus = ram.excl_active_vcpus_ptr();
         Self {
             arch: ArchState {
                 x,
@@ -318,6 +324,8 @@ impl Cpu {
             jit: jit::JitState::default(),
             ram,
             ram_code_epoch,
+            excl_active_vcpus,
+            lse_slot: std::ptr::null(),
             exclusive: None,
             excl_held_slot: None,
             pending_fault: None,
@@ -701,7 +709,8 @@ impl Cpu {
         if self.exclusive.is_none()
             && let Some(slot) = self.excl_held_slot.take()
         {
-            self.ram.excl_release_holder(slot, self.vcpu_index());
+            self.ram
+                .excl_release_holder(slot, self.vcpu_index(), self.profile.has_lse());
         }
     }
 
@@ -905,7 +914,9 @@ impl Cpu {
         let vcpu = self.vcpu_index();
         self.tlb_epoch = board.register_vcpu(vcpu);
         board.set_active_asid(vcpu, self.regime.asid());
+        self.lse_slot = board.lse_slot_ptr(vcpu);
         let stop = self.run_loop(board);
+        self.lse_slot = std::ptr::null();
         self.exclusive = None;
         self.release_idle_excl_holder();
         self.wait_pending_tlbi(board);
@@ -1126,7 +1137,7 @@ impl Cpu {
         let tramp = board.jit.t1_trampolines();
         let promote_slot = (self.jit.mode == jit::JitMode::Async)
             .then_some((((pa >> 2) ^ (pa >> 14)) as usize) & (jit::T1_HITS_SLOTS - 1));
-        let Some((code, promotable)) =
+        let Some((code, tramp_relocs, promotable)) =
             self.jit
                 .t1_compiler()
                 .compile_block_meta(insns, start_idx, flags, tramp, promote_slot)
@@ -1140,10 +1151,17 @@ impl Cpu {
         {
             return JitLookup::Cold;
         }
-        let Some((func, actual_tier)) = board
-            .jit
-            .publish_tier_promotable(pa, flags, pfn, page_epoch, ic_all, code, 1, promotable)
-        else {
+        let Some((func, actual_tier)) = board.jit.publish_tier_promotable(
+            pa,
+            flags,
+            pfn,
+            page_epoch,
+            ic_all,
+            code,
+            tramp_relocs,
+            1,
+            promotable,
+        ) else {
             return JitLookup::Cold;
         };
         if self.jit.code_epoch != code_epoch {

@@ -288,3 +288,160 @@ fn smp_llsc_rejects_aba_intervening_writes_across_tiers() {
         }
     }
 }
+
+/// Builds a 2-vCPU LL/SC slot-switch + inline JIT LSE ABA litmus test:
+/// - vCPU 0 acquires an `LDAXR` on slot A (`[0x4010_0000]`), then immediately
+///   switches to slot B (`[0x4010_0040]`) via `excl_switch_holder` (which must
+///   keep vCPU 0's bit set in `excl_active_vcpus` without toggling it).
+/// - vCPU 1 performs an intervening LSE `SWPAL` A -> B -> A on slot B across
+///   `rounds` iterations (warming TLB and inline T1/T2 JIT LSE paths).
+/// - vCPU 0's `STLXR` on slot B must fail on every single round and slot B must
+///   retain `0xAAAA`. Prints `0` if every round rejected ABA, else the count of
+///   ABA violations.
+fn build_slot_switch_lse_aba_image(rounds: u16) -> Vec<u8> {
+    let mut a = Asm::new();
+    // Base 0x4010_0000:
+    //   +0x000: slot A (warm-up ERG)
+    //   +0x040: slot B (ABA target ERG, distinct ExclSlot)
+    //   +0x100: round_go (1..=rounds; 0xffff = exit)
+    //   +0x108: round_done (1..=rounds)
+    a.mov_imm64(10, 0x4010_0000);
+    a.movz(1, 0xAAAA, 0);
+    a.str_x(1, 10, 0);
+    a.str_x(1, 10, 0x40);
+    a.str_x(31, 10, 0x100);
+    a.str_x(31, 10, 0x108);
+    a.dmb_sy();
+
+    // Bring up vCPU 1 at vcpu1_entry (patched below).
+    a.movz(0, 0xc400, 1);
+    a.movk(0, 0x0003, 0);
+    a.movz(1, 1, 0);
+    let patch_entry = a.pos();
+    a.emit(0);
+    a.emit(0);
+    a.movz(3, 1, 0);
+    a.hvc0();
+
+    a.add_imm(13, 10, 0x40); // slot B
+    a.add_imm(11, 10, 0x100); // round_go
+    a.add_imm(12, 10, 0x108); // round_done
+    a.movz(5, 1, 0); // round = 1
+    a.movz(14, rounds, 0);
+    a.movz(15, 0, 0); // violation count
+
+    let round_lp = a.pos();
+    // Acquire slot A, then immediately switch to slot B (triggers `excl_switch_holder`).
+    a.emit(0xc85f_fd46); // ldaxr x6, [x10] (slot A)
+    a.emit(0xc85f_fda6); // ldaxr x6, [x13] (slot B)
+    // Signal vCPU 1 to run LSE SWPAL A -> B -> A on slot B for this round.
+    a.emit(0xc89f_fd65); // stlr x5, [x11]
+    // Wait until vCPU 1 completes this round.
+    let wait_done = a.pos();
+    a.emit(0xc8df_fd82); // ldar x2, [x12]
+    a.emit(0xeb05_005f); // cmp x2, x5
+    let wback = (wait_done as i32) - (a.pos() as i32);
+    a.b_cond_rel(0x1, wback);
+
+    // Attempt STLXR on slot B with 0xCCCC; MUST fail (w7 == 1)!
+    a.movz(8, 0xCCCC, 0);
+    a.emit(0xc807_fda8); // stlxr w7, x8, [x13]
+    // If w7 == 0 (unexpected success!), record ABA violation and restore 0xAAAA.
+    let no_viol = a.pos();
+    a.emit(0); // cbnz w7, no_viol (patched)
+    a.add_imm(15, 15, 1);
+    a.movz(1, 0xAAAA, 0);
+    a.str_x(1, 13, 0);
+    let after_viol = a.pos();
+    let vrel = (after_viol as i32) - (no_viol as i32);
+    a.patch(no_viol, 0x3500_0007 | (((vrel as u32) & 0x7ffff) << 5));
+
+    a.add_imm(5, 5, 1);
+    a.emit(0xeb0e_00bf); // cmp x5, x14
+    let rback = (round_lp as i32) - (a.pos() as i32);
+    a.b_cond_rel(0x9, rback); // b.ls round_lp
+
+    // Tell vCPU 1 to exit.
+    a.movz(1, 0xffff, 0);
+    a.emit(0xc89f_fd61); // stlr x1, [x11]
+    a.ldr_x(9, 13, 0);
+    a.print_hex64(15);
+    a.print_hex64(9);
+    a.psci_power_off();
+
+    // vCPU 1 entry point:
+    let vcpu1_pa = 0x4000_0000u64 + (a.pos() as u64) * 4;
+    a.patch(
+        patch_entry,
+        0xd280_0002 | (((vcpu1_pa & 0xffff) as u32) << 5),
+    );
+    a.patch(
+        patch_entry + 1,
+        0xf2a0_0002 | ((((vcpu1_pa >> 16) & 0xffff) as u32) << 5),
+    );
+    a.mov_imm64(10, 0x4010_0000);
+    a.add_imm(13, 10, 0x40); // slot B
+    a.add_imm(11, 10, 0x100); // round_go
+    a.add_imm(12, 10, 0x108); // round_done
+    a.movz(5, 1, 0); // expected round
+
+    let v1_lp = a.pos();
+    let wait_go = a.pos();
+    a.emit(0xc8df_fd62); // ldar x2, [x11]
+    a.cmp_imm(2, 0xfff); // check exit marker (>= 0xfff)
+    let exit_branch = a.pos();
+    a.emit(0); // b.hi v1_exit (patched)
+    a.emit(0xeb05_005f); // cmp x2, x5
+    let gback = (wait_go as i32) - (a.pos() as i32);
+    a.b_cond_rel(0x1, gback); // b.ne wait_go
+
+    // Intervening inline JIT LSE SWPAL A -> B -> A on slot B.
+    a.movz(4, 0xBBBB, 0);
+    a.emit(0xf8e4_81a2); // swpal x4, x2, [x13]
+    a.movz(4, 0xAAAA, 0);
+    a.emit(0xf8e4_81a2); // swpal x4, x2, [x13]
+
+    a.emit(0xc89f_fd85); // stlr x5, [x12]
+    a.add_imm(5, 5, 1);
+    let v1_back = (v1_lp as i32) - (a.pos() as i32);
+    a.b_rel(v1_back);
+
+    let v1_exit = a.pos();
+    let erel = (v1_exit as i32) - (exit_branch as i32);
+    a.patch(exit_branch, 0x5400_0008 | (((erel as u32) & 0x7ffff) << 5)); // b.hi
+    a.psci_cpu_off();
+
+    a.build()
+}
+
+#[test]
+fn smp_llsc_slot_switch_preserves_lse_aba_dekker_across_tiers() {
+    let dir = TempDir::new("smp-slot-switch-aba");
+    let img = dir.write("switch-aba.img", &build_slot_switch_lse_aba_image(64));
+    let expected = "0000000000000000\n000000000000aaaa\n";
+    for mode in ["nojit", "t1-sync", "jit-sync", "jit-sync,small-cache"] {
+        let out = armemu_env(
+            &[
+                "-m",
+                "128",
+                "-smp",
+                "2",
+                "-cpu",
+                "neoverse-n1",
+                "-kernel",
+                img.to_str().unwrap(),
+            ],
+            &[("ARMEMU_DEBUG", mode)],
+            Duration::from_secs(30),
+        );
+        assert!(
+            out.status.success(),
+            "slot-switch LSE ABA mode {mode} failed: {out:?}"
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            expected,
+            "slot-switch LSE ABA violation in {mode}"
+        );
+    }
+}

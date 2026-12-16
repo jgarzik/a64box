@@ -60,10 +60,11 @@ pub(super) const fn dczid_value(user: bool, dze: bool) -> u64 {
     }
 }
 
-const FPCR_MASK: u64 = 0x07c0_0000;
-const FPSR_MASK: u64 = 0xf800_009f;
+pub(super) const FPCR_MASK: u64 = 0x07c0_0000;
+pub(super) const FPSR_MASK: u64 = 0xf800_009f;
 
 #[derive(Clone, Copy, Default)]
+#[repr(C)]
 pub struct Timer {
     pub control: u64,
     pub compare: u64,
@@ -167,8 +168,8 @@ pub(super) const CURRENT_EL: u16 = el1(4, 2, 2);
 const PAN: u16 = el1(4, 2, 3);
 pub(super) const NZCV: u16 = el0(4, 2, 0);
 pub(super) const DAIF: u16 = el0(4, 2, 1);
-const FPCR: u16 = el0(4, 4, 0);
-const FPSR: u16 = el0(4, 4, 1);
+pub(super) const FPCR: u16 = el0(4, 4, 0);
+pub(super) const FPSR: u16 = el0(4, 4, 1);
 const AFSR0_EL1: u16 = el1(5, 1, 0);
 const AFSR1_EL1: u16 = el1(5, 1, 1);
 pub(super) const ESR_EL1: u16 = el1(5, 2, 0);
@@ -186,6 +187,9 @@ const CNTKCTL_EL1: u16 = el1(14, 1, 0);
 pub(super) const CNTFRQ_EL0: u16 = el0(14, 0, 0);
 pub(super) const CNTPCT_EL0: u16 = el0(14, 0, 1);
 pub(super) const CNTVCT_EL0: u16 = el0(14, 0, 2);
+pub(super) const CNTV_TVAL_EL0: u16 = el0(14, 3, 0);
+pub(super) const CNTV_CTL_EL0: u16 = el0(14, 3, 1);
+pub(super) const CNTV_CVAL_EL0: u16 = el0(14, 3, 2);
 const MDCCINT_EL1: u16 = key(2, 0, 0, 2, 0);
 const MDSCR_EL1: u16 = key(2, 0, 0, 2, 2);
 const MDRAR_EL1: u16 = key(2, 0, 1, 0, 0);
@@ -195,10 +199,10 @@ const OSDLR_EL1: u16 = key(2, 0, 1, 3, 4);
 const DBGPRCR_EL1: u16 = key(2, 0, 1, 4, 4);
 
 pub(super) const DC_ZVA: u16 = key(1, 3, 7, 4, 1);
-const IC_IVAU: u16 = key(1, 3, 7, 5, 1);
-const DC_CVAC: u16 = key(1, 3, 7, 10, 1);
-const DC_CVAU: u16 = key(1, 3, 7, 11, 1);
-const DC_CIVAC: u16 = key(1, 3, 7, 14, 1);
+pub(super) const IC_IVAU: u16 = key(1, 3, 7, 5, 1);
+pub(super) const DC_CVAC: u16 = key(1, 3, 7, 10, 1);
+pub(super) const DC_CVAU: u16 = key(1, 3, 7, 11, 1);
+pub(super) const DC_CIVAC: u16 = key(1, 3, 7, 14, 1);
 
 fn fields(k: u16) -> (u16, u16, u16, u16, u16) {
     (k >> 14, k >> 11 & 7, k >> 7 & 15, k >> 3 & 15, k & 7)
@@ -448,6 +452,21 @@ impl Cpu {
             )
     }
 
+    /// Updates `TTBR0_EL1` (`which == 0`) or `TTBR1_EL1` (`which == 1`) and
+    /// synchronizes the software TLB, active ASID, fetch cache, and `JitL1` slot.
+    pub(crate) fn write_ttbr(&mut self, board: &Board, which: usize, value: u64) {
+        self.regime.ttbr[which] = value;
+        let asid = self.regime.asid();
+        let recycled = self.tlb.switch(asid);
+        board.set_active_asid(self.vcpu_index(), asid);
+        self.sync_tlb(board);
+        self.fetch_page.va = super::EMPTY_FETCH;
+        if recycled {
+            self.jit.l1.invalidate();
+        }
+        self.jit.l1.set_asid_slot(self.tlb.current_set());
+    }
+
     fn write_register(&mut self, board: &Board, k: u16, rt: u8) -> Result<(), Fault> {
         self.check_level(k)?;
         // Read-only registers are architecturally UNDEFINED on write, even at EL0
@@ -472,18 +491,7 @@ impl Cpu {
             }
             ACTLR_EL1 => self.sys.actlr = value,
             CPACR_EL1 => self.sys.cpacr = value & 3 << 20,
-            TTBR0_EL1 | TTBR1_EL1 => {
-                self.regime.ttbr[(k & 1) as usize] = value;
-                let asid = self.regime.asid();
-                let recycled = self.tlb.switch(asid);
-                board.set_active_asid(self.vcpu_index(), asid);
-                self.sync_tlb(board);
-                self.fetch_page.va = super::EMPTY_FETCH;
-                if recycled {
-                    self.jit.l1.invalidate();
-                }
-                self.jit.l1.set_asid_slot(self.tlb.current_set());
-            }
+            TTBR0_EL1 | TTBR1_EL1 => self.write_ttbr(board, (k & 1) as usize, value),
             TCR_EL1 => {
                 self.regime.tcr = value;
                 self.tlb.flush();
@@ -617,17 +625,7 @@ impl Cpu {
                 }
             }
             (3, 7, 5, 1) => {
-                let pa = if let Some(host) = self.tlb.lookup(value, Access::Read, self.el == 0) {
-                    self.ram.pa_of_host_ptr(host)
-                } else {
-                    self.walk_ignoring_pan(value, Access::Read, self.el == 0)
-                        .map_err(|code| Fault::Abort {
-                            va: value,
-                            code,
-                            access: Access::Read,
-                            cache: true,
-                        })?
-                };
+                let pa = self.cache_maint_pa(board, value, self.el == 0)?;
                 let invalidated = self.ram.invalidate_code_range(pa & !4095, 4096);
                 let ep = self.ram.code_epoch();
                 if invalidated || board.code_sync_needed(ep) {
@@ -644,15 +642,7 @@ impl Cpu {
             // hit already proves stage-1 read permission (even under PAN, which is
             // strictly narrower than `walk_ignoring_pan`).
             (3, 7, 10 | 11 | 14, 1) => {
-                if self.tlb.lookup(value, Access::Read, self.el == 0).is_none() {
-                    self.walk_ignoring_pan(value, Access::Read, self.el == 0)
-                        .map_err(|code| Fault::Abort {
-                            va: value,
-                            code,
-                            access: Access::Read,
-                            cache: true,
-                        })?;
-                }
+                self.cache_maint_pa(board, value, self.el == 0)?;
             }
             // `DC IVAC` (EL1 data cache invalidate by VA) requires stage-1 write
             // permission and ignores `PSTATE.PAN` (Arm ASL `CreateAccDescDC`: `pan = FALSE`).
@@ -764,8 +754,6 @@ mod tests {
     use super::*;
 
     const CNTP_TVAL_EL0: u16 = el0(14, 2, 0);
-    const CNTV_CTL_EL0: u16 = el0(14, 3, 1);
-    const CNTV_CVAL_EL0: u16 = el0(14, 3, 2);
 
     /// `mrs x<rt>, reg` or `msr reg, x<rt>`.
     fn access(k: u16, rt: u32, read: bool) -> u32 {
