@@ -1,6 +1,6 @@
 //! Direct Linux boot: places the kernel, initramfs and device tree in RAM.
 
-use crate::board::RAM_BASE;
+use crate::board::{RAM_BASE, Topology};
 use crate::cpu::crc32;
 use crate::io_uring::IoRing;
 use crate::ram::Ram;
@@ -183,8 +183,7 @@ pub fn load(
     kernel: &Path,
     initrd: Option<&Path>,
     cmdline: &str,
-    virtio_count: usize,
-    vcpus: usize,
+    topology: &Topology,
 ) -> Result<(u64, u64), Box<dyn Error>> {
     let (mut kernel, file_len) = open(kernel)?;
     let unpacked = unpack(&mut kernel, ram.len() as usize)?;
@@ -208,7 +207,7 @@ pub fn load(
     let mut seed = [0; SEED];
     fill_random(&mut seed)?;
     let range = initrd.is_some().then_some(start..start + initrd_len);
-    let tree = crate::fdt::build(ram.len(), range, cmdline, &seed, virtio_count, vcpus)?;
+    let tree = crate::fdt::build(ram.len(), range, cmdline, &seed, topology)?;
     if tree.len() as u64 > ALIGN {
         return Err("device tree exceeds 2 MiB".into());
     }
@@ -240,6 +239,13 @@ pub fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dev::gic::Version;
+
+    const MACHINE: Topology = Topology {
+        vcpus: 2,
+        gic: Version::V2,
+        virtio: 1,
+    };
 
     fn header(offset: u64, size: u64, flags: u64) -> [u8; 64] {
         let mut bytes = [0; 64];
@@ -352,7 +358,7 @@ mod tests {
         for file in [zboot(b"gzip", &member), member] {
             std::fs::write(&kernel, file).unwrap();
             let ram = Ram::new(RAM_BASE, 8 << 20).unwrap();
-            let (entry, _) = load(&ram, &kernel, None, "", 0, 1).unwrap();
+            let (entry, _) = load(&ram, &kernel, None, "", &MACHINE).unwrap();
             let mut loaded = vec![0; 4096];
             ram.read_bytes(entry, &mut loaded).unwrap();
             assert_eq!(loaded, image);
@@ -370,7 +376,8 @@ mod tests {
         std::fs::write(&kernel, &image).unwrap();
         std::fs::write(&initrd, b"ramdisk").unwrap();
         let ram = Ram::new(RAM_BASE, 8 << 20).unwrap();
-        let (entry, tree) = load(&ram, &kernel, Some(&initrd), "console=ttyAMA0", 1, 2).unwrap();
+        let (entry, tree) =
+            load(&ram, &kernel, Some(&initrd), "console=ttyAMA0", &MACHINE).unwrap();
         assert_eq!((entry, tree), (RAM_BASE + 0x80000, RAM_BASE + (6 << 20)));
         let mut byte = [0u8; 1];
         ram.read_bytes(entry + 4095, &mut byte).unwrap();
@@ -382,7 +389,7 @@ mod tests {
         let mut magic = [0u8; 4];
         ram.read_bytes(tree, &mut magic).unwrap();
         assert_eq!(magic, [0xd0, 0x0d, 0xfe, 0xed]);
-        assert!(load(&ram, &dir.join("missing"), None, "", 0, 1).is_err());
+        assert!(load(&ram, &dir.join("missing"), None, "", &MACHINE).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -9,6 +9,7 @@ use super::decode::{
 };
 use super::{Cpu, Fault, fp, simd};
 use crate::board::Board;
+use crate::dev::gic::cpu_at;
 
 const N: u8 = 8;
 const Z: u8 = 4;
@@ -291,7 +292,7 @@ impl Cpu {
                 let target = mask(self.x[1]);
                 let entry = mask(self.x[2]);
                 let context = mask(self.x[3]);
-                if let Ok(id) = usize::try_from(target) {
+                if let Some(id) = cpu_at(target) {
                     match board.cpu_on(id, entry, context) {
                         Ok(()) => PSCI_SUCCESS,
                         Err(true) => PSCI_ALREADY_ON,
@@ -307,10 +308,7 @@ impl Cpu {
                 } else {
                     self.x[1]
                 };
-                match usize::try_from(target)
-                    .ok()
-                    .and_then(|id| board.cpu_is_on(id))
-                {
+                match cpu_at(target).and_then(|id| board.cpu_is_on(id)) {
                     Some(true) => 0,  // ON
                     Some(false) => 1, // OFF
                     None => PSCI_INVALID_PARAMETERS,

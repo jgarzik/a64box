@@ -63,6 +63,7 @@ jobs:
 
       - run: tools/check-host
       - run: tools/check-entry
+      - run: tools/check-gicv3
       - run: tools/difftest
       - name: JIT differential tests (T1 x86-64)
         env:

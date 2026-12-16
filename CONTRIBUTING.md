@@ -31,6 +31,7 @@ cargo test --locked
 cargo build --release --locked
 tools/check-host
 tools/check-entry
+tools/check-gicv3
 tools/difftest
 ARMEMU_DEBUG=t1-sync tools/difftest --count 50
 ARMEMU_DEBUG=jit-sync tools/difftest --count 50
@@ -57,6 +58,9 @@ armemu. The guest checks the boot registers, the device tree magic, a
 self-directed GIC interrupt and a stage-one translation fault with `ERET`
 recovery. It reports over the PL011 and powers down through PSCI. Pass
 `--qemu PATH` or `--armemu PATH` to select binaries.
+
+`tools/check-gicv3` runs `tests/gicv3.S` on both engines with 18 vCPUs. The
+guest prints every GICv3 register it observes, and the two traces must match.
 
 `tools/difftest` is the instruction oracle. It draws random encodings from
 each A64 instruction class and runs every one alone, from random register

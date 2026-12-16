@@ -9,8 +9,7 @@ methodology live in [benchmark.md](benchmark.md).
 - **UEFI and VirtIO-PCI.** Add UEFI firmware boot (`pflash`) and a VirtIO-PCI
   transport so untouched cloud images, BSDs, and U-Boot boot directly without
   extracting `-kernel`/`-initrd`, and lift the 8-device VirtIO-MMIO limit.
-- **Larger SMP and page granules.** Add GICv3 (for >8 vCPUs) and the 16 KiB
-  and 64 KiB translation granules.
+- **Page granules.** Add the 16 KiB and 64 KiB translation granules.
 
 ## Guest debugging
 

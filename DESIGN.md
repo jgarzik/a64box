@@ -17,7 +17,7 @@ layer what exists and what it is designed to become.
 - **Correctness first.** No optimization drops a semantic obligation. A
   fast path that is unsafe or architecturally wrong is rejected even when
   it wins a benchmark.
-- **SMP.** Runs 1 to 8 concurrent vCPUs on GICv2 (one host thread per vCPU)
+- **SMP.** Runs 1 to 64 concurrent vCPUs (one host thread per vCPU)
   with lock-free shared guest RAM, fine-grained device locks and
   coordinated cross-vCPU invalidation.
 - **Bounded resources.** Guests run for months. Every cache and queue has
@@ -44,9 +44,9 @@ layer what exists and what it is designed to become.
   guest memory: software TLB [exists]
                 KVM shadow tables [experimental], fastmem [planned]
                         |
-  board: GICv2, timers, PL011, PL031, PSCI, 8-slot VirtIO-MMIO
+  board: GICv2/GICv3, timers, PL011, PL031, PSCI, 8-slot VirtIO-MMIO
          (blk raw/qcow2 via io_uring, net user/tap, rng) [exists]
-         GICv3, PCI, UEFI [planned]
+         PCI, UEFI [planned]
                         |
                 x86-64-v3 Linux host
 ```
@@ -70,7 +70,7 @@ EL1, MMU off, tree address in `x0`.
 
 ## CPU core
 
-The core implements A64 at EL0 and EL1 for 1 to 8 processing elements and
+The core implements A64 at EL0 and EL1 for 1 to 64 processing elements and
 supports two selectable virtual CPU profiles: `cortex-a57` (default,
 ARMv8.0 with FP, AdvSIMD and CRC32) and `neoverse-n1` (adds ARMv8.1 LSE
 atomics, `FEAT_PAN` with selective EL1 data-TLB invalidation, and ARMv8.0
@@ -443,7 +443,7 @@ model beyond a hash.
 
 ## SMP
 
-Each vCPU runs on its own host OS thread (1 to 8 vCPUs on GICv2, brought
+Each vCPU runs on its own host OS thread (1 to 64 vCPUs, brought
 up and offlined via PSCI `CPU_ON`/`CPU_OFF`), with its own architectural
 state, MMU context, software TLB, decode cache and exclusive reservation.
 `Board` is `Send + Sync` with lock-free guest RAM (`Arc<Ram>`), monotonic
@@ -489,11 +489,18 @@ drain incoming shootdowns while waiting so concurrent shootdowns never deadlock.
 
 ## Board
 
-The board exposes a GICv2, the generic timers, a PL011 console, a PL031
+The board exposes an interrupt controller, the generic timers, a PL011 console, a PL031
 real-time clock that follows host time, an 8-slot VirtIO-MMIO v2 bus
 (`virtio-blk-device`, `virtio-net-device`, `virtio-rng-device`), and PSCI
 over `HVC` for SMP bring-up, power-off, and reset. The device tree describes
 exactly the devices present.
+
+The interrupt controller is a GICv2 for up to 8 vCPUs or a GICv3 for up to
+64, the width of the per-vCPU bit masks. Both models (`dev/gic/`) build on
+one `Bank` of 32 interrupts and differ in routing and CPU interface. GICv3
+puts 16 vCPUs in each affinity cluster as QEMU does, has one security state,
+and has neither LPIs nor an ITS. It delivers group 1 as IRQ. The core takes no
+FIQs, so a guest that enables group 0 stops the machine.
 
 Block and network devices run off-CPU background worker threads (`armemu-blk`
 and `armemu-net`) driven by a pure-Rust Linux `io_uring` ring (`src/io_uring.rs`,
@@ -517,7 +524,7 @@ and unparks the CPU thread, so input never blocks the CPU loop and never
 waits for it. Devices are plain structs that the board dispatches to by
 address range, with no dynamic dispatch on the access path.
 
-The target is a versioned QEMU `virt` baseline: GICv3, VirtIO block and
+The target is a versioned QEMU `virt` baseline: VirtIO block and
 network over MMIO and PCI, raw and QCOW2 images, UEFI firmware, user-mode
 networking and TAP. Supported QEMU command lines work after substituting
 the executable; unsupported options fail with a clear error. Device

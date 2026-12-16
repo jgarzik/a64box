@@ -13,7 +13,7 @@ use crate::cpu::Stop;
 use crate::cpu::jit::JitCache;
 use crate::dev::{
     VirtioDev,
-    gic::{CpuMask, Gic},
+    gic::{self, CpuMask, Gic},
     pl011::Pl011,
     pl031::Pl031,
     virtio::{DeviceWorker, VirtioBlock},
@@ -29,7 +29,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const RAM_BASE: u64 = 0x4000_0000;
 pub const GIC_BASE: u64 = 0x0800_0000;
-pub const GIC_SIZE: u64 = 0x2_0000;
 pub const UART_BASE: u64 = 0x0900_0000;
 pub const UART_SIZE: u64 = 0x1000;
 /// Shared peripheral interrupt number of the UART.
@@ -43,6 +42,15 @@ pub const VIRTIO_SIZE: u64 = 0x200;
 pub const VIRTIO_SPI: usize = 16;
 /// Maximum VirtIO-MMIO devices attached to the virt board (`0x0a00_0000..0x0a00_1000`).
 pub const MAX_VIRTIO: usize = 8;
+
+/// The parts of the machine that the command line can vary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Topology {
+    pub vcpus: usize,
+    pub gic: gic::Version,
+    /// Attached VirtIO-MMIO devices.
+    pub virtio: usize,
+}
 
 /// The generic timer's counter, driven by the host monotonic clock.
 pub struct Clock {
@@ -227,6 +235,7 @@ pub struct Board {
     pub clock: Clock,
     pub jit: JitCache,
     gic: Mutex<Gic>,
+    gic_version: gic::Version,
     uart: Mutex<UartState>,
     rtc: Mutex<Pl031>,
     virtio: Box<[Arc<Mutex<VirtioDev>>]>,
@@ -251,11 +260,15 @@ impl Board {
     #[cfg(test)]
     pub fn new(ram: Arc<Ram>, vcpus: usize, disk: Option<VirtioBlock>) -> Self {
         let devices = disk.into_iter().map(VirtioDev::Block).collect();
-        Self::with_devices(ram, vcpus, devices)
+        Self::with_devices(ram, gic::Version::V2, vcpus, devices)
     }
 
-    pub fn with_devices(ram: Arc<Ram>, vcpus: usize, devices: Vec<VirtioDev>) -> Self {
-        assert!((1..=8).contains(&vcpus), "GICv2 supports 1..=8 vCPUs");
+    pub fn with_devices(
+        ram: Arc<Ram>,
+        gic_version: gic::Version,
+        vcpus: usize,
+        devices: Vec<VirtioDev>,
+    ) -> Self {
         assert!(
             devices.len() <= MAX_VIRTIO,
             "virtio device count exceeds MAX_VIRTIO ({MAX_VIRTIO})"
@@ -273,7 +286,8 @@ impl Board {
                 start: Instant::now(),
             },
             jit,
-            gic: Mutex::new(Gic::new(vcpus)),
+            gic: Mutex::new(Gic::new(gic_version, vcpus)),
+            gic_version,
             uart: Mutex::new(UartState {
                 dev: Pl011::default(),
                 input: None,
@@ -768,9 +782,41 @@ impl Board {
         }
     }
 
+    /// Offset of `pa` from the GIC base, if the GIC decodes it.
+    fn gic_offset(&self, pa: u64) -> Option<u64> {
+        let offset = pa.wrapping_sub(GIC_BASE);
+        self.gic_version
+            .regions(self.vcpus())
+            .iter()
+            .any(|&(start, size)| offset.wrapping_sub(start) < size)
+            .then_some(offset)
+    }
+
+    /// Whether the GIC's CPU interface is in system registers.
+    #[inline]
+    pub fn has_gic_registers(&self) -> bool {
+        self.gic_version == gic::Version::V3
+    }
+
+    /// Reads a GICv3 CPU interface register. `None` means it is undefined.
+    pub fn read_gic_register(&self, vcpu: usize, k: u16) -> Option<u64> {
+        let mut gic = self.gic.lock().unwrap();
+        let value = gic.read_interface(vcpu, k)?;
+        self.refresh_vcpu_irq(&gic, vcpu);
+        Some(value)
+    }
+
+    /// Writes a GICv3 CPU interface register. `None` means it is undefined.
+    pub fn write_gic_register(&self, vcpu: usize, k: u16, value: u64) -> Option<()> {
+        let mut gic = self.gic.lock().unwrap();
+        let affected = gic.write_interface(vcpu, k, value)?;
+        self.refresh_irq_mask(&gic, affected);
+        Some(())
+    }
+
     /// Whether `pa` maps to a device on this board.
     pub fn decodes(&self, pa: u64) -> bool {
-        pa.wrapping_sub(GIC_BASE) < GIC_SIZE
+        self.gic_offset(pa).is_some()
             || pa.wrapping_sub(UART_BASE) < UART_SIZE
             || pa.wrapping_sub(RTC_BASE) < RTC_SIZE
             || self.virtio_slot(pa).is_some()
@@ -778,18 +824,10 @@ impl Board {
 
     /// Reads a device register on behalf of `vcpu`. `None` means nothing decodes the address.
     pub fn read(&self, vcpu: usize, pa: u64, size: usize) -> Option<u64> {
-        if pa.wrapping_sub(GIC_BASE) < GIC_SIZE {
+        if let Some(offset) = self.gic_offset(pa) {
             let mut gic = self.gic.lock().unwrap();
-            let offset = pa - GIC_BASE;
-            let value = gic.read(vcpu, offset, size);
-            // Acknowledging an SPI via GICC_IAR marks it active globally, so refresh
-            // all targeted vCPUs' IRQ hints to avoid leaving siblings with stale state.
-            if offset == 0x1_000c && (32..1023).contains(&value) {
-                let mask = gic.spi_targets(value as usize - 32) | (1 << vcpu);
-                self.refresh_irq_mask(&gic, mask);
-            } else {
-                self.refresh_vcpu_irq(&gic, vcpu);
-            }
+            let (value, affected) = gic.read(vcpu, offset, size);
+            self.refresh_irq_mask(&gic, affected);
             Some(value)
         } else if pa.wrapping_sub(UART_BASE) < UART_SIZE {
             let mut uart = self.uart.lock().unwrap();
@@ -820,9 +858,9 @@ impl Board {
     }
 
     pub fn write(&self, vcpu: usize, pa: u64, size: usize, value: u64) -> Option<()> {
-        if pa.wrapping_sub(GIC_BASE) < GIC_SIZE {
+        if let Some(offset) = self.gic_offset(pa) {
             let mut gic = self.gic.lock().unwrap();
-            let mask = gic.write(vcpu, pa - GIC_BASE, size, value);
+            let mask = gic.write(vcpu, offset, size, value);
             self.refresh_irq_mask(&gic, mask);
         } else if pa.wrapping_sub(UART_BASE) < UART_SIZE {
             let mut uart = self.uart.lock().unwrap();
@@ -1015,7 +1053,8 @@ mod tests {
         let board = Board::new(ram(), 1, None);
         assert_eq!(board.read(0, 0x1000, 4), None);
         assert_eq!(board.write(0, UART_BASE + UART_SIZE, 4, 0), None);
-        assert!(board.read(0, GIC_BASE + GIC_SIZE - 4, 4).is_some());
+        assert!(board.read(0, GIC_BASE + 0x1_fffc, 4).is_some());
+        assert_eq!(board.read(0, GIC_BASE + 0x2_0000, 4), None);
     }
 
     #[test]

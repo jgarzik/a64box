@@ -9,6 +9,7 @@ use super::decode::key;
 use super::mmu::Access;
 use super::{Cpu, Fault, Profile, TIMER_HZ};
 use crate::board::{Board, TlbOp};
+use crate::dev::gic::{self, affinity};
 
 /// RES1 bits, with the MMU, caches and alignment checks off.
 pub const SCTLR_RESET: u64 = 0x30d0_0800;
@@ -24,6 +25,8 @@ const MIDR_CORTEX_A57: u64 = 0x411f_d070;
 const MIDR_NEOVERSE_N1: u64 = 0x411f_d0c0;
 /// AArch64-only EL0 and EL1, FP and Advanced SIMD, no speculation leaks.
 const ID_AA64PFR0: u64 = 0x1100_0000_0000_0011;
+/// The GICv3 CPU interface is in system registers.
+const ID_AA64PFR0_GIC: u64 = 1 << 24;
 /// Debug v8, six breakpoints, four watchpoints, no PMU.
 const ID_AA64DFR0: u64 = 0x1030_5006;
 /// CRC32 (Cortex-A57) and AES+PMULL+SHA1+SHA256+CRC32+LSE (Neoverse-N1).
@@ -209,7 +212,7 @@ fn fields(k: u16) -> (u16, u16, u16, u16, u16) {
 }
 
 /// Registers of extensions this profile lacks: PMU, RAS, pointer
-/// authentication, SVE, GICv3, LORegions, MPAM and later PSTATE fields.
+/// authentication, SVE, LORegions, MPAM and later PSTATE fields.
 fn absent(k: u16) -> bool {
     let (op0, op1, crn, crm, op2) = fields(k);
     match (op0, op1, crn, crm) {
@@ -217,8 +220,6 @@ fn absent(k: u16) -> bool {
         (3, 0, 5, 3..=5) => true,
         (3, 0, 2, 1..=3) => true,
         (3, 0, 1, 2) => true,
-        (3, 0, 12, 8..=12) => true,
-        (3, 0, 4, 6) => true,
         (3, 0, 10, 4..=6) => true,
         (3, 0, 4, 2) => op2 >= 3,
         (3, 3, 4, 2) => op2 >= 2,
@@ -329,7 +330,7 @@ impl Cpu {
                 Profile::CortexA57 => MIDR_CORTEX_A57,
                 Profile::NeoverseN1 => MIDR_NEOVERSE_N1,
             },
-            MPIDR_EL1 => (1 << 31) | self.arch.vcpu_id,
+            MPIDR_EL1 => (1 << 31) | affinity(self.vcpu_index()),
             REVIDR_EL1 | AIDR_EL1 | MDRAR_EL1 | MDCCINT_EL1 | DBGPRCR_EL1 | OSDLR_EL1 => 0,
             CCSIDR_EL1 => 0x701f_e01a,
             CLIDR_EL1 => 0x0a20_0023,
@@ -379,6 +380,10 @@ impl Cpu {
             // OSLAR_EL1 is write-only; MRS is architecturally UNDEFINED.
             OSLAR_EL1 => return Err(Fault::Undefined),
             OSLSR_EL1 => 8 | (self.sys.os_lock as u64) << 1,
+            _ if gic::is_interface_register(k) => {
+                let value = board.read_gic_register(self.vcpu_index(), k);
+                value.ok_or(Fault::Undefined)?
+            }
             _ => {
                 let (op0, op1, crn, crm, op2) = fields(k);
                 if let Some((virt, which)) = Self::timer_key(k) {
@@ -399,6 +404,7 @@ impl Cpu {
                 } else if (op0, op1, crn) == (3, 0, 0) && (1..8).contains(&crm) {
                     // The identification space reads as zero where unnamed.
                     match (crm, op2) {
+                        (4, 0) if board.has_gic_registers() => ID_AA64PFR0 | ID_AA64PFR0_GIC,
                         (4, 0) => ID_AA64PFR0,
                         (5, 0) => ID_AA64DFR0,
                         (6, 0) => match self.profile {
@@ -544,6 +550,7 @@ impl Cpu {
             MDSCR_EL1 => self.sys.mdscr = value,
             OSLAR_EL1 => self.sys.os_lock = value & 1 != 0,
             OSDLR_EL1 | MDCCINT_EL1 | DBGPRCR_EL1 => (),
+            _ if gic::is_interface_register(k) => self.write_gic_register(board, k, value)?,
             _ => {
                 let (op0, op1, crn, crm, op2) = fields(k);
                 if let Some((virt, which)) = Self::timer_key(k) {
@@ -580,6 +587,23 @@ impl Cpu {
                     return Err(Fault::Unimplemented);
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn write_gic_register(&mut self, board: &Board, k: u16, value: u64) -> Result<(), Fault> {
+        // Group 0 interrupts arrive as FIQs, which this core does not take.
+        if board.has_gic_registers() && k == gic::ICC_IGRPEN0 && value & 1 != 0 {
+            return Err(Fault::Unimplemented);
+        }
+        let vcpu = self.vcpu_index();
+        board
+            .write_gic_register(vcpu, k, value)
+            .ok_or(Fault::Undefined)?;
+        // Unmasking a priority or ending an interrupt can expose the next one.
+        self.irq = board.irq_pending(vcpu);
+        if self.irq && self.daif & super::MASK_I == 0 {
+            self.countdown = 0;
         }
         Ok(())
     }

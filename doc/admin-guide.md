@@ -40,7 +40,7 @@ install -m 755 target/release/armemu /usr/local/bin/
   software TLB and `JitL1`, plus a bounded dual-mapped ping-pong W^X JIT code
   cache (384 MiB, demand-paged and automatically reclaimed across quiescent
   epochs).
-- **CPU.** One host thread per online vCPU (`-smp 1..=8`) consumes a core
+- **CPU.** One host thread per online vCPU (`-smp 1..=64`) consumes a core
   while busy and sleeps in `WFI` when idle. 1 to 4 lazily-spawned
   background compiler threads (scaled to spare host cores beyond `vcpus`)
   translate hot blocks asynchronously. Each

@@ -12,10 +12,10 @@ mod io_uring;
 mod loader;
 mod ram;
 
-use board::{Board, MAX_VIRTIO, RAM_BASE};
+use board::{Board, MAX_VIRTIO, RAM_BASE, Topology};
 use cpu::{Profile, Stop};
 use dev::{
-    VirtioDev,
+    VirtioDev, gic,
     net_tap::TapBackend,
     net_user::{HostFwd, UserNet},
     virtio::VirtioBlock,
@@ -37,11 +37,11 @@ const USAGE: &str = "armemu -kernel Image [-initrd FILE] [-append CMDLINE] [-m M
 [-drive file=FILE,format=raw|qcow2,if=virtio|none[,id=ID][,readonly=on]] \
 [-netdev user,id=ID[,hostfwd=tcp|udp::H-:G] | tap,id=ID,ifname=NAME|fd=N] \
 [-device virtio-blk-device,drive=ID | virtio-net-device,netdev=ID[,mac=..] | virtio-rng-device] \
-[-M|-machine virt[,gic-version=2][,accel=tcg|kvm]] [-accel tcg[,thread=multi]|kvm] [-enable-kvm] \
-[-cpu cortex-a57|neoverse-n1] [-smp 1..=8] [-nographic] [-nodefaults] [-display none] \
+[-M|-machine virt[,gic-version=2|3|max][,accel=tcg|kvm]] [-accel tcg[,thread=multi]|kvm] [-enable-kvm] \
+[-cpu cortex-a57|neoverse-n1] [-smp 1..=64] [-nographic] [-nodefaults] [-display none] \
 [-serial stdio|mon:stdio] [-monitor none] [-no-reboot] [--version] [--help]";
 const MAX_MIB: u64 = 64 << 10;
-const MAX_SMP: usize = 8;
+const MAX_SMP: usize = 64;
 
 #[derive(Debug, PartialEq, Eq)]
 enum NetdevSpec {
@@ -73,6 +73,7 @@ struct Config {
     cmdline: String,
     mib: u64,
     smp: usize,
+    gic: gic::Version,
     cpu: Profile,
     drives: Vec<Drive>,
     netdevs: Vec<NetdevSpec>,
@@ -137,9 +138,15 @@ fn parse_accel(text: &str) -> Result<bool, String> {
     }
 }
 
-/// Parses a QEMU `-machine` / `-M` option (`virt`, `virt-8.2`, `virt,gic-version=2,accel=...`).
-/// Returns `Ok(Some(kvm))` when `accel=` is specified inside `-machine`.
-fn parse_machine(text: &str) -> Result<Option<bool>, String> {
+/// What a `-machine` option selects. Unnamed properties keep their defaults.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MachineSpec {
+    kvm: Option<bool>,
+    gic: Option<gic::Version>,
+}
+
+/// Parses a QEMU `-machine` / `-M` option (`virt`, `virt-8.2`, `virt,gic-version=3,accel=...`).
+fn parse_machine(text: &str) -> Result<MachineSpec, String> {
     let mut parts = text.split(',');
     let kind = parts.next().unwrap_or("");
     let is_virt = kind == "virt"
@@ -149,20 +156,35 @@ fn parse_machine(text: &str) -> Result<Option<bool>, String> {
     if !is_virt {
         return Err(format!("unsupported machine {text:?}"));
     }
-    let mut accel = None;
+    let mut spec = MachineSpec::default();
     for item in parts {
         match item.split_once('=') {
-            Some(("gic-version", "2")) => (),
+            Some(("gic-version", "2")) => spec.gic = Some(gic::Version::V2),
+            Some(("gic-version", "3" | "max")) => spec.gic = Some(gic::Version::V3),
             Some(("accel", a)) => {
                 let enable = parse_accel(a)?;
-                if accel.replace(enable).is_some() {
+                if spec.kvm.replace(enable).is_some() {
                     return Err("duplicate accelerator selection".into());
                 }
             }
             _ => return Err(format!("unsupported machine option {item:?}")),
         }
     }
-    Ok(accel)
+    Ok(spec)
+}
+
+/// QEMU's default: GICv2 while it can serve every vCPU, otherwise GICv3.
+fn choose_gic(requested: Option<gic::Version>, smp: usize) -> Result<gic::Version, String> {
+    let version = requested.unwrap_or(if smp <= gic::Version::V2.max_cpus() {
+        gic::Version::V2
+    } else {
+        gic::Version::V3
+    });
+    if smp > version.max_cpus() {
+        let limit = version.max_cpus();
+        return Err(format!("gic-version=2 supports at most {limit} vCPUs"));
+    }
+    Ok(version)
 }
 
 /// Parses a QEMU `-smp` option (`4`, `cpus=4`, `4,cores=4,threads=1,sockets=1`).
@@ -346,6 +368,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
     let mut args = args.into_iter();
     let mut kernel = None;
     let mut kvm = None;
+    let mut gic = None;
     let mut no_reboot = false;
     let mut initrd = None;
     let mut mib = 2048;
@@ -429,7 +452,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
                 }
             }
             Some("-machine" | "-M") => {
-                if let Some(enable) = parse_machine(value()?.to_str().ok_or_else(usage)?)?
+                let spec = parse_machine(value()?.to_str().ok_or_else(usage)?)?;
+                gic = spec.gic.or(gic);
+                if let Some(enable) = spec.kvm
                     && kvm.replace(enable).is_some()
                 {
                     return Err("duplicate accelerator selection".into());
@@ -551,6 +576,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
         cmdline,
         mib,
         smp,
+        gic: choose_gic(gic, smp)?,
         cpu,
         drives,
         netdevs,
@@ -641,10 +667,18 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
             &config.kernel,
             config.initrd.as_deref(),
             &config.cmdline,
-            devices.len(),
-            config.smp,
+            &Topology {
+                vcpus: config.smp,
+                gic: config.gic,
+                virtio: devices.len(),
+            },
         )?;
-        let board = Arc::new(Board::with_devices(Arc::clone(&ram), config.smp, devices));
+        let board = Arc::new(Board::with_devices(
+            Arc::clone(&ram),
+            config.gic,
+            config.smp,
+            devices,
+        ));
         board.start_io_workers();
         *wake_board.lock().unwrap() = Arc::downgrade(&board);
         board.attach_console(console_input.take(), Arc::clone(&quit_flag));
@@ -744,6 +778,7 @@ mod tests {
                 cmdline: "quiet".into(),
                 mib: 512,
                 smp: 4,
+                gic: gic::Version::V2,
                 cpu: Profile::NeoverseN1,
                 drives: Vec::new(),
                 netdevs: Vec::new(),
@@ -787,6 +822,10 @@ mod tests {
         assert!(!qemu_dropin.kvm);
         assert!(qemu_dropin.no_reboot);
         assert!(run_config(&["-M", "virt,gic-version=2,accel=kvm", "-kernel", "Image"]).kvm);
+        let gic = |smp| run_config(&["-kernel", "Image", "-smp", smp]).gic;
+        assert_eq!((gic("8"), gic("9")), (gic::Version::V2, gic::Version::V3));
+        let v3 = run_config(&["-M", "virt,gic-version=3", "-kernel", "Image"]);
+        assert_eq!((v3.gic, v3.smp), (gic::Version::V3, 1));
         assert_eq!(args(&["--help"]), Ok(Action::Help));
         assert_eq!(args(&["--version"]), Ok(Action::Version));
         assert_eq!(args(&["-version"]), Ok(Action::Version));
@@ -808,11 +847,16 @@ mod tests {
         assert!(parse_mem_mib("1024K").is_err());
         assert!(parse_mem_mib("18446744073709551615G").is_err());
 
-        assert_eq!(parse_machine("virt"), Ok(None));
-        assert_eq!(parse_machine("virt-8.2,gic-version=2"), Ok(None));
-        assert_eq!(parse_machine("virt,accel=tcg"), Ok(Some(false)));
-        assert_eq!(parse_machine("virt,accel=kvm"), Ok(Some(true)));
-        assert!(parse_machine("virt,gic-version=3").is_err());
+        let machine = |text| parse_machine(text).unwrap();
+        assert_eq!(machine("virt"), MachineSpec::default());
+        assert_eq!(
+            machine("virt-8.2,gic-version=2").gic,
+            Some(gic::Version::V2)
+        );
+        assert_eq!(machine("virt,gic-version=max").gic, Some(gic::Version::V3));
+        assert_eq!(machine("virt,accel=tcg").kvm, Some(false));
+        assert_eq!(machine("virt,accel=kvm").kvm, Some(true));
+        assert!(parse_machine("virt,gic-version=4").is_err());
         assert!(parse_machine("virt-").is_err());
         assert!(parse_machine("virt-abc").is_err());
         assert!(parse_machine("virt,virtualization=on").is_err());
@@ -824,7 +868,8 @@ mod tests {
         assert_eq!(parse_smp("cores=4,threads=1,sockets=1"), Ok(4));
         assert_eq!(parse_smp("4,cores=2,sockets=2"), Ok(4));
         assert!(parse_smp("0").is_err());
-        assert!(parse_smp("9").is_err());
+        assert_eq!(parse_smp("64"), Ok(64));
+        assert!(parse_smp("65").is_err());
         assert!(parse_smp("4,cores=2,sockets=1").is_err());
         assert!(parse_smp("cpus=0").is_err());
         assert!(parse_smp("4,maxcpus=8").is_err());
@@ -939,9 +984,11 @@ mod tests {
         assert!(args(&[]).is_err());
         assert!(args(&["-kernel"]).is_err());
         assert!(args(&["-kernel", "Image", "-smp", "0"]).is_err());
-        assert!(args(&["-kernel", "Image", "-smp", "9"]).is_err());
+        assert!(args(&["-kernel", "Image", "-smp", "65"]).is_err());
+        let v2 = "virt,gic-version=2";
+        assert!(args(&["-kernel", "Image", "-M", v2, "-smp", "9"]).is_err());
         assert!(args(&["-kernel", "Image", "-machine", "raspi3b"]).is_err());
-        assert!(args(&["-kernel", "Image", "-M", "virt,gic-version=3"]).is_err());
+        assert!(args(&["-kernel", "Image", "-M", "virt,gic-version=4"]).is_err());
         assert!(args(&["-kernel", "Image", "-display", "gtk"]).is_err());
         assert!(args(&["-kernel", "Image", "-serial", "file:out.log"]).is_err());
         assert!(args(&["-kernel", "Image", "-monitor", "stdio"]).is_err());

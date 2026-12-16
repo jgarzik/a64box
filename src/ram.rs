@@ -27,19 +27,19 @@ struct AlignedAtomicU64(AtomicU64);
 
 /// Cache-line-isolated per-16-byte-ERG exclusive monitor:
 /// - `epoch`: `(version << 1) | lock_bit`, updated under `lock_bit` so unlock is a plain `Release` store.
-/// - `holders`: 1 bit per vCPU (`0..8`) with a warm `LDXR` reservation on this ERG bucket;
+/// - `holders`: 1 bit per vCPU (`0..64`) with a warm `LDXR` reservation on this ERG bucket;
 ///   when `0`, ARMv8.1 LSE atomics bypass `epoch` completely via an asymmetric Dekker fast path.
 #[repr(align(64))]
 struct ExclSlot {
     epoch: AtomicU64,
-    holders: std::sync::atomic::AtomicU8,
+    holders: AtomicU64,
 }
 
 impl ExclSlot {
     fn new() -> Self {
         Self {
             epoch: AtomicU64::new(0),
-            holders: std::sync::atomic::AtomicU8::new(0),
+            holders: AtomicU64::new(0),
         }
     }
 }
@@ -291,7 +291,7 @@ impl Ram {
     /// fall back to the per-slot monitor check.
     #[inline]
     pub fn excl_acquire_holder(&self, slot_idx: usize, vcpu: usize, track_global: bool) {
-        let bit = 1u8 << (vcpu & 7);
+        let bit = 1u64 << (vcpu & 63);
         self.excl_monitors[slot_idx]
             .holders
             .fetch_or(bit, Ordering::SeqCst);
@@ -312,7 +312,7 @@ impl Ram {
     #[inline]
     pub fn excl_switch_holder(&self, old_slot: usize, new_slot: usize, vcpu: usize) {
         debug_assert_ne!(old_slot, new_slot);
-        let bit = 1u8 << (vcpu & 7);
+        let bit = 1u64 << (vcpu & 63);
         self.excl_monitors[old_slot]
             .holders
             .fetch_and(!bit, Ordering::Release);
@@ -325,7 +325,7 @@ impl Ram {
     /// [`Self::excl_active_vcpus`] when `track_global` is `true`).
     #[inline]
     pub fn excl_release_holder(&self, slot_idx: usize, vcpu: usize, track_global: bool) {
-        let bit = 1u8 << (vcpu & 7);
+        let bit = 1u64 << (vcpu & 63);
         self.excl_monitors[slot_idx]
             .holders
             .fetch_and(!bit, Ordering::Release);

@@ -252,6 +252,14 @@ impl GicV2 {
         }
     }
 
+    /// Acknowledging a shared interrupt through GICC_IAR withdraws it from its
+    /// other targets too.
+    pub fn affected_by_read(&self, cpu: usize, offset: u64, value: u64) -> CpuMask {
+        let acknowledged = (offset == INTERFACE + GICC_IAR).then_some(value as usize);
+        let spi = acknowledged.and_then(|id| id.checked_sub(32));
+        only(cpu) | spi.map_or(0, |spi| self.spi_targets(spi))
+    }
+
     /// Applies an MMIO write and returns the vCPUs whose deliverable IRQ state
     /// may have changed.
     pub fn write(&mut self, cpu: usize, offset: u64, size: usize, value: u64) -> CpuMask {

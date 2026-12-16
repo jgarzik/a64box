@@ -2454,6 +2454,7 @@ mod tests {
         let ram = std::sync::Arc::new(crate::ram::Ram::new(0x4000_0000, 1 << 16).unwrap());
         let board = Board::with_devices(
             std::sync::Arc::clone(&ram),
+            crate::dev::gic::Version::V2,
             1,
             vec![crate::dev::VirtioDev::Rng(
                 crate::dev::virtio_rng::VirtioRng::default(),

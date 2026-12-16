@@ -12,8 +12,8 @@ armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB|N[M|G]]
         | tap,id=ID,ifname=IF|fd=N]
        [-device virtio-blk-device,drive=ID | virtio-net-device,netdev=ID[,mac=...]
         | virtio-rng-device]
-       [-M|-machine virt[,gic-version=2][,accel=tcg|kvm]] [-cpu cortex-a57|neoverse-n1]
-       [-smp 1..=8] [-nographic] [-nodefaults] [-display none]
+       [-M|-machine virt[,gic-version=2|3|max][,accel=tcg|kvm]] [-cpu cortex-a57|neoverse-n1]
+       [-smp 1..=64] [-nographic] [-nodefaults] [-display none]
        [-serial stdio|mon:stdio] [-monitor none] [-no-reboot]
        [-accel tcg[,thread=multi]|kvm | -enable-kvm] [--version] [--help]
 ```
@@ -28,10 +28,10 @@ armemu -kernel Image [-initrd initrd] [-append CMDLINE] [-m MiB|N[M|G]]
 | `-netdev OPTIONS` | Network backend: rootless `user` (`10.0.2.0/24` NAT + `hostfwd`) or Linux `tap` (`ifname=`/`fd=`). |
 | `-device OPTIONS` | Attach `virtio-blk-device`, `virtio-net-device`, or `virtio-rng-device` to the 8-slot VirtIO-MMIO bus. |
 | `-cpu MODEL` | `cortex-a57` (default, ARMv8.0) or `neoverse-n1` (adds LSE atomics, `FEAT_PAN`, and ARMv8.0 Crypto `AES`/`PMULL`/`SHA1`/`SHA256`). |
-| `-smp SPEC` | Number of vCPUs, 1–8 (`4`, `cpus=4`, `4,cores=4,threads=1,sockets=1`; GICv2). Default 1. |
+| `-smp SPEC` | Number of vCPUs, 1–64 (`4`, `cpus=4`, `4,cores=4,threads=1,sockets=1`). Default 1. |
 | `-accel tcg[,thread=multi]` | Default armemu JIT and software MMU. |
 | `-accel kvm`, `-enable-kvm` | Experimental hardware-assisted address translation. |
-| `-M`/`-machine virt[,gic-version=2][,accel=...]` | Virt board (accepts versioned `virt-*` aliases). |
+| `-M`/`-machine virt[,gic-version=...][,accel=...]` | Virt board (accepts versioned `virt-*` aliases). GICv2 serves up to 8 vCPUs and is the default there. GICv3 (`3` or `max`) serves up to 64 and is the default above 8. |
 | `-nographic`, `-nodefaults`, `-display none`, `-serial stdio\|mon:stdio`, `-monitor none` | Accepted for drop-in QEMU headless console compatibility. |
 | `-no-reboot` | Exit cleanly on PSCI `SYSTEM_RESET` instead of rebooting in place. |
 | `--version`, `-version` | Print `armemu VERSION` and exit. |
@@ -43,7 +43,7 @@ error; armemu never ignores an argument.
 ## Experimental KVM acceleration
 
 On x86-64 Linux, KVM runs translated x86 code for selected single-page
-memory loops. Both profiles and all 1–8 vCPU configurations retain the
+memory loops. Both profiles and all vCPU counts retain the
 same ARM CPU and devices. Code outside these loops, atomics, and accesses
 requiring special handling continue through the software engine. Linux
 workloads can spend most of their time there. VM transitions and mapping
@@ -60,8 +60,8 @@ root resets, `kvm_fallback` counts exits requesting interpretation, and
 
 | Component | Provided |
 |---|---|
-| CPU | 1–8 cores (`cortex-a57` ARMv8.0 or `neoverse-n1` + LSE atomics, `FEAT_PAN`, AES/PMULL/SHA1/SHA256); FP, AdvSIMD, CRC32; EL0/EL1; 4 KiB pages |
-| Interrupts | GICv2 |
+| CPU | 1–64 cores (`cortex-a57` ARMv8.0 or `neoverse-n1` + LSE atomics, `FEAT_PAN`, AES/PMULL/SHA1/SHA256); FP, AdvSIMD, CRC32; EL0/EL1; 4 KiB pages |
+| Interrupts | GICv2, or GICv3 with system registers (no LPIs or ITS) |
 | Timers | ARM generic timers on host wall-clock time |
 | Console | PL011 at `ttyAMA0` |
 | Clock | PL031 real-time clock that follows host time |
@@ -152,8 +152,7 @@ unchanged. A guest `poweroff -f` also ends the process.
 
 ## Limitations
 
-- Up to 8 vCPUs (GICv2), up to 8 VirtIO-MMIO devices, direct-kernel boot only
-  (no UEFI/PCI yet).
+- Up to 8 VirtIO-MMIO devices, direct-kernel boot only (no UEFI/PCI yet).
 
 The [roadmap](roadmap.md) tracks each of these.
 

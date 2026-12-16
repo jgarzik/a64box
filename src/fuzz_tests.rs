@@ -4,17 +4,18 @@
 //! 2. VirtIO-MMIO rings & descriptors (`blk`, `net`, `rng`)
 //! 3. QCOW2 v2/v3 parser, L1/L2/refcount walker, and compressed cluster decoder
 //! 4. `UserNet` Ethernet/ARP/IPv4/ICMP/DHCP/DNS/UDP/TCP parser
-//! 5. Platform MMIO (`GICv2`, `PL011`, `PL031`, `Board` bus)
+//! 5. Platform MMIO (`GICv2`, `GICv3`, `PL011`, `PL031`, `Board` bus)
 //! 6. Linux Image loader, FDT builder, and CLI argument parser
 //!
 //! Runs deterministically in CI under `cargo test` (with overflow checks in
 //! debug mode and optimized in release). Set `ARMEMU_FUZZ_SEED` and
 //! `ARMEMU_FUZZ_SCALE` (via `tools/fuzz`) for long-running campaigns.
 
-use crate::board::{Board, RAM_BASE};
+use crate::board::{Board, RAM_BASE, Topology};
+use crate::cpu::decode::key;
 use crate::cpu::decode::{Insn, decode};
 use crate::dev::VirtioDev;
-use crate::dev::gic::Gic;
+use crate::dev::gic::{Gic, Version};
 use crate::dev::net_user::UserNet;
 use crate::dev::pl011::Pl011;
 use crate::dev::pl031::Pl031;
@@ -384,7 +385,7 @@ fn fuzz_platform_mmio() {
     let iters = 10_000 * fuzz_scale();
     let ram = Arc::new(Ram::new(RAM_BASE, 1 << 20).unwrap());
     let board = Board::new(ram, 4, None);
-    let mut gic = Gic::new(4);
+    let mut gics = [Version::V2, Version::V3].map(|version| Gic::new(version, 4));
     let mut uart = Pl011::default();
     let mut rtc = Pl031::default();
 
@@ -395,8 +396,16 @@ fn fuzz_platform_mmio() {
 
         // Direct device MMIO fuzzing
         let g_off = (rng.next_u64() & 0x1_1fff) & !3;
-        let _ = gic.read(vcpu, g_off, size);
-        gic.write(vcpu, g_off, size, val);
+        let redistributor = 0xa_0000 + (rng.next_u64() & 0x7_fffc);
+        let interface = key(3, 0, 12, 8 + rng.range(5) as u32, rng.range(8) as u32);
+        for gic in &mut gics {
+            for offset in [g_off, redistributor] {
+                let _ = gic.read(vcpu, offset, size);
+                gic.write(vcpu, offset, size, val);
+            }
+            let _ = gic.read_interface(vcpu, interface);
+            let _ = gic.write_interface(vcpu, interface, val);
+        }
 
         let u_off = (rng.next_u64() & 0xfff) & !3;
         let _ = uart.read(u_off);
@@ -428,6 +437,12 @@ fn fuzz_loader_fdt_and_cli() {
     let ram = Ram::new(RAM_BASE, 4 << 20).unwrap();
     let img_path = temp_file("loader-fuzz.img");
 
+    let mut machine = Topology {
+        vcpus: 1,
+        gic: Version::V2,
+        virtio: 1,
+    };
+
     // 1. Mutated Linux arm64 Image headers into loader::load
     let mut valid_hdr = vec![0u8; 128];
     valid_hdr[8..16].copy_from_slice(&0x80000u64.to_le_bytes());
@@ -443,15 +458,21 @@ fn fuzz_loader_fdt_and_cli() {
             let mut f = File::create(&img_path).unwrap();
             f.write_all(&blob).unwrap();
         }
-        let _ = loader::load(&ram, &img_path, None, "console=ttyAMA0", 1, 1);
+        let _ = loader::load(&ram, &img_path, None, "console=ttyAMA0", &machine);
     }
     let _ = std::fs::remove_file(&img_path);
 
     // 2. FDT builder edge configurations
     let seed = [0x42u8; 40];
-    for vcpus in [1, 2, 4, 8] {
+    for (gic, vcpus) in [
+        (Version::V2, 1),
+        (Version::V2, 8),
+        (Version::V3, 1),
+        (Version::V3, 64),
+    ] {
         for virtio in [0, 1, 4, 8] {
-            let dtb = fdt::build(64 << 20, None, "console=ttyAMA0", &seed, virtio, vcpus).unwrap();
+            machine = Topology { vcpus, gic, virtio };
+            let dtb = fdt::build(64 << 20, None, "console=ttyAMA0", &seed, &machine).unwrap();
             assert!(dtb.len() >= 40);
             assert_eq!(&dtb[0..4], &0xd00d_feed_u32.to_be_bytes());
         }
