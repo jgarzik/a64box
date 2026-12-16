@@ -1295,6 +1295,43 @@ impl IoRing {
         Ok(revents)
     }
 
+    /// Safe batched write of host slices at explicit file offsets without heap
+    /// allocation for batches of up to 64 slices.
+    pub fn write_slices_batch(&mut self, fd: RawFd, slices: &[(u64, &[u8])]) -> io::Result<()> {
+        const STACK_CAP: usize = 64;
+        if slices.is_empty() {
+            return Ok(());
+        }
+        if slices.len() <= STACK_CAP {
+            let mut stack = [IoSegment {
+                ptr: ptr::null_mut(),
+                len: 0,
+                file_offset: 0,
+            }; STACK_CAP];
+            for (dst, &(file_offset, buf)) in stack.iter_mut().zip(slices.iter()) {
+                *dst = IoSegment {
+                    ptr: buf.as_ptr().cast_mut(),
+                    len: buf.len(),
+                    file_offset,
+                };
+            }
+            // SAFETY: every slice in `slices` remains borrowed for `rw_batch`,
+            // and `write = true` only reads from `ptr`.
+            return unsafe { self.rw_batch(fd, &stack[..slices.len()], true) };
+        }
+        let segs: Vec<IoSegment> = slices
+            .iter()
+            .map(|&(file_offset, buf)| IoSegment {
+                ptr: buf.as_ptr().cast_mut(),
+                len: buf.len(),
+                file_offset,
+            })
+            .collect();
+        // SAFETY: every slice in `slices` remains borrowed for `rw_batch`,
+        // and `write = true` only reads from `ptr`.
+        unsafe { self.rw_batch(fd, &segs, true) }
+    }
+
     pub fn read_exact_at(&mut self, fd: RawFd, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         if buf.is_empty() {
             return Ok(());
@@ -1452,6 +1489,17 @@ mod tests {
         // SAFETY: `r_segs` all point into `dst`.
         unsafe { ring.rw_batch(fd, &r_segs, false).unwrap() };
         assert_eq!(dst, src);
+
+        // Safe batched slice write + read-back verification.
+        let s0 = [0x11u8; 4096];
+        let s1 = [0x22u8; 4096];
+        ring.write_slices_batch(fd, &[(0, &s0), (4096 * 2, &s1)])
+            .unwrap();
+        let mut verify = [0u8; 4096];
+        ring.read_exact_at(fd, 0, &mut verify).unwrap();
+        assert_eq!(verify, s0);
+        ring.read_exact_at(fd, 4096 * 2, &mut verify).unwrap();
+        assert_eq!(verify, s1);
 
         // Reading past EOF must fail cleanly with UnexpectedEof.
         let mut eof = [0u8; 64];
