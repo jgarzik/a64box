@@ -40,6 +40,10 @@ jobs:
 
       - name: Install the reference emulator and cross binutils
         run: |
+          # The runner image ships a packages.microsoft.com apt source this job
+          # never uses; when that mirror fails (e.g. 403) apt-get update aborts.
+          sudo grep -rlZ packages.microsoft.com /etc/apt/sources.list.d \
+            | sudo xargs -0r rm -f
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             binutils-aarch64-linux-gnu qemu-system-arm
