@@ -178,8 +178,8 @@ looks like a timeout.
    headings with `--cleanup=verbatim`:
    `git tag -a vX.Y.Z --cleanup=verbatim -F NOTES && git push origin vX.Y.Z`.
 4. `.github/workflows/release.yml` re-runs the full gate, builds and
-   install-tests the tarball, `.deb`, `.rpm` and container image, and signs
-   their build provenance. It then pushes the image to `ghcr.io` and publishes
-   the GitHub Release with the notes from the tag.
+   install-tests the source and binary tarballs, `.deb`, `.rpm` and container
+   image, and signs their build provenance. It then pushes the image to
+   `ghcr.io` and publishes the GitHub Release with the notes from the tag.
 
 Contributions use the project license, [GPL-3.0-only](LICENSE).

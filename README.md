@@ -75,8 +75,8 @@ reproduction with `tools/bench` and `tools/bench-ci`):
 ## Quick start
 
 Each [release](https://github.com/jgarzik/a64box/releases) ships a `.deb`, an
-`.rpm`, and a tarball with GitHub build provenance attestations, there is a
-container image at `ghcr.io/jgarzik/a64box`, and the crate can be installed
+`.rpm`, binary and source tarballs with GitHub build provenance attestations,
+a container image at `ghcr.io/jgarzik/a64box`, and the crate can be installed
 with `cargo install --locked a64box`. See the
 [admin guide](doc/admin-guide.md#install).
 
