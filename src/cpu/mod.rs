@@ -736,13 +736,26 @@ impl Cpu {
         }
         board.poll();
         self.irq = board.irq_pending(vcpu);
+        self.sync_reclaim(board);
+        self.sync_code_epoch();
+    }
+
+    /// Drops links to JIT code that other vCPUs agreed to reclaim.
+    fn sync_reclaim(&mut self, board: &Board) {
         let reclaim = board.jit.reclaim_epoch();
         if self.jit.reclaim_epoch != reclaim {
             self.jit.l1.invalidate();
             self.jit.reclaim_epoch = reclaim;
-            board.jit.ack_reclaim(vcpu, reclaim);
+            board.jit.ack_reclaim(self.vcpu_index(), reclaim);
         }
-        self.sync_code_epoch();
+    }
+
+    /// Ends a [`Board::set_sleeping`] period, catching up with the shootdowns
+    /// and code reclamation that did not wait for this vCPU.
+    fn leave_sleep(&mut self, board: &Board) {
+        board.set_sleeping(self.vcpu_index(), false);
+        self.sync_tlb(board);
+        self.sync_reclaim(board);
     }
 
     /// Formats the counter line for `ARMEMU_STATS`.
@@ -831,20 +844,12 @@ impl Cpu {
                 .map(|t| t.compare.wrapping_sub(now))
                 .min();
             // Mark sleeping before parking so cross-vCPU TLBI shootdowns and
-            // W^X code-cache reclamation do not wait on a parked vCPU; re-sync
-            // TLB and JIT reclaim epoch immediately after waking.
+            // W^X code-cache reclamation do not wait on a parked vCPU.
             // (`Board::set_sleeping` also updates `JitCache::set_vcpu_active`.)
             board.set_sleeping(vcpu, true);
             self.sync_tlb(board);
             if board.irq_pending(vcpu) || board.is_stopped() {
-                board.set_sleeping(vcpu, false);
-                self.sync_tlb(board);
-                let reclaim = board.jit.reclaim_epoch();
-                if self.jit.reclaim_epoch != reclaim {
-                    self.jit.l1.invalidate();
-                    self.jit.reclaim_epoch = reclaim;
-                    board.jit.ack_reclaim(vcpu, reclaim);
-                }
+                self.leave_sleep(board);
                 self.irq = board.irq_pending(vcpu);
                 self.countdown = 0;
                 return;
@@ -852,14 +857,7 @@ impl Cpu {
             board.wait(deadline.map(|ticks| {
                 std::time::Duration::from_nanos(ticks.saturating_mul(1_000_000_000 / TIMER_HZ))
             }));
-            board.set_sleeping(vcpu, false);
-            self.sync_tlb(board);
-            let reclaim = board.jit.reclaim_epoch();
-            if self.jit.reclaim_epoch != reclaim {
-                self.jit.l1.invalidate();
-                self.jit.reclaim_epoch = reclaim;
-                board.jit.ack_reclaim(vcpu, reclaim);
-            }
+            self.leave_sleep(board);
         }
     }
 
