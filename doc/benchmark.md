@@ -60,7 +60,7 @@ more than 10%.
 
 ## Hardware MMU comparison
 
-Use `--kvm` to include the experimental x86 KVM backend. The AArch64 QEMU
+Use `--kvm` to include the x86 KVM backend. The AArch64 QEMU
 baseline on this host uses TCG. The three-way harness rotates launch order
 each round. With `--only armemu --kvm` it compares just the two armemu modes.
 

@@ -52,6 +52,12 @@ multi-seed fuzzing and `tools/soak target/boot` for end-to-end Linux guest
 soak testing). Guest input must never panic armemu, and an unchecked sum of
 guest-supplied values only shows up there.
 
+`tools/package` puts the release files in `target/dist`, and
+`tools/check-packages` installs them in their distributions, builds the
+container image and boots a guest with each. They need Docker and the Ubuntu
+packages `dpkg-dev` and `rpm`. Run them when you change `packaging/`, the
+documents that they install, or the libraries that armemu links.
+
 `tools/check-host` runs the release binary on emulated older CPUs and checks
 that it refuses to start with a message.
 
@@ -165,10 +171,13 @@ looks like a timeout.
 1. Bump `version` in `Cargo.toml`, refresh `Cargo.lock` (`cargo check --offline`),
    and merge through a PR with green CI on `main`.
 2. Verify `target/release/armemu --version` matches the target version.
-3. Push an annotated tag matching `Cargo.toml` (`git tag -a vX.Y.Z -m "armemu vX.Y.Z" && git push origin vX.Y.Z`).
-4. `.github/workflows/release.yml` re-runs the full test/difftest/risu/archtest
-   gate, builds the stripped x86-64-v3 release tarball + `SHA256SUMS`, signs
-   GitHub build provenance, and publishes the GitHub Release with notes
-   generated from git history.
+3. Write the release notes into an annotated tag that matches `Cargo.toml`.
+   The first line becomes the title and the rest the notes. Keep Markdown
+   headings with `--cleanup=verbatim`:
+   `git tag -a vX.Y.Z --cleanup=verbatim -F NOTES && git push origin vX.Y.Z`.
+4. `.github/workflows/release.yml` re-runs the full gate, builds and
+   install-tests the tarball, `.deb`, `.rpm` and container image, and signs
+   their build provenance. It then pushes the image to `ghcr.io` and publishes
+   the GitHub Release with the notes from the tag.
 
 Contributions use the project license, [GPL-3.0-only](LICENSE).

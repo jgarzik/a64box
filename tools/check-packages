@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Install the packages in their distributions, build the container image, and
+boot a small guest with each.
+
+Run tools/package first. This needs Docker. The containers have no network, so
+a dependency that the distribution's base image lacks is an error.
+"""
+
+import argparse
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+IMAGE = "armemu:check"
+DNF = "dnf -qy --disablerepo='*' install /dist/*.rpm"
+# The oldest supported release of each family, and a current one.
+DISTRIBUTIONS = {
+    "ubuntu:22.04": "dpkg -i /dist/*.deb",
+    "debian:12": "dpkg -i /dist/*.deb",
+    "debian:13": "dpkg -i /dist/*.deb",
+    "rockylinux/rockylinux:9": DNF,
+    "fedora:45": DNF,
+}
+GUEST = ["-kernel", "/guest/Image", "-initrd", "/guest/initrd", "-m", "256"]
+
+
+def build_guest(work):
+    """The guest of tools/check-entry, which prints P."""
+    obj = work / "entry.o"
+    subprocess.run(["aarch64-linux-gnu-as", ROOT / "tests/entry.S", "-o", obj], check=True)
+    subprocess.run(["aarch64-linux-gnu-objcopy", "-O", "binary", obj, work / "Image"],
+                   check=True)
+    (work / "initrd").write_bytes(b"\0")
+    work.chmod(0o755)
+
+
+def boots(dist, guest, *command):
+    """Runs a container and tells whether its last output is the guest's."""
+    result = subprocess.run(
+        ["docker", "run", "--rm", "--network", "none", "-v", f"{dist}:/dist:ro",
+         "-v", f"{guest}:/guest:ro", *command],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
+    passed = result.returncode == 0 and result.stdout.endswith("P")
+    if not passed:
+        print(result.stdout + result.stderr)
+    return passed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dist", type=Path, default=ROOT / "target/dist")
+    args = parser.parse_args()
+    dist = args.dist.resolve()
+
+    subprocess.run(["docker", "build", "-q", "-t", IMAGE,
+                    "-f", ROOT / "packaging/Dockerfile", dist],
+                   check=True, stdout=subprocess.DEVNULL)
+    failed = False
+    with tempfile.TemporaryDirectory() as directory:
+        build_guest(Path(directory))
+        checks = {"container image": [IMAGE, *GUEST]}
+        for distribution, install in DISTRIBUTIONS.items():
+            script = f"{install} && armemu --version && exec armemu {' '.join(GUEST)}"
+            checks[distribution] = [distribution, "sh", "-c", script]
+        for name, command in checks.items():
+            passed = boots(dist, directory, *command)
+            print(f"{name}: {'ok' if passed else 'FAILED'}", flush=True)
+            failed |= not passed
+    return failed
+
+
+if __name__ == "__main__":
+    sys.exit(main())
