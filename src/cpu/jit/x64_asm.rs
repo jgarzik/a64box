@@ -86,16 +86,40 @@ impl Cc {
 
 /// Handle to a branch target inside an [`Asm`] code buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Label(usize);
+pub struct Label(u32);
+
+/// Sentinel value in [`Asm::labels`] indicating an unbound label.
+const UNBOUND: u32 = u32::MAX;
+
+/// Canonical x86-64 multi-byte NOP encodings of length 1..=8.
+const MULTI_NOP: [&[u8]; 8] = [
+    &[0x90],
+    &[0x66, 0x90],
+    &[0x0f, 0x1f, 0x00],
+    &[0x0f, 0x1f, 0x40, 0x00],
+    &[0x0f, 0x1f, 0x44, 0x00, 0x00],
+    &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
+    &[0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00],
+    &super::PATCH_NOP8,
+];
+
+/// Descriptor for 8/16/32/64-bit memory-register atomic/ALU encodings.
+#[derive(Clone, Copy)]
+struct SizedMrOp {
+    lock: bool,
+    op0f: bool,
+    op8: u8,
+    op32: u8,
+}
 
 /// Reusable x86-64-v3 machine-code assembler buffer.
 #[derive(Default)]
 pub struct Asm {
     buf: Vec<u8>,
-    labels: Vec<Option<usize>>,
-    fixups: Vec<(usize, Label)>,
-    short_fixups: Vec<(usize, Label)>,
-    tramp_relocs: Vec<(usize, u16)>,
+    labels: Vec<u32>,
+    fixups: Vec<(u32, Label)>,
+    short_fixups: Vec<(u32, Label)>,
+    tramp_relocs: Vec<(u32, u16)>,
 }
 
 impl Asm {
@@ -120,7 +144,7 @@ impl Asm {
     /// Recorded `(disp32_pos, tramp_offset)` pairs for direct PC-relative
     /// trampoline `call`/`jmp` instructions patched at arena publish time.
     #[cfg(test)]
-    pub fn tramp_relocs(&self) -> &[(usize, u16)] {
+    pub fn tramp_relocs(&self) -> &[(u32, u16)] {
         &self.tramp_relocs
     }
 
@@ -131,15 +155,16 @@ impl Asm {
 
     #[inline]
     pub fn label(&mut self) -> Label {
-        let id = self.labels.len();
-        self.labels.push(None);
+        let id = u32::try_from(self.labels.len()).expect("T1 label count overflow");
+        self.labels.push(UNBOUND);
         Label(id)
     }
 
     #[inline]
     pub fn bind(&mut self, label: Label) {
-        debug_assert!(self.labels[label.0].is_none(), "label bound twice");
-        self.labels[label.0] = Some(self.buf.len());
+        debug_assert_eq!(self.labels[label.0 as usize], UNBOUND, "label bound twice");
+        self.labels[label.0 as usize] =
+            u32::try_from(self.buf.len()).expect("T1 code buffer exceeds 4 GiB");
     }
 
     /// Resolves all recorded `rel32` and `rel8` branch fixups and returns the machine code.
@@ -147,22 +172,30 @@ impl Asm {
         self.finish_with_relocs().0
     }
 
+    /// Resolves all recorded branch fixups and moves the finished buffer out without copying.
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        let _ = self.finish_with_relocs();
+        self.buf
+    }
+
     /// Resolves all recorded branch fixups and returns `(code, tramp_relocs)`.
-    pub fn finish_with_relocs(&mut self) -> (&[u8], &[(usize, u16)]) {
+    pub fn finish_with_relocs(&mut self) -> (&[u8], &[(u32, u16)]) {
         for &(patch_pos, label) in &self.fixups {
-            let target = self.labels[label.0].expect("unbound label in T1 asm");
-            let next_rip = patch_pos + 4;
-            let disp = (target as isize) - (next_rip as isize);
+            let target = self.labels[label.0 as usize];
+            assert_ne!(target, UNBOUND, "unbound label in T1 asm");
+            let patch = patch_pos as usize;
+            let disp = (target as isize) - ((patch + 4) as isize);
             let rel = i32::try_from(disp).expect("T1 branch target out of rel32 range");
-            self.buf[patch_pos..patch_pos + 4].copy_from_slice(&rel.to_le_bytes());
+            self.buf[patch..patch + 4].copy_from_slice(&rel.to_le_bytes());
         }
         self.fixups.clear();
         for &(patch_pos, label) in &self.short_fixups {
-            let target = self.labels[label.0].expect("unbound short label in T1 asm");
-            let next_rip = patch_pos + 1;
-            let disp = (target as isize) - (next_rip as isize);
+            let target = self.labels[label.0 as usize];
+            assert_ne!(target, UNBOUND, "unbound short label in T1 asm");
+            let patch = patch_pos as usize;
+            let disp = (target as isize) - ((patch + 1) as isize);
             let rel = i8::try_from(disp).expect("T1 short branch target out of rel8 range");
-            self.buf[patch_pos] = rel as u8;
+            self.buf[patch] = rel as u8;
         }
         self.short_fixups.clear();
         (&self.buf, &self.tramp_relocs)
@@ -211,26 +244,36 @@ impl Asm {
         self.u8(0xc0 | ((reg & 7) << 3) | rm.lo());
     }
 
-    /// Emits ModRM (+ SIB if needed) + displacement for `[base + disp]`.
-    fn modrm_mem(&mut self, reg: u8, base: Reg, disp: i32) {
-        let rm = base.lo();
-        let (mod_bits, disp_len) = if disp == 0 && rm != 5 {
-            (0u8, 0u8)
+    #[inline]
+    fn modrm_disp_mode(rm: u8, disp: i32) -> (u8, u8) {
+        if disp == 0 && rm != 5 {
+            (0, 0)
         } else if (-128..=127).contains(&disp) {
-            (1u8, 1u8)
+            (1, 1)
         } else {
-            (2u8, 4u8)
-        };
-        self.u8((mod_bits << 6) | ((reg & 7) << 3) | rm);
-        if rm == 4 {
-            // RSP/R12 require a SIB byte with no index (`0x24`).
-            self.u8(0x24);
+            (2, 4)
         }
+    }
+
+    #[inline]
+    fn emit_disp(&mut self, disp_len: u8, disp: i32) {
         match disp_len {
             0 => {}
             1 => self.u8(disp as i8 as u8),
             _ => self.i32(disp),
         }
+    }
+
+    /// Emits ModRM (+ SIB if needed) + displacement for `[base + disp]`.
+    fn modrm_mem(&mut self, reg: u8, base: Reg, disp: i32) {
+        let rm = base.lo();
+        let (mod_bits, disp_len) = Self::modrm_disp_mode(rm, disp);
+        self.u8((mod_bits << 6) | ((reg & 7) << 3) | rm);
+        if rm == 4 {
+            // RSP/R12 require a SIB byte with no index (`0x24`).
+            self.u8(0x24);
+        }
+        self.emit_disp(disp_len, disp);
     }
 
     /// Emits ModRM + SIB + displacement for `[base + index * scale + disp]`.
@@ -244,20 +287,10 @@ impl Asm {
             _ => panic!("invalid SIB scale {scale}"),
         };
         let b = base.lo();
-        let (mod_bits, disp_len) = if disp == 0 && b != 5 {
-            (0u8, 0u8)
-        } else if (-128..=127).contains(&disp) {
-            (1u8, 1u8)
-        } else {
-            (2u8, 4u8)
-        };
+        let (mod_bits, disp_len) = Self::modrm_disp_mode(b, disp);
         self.u8((mod_bits << 6) | ((reg & 7) << 3) | 4);
         self.u8((scale_bits << 6) | (index.lo() << 3) | b);
-        match disp_len {
-            0 => {}
-            1 => self.u8(disp as i8 as u8),
-            _ => self.i32(disp),
-        }
+        self.emit_disp(disp_len, disp);
     }
 
     // --- Stack & control ---
@@ -288,10 +321,7 @@ impl Asm {
     /// Emits a REX byte for 8-bit register-memory encodings where `reg` may be
     /// `spl`/`bpl`/`sil`/`dil` (`code >= 4`) or an extended register `r8..r15`.
     fn rex_rr_byte(&mut self, reg: Reg, rm: Reg) {
-        let rex = 0x40 | (reg.hi() << 2) | rm.hi();
-        if rex != 0x40 || reg.code() >= 4 {
-            self.u8(rex);
-        }
+        self.rex(false, reg.hi(), 0, rm.hi(), reg.code() >= 4);
     }
 
     /// `mov qword ptr [base + disp], 0` without modifying registers or `RFLAGS`.
@@ -302,131 +332,117 @@ impl Asm {
         self.i32(0);
     }
 
+    /// Shared encoder for 8/16/32/64-bit memory-register atomic/ALU ops.
+    fn emit_sized_mr(&mut self, op: SizedMrOp, size: u8, base: Reg, disp: i32, reg: Reg) {
+        if size == 1 {
+            self.u8(0x66);
+        }
+        if op.lock {
+            self.u8(0xf0);
+        }
+        match size {
+            0 => self.rex_rr_byte(reg, base),
+            1 | 2 => self.rex_rr(false, reg, base),
+            _ => self.rex_rr(true, reg, base),
+        }
+        if op.op0f {
+            self.u8(0x0f);
+        }
+        self.u8(if size == 0 { op.op8 } else { op.op32 });
+        self.modrm_mem(reg.code(), base, disp);
+    }
+
     /// `xchg {byte,word,dword,qword} ptr [base + disp], reg` (implicitly LOCKed).
     pub fn xchg_mr_size(&mut self, size: u8, base: Reg, disp: i32, reg: Reg) {
-        match size {
-            0 => {
-                self.rex_rr_byte(reg, base);
-                self.u8(0x86);
-            }
-            1 => {
-                self.u8(0x66);
-                self.rex_rr(false, reg, base);
-                self.u8(0x87);
-            }
-            2 => {
-                self.rex_rr(false, reg, base);
-                self.u8(0x87);
-            }
-            _ => {
-                self.rex_rr(true, reg, base);
-                self.u8(0x87);
-            }
-        }
-        self.modrm_mem(reg.code(), base, disp);
+        self.emit_sized_mr(
+            SizedMrOp {
+                lock: false,
+                op0f: false,
+                op8: 0x86,
+                op32: 0x87,
+            },
+            size,
+            base,
+            disp,
+            reg,
+        );
     }
 
     /// `lock cmpxchg {byte,word,dword,qword} ptr [base + disp], src` (compares with `al/ax/eax/rax`).
     pub fn lock_cmpxchg_mr(&mut self, size: u8, base: Reg, disp: i32, src: Reg) {
-        match size {
-            0 => {
-                self.u8(0xf0);
-                self.rex_rr_byte(src, base);
-                self.u8(0x0f);
-                self.u8(0xb0);
-            }
-            1 => {
-                self.u8(0x66);
-                self.u8(0xf0);
-                self.rex_rr(false, src, base);
-                self.u8(0x0f);
-                self.u8(0xb1);
-            }
-            2 => {
-                self.u8(0xf0);
-                self.rex_rr(false, src, base);
-                self.u8(0x0f);
-                self.u8(0xb1);
-            }
-            _ => {
-                self.u8(0xf0);
-                self.rex_rr(true, src, base);
-                self.u8(0x0f);
-                self.u8(0xb1);
-            }
-        }
-        self.modrm_mem(src.code(), base, disp);
+        self.emit_sized_mr(
+            SizedMrOp {
+                lock: true,
+                op0f: true,
+                op8: 0xb0,
+                op32: 0xb1,
+            },
+            size,
+            base,
+            disp,
+            src,
+        );
     }
 
     /// `lock xadd {byte,word,dword,qword} ptr [base + disp], src`.
     pub fn lock_xadd_mr(&mut self, size: u8, base: Reg, disp: i32, src: Reg) {
-        match size {
-            0 => {
-                self.u8(0xf0);
-                self.rex_rr_byte(src, base);
-                self.u8(0x0f);
-                self.u8(0xc0);
-            }
-            1 => {
-                self.u8(0x66);
-                self.u8(0xf0);
-                self.rex_rr(false, src, base);
-                self.u8(0x0f);
-                self.u8(0xc1);
-            }
-            2 => {
-                self.u8(0xf0);
-                self.rex_rr(false, src, base);
-                self.u8(0x0f);
-                self.u8(0xc1);
-            }
-            _ => {
-                self.u8(0xf0);
-                self.rex_rr(true, src, base);
-                self.u8(0x0f);
-                self.u8(0xc1);
-            }
-        }
-        self.modrm_mem(src.code(), base, disp);
-    }
-
-    fn lock_alu_mr(&mut self, size: u8, op8: u8, op32: u8, base: Reg, disp: i32, src: Reg) {
-        match size {
-            0 => {
-                self.u8(0xf0);
-                self.rex_rr_byte(src, base);
-                self.u8(op8);
-            }
-            1 => {
-                self.u8(0x66);
-                self.u8(0xf0);
-                self.rex_rr(false, src, base);
-                self.u8(op32);
-            }
-            2 => {
-                self.u8(0xf0);
-                self.rex_rr(false, src, base);
-                self.u8(op32);
-            }
-            _ => {
-                self.u8(0xf0);
-                self.rex_rr(true, src, base);
-                self.u8(op32);
-            }
-        }
-        self.modrm_mem(src.code(), base, disp);
+        self.emit_sized_mr(
+            SizedMrOp {
+                lock: true,
+                op0f: true,
+                op8: 0xc0,
+                op32: 0xc1,
+            },
+            size,
+            base,
+            disp,
+            src,
+        );
     }
 
     pub fn lock_and_mr(&mut self, size: u8, base: Reg, disp: i32, src: Reg) {
-        self.lock_alu_mr(size, 0x20, 0x21, base, disp, src);
+        self.emit_sized_mr(
+            SizedMrOp {
+                lock: true,
+                op0f: false,
+                op8: 0x20,
+                op32: 0x21,
+            },
+            size,
+            base,
+            disp,
+            src,
+        );
     }
 
     pub fn lock_or_mr(&mut self, size: u8, base: Reg, disp: i32, src: Reg) {
-        self.lock_alu_mr(size, 0x08, 0x09, base, disp, src);
+        self.emit_sized_mr(
+            SizedMrOp {
+                lock: true,
+                op0f: false,
+                op8: 0x08,
+                op32: 0x09,
+            },
+            size,
+            base,
+            disp,
+            src,
+        );
     }
 
     pub fn lock_xor_mr(&mut self, size: u8, base: Reg, disp: i32, src: Reg) {
-        self.lock_alu_mr(size, 0x30, 0x31, base, disp, src);
+        self.emit_sized_mr(
+            SizedMrOp {
+                lock: true,
+                op0f: false,
+                op8: 0x30,
+                op32: 0x31,
+            },
+            size,
+            base,
+            disp,
+            src,
+        );
     }
 
     /// `lock add dword ptr [rsp], 0` — full x86-64 Store-Load memory barrier
@@ -436,8 +452,22 @@ impl Asm {
         self.buf.extend_from_slice(&[0xf0, 0x83, 0x04, 0x24, 0x00]);
     }
 
+    fn emit_rel8(&mut self, label: Label) {
+        let target = self.labels[label.0 as usize];
+        if target != UNBOUND {
+            let disp = (target as isize) - ((self.buf.len() + 1) as isize);
+            let rel8 = i8::try_from(disp).expect("T1 short branch out of rel8 range");
+            self.u8(rel8 as u8);
+        } else {
+            let pos = self.buf.len() as u32;
+            self.u8(0);
+            self.short_fixups.push((pos, label));
+        }
+    }
+
     pub fn jmp(&mut self, label: Label) {
-        if let Some(target) = self.labels[label.0] {
+        let target = self.labels[label.0 as usize];
+        if target != UNBOUND {
             let disp = (target as isize) - ((self.buf.len() + 2) as isize);
             if let Ok(rel8) = i8::try_from(disp) {
                 self.u8(0xeb);
@@ -446,13 +476,14 @@ impl Asm {
             }
         }
         self.u8(0xe9);
-        let pos = self.buf.len();
+        let pos = self.buf.len() as u32;
         self.i32(0);
         self.fixups.push((pos, label));
     }
 
     pub fn jcc(&mut self, cc: Cc, label: Label) {
-        if let Some(target) = self.labels[label.0] {
+        let target = self.labels[label.0 as usize];
+        if target != UNBOUND {
             let disp = (target as isize) - ((self.buf.len() + 2) as isize);
             if let Ok(rel8) = i8::try_from(disp) {
                 self.u8(0x70 | (cc as u8));
@@ -462,7 +493,7 @@ impl Asm {
         }
         self.u8(0x0f);
         self.u8(0x80 | (cc as u8));
-        let pos = self.buf.len();
+        let pos = self.buf.len() as u32;
         self.i32(0);
         self.fixups.push((pos, label));
     }
@@ -470,63 +501,48 @@ impl Asm {
     /// 2-byte short unconditional jump (`eb rel8`) for provably near targets.
     pub fn jmp_short(&mut self, label: Label) {
         self.u8(0xeb);
-        if let Some(target) = self.labels[label.0] {
-            let disp = (target as isize) - ((self.buf.len() + 1) as isize);
-            let rel8 = i8::try_from(disp).expect("T1 short jmp out of rel8 range");
-            self.u8(rel8 as u8);
-        } else {
-            let pos = self.buf.len();
-            self.u8(0);
-            self.short_fixups.push((pos, label));
-        }
+        self.emit_rel8(label);
     }
 
     /// 2-byte short conditional jump (`7x rel8`) for provably near targets.
     pub fn jcc_short(&mut self, cc: Cc, label: Label) {
         self.u8(0x70 | (cc as u8));
-        if let Some(target) = self.labels[label.0] {
-            let disp = (target as isize) - ((self.buf.len() + 1) as isize);
-            let rel8 = i8::try_from(disp).expect("T1 short jcc out of rel8 range");
-            self.u8(rel8 as u8);
-        } else {
-            let pos = self.buf.len();
-            self.u8(0);
-            self.short_fixups.push((pos, label));
-        }
+        self.emit_rel8(label);
+    }
+
+    fn tramp_rel32(&mut self, op: u8, tramp_off: u16) {
+        self.u8(op);
+        let pos = self.buf.len() as u32;
+        self.i32(0);
+        self.tramp_relocs.push((pos, tramp_off));
     }
 
     /// 5-byte direct PC-relative `call rel32` to offset `tramp_off` in the
     /// shared trampoline page at the base of `WxArena`, patched at publish time.
     pub fn call_tramp(&mut self, tramp_off: u16) {
-        self.u8(0xe8);
-        let pos = self.buf.len();
-        self.i32(0);
-        self.tramp_relocs.push((pos, tramp_off));
+        self.tramp_rel32(0xe8, tramp_off);
     }
 
     /// 5-byte direct PC-relative `jmp rel32` to offset `tramp_off` in the
     /// shared trampoline page at the base of `WxArena`, patched at publish time.
     pub fn jmp_tramp(&mut self, tramp_off: u16) {
-        self.u8(0xe9);
-        let pos = self.buf.len();
-        self.i32(0);
-        self.tramp_relocs.push((pos, tramp_off));
+        self.tramp_rel32(0xe9, tramp_off);
+    }
+
+    fn ff_reg(&mut self, ext: u8, target: Reg) {
+        if target.hi() != 0 {
+            self.u8(0x41);
+        }
+        self.u8(0xff);
+        self.modrm_rr(ext, target);
     }
 
     pub fn jmp_reg(&mut self, target: Reg) {
-        if target.hi() != 0 {
-            self.u8(0x41);
-        }
-        self.u8(0xff);
-        self.modrm_rr(4, target);
+        self.ff_reg(4, target);
     }
 
     pub fn call_reg(&mut self, target: Reg) {
-        if target.hi() != 0 {
-            self.u8(0x41);
-        }
-        self.u8(0xff);
-        self.modrm_rr(2, target);
+        self.ff_reg(2, target);
     }
 
     // --- Moves, loads, stores, LEA ---
@@ -550,11 +566,11 @@ impl Asm {
             }
             self.u8(0xb8 | dst.lo());
             self.u32(imm as u32);
-        } else if (imm as i64) >= i32::MIN as i64 && (imm as i64) <= i32::MAX as i64 {
+        } else if let Ok(imm32) = i32::try_from(imm as i64) {
             self.rex_ext(true, dst);
             self.u8(0xc7);
             self.modrm_rr(0, dst);
-            self.i32(imm as i32);
+            self.i32(imm32);
         } else {
             self.rex_ext(true, dst);
             self.u8(0xb8 | dst.lo());
@@ -576,9 +592,7 @@ impl Asm {
     }
 
     pub fn mov_rm(&mut self, wide: bool, dst: Reg, base: Reg, disp: i32) {
-        self.rex_rr(wide, dst, base);
-        self.u8(0x8b);
-        self.modrm_mem(dst.code(), base, disp);
+        self.alu_rm(wide, 0x8b, dst, base, disp);
     }
 
     pub fn mov_rm_sib(
@@ -596,9 +610,7 @@ impl Asm {
     }
 
     pub fn and_rm(&mut self, wide: bool, dst: Reg, base: Reg, disp: i32) {
-        self.rex_rr(wide, dst, base);
-        self.u8(0x23);
-        self.modrm_mem(dst.code(), base, disp);
+        self.alu_rm(wide, 0x23, dst, base, disp);
     }
 
     pub fn and_rm_sib(
@@ -635,32 +647,23 @@ impl Asm {
         self.modrm_mem(src.code(), base, disp);
     }
 
-    /// `movdqu [base + disp], xmm` (`xmm` in `0..16`).
-    pub fn movdqu_mr(&mut self, base: Reg, disp: i32, xmm: u8) {
+    fn movdqu_mem(&mut self, op: u8, xmm: u8, base: Reg, disp: i32) {
         debug_assert!(xmm < 16);
         self.u8(0xf3);
-        let rex_r = u8::from(xmm >= 8);
-        let rex_b = base.hi();
-        if rex_r != 0 || rex_b != 0 {
-            self.u8(0x40 | (rex_r << 2) | rex_b);
-        }
+        self.rex(false, u8::from(xmm >= 8), 0, base.hi(), false);
         self.u8(0x0f);
-        self.u8(0x7f);
+        self.u8(op);
         self.modrm_mem(xmm & 7, base, disp);
+    }
+
+    /// `movdqu [base + disp], xmm` (`xmm` in `0..16`).
+    pub fn movdqu_mr(&mut self, base: Reg, disp: i32, xmm: u8) {
+        self.movdqu_mem(0x7f, xmm, base, disp);
     }
 
     /// `movdqu xmm, [base + disp]` (`xmm` in `0..16`).
     pub fn movdqu_rm(&mut self, xmm: u8, base: Reg, disp: i32) {
-        debug_assert!(xmm < 16);
-        self.u8(0xf3);
-        let rex_r = u8::from(xmm >= 8);
-        let rex_b = base.hi();
-        if rex_r != 0 || rex_b != 0 {
-            self.u8(0x40 | (rex_r << 2) | rex_b);
-        }
-        self.u8(0x0f);
-        self.u8(0x6f);
-        self.modrm_mem(xmm & 7, base, disp);
+        self.movdqu_mem(0x6f, xmm, base, disp);
     }
 
     pub fn movzx_rm8(&mut self, dst: Reg, base: Reg, disp: i32) {
@@ -848,23 +851,23 @@ impl Asm {
         self.alu_rr(wide, 0x85, a, b);
     }
 
-    pub fn test_ri(&mut self, wide: bool, a: Reg, imm: i32) {
-        self.rex_ext(wide, a);
+    fn grp3_r(&mut self, wide: bool, ext: u8, r: Reg) {
+        self.rex_ext(wide, r);
         self.u8(0xf7);
-        self.modrm_rr(0, a);
+        self.modrm_rr(ext, r);
+    }
+
+    pub fn test_ri(&mut self, wide: bool, a: Reg, imm: i32) {
+        self.grp3_r(wide, 0, a);
         self.i32(imm);
     }
 
     pub fn neg(&mut self, wide: bool, dst: Reg) {
-        self.rex_ext(wide, dst);
-        self.u8(0xf7);
-        self.modrm_rr(3, dst);
+        self.grp3_r(wide, 3, dst);
     }
 
     pub fn not(&mut self, wide: bool, dst: Reg) {
-        self.rex_ext(wide, dst);
-        self.u8(0xf7);
-        self.modrm_rr(2, dst);
+        self.grp3_r(wide, 2, dst);
     }
 
     pub fn imul_rr(&mut self, wide: bool, dst: Reg, src: Reg) {
@@ -876,30 +879,22 @@ impl Asm {
 
     /// Unsigned widening multiply: `rdx:rax = rax * src`.
     pub fn mul_r(&mut self, wide: bool, src: Reg) {
-        self.rex_ext(wide, src);
-        self.u8(0xf7);
-        self.modrm_rr(4, src);
+        self.grp3_r(wide, 4, src);
     }
 
     /// Signed widening multiply: `rdx:rax = rax * src`.
     pub fn imul_r(&mut self, wide: bool, src: Reg) {
-        self.rex_ext(wide, src);
-        self.u8(0xf7);
-        self.modrm_rr(5, src);
+        self.grp3_r(wide, 5, src);
     }
 
     /// Unsigned divide: `rax = rdx:rax / src`, `rdx = remainder`.
     pub fn div_r(&mut self, wide: bool, src: Reg) {
-        self.rex_ext(wide, src);
-        self.u8(0xf7);
-        self.modrm_rr(6, src);
+        self.grp3_r(wide, 6, src);
     }
 
     /// Signed divide: `rax = rdx:rax / src`, `rdx = remainder`.
     pub fn idiv_r(&mut self, wide: bool, src: Reg) {
-        self.rex_ext(wide, src);
-        self.u8(0xf7);
-        self.modrm_rr(7, src);
+        self.grp3_r(wide, 7, src);
     }
 
     pub fn cdq(&mut self) {
@@ -1052,39 +1047,41 @@ impl Asm {
     /// Canonical x86-64 8-byte NOP (`nop dword ptr [rax + rax*1 + 0]`), used as
     /// the initial unpatched bytes of an 8-byte-aligned direct-link jump slot.
     pub fn nop8(&mut self) {
-        self.buf
-            .extend_from_slice(&[0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        self.buf.extend_from_slice(&super::PATCH_NOP8);
     }
 
-    /// Pads with single-byte `nop` until the buffer length is a multiple of `align`.
+    /// Pads with canonical multi-byte NOPs until the buffer length is a multiple of `align`.
     pub fn align(&mut self, align: usize) {
         debug_assert!(align.is_power_of_two());
-        while self.buf.len() & (align - 1) != 0 {
-            self.u8(0x90);
+        let mut rem = (align - (self.buf.len() & (align - 1))) & (align - 1);
+        while rem > 0 {
+            let chunk = rem.min(MULTI_NOP.len());
+            self.buf.extend_from_slice(MULTI_NOP[chunk - 1]);
+            rem -= chunk;
         }
     }
 
     /// Appends a raw 32-bit little-endian data word (e.g. a patchable RSB offset).
     pub fn emit_u32(&mut self, value: u32) {
-        self.buf.extend_from_slice(&value.to_le_bytes());
+        self.u32(value);
+    }
+
+    fn rip_rel(&mut self, wide: bool, op: u8, dst: Reg, label: Label) {
+        self.rex(wide, dst.hi(), 0, 0, false);
+        self.u8(op);
+        self.u8((dst.lo() << 3) | 5);
+        self.fixups.push((self.buf.len() as u32, label));
+        self.i32(0);
     }
 
     /// `lea dst, [rip + rel32]` targeting `label`.
     pub fn lea_rip(&mut self, dst: Reg, label: Label) {
-        self.rex(true, dst.hi(), 0, 0, false);
-        self.u8(0x8d);
-        self.u8((dst.lo() << 3) | 5);
-        self.fixups.push((self.buf.len(), label));
-        self.i32(0);
+        self.rip_rel(true, 0x8d, dst, label);
     }
 
     /// `mov dst32, dword ptr [rip + rel32]` (zero-extended to 64 bits) targeting `label`.
     pub fn mov_rm_rip32(&mut self, dst: Reg, label: Label) {
-        self.rex(false, dst.hi(), 0, 0, false);
-        self.u8(0x8b);
-        self.u8((dst.lo() << 3) | 5);
-        self.fixups.push((self.buf.len(), label));
-        self.i32(0);
+        self.rip_rel(false, 0x8b, dst, label);
     }
 }
 
@@ -1110,6 +1107,7 @@ mod tests {
         a.bind(data);
         a.emit_u32(u32::MAX);
         let code = a.finish();
+        assert_eq!(&code[1..8], MULTI_NOP[6]);
         assert_eq!(
             &code[8..16],
             &[0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00]

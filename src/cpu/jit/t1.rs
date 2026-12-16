@@ -491,7 +491,7 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
         lse_cas_miss_off,
         lse_rmw_miss_off,
     };
-    (a.finish().to_vec(), offsets)
+    (a.into_bytes(), offsets)
 }
 
 fn emit_save_cache_regs(a: &mut Asm, frame: i32) {
@@ -1664,7 +1664,7 @@ impl T1Compiler {
         flags: u8,
         tramp: T1Trampolines,
         promote_slot: Option<usize>,
-    ) -> Option<(&[u8], &[(usize, u16)], bool)> {
+    ) -> Option<(&[u8], &[(u32, u16)], bool)> {
         let region = discover_t1_region(insns, start_idx, flags, self.shadow)?;
 
         self.asm.clear();
