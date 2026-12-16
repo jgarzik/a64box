@@ -1,0 +1,49 @@
+name: Bug report
+description: Report an emulation bug, crash, panic, or compatibility issue
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue. For suspected security vulnerabilities, please use [GitHub Security Advisories](https://github.com/jgarzik/a64box/security/advisories/new) instead.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug, unexpected guest behavior, or emulator exit.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Command line and reproduction steps
+      description: Exact `a64box` invocation, guest image/kernel/firmware, and steps to reproduce.
+      placeholder: |
+        a64box -kernel Image -initrd initrd -cpu neoverse-n1 -smp 4 -m 2048 -append "console=ttyAMA0"
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Logs / error output
+      description: Include any panic message, unimplemented instruction encoding + PC, or serial console tail.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: a64box version or commit
+      description: Output of `a64box --version` or `git rev-parse --short HEAD`.
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host environment
+      description: Host CPU model, Linux kernel (`uname -r`), distro, and whether `-accel kvm` was used.
+    validations:
+      required: true
+  - type: textarea
+    id: qemu
+    attributes:
+      label: Behavior on QEMU (if tested)
+      description: Does the same guest/command work under `qemu-system-aarch64 -machine virt-8.2 -cpu cortex-a57` (or `neoverse-n1`)?

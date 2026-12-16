@@ -121,8 +121,9 @@ contain. Until a security review exists:
 - Do not boot kernels or initramfs images from untrusted sources on hosts
   that hold secrets.
 
-[DESIGN.md](../DESIGN.md) states the security model a64box is built toward.
-Security fixes target the latest `0.8.x` release; report suspected
+[DESIGN.md](../DESIGN.md) states the security model a64box is built toward,
+and [SECURITY.md](../SECURITY.md) carries the full vulnerability reporting
+policy. Security fixes target the latest `0.8.x` release; report suspected
 vulnerabilities privately via GitHub Security Advisories rather than opening a
 public issue.
 
