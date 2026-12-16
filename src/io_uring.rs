@@ -1289,6 +1289,7 @@ impl IoRing {
 
     /// Waits via `IORING_OP_POLL_ADD` + `IORING_OP_TIMEOUT` until any fd in `fds`
     /// has a matching event or `timeout` expires. Returns revents for each fd.
+    #[cfg(test)]
     pub fn wait_ready(&mut self, fds: &[(RawFd, i16)], timeout: Duration) -> io::Result<Vec<i16>> {
         let mut revents = vec![0i16; fds.len()];
         self.wait_ready_into(fds, &mut revents, timeout)?;
@@ -1331,7 +1332,46 @@ impl IoRing {
         // and `write = true` only reads from `ptr`.
         unsafe { self.rw_batch(fd, &segs, true) }
     }
+}
 
+/// Opens a non-blocking IPv4 TCP socket via libc so unreachable destinations
+/// never stall caller threads. Returns `(stream, true)` if connected
+/// immediately or `(stream, false)` on `EINPROGRESS`.
+pub fn connect_tcp_v4_nonblock(ip: Ipv4Addr, port: u16) -> io::Result<(std::net::TcpStream, bool)> {
+    // SAFETY: standard Linux `socket(2)` with valid domain/type/protocol constants.
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_INET,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            libc::IPPROTO_TCP,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` is a newly created socket owned by us (auto-closed on error).
+    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let sa = addr_to_sockaddr_v4(SocketAddrV4::new(ip, port));
+    // SAFETY: `owned` is a valid open socket and `sa` is an initialized `sockaddr_in`.
+    let ret = unsafe {
+        libc::connect(
+            owned.as_raw_fd(),
+            (&sa as *const libc::sockaddr_in).cast(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    if ret == 0 {
+        return Ok((std::net::TcpStream::from(owned), true));
+    }
+    let err = Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EINPROGRESS) {
+        Ok((std::net::TcpStream::from(owned), false))
+    } else {
+        Err(err)
+    }
+}
+
+impl IoRing {
     pub fn read_exact_at(&mut self, fd: RawFd, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         if buf.is_empty() {
             return Ok(());

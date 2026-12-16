@@ -63,7 +63,10 @@ impl NetBackend {
 
     /// Polls host sockets/TAP and pops up to `limit` incoming frames into `out`.
     fn poll_rx_batch(&mut self, limit: usize, out: &mut Vec<RxFrame>, tap_scratch: &mut [u8]) {
-        out.clear();
+        match self {
+            Self::User(u) => u.recycle_rx_frames(out.drain(..)),
+            Self::Tap(_) => out.clear(),
+        }
         if limit == 0 {
             return;
         }
