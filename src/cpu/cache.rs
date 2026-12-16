@@ -72,27 +72,42 @@ fn set_index(pfn: usize) -> usize {
 }
 
 impl DecodeCache {
-    /// Looks up a valid decoded page in the cache, returning `(ptr, code_epoch, page_epoch)`
-    /// if `pfn` is still marked as a tracked code page at the current epochs.
     #[inline]
-    pub fn lookup(&mut self, ram: &Ram, pfn: usize) -> Option<(*const Insn, u64, u64)> {
+    fn lookup_slot(
+        &mut self,
+        ram: &Ram,
+        pfn: usize,
+    ) -> Option<(&Arc<[Insn; INSNS_PER_PAGE]>, u64, u64, u64)> {
         let idx = set_index(pfn);
         let cur_code = ram.code_epoch();
         let cur_page = ram.page_epoch(pfn);
         let cur_ic = ram.ic_all_epoch();
         let set = &mut self.sets[idx];
         for way in 0..2 {
-            let slot = &mut set.ways[way];
+            let slot = &set.ways[way];
             if slot.pfn == pfn
                 && slot.page_epoch == cur_page
                 && slot.ic_all_epoch == cur_ic
                 && ram.is_code_page(pfn)
             {
                 set.victim = (way ^ 1) as u8;
-                return Some((slot.insns.as_ref().unwrap().as_ptr(), cur_code, cur_page));
+                return Some((
+                    set.ways[way].insns.as_ref().unwrap(),
+                    cur_code,
+                    cur_page,
+                    cur_ic,
+                ));
             }
         }
         None
+    }
+
+    /// Looks up a valid decoded page in the cache, returning `(ptr, code_epoch, page_epoch)`
+    /// if `pfn` is still marked as a tracked code page at the current epochs.
+    #[inline]
+    pub fn lookup(&mut self, ram: &Ram, pfn: usize) -> Option<(*const Insn, u64, u64)> {
+        let (insns, cur_code, cur_page, _) = self.lookup_slot(ram, pfn)?;
+        Some((insns.as_ptr(), cur_code, cur_page))
     }
 
     /// Like [`Self::lookup`], returning an [`Arc`] clone of the decoded page
@@ -104,28 +119,8 @@ impl DecodeCache {
         ram: &Ram,
         pfn: usize,
     ) -> Option<(Arc<[Insn; INSNS_PER_PAGE]>, u64, u64, u64)> {
-        let idx = set_index(pfn);
-        let cur_code = ram.code_epoch();
-        let cur_page = ram.page_epoch(pfn);
-        let cur_ic = ram.ic_all_epoch();
-        let set = &mut self.sets[idx];
-        for way in 0..2 {
-            let slot = &mut set.ways[way];
-            if slot.pfn == pfn
-                && slot.page_epoch == cur_page
-                && slot.ic_all_epoch == cur_ic
-                && ram.is_code_page(pfn)
-            {
-                set.victim = (way ^ 1) as u8;
-                return Some((
-                    Arc::clone(slot.insns.as_ref().unwrap()),
-                    cur_code,
-                    cur_page,
-                    cur_ic,
-                ));
-            }
-        }
-        None
+        let (insns, cur_code, cur_page, cur_ic) = self.lookup_slot(ram, pfn)?;
+        Some((Arc::clone(insns), cur_code, cur_page, cur_ic))
     }
 
     /// Decodes the 4 KiB RAM page at `host_page` into the cache and returns its

@@ -789,8 +789,6 @@ fn system(word: u32) -> Insn {
 fn memory(word: u32) -> Insn {
     let size = bits(word, 30, 2) as u8;
     let vector = bit(word, 26);
-    let (rt, rn, rt2) = (reg(word, 0), reg(word, 5), reg(word, 10));
-    let opc = bits(word, 22, 2);
     match bits(word, 27, 3) {
         // Advanced SIMD structure loads and stores.
         0b001 if vector => {
@@ -800,228 +798,238 @@ fn memory(word: u32) -> Insn {
                 Insn::Simd(word)
             }
         }
-        0b001 if !bit(word, 24) => {
-            let (load, pair) = (bit(word, 22), bit(word, 21));
-            let rs = reg(word, 16);
-            match (bit(word, 23), pair, bit(word, 15)) {
-                (false, _, _) if !pair || size >= 2 => {
-                    if load {
-                        Insn::LoadExclusive {
-                            size,
-                            pair,
-                            exclusive: true,
-                            rt,
-                            rt2,
-                            rn,
-                        }
-                    } else {
-                        Insn::StoreExclusive {
-                            size,
-                            pair,
-                            exclusive: true,
-                            rs,
-                            rt,
-                            rt2,
-                            rn,
-                        }
-                    }
-                }
-                // ARMv8.1 LSE CASP: size in {0 (32-bit pair), 1 (64-bit pair)},
-                // Rt2 == 31, and both Rs and Rt must be even registers.
-                (false, true, _) if size < 2 && rt2 == 31 && rs & 1 == 0 && rt & 1 == 0 => {
-                    Insn::Cas {
-                        size: size + 2,
-                        pair: true,
-                        rs,
-                        rt,
-                        rn,
-                    }
-                }
-                // ARMv8.1 LSE CAS / CASB / CASH: bit 23 = 1, bit 21 = 1, Rt2 == 31.
-                (true, true, _) if rt2 == 31 => Insn::Cas {
+        0b001 if !bit(word, 24) => memory_exclusive_or_cas(word, size),
+        0b011 if !bit(word, 24) => memory_literal(word, size, vector),
+        0b101 if !bit(word, 25) => memory_pair(word, size, vector),
+        0b111 if !bit(word, 25) => memory_single_or_atomic(word, size, vector),
+        _ => Insn::Undefined,
+    }
+}
+
+fn memory_exclusive_or_cas(word: u32, size: u8) -> Insn {
+    let (rt, rn, rt2) = (reg(word, 0), reg(word, 5), reg(word, 10));
+    let (load, pair) = (bit(word, 22), bit(word, 21));
+    let rs = reg(word, 16);
+    match (bit(word, 23), pair, bit(word, 15)) {
+        (false, _, _) if !pair || size >= 2 => {
+            if load {
+                Insn::LoadExclusive {
                     size,
-                    pair: false,
+                    pair,
+                    exclusive: true,
+                    rt,
+                    rt2,
+                    rn,
+                }
+            } else {
+                Insn::StoreExclusive {
+                    size,
+                    pair,
+                    exclusive: true,
                     rs,
                     rt,
+                    rt2,
                     rn,
-                },
-                // Ordered accesses: Rs and Rt2 must be all ones.
-                (true, false, true) if rs == 31 && rt2 == 31 => {
-                    if load {
-                        Insn::LoadExclusive {
-                            size,
-                            pair,
-                            exclusive: false,
-                            rt,
-                            rt2,
-                            rn,
-                        }
-                    } else {
-                        Insn::StoreExclusive {
-                            size,
-                            pair,
-                            exclusive: false,
-                            rs,
-                            rt,
-                            rt2,
-                            rn,
-                        }
-                    }
                 }
-                _ => Insn::Undefined,
             }
         }
-        0b011 if !bit(word, 24) => {
-            let address = Address::Literal {
-                offset: signed(word, 5, 19) << 2,
-            };
-            let (size, data) = match (vector, size) {
-                (false, 0) => (2, Data::Zero),
-                (false, 1) => (3, Data::Zero),
-                (false, 2) => (2, Data::Sign64),
-                (false, _) => return Insn::Prefetch,
-                (true, 3) => return Insn::Undefined,
-                (true, s) => (s + 2, Data::Vector),
-            };
-            Insn::Load {
-                size,
-                data,
-                rt,
-                rn: 0,
-                address,
-                unprivileged: false,
-            }
-        }
-        0b101 if !bit(word, 25) => {
-            let load = bit(word, 22);
-            let index = match bits(word, 23, 2) {
-                0 | 2 => Index::Offset,
-                1 => Index::Post,
-                _ => Index::Pre,
-            };
-            let (scale, data) = match (vector, size) {
-                (false, 0) => (2, Data::Zero),
-                (false, 1) if load && bits(word, 23, 2) != 0 => (2, Data::Sign64),
-                (false, 2) => (3, Data::Zero),
-                (true, s) if s < 3 => (s + 2, Data::Vector),
-                _ => return Insn::Undefined,
-            };
-            let offset = signed(word, 15, 7) << scale;
+        // ARMv8.1 LSE CASP: size in {0 (32-bit pair), 1 (64-bit pair)},
+        // Rt2 == 31, and both Rs and Rt must be even registers.
+        (false, true, _) if size < 2 && rt2 == 31 && rs & 1 == 0 && rt & 1 == 0 => Insn::Cas {
+            size: size + 2,
+            pair: true,
+            rs,
+            rt,
+            rn,
+        },
+        // ARMv8.1 LSE CAS / CASB / CASH: bit 23 = 1, bit 21 = 1, Rt2 == 31.
+        (true, true, _) if rt2 == 31 => Insn::Cas {
+            size,
+            pair: false,
+            rs,
+            rt,
+            rn,
+        },
+        // Ordered accesses: Rs and Rt2 must be all ones.
+        (true, false, true) if rs == 31 && rt2 == 31 => {
             if load {
-                Insn::LoadPair {
-                    size: scale,
-                    data,
+                Insn::LoadExclusive {
+                    size,
+                    pair,
+                    exclusive: false,
                     rt,
                     rt2,
                     rn,
-                    offset,
-                    index,
                 }
             } else {
-                Insn::StorePair {
-                    size: scale,
-                    vector,
+                Insn::StoreExclusive {
+                    size,
+                    pair,
+                    exclusive: false,
+                    rs,
                     rt,
                     rt2,
                     rn,
-                    offset,
-                    index,
-                }
-            }
-        }
-        0b111 if !bit(word, 25) => {
-            let mut unprivileged = false;
-            let scaled = bit(word, 24);
-            // ARMv8.1 LSE atomic memory operations (LD<op>/ST<op>/SWP):
-            // size 111 0 00 A R 1 Rs o3 opc 00 Rn Rt.
-            if !vector && !scaled && bit(word, 21) && bits(word, 10, 2) == 0 {
-                let op = match bits(word, 12, 4) {
-                    0 => AtomicOp::Add,
-                    1 => AtomicOp::Clr,
-                    2 => AtomicOp::Eor,
-                    3 => AtomicOp::Set,
-                    4 => AtomicOp::Smax,
-                    5 => AtomicOp::Smin,
-                    6 => AtomicOp::Umax,
-                    7 => AtomicOp::Umin,
-                    8 => AtomicOp::Swp,
-                    _ => return Insn::Undefined,
-                };
-                return Insn::Atomic {
-                    size,
-                    op,
-                    rs: reg(word, 16),
-                    rt,
-                    rn,
-                };
-            }
-            let (size, load, data) = match (vector, opc) {
-                (false, 0) => (size, false, Data::Zero),
-                (false, 1) => (size, true, Data::Zero),
-                (false, 2) if size == 3 => (size, true, Data::Zero),
-                (false, 2) => (size, true, Data::Sign64),
-                (false, _) if size < 2 => (size, true, Data::Sign32),
-                (true, 0) => (size, false, Data::Vector),
-                (true, 1) => (size, true, Data::Vector),
-                (true, 2) if size == 0 => (4, false, Data::Vector),
-                (true, 3) if size == 0 => (4, true, Data::Vector),
-                _ => return Insn::Undefined,
-            };
-            let prefetch = !vector && size == 3 && opc == 2;
-            let address = if scaled {
-                Address::Immediate {
-                    offset: (bits(word, 10, 12) as i32) << size,
-                    index: Index::Offset,
-                }
-            } else if !bit(word, 21) {
-                let index = match bits(word, 10, 2) {
-                    0 => Index::Offset,
-                    1 => Index::Post,
-                    2 => {
-                        unprivileged = true;
-                        Index::Offset
-                    }
-                    _ => Index::Pre,
-                };
-                if prefetch && index != Index::Offset || unprivileged && (vector || prefetch) {
-                    return Insn::Undefined;
-                }
-                Address::Immediate {
-                    offset: signed(word, 12, 9),
-                    index,
-                }
-            } else if bits(word, 10, 2) == 2 && bit(word, 14) {
-                Address::Register {
-                    rm: reg(word, 16),
-                    option: bits(word, 13, 3) as u8,
-                    shift: if bit(word, 12) { size } else { 0 },
-                }
-            } else {
-                return Insn::Undefined;
-            };
-            if prefetch {
-                Insn::Prefetch
-            } else if load {
-                Insn::Load {
-                    size,
-                    data,
-                    rt,
-                    rn,
-                    address,
-                    unprivileged,
-                }
-            } else {
-                Insn::Store {
-                    size,
-                    vector,
-                    rt,
-                    rn,
-                    address,
-                    unprivileged,
                 }
             }
         }
         _ => Insn::Undefined,
+    }
+}
+
+fn memory_literal(word: u32, size: u8, vector: bool) -> Insn {
+    let address = Address::Literal {
+        offset: signed(word, 5, 19) << 2,
+    };
+    let (size, data) = match (vector, size) {
+        (false, 0) => (2, Data::Zero),
+        (false, 1) => (3, Data::Zero),
+        (false, 2) => (2, Data::Sign64),
+        (false, _) => return Insn::Prefetch,
+        (true, 3) => return Insn::Undefined,
+        (true, s) => (s + 2, Data::Vector),
+    };
+    Insn::Load {
+        size,
+        data,
+        rt: reg(word, 0),
+        rn: 0,
+        address,
+        unprivileged: false,
+    }
+}
+
+fn memory_pair(word: u32, size: u8, vector: bool) -> Insn {
+    let (rt, rn, rt2) = (reg(word, 0), reg(word, 5), reg(word, 10));
+    let load = bit(word, 22);
+    let index = match bits(word, 23, 2) {
+        0 | 2 => Index::Offset,
+        1 => Index::Post,
+        _ => Index::Pre,
+    };
+    let (scale, data) = match (vector, size) {
+        (false, 0) => (2, Data::Zero),
+        (false, 1) if load && bits(word, 23, 2) != 0 => (2, Data::Sign64),
+        (false, 2) => (3, Data::Zero),
+        (true, s) if s < 3 => (s + 2, Data::Vector),
+        _ => return Insn::Undefined,
+    };
+    let offset = signed(word, 15, 7) << scale;
+    if load {
+        Insn::LoadPair {
+            size: scale,
+            data,
+            rt,
+            rt2,
+            rn,
+            offset,
+            index,
+        }
+    } else {
+        Insn::StorePair {
+            size: scale,
+            vector,
+            rt,
+            rt2,
+            rn,
+            offset,
+            index,
+        }
+    }
+}
+
+fn memory_single_or_atomic(word: u32, size: u8, vector: bool) -> Insn {
+    let (rt, rn) = (reg(word, 0), reg(word, 5));
+    let opc = bits(word, 22, 2);
+    let mut unprivileged = false;
+    let scaled = bit(word, 24);
+    // ARMv8.1 LSE atomic memory operations (LD<op>/ST<op>/SWP):
+    // size 111 0 00 A R 1 Rs o3 opc 00 Rn Rt.
+    if !vector && !scaled && bit(word, 21) && bits(word, 10, 2) == 0 {
+        let op = match bits(word, 12, 4) {
+            0 => AtomicOp::Add,
+            1 => AtomicOp::Clr,
+            2 => AtomicOp::Eor,
+            3 => AtomicOp::Set,
+            4 => AtomicOp::Smax,
+            5 => AtomicOp::Smin,
+            6 => AtomicOp::Umax,
+            7 => AtomicOp::Umin,
+            8 => AtomicOp::Swp,
+            _ => return Insn::Undefined,
+        };
+        return Insn::Atomic {
+            size,
+            op,
+            rs: reg(word, 16),
+            rt,
+            rn,
+        };
+    }
+    let (size, load, data) = match (vector, opc) {
+        (false, 0) => (size, false, Data::Zero),
+        (false, 1) => (size, true, Data::Zero),
+        (false, 2) if size == 3 => (size, true, Data::Zero),
+        (false, 2) => (size, true, Data::Sign64),
+        (false, _) if size < 2 => (size, true, Data::Sign32),
+        (true, 0) => (size, false, Data::Vector),
+        (true, 1) => (size, true, Data::Vector),
+        (true, 2) if size == 0 => (4, false, Data::Vector),
+        (true, 3) if size == 0 => (4, true, Data::Vector),
+        _ => return Insn::Undefined,
+    };
+    let prefetch = !vector && size == 3 && opc == 2;
+    let address = if scaled {
+        Address::Immediate {
+            offset: (bits(word, 10, 12) as i32) << size,
+            index: Index::Offset,
+        }
+    } else if !bit(word, 21) {
+        let index = match bits(word, 10, 2) {
+            0 => Index::Offset,
+            1 => Index::Post,
+            2 => {
+                unprivileged = true;
+                Index::Offset
+            }
+            _ => Index::Pre,
+        };
+        if prefetch && index != Index::Offset || unprivileged && (vector || prefetch) {
+            return Insn::Undefined;
+        }
+        Address::Immediate {
+            offset: signed(word, 12, 9),
+            index,
+        }
+    } else if bits(word, 10, 2) == 2 && bit(word, 14) {
+        Address::Register {
+            rm: reg(word, 16),
+            option: bits(word, 13, 3) as u8,
+            shift: if bit(word, 12) { size } else { 0 },
+        }
+    } else {
+        return Insn::Undefined;
+    };
+    if prefetch {
+        Insn::Prefetch
+    } else if load {
+        Insn::Load {
+            size,
+            data,
+            rt,
+            rn,
+            address,
+            unprivileged,
+        }
+    } else {
+        Insn::Store {
+            size,
+            vector,
+            rt,
+            rn,
+            address,
+            unprivileged,
+        }
     }
 }
 
@@ -1176,38 +1184,15 @@ fn decode_crypto(word: u32) -> Option<Insn> {
     let rd = reg(word, 0);
     let rn = reg(word, 5);
     let rm = reg(word, 16);
-    // Cryptographic AES (`0100_1110_0010_1000_0_op[2:0]_10_Rn_Rd`).
-    if word & 0xffff_fc00 == 0x4e28_4800 {
-        return Some(Insn::Crypto {
-            op: CryptoOp::Aese,
-            rd,
-            rn,
-            rm: 0,
-        });
-    }
-    if word & 0xffff_fc00 == 0x4e28_5800 {
-        return Some(Insn::Crypto {
-            op: CryptoOp::Aesd,
-            rd,
-            rn,
-            rm: 0,
-        });
-    }
-    if word & 0xffff_fc00 == 0x4e28_6800 {
-        return Some(Insn::Crypto {
-            op: CryptoOp::Aesmc,
-            rd,
-            rn,
-            rm: 0,
-        });
-    }
-    if word & 0xffff_fc00 == 0x4e28_7800 {
-        return Some(Insn::Crypto {
-            op: CryptoOp::Aesimc,
-            rd,
-            rn,
-            rm: 0,
-        });
+    // Cryptographic AES (`0100_1110_0010_1000_01_op[1:0]_10_Rn_Rd`).
+    if word & 0xffff_cc00 == 0x4e28_4800 {
+        let op = match bits(word, 12, 2) {
+            0 => CryptoOp::Aese,
+            1 => CryptoOp::Aesd,
+            2 => CryptoOp::Aesmc,
+            _ => CryptoOp::Aesimc,
+        };
+        return Some(Insn::Crypto { op, rd, rn, rm: 0 });
     }
     // 64-bit polynomial multiply (`PMULL`/`PMULL2`, `0Q00_1110_111_Rm_1110_00_Rn_Rd`).
     if word & 0xbfe0_fc00 == 0x0ee0_e000 {
@@ -1265,7 +1250,6 @@ fn float(word: u32) -> Insn {
     let ty = bits(word, 22, 2);
     let double = ty == 1;
     let (rd, rn, rm) = (reg(word, 0), reg(word, 5), reg(word, 16));
-    let cond = bits(word, 12, 4) as u8;
     if bit(word, 24) {
         if wide || ty > 1 {
             return Insn::Undefined;
@@ -1280,6 +1264,22 @@ fn float(word: u32) -> Insn {
             ra: reg(word, 10),
         };
     }
+    if !bit(word, 21) || bits(word, 10, 6) == 0 {
+        return float_fixed_or_int(word, wide, ty, double, rd, rn);
+    }
+    if wide {
+        return Insn::Undefined;
+    }
+    if bits(word, 10, 5) == 0b10000 {
+        return float_unary_or_convert(word, ty, double, rd, rn);
+    }
+    if ty > 1 {
+        return Insn::Undefined;
+    }
+    float_compare_or_binary(word, double, rd, rn, rm)
+}
+
+fn float_fixed_or_int(word: u32, wide: bool, ty: u32, double: bool, rd: u8, rn: u8) -> Insn {
     let (rmode, opcode) = (bits(word, 19, 2), bits(word, 16, 3));
     if !bit(word, 21) {
         // Fixed-point conversions.
@@ -1309,94 +1309,90 @@ fn float(word: u32) -> Insn {
             _ => Insn::Undefined,
         };
     }
-    if bits(word, 10, 6) == 0 {
-        // Conversions between floating point and integer.
-        let round = [Round::Nearest, Round::Plus, Round::Minus, Round::Zero][rmode as usize];
-        return match (opcode, rmode, ty) {
-            (0 | 1, _, 0 | 1) => Insn::FpToInt {
-                wide,
-                double,
-                signed: opcode == 0,
-                round,
-                fbits: 0,
-                rd,
-                rn,
-            },
-            (2 | 3, 0, 0 | 1) => Insn::IntToFp {
-                wide,
-                double,
-                signed: opcode == 2,
-                fbits: 0,
-                rd,
-                rn,
-            },
-            (4 | 5, 0, 0 | 1) => Insn::FpToInt {
-                wide,
-                double,
-                signed: opcode == 4,
-                round: Round::Away,
-                fbits: 0,
-                rd,
-                rn,
-            },
-            (6 | 7, 0, 0) if !wide => Insn::FpMoveGeneral {
-                to_general: opcode == 6,
-                size: 2,
-                high: false,
-                rd,
-                rn,
-            },
-            (6 | 7, 0, 1) if wide => Insn::FpMoveGeneral {
-                to_general: opcode == 6,
-                size: 3,
-                high: false,
-                rd,
-                rn,
-            },
-            (6 | 7, 1, 2) if wide => Insn::FpMoveGeneral {
-                to_general: opcode == 6,
-                size: 3,
-                high: true,
-                rd,
-                rn,
-            },
-            _ => Insn::Undefined,
+    // Conversions between floating point and integer.
+    let round = [Round::Nearest, Round::Plus, Round::Minus, Round::Zero][rmode as usize];
+    match (opcode, rmode, ty) {
+        (0 | 1, _, 0 | 1) => Insn::FpToInt {
+            wide,
+            double,
+            signed: opcode == 0,
+            round,
+            fbits: 0,
+            rd,
+            rn,
+        },
+        (2 | 3, 0, 0 | 1) => Insn::IntToFp {
+            wide,
+            double,
+            signed: opcode == 2,
+            fbits: 0,
+            rd,
+            rn,
+        },
+        (4 | 5, 0, 0 | 1) => Insn::FpToInt {
+            wide,
+            double,
+            signed: opcode == 4,
+            round: Round::Away,
+            fbits: 0,
+            rd,
+            rn,
+        },
+        (6 | 7, 0, 0) if !wide => Insn::FpMoveGeneral {
+            to_general: opcode == 6,
+            size: 2,
+            high: false,
+            rd,
+            rn,
+        },
+        (6 | 7, 0, 1) if wide => Insn::FpMoveGeneral {
+            to_general: opcode == 6,
+            size: 3,
+            high: false,
+            rd,
+            rn,
+        },
+        (6 | 7, 1, 2) if wide => Insn::FpMoveGeneral {
+            to_general: opcode == 6,
+            size: 3,
+            high: true,
+            rd,
+            rn,
+        },
+        _ => Insn::Undefined,
+    }
+}
+
+fn float_unary_or_convert(word: u32, ty: u32, double: bool, rd: u8, rn: u8) -> Insn {
+    let opcode = bits(word, 15, 6);
+    if let 4..=7 = opcode {
+        let to = [2, 3, 0, 1][(opcode & 3) as usize];
+        let from = [2, 3, 0, 1][ty as usize];
+        return if to == 0 || from == 0 || to == from {
+            Insn::Undefined
+        } else {
+            Insn::FpConvert { from, to, rd, rn }
         };
     }
-    if wide {
-        return Insn::Undefined;
-    }
-    if bits(word, 10, 5) == 0b10000 {
-        let opcode = bits(word, 15, 6);
-        if let 4..=7 = opcode {
-            let to = [2, 3, 0, 1][(opcode & 3) as usize];
-            let from = [2, 3, 0, 1][ty as usize];
-            return if to == 0 || from == 0 || to == from {
-                Insn::Undefined
-            } else {
-                Insn::FpConvert { from, to, rd, rn }
-            };
-        }
-        let op = match opcode {
-            _ if ty > 1 => return Insn::Undefined,
-            0 => FpUnary::Mov,
-            1 => FpUnary::Abs,
-            2 => FpUnary::Neg,
-            3 => FpUnary::Sqrt,
-            8 => FpUnary::RoundN,
-            9 => FpUnary::RoundP,
-            10 => FpUnary::RoundM,
-            11 => FpUnary::RoundZ,
-            12 => FpUnary::RoundA,
-            14 => FpUnary::RoundX,
-            15 => FpUnary::RoundI,
-            _ => return Insn::Undefined,
-        };
-        return Insn::FpUnary { double, op, rd, rn };
-    }
-    if ty > 1 {
-        return Insn::Undefined;
-    }
+    let op = match opcode {
+        _ if ty > 1 => return Insn::Undefined,
+        0 => FpUnary::Mov,
+        1 => FpUnary::Abs,
+        2 => FpUnary::Neg,
+        3 => FpUnary::Sqrt,
+        8 => FpUnary::RoundN,
+        9 => FpUnary::RoundP,
+        10 => FpUnary::RoundM,
+        11 => FpUnary::RoundZ,
+        12 => FpUnary::RoundA,
+        14 => FpUnary::RoundX,
+        15 => FpUnary::RoundI,
+        _ => return Insn::Undefined,
+    };
+    Insn::FpUnary { double, op, rd, rn }
+}
+
+fn float_compare_or_binary(word: u32, double: bool, rd: u8, rn: u8, rm: u8) -> Insn {
     if bits(word, 10, 4) == 0b1000 {
         let opcode2 = bits(word, 0, 5);
         if bits(word, 14, 2) != 0 || opcode2 & 7 != 0 {
@@ -1421,6 +1417,7 @@ fn float(word: u32) -> Insn {
             }
         };
     }
+    let cond = bits(word, 12, 4) as u8;
     match bits(word, 10, 2) {
         1 => Insn::FpCondCompare {
             double,

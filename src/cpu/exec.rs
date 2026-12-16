@@ -5,8 +5,10 @@
 //! the base register back last, so a fault leaves the state untouched.
 
 use super::decode::{
-    Address, Binary, Bitfield, Data, Index, Insn, Logic, MoveWide, Multiply, Select, Shift, Unary,
+    Address, AtomicOp, Binary, Bitfield, Data, Index, Insn, Logic, MoveWide, Multiply, Select,
+    Shift, Unary,
 };
+use super::mmu::Access;
 use super::{Cpu, Fault, fp, simd};
 use crate::board::Board;
 use crate::dev::gic::cpu_at;
@@ -232,6 +234,21 @@ pub(super) fn crc(value: u32, data: u64, bytes: u32, castagnoli: bool) -> u32 {
     crc_sw(value, data, bytes, castagnoli)
 }
 
+/// Checks natural alignment for exclusive/atomic memory operations.
+#[inline]
+fn check_aligned(va: u64, bytes: usize, access: Access) -> Result<(), Fault> {
+    if va & (bytes as u64 - 1) != 0 {
+        Err(Fault::Abort {
+            va,
+            code: ALIGNMENT,
+            access,
+            cache: false,
+        })
+    } else {
+        Ok(())
+    }
+}
+
 impl Cpu {
     /// Base address of a memory operand, checking SP alignment.
     #[inline]
@@ -281,6 +298,7 @@ impl Cpu {
     }
 
     /// PSCI over HVC, supporting SMP bring-up, hotplug and system shutdown.
+    #[cold]
     fn firmware_call(&mut self, board: &Board) -> Result<(), Fault> {
         let function = self.x[0] as u32;
         self.x[0] = match function {
@@ -336,7 +354,6 @@ impl Cpu {
     }
 
     /// Executes one decoded instruction.
-    #[inline]
     pub fn execute(&mut self, board: &Board, insn: Insn) -> Result<(), Fault> {
         let pc = self.pc;
         let next = pc.wrapping_add(4);
@@ -783,6 +800,59 @@ impl Cpu {
                     self.set_reg_sp(rn, base);
                 }
             }
+            Insn::LoadPair { .. } | Insn::StorePair { .. } => self.exec_pair(board, insn)?,
+            Insn::LoadExclusive { .. } | Insn::StoreExclusive { .. } => {
+                self.exec_exclusive(board, insn)?
+            }
+            Insn::Cas {
+                size,
+                pair,
+                rs,
+                rt,
+                rn,
+            } => self.exec_cas(board, size, pair, rs, rt, rn)?,
+            Insn::Atomic {
+                size,
+                op,
+                rs,
+                rt,
+                rn,
+            } => self.exec_atomic(board, size, op, rs, rt, rn)?,
+
+            Insn::FpUnary { .. }
+            | Insn::FpBinary { .. }
+            | Insn::FpMulAdd { .. }
+            | Insn::FpCompare { .. }
+            | Insn::FpCondCompare { .. }
+            | Insn::FpCondSelect { .. }
+            | Insn::FpImm { .. }
+            | Insn::FpConvert { .. }
+            | Insn::FpToInt { .. }
+            | Insn::IntToFp { .. }
+            | Insn::FpMoveGeneral { .. } => {
+                self.check_fp()?;
+                self.float(insn);
+            }
+            Insn::Crypto { op, rd, rn, rm } => {
+                if !self.profile.has_crypto() {
+                    return Err(Fault::Undefined);
+                }
+                self.check_fp()?;
+                let d = self.v[rd as usize];
+                let n = self.v[rn as usize];
+                let m = self.v[rm as usize];
+                self.v[rd as usize] = super::crypto::execute(op, d, n, m);
+            }
+            Insn::Simd(word) => simd::execute(self, board, word)?,
+            Insn::Undefined => return Err(Fault::Undefined),
+            Insn::Trap => return self.execute_trapped(board),
+        }
+        self.pc = next;
+        Ok(())
+    }
+
+    fn exec_pair(&mut self, board: &Board, insn: Insn) -> Result<(), Fault> {
+        match insn {
             Insn::LoadPair {
                 size,
                 data,
@@ -797,9 +867,16 @@ impl Cpu {
                 }
                 let (va, writeback) = self.address(rn, Address::Immediate { offset, index })?;
                 let (bytes, user) = (1u64 << size, self.el == 0);
-                self.probe_read_range(board, va, 2 * bytes as usize, user)?;
-                let first = self.load(board, va, bytes as usize, user)?;
-                let second = self.load(board, va.wrapping_add(bytes), bytes as usize, user)?;
+                let (first, second) = if size < 4 {
+                    let both = self.load(board, va, 2 * bytes as usize, user)?;
+                    let mask = (1u128 << (8 * bytes)) - 1;
+                    (both & mask, both >> (8 * bytes))
+                } else {
+                    self.probe_read_range(board, va, 32, user)?;
+                    let first = self.load(board, va, 16, user)?;
+                    let second = self.load(board, va.wrapping_add(16), 16, user)?;
+                    (first, second)
+                };
                 self.write_loaded(rt, first, size, data);
                 self.write_loaded(rt2, second, size, data);
                 if let Some(base) = writeback {
@@ -823,7 +900,6 @@ impl Cpu {
                 };
                 let (va, writeback) = self.address(rn, Address::Immediate { offset, index })?;
                 let (bytes, user) = (1u64 << size, self.el == 0);
-                let second_va = va.wrapping_add(bytes);
                 if size < 4 {
                     let mask = (1u128 << (8 * bytes)) - 1;
                     let both = first & mask | second << (8 * bytes);
@@ -831,12 +907,19 @@ impl Cpu {
                 } else {
                     self.probe_write_range(board, va, 32, user)?;
                     self.store(board, va, 16, first, user)?;
-                    self.store(board, second_va, 16, second, user)?;
+                    self.store(board, va.wrapping_add(16), 16, second, user)?;
                 }
                 if let Some(base) = writeback {
                     self.set_reg_sp(rn, base);
                 }
             }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn exec_exclusive(&mut self, board: &Board, insn: Insn) -> Result<(), Fault> {
+        match insn {
             Insn::LoadExclusive {
                 size,
                 pair,
@@ -847,14 +930,7 @@ impl Cpu {
             } => {
                 let va = self.base(rn)?;
                 let bytes = 1usize << (size + pair as u8);
-                if va % bytes as u64 != 0 {
-                    return Err(Fault::Abort {
-                        va,
-                        code: ALIGNMENT,
-                        access: super::mmu::Access::Read,
-                        cache: false,
-                    });
-                }
+                check_aligned(va, bytes, Access::Read)?;
                 let value = if exclusive {
                     let (value, pa, epoch) =
                         self.atomic_load_exclusive(board, va, bytes, self.el == 0)?;
@@ -896,21 +972,13 @@ impl Cpu {
                             // A store that fails the monitor check touches no memory
                             // and so reports no fault, as on the reference.
                             self.set_reg(rs, 1);
-                            self.pc = next;
                             return Ok(());
                         }
                     }
                 } else {
                     None
                 };
-                if va % bytes as u64 != 0 {
-                    return Err(Fault::Abort {
-                        va,
-                        code: ALIGNMENT,
-                        access: super::mmu::Access::Write,
-                        cache: false,
-                    });
-                }
+                check_aligned(va, bytes, Access::Write)?;
                 let half = 8 << size;
                 let value = if pair {
                     self.reg(rt) as u128 & ((1u128 << half) - 1) | (self.reg(rt2) as u128) << half
@@ -924,102 +992,67 @@ impl Cpu {
                     self.atomic_store_release(board, va, bytes, value, self.el == 0)?;
                 }
             }
-            Insn::Cas {
-                size,
-                pair,
-                rs,
-                rt,
-                rn,
-            } => {
-                if !self.profile.has_lse() {
-                    return Err(Fault::Undefined);
-                }
-                let va = self.base(rn)?;
-                let bytes = 1usize << (size + pair as u8);
-                if va % bytes as u64 != 0 {
-                    return Err(Fault::Abort {
-                        va,
-                        code: ALIGNMENT,
-                        access: super::mmu::Access::Write,
-                        cache: false,
-                    });
-                }
-                if pair {
-                    let half = 8 << size;
-                    let mask = (1u128 << half) - 1;
-                    let expected =
-                        (self.reg(rs) as u128 & mask) | ((self.reg(rs + 1) as u128 & mask) << half);
-                    let new =
-                        (self.reg(rt) as u128 & mask) | ((self.reg(rt + 1) as u128 & mask) << half);
-                    let (_, old) = self.atomic_cas(board, va, bytes, None, expected, new)?;
-                    self.set_reg(rs, (old & mask) as u64);
-                    self.set_reg(rs + 1, (old >> half) as u64);
-                } else {
-                    let mask = if bytes == 8 {
-                        u64::MAX as u128
-                    } else {
-                        (1u128 << (8 * bytes)) - 1
-                    };
-                    let expected = self.reg(rs) as u128 & mask;
-                    let new = self.reg(rt) as u128 & mask;
-                    let (_, old) = self.atomic_cas(board, va, bytes, None, expected, new)?;
-                    self.set_reg(rs, old as u64);
-                }
-            }
-            Insn::Atomic {
-                size,
-                op,
-                rs,
-                rt,
-                rn,
-            } => {
-                if !self.profile.has_lse() {
-                    return Err(Fault::Undefined);
-                }
-                let va = self.base(rn)?;
-                let bytes = 1usize << size;
-                if va % bytes as u64 != 0 {
-                    return Err(Fault::Abort {
-                        va,
-                        code: ALIGNMENT,
-                        access: super::mmu::Access::Write,
-                        cache: false,
-                    });
-                }
-                let operand = self.reg(rs);
-                let old = self.atomic_rmw(board, va, bytes, op, operand)?;
-                self.set_reg(rt, old);
-            }
-
-            Insn::FpUnary { .. }
-            | Insn::FpBinary { .. }
-            | Insn::FpMulAdd { .. }
-            | Insn::FpCompare { .. }
-            | Insn::FpCondCompare { .. }
-            | Insn::FpCondSelect { .. }
-            | Insn::FpImm { .. }
-            | Insn::FpConvert { .. }
-            | Insn::FpToInt { .. }
-            | Insn::IntToFp { .. }
-            | Insn::FpMoveGeneral { .. } => {
-                self.check_fp()?;
-                self.float(insn);
-            }
-            Insn::Crypto { op, rd, rn, rm } => {
-                if !self.profile.has_crypto() {
-                    return Err(Fault::Undefined);
-                }
-                self.check_fp()?;
-                let d = self.v[rd as usize];
-                let n = self.v[rn as usize];
-                let m = self.v[rm as usize];
-                self.v[rd as usize] = super::crypto::execute(op, d, n, m);
-            }
-            Insn::Simd(word) => simd::execute(self, board, word)?,
-            Insn::Undefined => return Err(Fault::Undefined),
-            Insn::Trap => return self.execute_trapped(board),
+            _ => unreachable!(),
         }
-        self.pc = next;
+        Ok(())
+    }
+
+    fn exec_cas(
+        &mut self,
+        board: &Board,
+        size: u8,
+        pair: bool,
+        rs: u8,
+        rt: u8,
+        rn: u8,
+    ) -> Result<(), Fault> {
+        if !self.profile.has_lse() {
+            return Err(Fault::Undefined);
+        }
+        let va = self.base(rn)?;
+        let bytes = 1usize << (size + pair as u8);
+        check_aligned(va, bytes, Access::Write)?;
+        if pair {
+            let half = 8 << size;
+            let mask = (1u128 << half) - 1;
+            let expected =
+                (self.reg(rs) as u128 & mask) | ((self.reg(rs + 1) as u128 & mask) << half);
+            let new = (self.reg(rt) as u128 & mask) | ((self.reg(rt + 1) as u128 & mask) << half);
+            let (_, old) = self.atomic_cas(board, va, bytes, None, expected, new)?;
+            self.set_reg(rs, (old & mask) as u64);
+            self.set_reg(rs + 1, (old >> half) as u64);
+        } else {
+            let mask = if bytes == 8 {
+                u64::MAX as u128
+            } else {
+                (1u128 << (8 * bytes)) - 1
+            };
+            let expected = self.reg(rs) as u128 & mask;
+            let new = self.reg(rt) as u128 & mask;
+            let (_, old) = self.atomic_cas(board, va, bytes, None, expected, new)?;
+            self.set_reg(rs, old as u64);
+        }
+        Ok(())
+    }
+
+    fn exec_atomic(
+        &mut self,
+        board: &Board,
+        size: u8,
+        op: AtomicOp,
+        rs: u8,
+        rt: u8,
+        rn: u8,
+    ) -> Result<(), Fault> {
+        if !self.profile.has_lse() {
+            return Err(Fault::Undefined);
+        }
+        let va = self.base(rn)?;
+        let bytes = 1usize << size;
+        check_aligned(va, bytes, Access::Write)?;
+        let operand = self.reg(rs);
+        let old = self.atomic_rmw(board, va, bytes, op, operand)?;
+        self.set_reg(rt, old);
         Ok(())
     }
 
@@ -1114,11 +1147,13 @@ impl Cpu {
                 let value = get(self, rn, double);
                 let result = fp::to_fixed(
                     value,
-                    double,
-                    signed,
-                    Some(round),
-                    fbits as u32,
-                    bits,
+                    fp::FixedSpec {
+                        double,
+                        signed,
+                        round: Some(round),
+                        fbits: fbits as u32,
+                        width: bits,
+                    },
                     fpcr,
                     &mut fpsr,
                 );

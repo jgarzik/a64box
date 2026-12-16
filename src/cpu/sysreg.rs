@@ -388,14 +388,16 @@ impl Cpu {
                 let (op0, op1, crn, crm, op2) = fields(k);
                 if let Some((virt, which)) = Self::timer_key(k) {
                     let timer = if virt { self.sys.cntv } else { self.sys.cntp };
-                    let fired = Timer {
-                        control: 1,
-                        ..timer
-                    }
-                    .fired(now());
                     match which {
                         0 => timer.compare.wrapping_sub(now()) as u32 as u64,
-                        1 => timer.control | (fired as u64) << 2,
+                        1 => {
+                            let fired = Timer {
+                                control: 1,
+                                ..timer
+                            }
+                            .fired(now());
+                            timer.control | (fired as u64) << 2
+                        }
                         _ => timer.compare,
                     }
                 } else if (op0, op1, crn) == (3, 0, 0) && crm == 0 {
@@ -419,15 +421,8 @@ impl Cpu {
                         _ => 0,
                     }
                 } else if (op0, op1, crn) == (2, 0, 0) && op2 >= 4 {
-                    let limit = if op2 < 6 {
-                        NUM_BREAKPOINTS
-                    } else {
-                        NUM_WATCHPOINTS
-                    };
-                    if crm >= limit {
-                        return Err(Fault::Undefined);
-                    }
-                    self.sys.debug[op2 as usize - 4][crm as usize]
+                    let (bank, idx) = Self::debug_reg_slot(op2, crm)?;
+                    self.sys.debug[bank][idx]
                 } else if absent(k) {
                     return Err(Fault::Undefined);
                 } else {
@@ -435,6 +430,18 @@ impl Cpu {
                 }
             }
         })
+    }
+
+    fn debug_reg_slot(op2: u16, crm: u16) -> Result<(usize, usize), Fault> {
+        let limit = if op2 < 6 {
+            NUM_BREAKPOINTS
+        } else {
+            NUM_WATCHPOINTS
+        };
+        if crm >= limit {
+            return Err(Fault::Undefined);
+        }
+        Ok((op2 as usize - 4, crm as usize))
     }
 
     fn is_read_only_sysreg(k: u16, el: u8) -> bool {
@@ -491,22 +498,18 @@ impl Cpu {
             CSSELR_EL1 => self.sys.csselr = value,
             SCTLR_EL1 => {
                 self.regime.sctlr = value;
-                self.tlb.flush();
-                board.set_low_has_global(self.vcpu_index(), false);
-                self.invalidate_fetch();
+                self.flush_tlb_all(board);
             }
             ACTLR_EL1 => self.sys.actlr = value,
             CPACR_EL1 => self.sys.cpacr = value & 3 << 20,
             TTBR0_EL1 | TTBR1_EL1 => self.write_ttbr(board, (k & 1) as usize, value),
             TCR_EL1 => {
                 self.regime.tcr = value;
-                self.tlb.flush();
-                board.set_low_has_global(self.vcpu_index(), false);
+                self.flush_tlb_all(board);
                 let asid = self.regime.asid();
                 let _ = self.tlb.switch(asid);
                 board.set_active_asid(self.vcpu_index(), asid);
                 self.sync_tlb(board);
-                self.invalidate_fetch();
                 self.jit.l1.set_asid_slot(self.tlb.current_set());
             }
             SPSR_EL1 => self.sys.spsr = value,
@@ -541,7 +544,7 @@ impl Cpu {
             CONTEXTIDR_EL1 => self.sys.contextidr = value,
             TPIDR_EL1 => self.sys.tpidr_el1 = value,
             TPIDR_EL0 => self.sys.tpidr_el0 = value,
-            TPIDRRO_EL0 if self.el > 0 => self.sys.tpidrro_el0 = value,
+            TPIDRRO_EL0 => self.sys.tpidrro_el0 = value,
             CNTKCTL_EL1 => self.sys.cntkctl = value,
             // Software step and hardware debug events are not modelled.
             MDSCR_EL1 if value & (MDSCR_SS | MDSCR_KDE | MDSCR_MDE) != 0 => {
@@ -554,32 +557,24 @@ impl Cpu {
             _ => {
                 let (op0, op1, crn, crm, op2) = fields(k);
                 if let Some((virt, which)) = Self::timer_key(k) {
-                    let now = board.clock.now();
                     let timer = if virt {
                         &mut self.sys.cntv
                     } else {
                         &mut self.sys.cntp
                     };
                     match which {
-                        0 => timer.compare = now.wrapping_add(value as i32 as u64),
+                        0 => timer.compare = board.clock.now().wrapping_add(value as i32 as u64),
                         1 => timer.control = value & 3,
                         _ => timer.compare = value,
                     }
                     self.countdown = 0;
                 } else if (op0, op1, crn) == (2, 0, 0) && op2 >= 4 {
-                    let limit = if op2 < 6 {
-                        NUM_BREAKPOINTS
-                    } else {
-                        NUM_WATCHPOINTS
-                    };
-                    if crm >= limit {
-                        return Err(Fault::Undefined);
-                    }
+                    let (bank, idx) = Self::debug_reg_slot(op2, crm)?;
                     // An enabled breakpoint or watchpoint would never fire.
                     if op2 & 1 != 0 && value & 1 != 0 {
                         return Err(Fault::Unimplemented);
                     }
-                    self.sys.debug[op2 as usize - 4][crm as usize] = value;
+                    self.sys.debug[bank][idx] = value;
                 } else if absent(k) {
                     // Absent extension registers: a write is undefined.
                     return Err(Fault::Undefined);
@@ -630,12 +625,8 @@ impl Cpu {
                     },
                     other => other,
                 };
-                self.probe_write_ram_block(board, va, ZERO_BLOCK as usize, user)
+                self.zero_ram_block(board, va, ZERO_BLOCK as usize, user)
                     .map_err(map_abort)?;
-                for offset in (0..ZERO_BLOCK).step_by(16) {
-                    self.store(board, va + offset, 16, 0, user)
-                        .map_err(map_abort)?;
-                }
             }
             // Instruction cache maintenance bumps the code-page epoch so
             // cached decoded or translated pages refresh. `crm == 1` is
@@ -693,9 +684,7 @@ impl Cpu {
                 };
             }
             (0, 8, 3 | 7, 0) => {
-                self.tlb.flush();
-                board.set_low_has_global(self.vcpu_index(), false);
-                self.invalidate_fetch();
+                self.flush_tlb_all(board);
                 if crm == 3 {
                     self.queue_tlb_shootdown(board, TlbOp::All);
                 }
@@ -709,32 +698,14 @@ impl Cpu {
                     self.queue_tlb_shootdown(board, TlbOp::Asid(asid));
                 }
             }
-            // VAE1/VALE1 carry an ASID in bits 63:48; VAAE1/VAALE1 match all ASIDs.
-            (0, 8, 3 | 7, 1 | 5) => {
-                let asid = self.regime.mask_asid((value >> 48) as u16);
-                let wide = self.tlb.flush_page(page, Some(asid));
+            // VAE1/VALE1 (op2 = 1|5) carry an ASID in bits 63:48;
+            // VAAE1/VAALE1 (op2 = 3|7) match all ASIDs.
+            (0, 8, 3 | 7, 1 | 3 | 5 | 7) => {
+                let asid = (op2 & 2 == 0).then(|| self.regime.mask_asid((value >> 48) as u16));
+                let wide = self.tlb.flush_page(page, asid);
                 self.invalidate_fetch_page(page, wide);
                 if crm == 3 {
-                    self.queue_tlb_shootdown(
-                        board,
-                        TlbOp::Page {
-                            va: page,
-                            asid: Some(asid),
-                        },
-                    );
-                }
-            }
-            (0, 8, 3 | 7, 3 | 7) => {
-                let wide = self.tlb.flush_page(page, None);
-                self.invalidate_fetch_page(page, wide);
-                if crm == 3 {
-                    self.queue_tlb_shootdown(
-                        board,
-                        TlbOp::Page {
-                            va: page,
-                            asid: None,
-                        },
-                    );
+                    self.queue_tlb_shootdown(board, TlbOp::Page { va: page, asid });
                 }
             }
             (0..=3, 7 | 8, ..) => return Err(Fault::Undefined),

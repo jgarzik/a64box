@@ -119,11 +119,11 @@ impl TapBackend {
 
     pub fn recv_frame(&mut self, out: &mut [u8]) -> Option<usize> {
         let fd = self.file.as_raw_fd();
-        let rev = self
-            .ring
-            .wait_ready(&[(fd, libc::POLLIN)], Duration::ZERO)
+        let mut rev = [0i16; 1];
+        self.ring
+            .wait_ready_into(&[(fd, libc::POLLIN)], &mut rev, Duration::ZERO)
             .ok()?;
-        if rev.first().copied().unwrap_or(0) & libc::POLLIN == 0 {
+        if rev[0] & libc::POLLIN == 0 {
             return None;
         }
         match self.ring.read_stream(fd, out) {
@@ -143,15 +143,22 @@ impl TapBackend {
             (self.file.as_raw_fd(), libc::POLLIN),
         ];
         let slice = if rx_has_space { &fds[..] } else { &fds[..1] };
-        if let Ok(rev) = self.ring.wait_ready(slice, Duration::from_millis(250)) {
-            let wake_ready = rev.first().copied().unwrap_or(0) & libc::POLLIN != 0;
-            let tap_rev = rev.get(1).copied().unwrap_or(0);
+        let mut rev = [0i16; 2];
+        if self
+            .ring
+            .wait_ready_into(slice, &mut rev[..slice.len()], Duration::from_millis(250))
+            .is_ok()
+        {
+            let wake_ready = rev[0] & libc::POLLIN != 0;
+            let tap_rev = if rx_has_space { rev[1] } else { 0 };
             // If the TAP fd reports HUP/ERR/NVAL without POLLIN, avoid spinning at 100% CPU.
             if !wake_ready
                 && tap_rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
                 && tap_rev & libc::POLLIN == 0
             {
-                let _ = self.ring.wait_ready(&fds[..1], Duration::from_millis(250));
+                let _ = self
+                    .ring
+                    .wait_ready_into(&fds[..1], &mut [], Duration::from_millis(250));
             }
         }
     }

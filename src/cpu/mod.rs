@@ -22,7 +22,7 @@ use crate::debug::Watchpoint;
 use crate::ram::Ram;
 use cache::DecodeCache;
 use mmu::{Access, Regime, Tlb};
-use std::fmt::Write as _;
+use stats::Diagnostics;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use sysreg::Sys;
@@ -153,38 +153,6 @@ const _: () = {
     assert!(std::mem::size_of::<ArchState>() == 800);
 };
 
-/// Cold telemetry and profiling state kept off the hot CPU cache lines.
-/// Allocated only when `A64BOX_STATS` is configured (`Cpu::diag` is `None` in
-/// production runs and on secondary vCPUs).
-struct Diagnostics {
-    /// Where to append one line of counters each second.
-    stats: Stats,
-    /// Exceptions taken, by ESR class; class 64 counts interrupts.
-    taken: [u64; 65],
-    waits: u64,
-    jit_execs: u64,
-    jit_l1_misses: u64,
-    jit_fallbacks: u64,
-    t0_steps: u64,
-    /// Fallback histogram: [vec_ldst, fp, simd, excl, lse, barrier, sys, msr, svc_hvc_eret, wfi, hint, other].
-    fb_kinds: [u64; 12],
-}
-
-impl Diagnostics {
-    fn new(stats: Stats) -> Self {
-        Self {
-            stats,
-            taken: [0; 65],
-            waits: 0,
-            jit_execs: 0,
-            jit_l1_misses: 0,
-            jit_fallbacks: 0,
-            t0_steps: 0,
-            fb_kinds: [0; 12],
-        }
-    }
-}
-
 const EMPTY_FETCH: u64 = 1;
 
 /// Hot current-page fetch cursor: eliminates both TLB lookup and decode while
@@ -222,6 +190,22 @@ enum JitLookup {
     Hit(jit::JitFn, u8),
     Cold,
     Unlifted,
+}
+
+/// Decoded intra-page target for synchronous JIT compilation.
+struct CompileTarget<'a> {
+    pc: u64,
+    meta: jit::BlockMeta,
+    code_epoch: u64,
+    start_idx: usize,
+    insns: &'a [decode::Insn; 1024],
+}
+
+enum JitExitAction {
+    Continue,
+    Break,
+    Fallback,
+    Stop(Stop),
 }
 
 #[repr(C)]
@@ -359,6 +343,29 @@ impl Cpu {
         self.jit.l1.invalidate();
     }
 
+    /// Flushes the entire local TLB, clears low-half global tracking, and
+    /// invalidates fetch/JIT L1 caches.
+    pub(super) fn flush_tlb_all(&mut self, board: &Board) {
+        self.tlb.flush();
+        board.set_low_has_global(self.vcpu_index(), false);
+        self.invalidate_fetch();
+    }
+
+    /// Returns the decoded instruction at `pc` if `fetch_page` is valid for
+    /// `(pc, user)` at the current `code_epoch`.
+    #[inline]
+    fn fetch_cached(&self, pc: u64, user: bool) -> Option<decode::Insn> {
+        if (pc & !4095) == self.fetch_page.va
+            && self.fetch_page.user == user
+            && self.fetch_page.code_epoch == self.ram.code_epoch()
+        {
+            // SAFETY: `fetch_page.insns` points to 1024 decoded entries in `decode_cache`.
+            Some(unsafe { *self.fetch_page.insns.add(((pc & 4095) >> 2) as usize) })
+        } else {
+            None
+        }
+    }
+
     /// Synchronizes `fetch_page` and `JitL1` with `ram.code_epoch()`, wiping
     /// cached translations only when a tracked code page was actually modified.
     #[inline]
@@ -383,8 +390,8 @@ impl Cpu {
             self.invalidate_fetch();
             return;
         }
-        let masked = va & 0x00ff_ffff_ffff_f000;
-        if (self.fetch_page.va & 0x00ff_ffff_ffff_f000) == masked {
+        let masked = va & jit::TBI_PAGE_MASK;
+        if (self.fetch_page.va & jit::TBI_PAGE_MASK) == masked {
             self.fetch_page.va = EMPTY_FETCH;
         }
         self.jit.invalidate_page(va);
@@ -472,6 +479,7 @@ impl Cpu {
             | self.sp_sel as u64
     }
 
+    #[cold]
     fn exception_return(&mut self) {
         let spsr = self.sys.spsr;
         let el = (spsr >> 2 & 3) as u8;
@@ -496,6 +504,7 @@ impl Cpu {
     }
 
     /// Enters EL1 at the vector for `offset` (0 synchronous, 0x80 IRQ).
+    #[cold]
     fn enter(&mut self, offset: u64, return_pc: u64) {
         let base = match (self.el, self.sp_sel) {
             (0, _) => 0x400,
@@ -515,6 +524,7 @@ impl Cpu {
     }
 
     /// Takes the synchronous exception for `fault` raised at `self.pc`.
+    #[cold]
     fn exception(&mut self, fault: Fault) {
         let lower = self.el == 0;
         let mut return_pc = self.pc;
@@ -589,9 +599,7 @@ impl Cpu {
         let mut flushed_all_tlb = false;
         match count {
             None => {
-                self.tlb.flush();
-                flushed_all_tlb = true;
-                self.invalidate_fetch();
+                self.flush_tlb_all(board);
             }
             Some(n) => {
                 let mut flush_all = false;
@@ -635,20 +643,26 @@ impl Cpu {
         board.ack_tlbi(self.vcpu_index(), latest);
     }
 
+    /// Broadcasts `op` to sibling vCPUs and self-acknowledges our own epoch
+    /// (draining any prior concurrent shootdowns if another vCPU raced ahead).
+    fn broadcast_and_ack_tlbi(&mut self, board: &Board, op: TlbOp) -> u64 {
+        let target = board.broadcast_tlbi(op);
+        if self.tlb_epoch + 1 == target {
+            self.tlb_epoch = target;
+            board.ack_tlbi(self.vcpu_index(), target);
+        } else {
+            self.sync_tlb(board);
+        }
+        target
+    }
+
     /// Broadcasts an inner-shareable TLB maintenance op (already applied locally)
     /// and records it for completion at the next `DSB` (per Arm ARM D5.10.2).
     pub(super) fn queue_tlb_shootdown(&mut self, board: &Board, op: TlbOp) {
         if board.vcpus() <= 1 {
             return;
         }
-        let me = self.vcpu_index();
-        let target = board.broadcast_tlbi(op);
-        if self.tlb_epoch + 1 == target {
-            self.tlb_epoch = target;
-            board.ack_tlbi(me, target);
-        } else {
-            self.sync_tlb(board);
-        }
+        let target = self.broadcast_and_ack_tlbi(board, op);
         let op_asid = match op {
             TlbOp::Asid(a) => Some(a),
             TlbOp::Page { va, asid: Some(a) } if (va >> 55 & 1) == 0 => Some(a),
@@ -702,14 +716,7 @@ impl Cpu {
         if board.vcpus() <= 1 {
             return;
         }
-        let me = self.vcpu_index();
-        let target = board.broadcast_tlbi(op);
-        if self.tlb_epoch + 1 == target {
-            self.tlb_epoch = target;
-            board.ack_tlbi(me, target);
-        } else {
-            self.sync_tlb(board);
-        }
+        let target = self.broadcast_and_ack_tlbi(board, op);
         // Any previously deferred TLBIs have epoch < target, so waiting on
         // `target` for all vCPUs completes them too.
         self.pending_tlb_ack = 0;
@@ -774,70 +781,36 @@ impl Cpu {
         self.sync_reclaim(board);
     }
 
-    /// Formats the counter line for `A64BOX_STATS`.
-    #[cold]
-    fn format_counters(&self, diag: &Diagnostics, board: &Board) -> String {
-        let (jit_n, jit_ms, jit_kb) = board.jit.stats();
-        let fb = &diag.fb_kinds;
-        let mut counters = String::with_capacity(384);
-        let _ = write!(
-            counters,
-            "insns={} waits={} irqs={} jit={jit_n}({jit_ms}ms,{jit_kb}KiB) jex={} jl1m={} jfb={} t0={} fb=[vld={},fp={},simd={},excl={},lse={},bar={},sys={},msr={},exc={},wfi={},hnt={},oth={}] {:?}",
-            self.instructions,
-            diag.waits,
-            diag.taken[64],
-            diag.jit_execs,
-            diag.jit_l1_misses,
-            diag.jit_fallbacks,
-            diag.t0_steps,
-            fb[0],
-            fb[1],
-            fb[2],
-            fb[3],
-            fb[4],
-            fb[5],
-            fb[6],
-            fb[7],
-            fb[8],
-            fb[9],
-            fb[10],
-            fb[11],
-            self.tlb.counts,
-        );
-        for (class, &count) in diag.taken[..64].iter().enumerate() {
-            if count != 0 {
-                let _ = write!(counters, " ec{class:02x}={count}");
-            }
-        }
-        if let Some(kvm) = &self.kvm {
-            counters.push_str(&kvm.counters());
-        }
-        counters
-    }
-
     /// Writes the counters to the statistics log: instructions, waits,
     /// interrupts, TLB slow paths, then exceptions by class.
     #[cold]
     fn report(&mut self, board: &Board, now: u64) {
-        if let Some(diag) = self.diag.as_deref() {
-            let counters = self.format_counters(diag, board);
-            if let Some(diag) = self.diag.as_deref_mut() {
-                diag.stats.write(now, &counters);
-            }
+        if let Some(diag) = self.diag.as_deref_mut() {
+            let counters = diag.format_counters(
+                self.instructions,
+                &self.tlb.counts,
+                self.kvm.as_deref(),
+                board,
+            );
+            diag.stats.write(now, &counters);
         }
     }
 
     #[cold]
     fn report_final(&mut self, board: &Board) {
-        if let Some(diag) = self.diag.as_deref() {
-            let counters = self.format_counters(diag, board);
-            if let Some(diag) = self.diag.as_deref_mut() {
-                diag.stats.write_final(&counters);
-            }
+        if let Some(diag) = self.diag.as_deref_mut() {
+            let counters = diag.format_counters(
+                self.instructions,
+                &self.tlb.counts,
+                self.kvm.as_deref(),
+                board,
+            );
+            diag.stats.write_final(&counters);
         }
     }
 
     /// Sleeps until an interrupt is pending or a timer can fire.
+    #[cold]
     fn wait(&mut self, board: &Board) {
         if let Some(diag) = self.diag.as_deref_mut() {
             diag.waits += 1;
@@ -915,16 +888,9 @@ impl Cpu {
         } else if self.pc & 3 != 0 {
             Err(Fault::PcAlignment)
         } else {
-            let pc = self.arch.pc;
-            let user = self.arch.el == 0;
-            let insn = if (pc & !4095) == self.fetch_page.va
-                && self.fetch_page.user == user
-                && self.fetch_page.code_epoch == self.ram.code_epoch()
-            {
-                // SAFETY: `fetch_page.insns` holds 1024 decoded Insn entries in `decode_cache`.
-                Ok(unsafe { *self.fetch_page.insns.add(((pc & 4095) >> 2) as usize) })
-            } else {
-                self.fetch_insn_slow(board)
+            let insn = match self.fetch_cached(self.arch.pc, self.arch.el == 0) {
+                Some(insn) => Ok(insn),
+                None => self.fetch_insn_slow(board),
             };
             insn.and_then(|insn| self.execute(board, insn))
         };
@@ -1028,6 +994,27 @@ impl Cpu {
         unsafe { self.decode_cache.refill(&self.ram, page, pfn) }
     }
 
+    /// Installs a verified compiled entry into this vCPU's L1 cache after
+    /// synchronizing `jit.code_epoch`.
+    fn install_jit_hit(
+        &mut self,
+        board: &Board,
+        pc: u64,
+        flags: u8,
+        code_epoch: u64,
+        func: jit::JitFn,
+        tier: u8,
+    ) -> JitLookup {
+        if self.jit.code_epoch != code_epoch {
+            self.invalidate_fetch();
+            self.jit.code_epoch = code_epoch;
+        }
+        self.jit
+            .l1
+            .insert(pc, flags, board.jit.rx_base(), func, tier);
+        JitLookup::Hit(func, tier)
+    }
+
     /// Resolves a JIT L1 miss against the shared `board.jit` cache or compiles
     /// the intra-page region once `pc` crosses the hotness threshold.
     #[cold]
@@ -1038,15 +1025,10 @@ impl Cpu {
         let start_idx = ((pc & 4095) >> 2) as usize;
 
         // Fast skip for unlifted instructions when the decoded page is already active.
-        if page_va == self.fetch_page.va
-            && self.fetch_page.user == user
-            && self.fetch_page.code_epoch == self.ram.code_epoch()
+        if let Some(insn) = self.fetch_cached(pc, user)
+            && !jit::is_lifted(insn, flags)
         {
-            // SAFETY: `fetch_page.insns` points to 1024 decoded entries in `decode_cache`.
-            let insn = unsafe { *self.fetch_page.insns.add(start_idx) };
-            if !jit::is_lifted(insn, flags) {
-                return JitLookup::Unlifted;
-            }
+            return JitLookup::Unlifted;
         }
 
         let page = if let Some(host) = self.tlb.lookup(page_va, Access::Fetch, user) {
@@ -1061,14 +1043,7 @@ impl Cpu {
         let pa = self.ram.pa_of_host_ptr(page) + (pc & 4095);
         if let Some((func, epoch, tier)) = board.jit.lookup_tier(&self.ram, pa, flags) {
             self.tlb.evict_write_host_page(page, pfn);
-            if self.jit.code_epoch != epoch {
-                self.invalidate_fetch();
-                self.jit.code_epoch = epoch;
-            }
-            self.jit
-                .l1
-                .insert(pc, flags, board.jit.rx_base(), func, tier);
-            return JitLookup::Hit(func, tier);
+            return self.install_jit_hit(board, pc, flags, epoch, func, tier);
         }
         if self.jit.mode == jit::JitMode::Async {
             let ready = if self.jit.no_t1 {
@@ -1087,225 +1062,120 @@ impl Cpu {
             code_epoch,
             insns: insns_arc.as_ptr(),
         };
+        let meta = jit::BlockMeta {
+            phys_addr: pa,
+            flags,
+            pfn,
+            page_epoch,
+            ic_all_epoch: ic_all,
+        };
+        let target = CompileTarget {
+            pc,
+            meta,
+            code_epoch,
+            start_idx,
+            insns: &insns_arc,
+        };
         if self.jit.mode == jit::JitMode::T1Sync {
             if !jit::t1_is_lifted(insns_arc[start_idx], flags) {
                 return JitLookup::Unlifted;
             }
-            return self.compile_t1_sync(
-                board, pc, pa, flags, pfn, code_epoch, page_epoch, ic_all, start_idx, &insns_arc,
-            );
+            return self.compile_t1_sync(board, &target);
         }
         if !jit::is_lifted(insns_arc[start_idx], flags) {
             return JitLookup::Unlifted;
         }
         if self.jit.mode == jit::JitMode::Async {
             if !self.jit.no_t1 && jit::t1_is_lifted(insns_arc[start_idx], flags) {
-                return self.compile_t1_sync(
-                    board, pc, pa, flags, pfn, code_epoch, page_epoch, ic_all, start_idx,
-                    &insns_arc,
-                );
+                return self.compile_t1_sync(board, &target);
             }
             board.jit.enqueue(jit::CompileJob {
                 phys_addr: pa,
-                flags,
-                pfn,
                 page_epoch,
                 ic_all_epoch: ic_all,
-                start_idx,
                 insns: insns_arc,
+                pfn: pfn as u32,
+                start_idx: start_idx as u16,
+                flags,
             });
             return JitLookup::Cold;
         }
         let t0 = std::time::Instant::now();
         let tramp = board.jit.t1_trampolines();
         let Some(code) = self.jit.compiler().compile_region(
-            &insns_arc,
-            start_idx,
-            flags,
+            target.insns,
+            target.start_idx,
+            target.meta.flags,
             tramp.link_direct,
             tramp.enter_t1,
         ) else {
             return JitLookup::Unlifted;
         };
         board.jit.record_compile_ns(t0.elapsed().as_nanos() as u64);
-        if !self.ram.is_code_page(pfn)
-            || self.ram.page_epoch(pfn) != page_epoch
-            || self.ram.ic_all_epoch() != ic_all
-        {
+        if !target.meta.is_coherent(&self.ram) {
             return JitLookup::Cold;
         }
-        let Some(func) = board.jit.publish(pa, flags, pfn, page_epoch, ic_all, code) else {
+        let Some(func) = board.jit.publish(target.meta, code) else {
             return JitLookup::Cold;
         };
-        if self.jit.code_epoch != code_epoch {
-            self.invalidate_fetch();
-            self.jit.code_epoch = code_epoch;
-        }
-        self.jit.l1.insert(pc, flags, board.jit.rx_base(), func, 2);
-        JitLookup::Hit(func, 2)
+        self.install_jit_hit(
+            board,
+            target.pc,
+            target.meta.flags,
+            target.code_epoch,
+            func,
+            2,
+        )
     }
 
     #[cold]
-    #[allow(clippy::too_many_arguments)]
-    fn compile_t1_sync(
-        &mut self,
-        board: &Board,
-        pc: u64,
-        pa: u64,
-        flags: u8,
-        pfn: usize,
-        code_epoch: u64,
-        page_epoch: u64,
-        ic_all: u64,
-        start_idx: usize,
-        insns: &[decode::Insn; 1024],
-    ) -> JitLookup {
+    fn compile_t1_sync(&mut self, board: &Board, target: &CompileTarget<'_>) -> JitLookup {
         let t0 = std::time::Instant::now();
         let tramp = board.jit.t1_trampolines();
-        let promote_slot = (self.jit.mode == jit::JitMode::Async)
-            .then_some((((pa >> 2) ^ (pa >> 14)) as usize) & (jit::T1_HITS_SLOTS - 1));
-        let Some((code, tramp_relocs, promotable)) =
-            self.jit
-                .t1_compiler()
-                .compile_block_meta(insns, start_idx, flags, tramp, promote_slot)
-        else {
+        let promote_slot = (self.jit.mode == jit::JitMode::Async).then_some(
+            (((target.meta.phys_addr >> 2) ^ (target.meta.phys_addr >> 14)) as usize)
+                & (jit::T1_HITS_SLOTS - 1),
+        );
+        let Some(compiled) = self.jit.t1_compiler().compile_block_meta(
+            target.insns,
+            target.start_idx,
+            target.meta.flags,
+            tramp,
+            promote_slot,
+        ) else {
             return JitLookup::Unlifted;
         };
+        let (code, tramp_relocs, promotable) =
+            (compiled.code, compiled.tramp_relocs, compiled.promotable);
         board.jit.record_compile_ns(t0.elapsed().as_nanos() as u64);
-        if !self.ram.is_code_page(pfn)
-            || self.ram.page_epoch(pfn) != page_epoch
-            || self.ram.ic_all_epoch() != ic_all
-        {
+        if !target.meta.is_coherent(&self.ram) {
             return JitLookup::Cold;
         }
-        let Some((func, actual_tier)) = board.jit.publish_tier_promotable(
-            pa,
-            flags,
-            pfn,
-            page_epoch,
-            ic_all,
-            code,
-            tramp_relocs,
-            1,
-            promotable,
-        ) else {
+        let Some((func, actual_tier)) =
+            board
+                .jit
+                .publish_tier(target.meta, code, tramp_relocs, 1, promotable)
+        else {
             return JitLookup::Cold;
         };
-        if self.jit.code_epoch != code_epoch {
-            self.invalidate_fetch();
-            self.jit.code_epoch = code_epoch;
-        }
-        self.jit
-            .l1
-            .insert(pc, flags, board.jit.rx_base(), func, actual_tier);
-        JitLookup::Hit(func, actual_tier)
+        self.install_jit_hit(
+            board,
+            target.pc,
+            target.meta.flags,
+            target.code_epoch,
+            func,
+            actual_tier,
+        )
     }
 
     #[cold]
-    fn record_fallback_kind(diag: &mut Diagnostics, insn: decode::Insn) {
-        let stats = &mut diag.stats;
-        let idx = match insn {
-            decode::Insn::Load { .. }
-            | decode::Insn::Store { .. }
-            | decode::Insn::LoadPair { .. }
-            | decode::Insn::StorePair { .. } => 0,
-            decode::Insn::FpUnary { op, double, .. } => {
-                let tag = match (op, double) {
-                    (decode::FpUnary::Mov, false) => "fp:fmov.s",
-                    (decode::FpUnary::Mov, true) => "fp:fmov.d",
-                    (decode::FpUnary::Abs, false) => "fp:fabs.s",
-                    (decode::FpUnary::Abs, true) => "fp:fabs.d",
-                    (decode::FpUnary::Neg, false) => "fp:fneg.s",
-                    (decode::FpUnary::Neg, true) => "fp:fneg.d",
-                    (decode::FpUnary::Sqrt, false) => "fp:fsqrt.s",
-                    (decode::FpUnary::Sqrt, true) => "fp:fsqrt.d",
-                    (_, false) => "fp:frint.s",
-                    (_, true) => "fp:frint.d",
-                };
-                stats.record_fb_op(tag, 0);
-                1
-            }
-            decode::Insn::FpBinary { op, double, .. } => {
-                let tag = match (op, double) {
-                    (decode::FpBinary::Add, false) => "fp:fadd.s",
-                    (decode::FpBinary::Add, true) => "fp:fadd.d",
-                    (decode::FpBinary::Sub, false) => "fp:fsub.s",
-                    (decode::FpBinary::Sub, true) => "fp:fsub.d",
-                    (decode::FpBinary::Mul, false) => "fp:fmul.s",
-                    (decode::FpBinary::Mul, true) => "fp:fmul.d",
-                    (decode::FpBinary::NegMul, false) => "fp:fnmul.s",
-                    (decode::FpBinary::NegMul, true) => "fp:fnmul.d",
-                    (decode::FpBinary::Div, false) => "fp:fdiv.s",
-                    (decode::FpBinary::Div, true) => "fp:fdiv.d",
-                    (decode::FpBinary::Max, _) => "fp:fmax",
-                    (decode::FpBinary::Min, _) => "fp:fmin",
-                    (decode::FpBinary::MaxNum, _) => "fp:fmaxnm",
-                    (decode::FpBinary::MinNum, _) => "fp:fminnm",
-                };
-                stats.record_fb_op(tag, 0);
-                1
-            }
-            decode::Insn::FpMulAdd { double, .. } => {
-                stats.record_fb_op(if double { "fp:fmadd.d" } else { "fp:fmadd.s" }, 0);
-                1
-            }
-            decode::Insn::FpCompare { double, .. } => {
-                stats.record_fb_op(if double { "fp:fcmp.d" } else { "fp:fcmp.s" }, 0);
-                1
-            }
-            decode::Insn::FpCondCompare { .. } => {
-                stats.record_fb_op("fp:fccmp", 0);
-                1
-            }
-            decode::Insn::FpCondSelect { .. } => {
-                stats.record_fb_op("fp:fcsel", 0);
-                1
-            }
-            decode::Insn::FpImm { .. } => {
-                stats.record_fb_op("fp:fmov.imm", 0);
-                1
-            }
-            decode::Insn::FpConvert { .. } => {
-                stats.record_fb_op("fp:fcvt", 0);
-                1
-            }
-            decode::Insn::FpToInt { .. } => {
-                stats.record_fb_op("fp:fcvti", 0);
-                1
-            }
-            decode::Insn::IntToFp { .. } => {
-                stats.record_fb_op("fp:icvtf", 0);
-                1
-            }
-            decode::Insn::FpMoveGeneral { .. } => {
-                stats.record_fb_op("fp:fmov.gpr", 0);
-                1
-            }
-            decode::Insn::Simd(word) => {
-                let (tag, masked) = simd::classify(word);
-                stats.record_fb_op(tag, masked);
-                2
-            }
-            decode::Insn::LoadExclusive { .. }
-            | decode::Insn::StoreExclusive { .. }
-            | decode::Insn::Clrex => 3,
-            decode::Insn::Cas { .. } | decode::Insn::Atomic { .. } => 4,
-            decode::Insn::Barrier(_) => 5,
-            decode::Insn::System { key, read, .. } => {
-                stats.record_fb_op(if read { "sys:mrs" } else { "sys:msr" }, key as u32);
-                6
-            }
-            decode::Insn::MsrImm { .. } => 7,
-            decode::Insn::Svc(_)
-            | decode::Insn::Hvc(_)
-            | decode::Insn::Smc(_)
-            | decode::Insn::Brk(_)
-            | decode::Insn::Eret => 8,
-            decode::Insn::Wfi => 9,
-            decode::Insn::Hint(_) => 10,
-            _ => 11,
-        };
-        diag.fb_kinds[idx] += 1;
+    fn record_t0_fallback(&mut self, insn: decode::Insn) {
+        if self.jit.mode != jit::JitMode::Off
+            && !jit::is_lifted(insn, self.jit_flags())
+            && let Some(diag) = self.diag.as_deref_mut()
+        {
+            diag.record_fallback_kind(insn);
+        }
     }
 
     #[inline]
@@ -1317,23 +1187,14 @@ impl Cpu {
         }
         let pc = self.arch.pc;
         let result = if !self.arch.illegal && (pc & 3) == 0 {
-            let user = self.arch.el == 0;
-            let insn = if (pc & !4095) == self.fetch_page.va
-                && self.fetch_page.user == user
-                && self.fetch_page.code_epoch == self.ram.code_epoch()
-            {
-                // SAFETY: `fetch_page.insns` points to 1024 decoded entries in `decode_cache`.
-                Ok(unsafe { *self.fetch_page.insns.add(((pc & 4095) >> 2) as usize) })
-            } else {
-                self.fetch_insn_slow(board)
+            let insn = match self.fetch_cached(pc, self.arch.el == 0) {
+                Some(insn) => Ok(insn),
+                None => self.fetch_insn_slow(board),
             };
             match insn {
                 Ok(insn) => {
-                    if self.diag.is_some()
-                        && self.jit.mode != jit::JitMode::Off
-                        && !jit::is_lifted(insn, self.jit_flags())
-                    {
-                        Self::record_fallback_kind(self.diag.as_deref_mut().unwrap(), insn);
+                    if self.diag.is_some() {
+                        self.record_t0_fallback(insn);
                     }
                     self.execute(board, insn)
                 }
@@ -1357,6 +1218,112 @@ impl Cpu {
             board.request_stop(stop.clone());
         }
         stop
+    }
+
+    /// Executes a compiled JIT block (or its KVM hardware loop if enabled)
+    /// and translates the JIT exit status into a run-loop action.
+    fn run_jit_hit(&mut self, board: &Board, f: jit::JitFn, tier: u8, flags: u8) -> JitExitAction {
+        self.tlb.service_pending_grow();
+        if let Some(diag) = self.diag.as_deref_mut() {
+            diag.jit_execs += 1;
+        }
+        let cd_before = self.countdown;
+        let hardware = if self.kvm.is_some()
+            && (self.countdown == POLL_INTERVAL || self.jit.mode != jit::JitMode::Async)
+            && let Some(mut v) = self.kvm.take()
+        {
+            let result = v.dispatch(self, board, tier, flags);
+            self.kvm = Some(v);
+            match result {
+                Ok(status) => status,
+                Err(e) => {
+                    return JitExitAction::Stop(Self::finish_stop(
+                        board,
+                        Stop::Accelerator(e.to_string()),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        // SAFETY: `f` lives in `board.jit`'s RX arena: T1 uses the
+        // zero-prologue persistent frame via `enter_t1`, T2 uses `JitFn`.
+        let status = hardware.unwrap_or_else(|| unsafe {
+            if tier == 1 {
+                let enter = jit::enter_t1_addr_to_fn(board.jit.t1_trampolines().enter_t1);
+                enter(self as *mut Cpu, board as *const Board, f as usize)
+            } else {
+                f(self as *mut Cpu, board as *const Board)
+            }
+        });
+        self.instructions += (cd_before - self.countdown) as u64;
+        self.dispatch_jit_exit(board, status)
+    }
+
+    fn dispatch_jit_exit(&mut self, board: &Board, status: u64) -> JitExitAction {
+        match status {
+            jit::EXIT_CONTINUE => {
+                if board.is_stopped() {
+                    JitExitAction::Stop(Stop::PowerOff)
+                } else {
+                    JitExitAction::Continue
+                }
+            }
+            jit::EXIT_IRQ_YIELD => {
+                self.countdown = 0;
+                if board.is_stopped() {
+                    JitExitAction::Stop(Stop::PowerOff)
+                } else {
+                    JitExitAction::Break
+                }
+            }
+            jit::EXIT_FAULT | jit::EXIT_SP_ALIGN => {
+                let fault = if status == jit::EXIT_SP_ALIGN {
+                    Fault::SpAlignment
+                } else {
+                    self.pending_fault
+                        .take()
+                        .expect("JIT fault exit without pending fault")
+                };
+                if let Err(stop) = self.handle_fault(board, fault) {
+                    return JitExitAction::Stop(Self::finish_stop(board, stop));
+                }
+                if board.is_stopped() {
+                    JitExitAction::Stop(Stop::PowerOff)
+                } else {
+                    JitExitAction::Continue
+                }
+            }
+            _ => {
+                // `EXIT_FALLBACK`: execute the non-lifted instruction in T0.
+                if let Some(diag) = self.diag.as_deref_mut() {
+                    diag.jit_fallbacks += 1;
+                }
+                if self.countdown <= 0 {
+                    JitExitAction::Break
+                } else {
+                    JitExitAction::Fallback
+                }
+            }
+        }
+    }
+
+    /// Runs a cold straight-line basic block in T0 until the next control-flow
+    /// change or page boundary so straight-line instructions never probe the
+    /// shared JIT cache or trigger overlapping compiles.
+    fn run_cold_block(&mut self, board: &Board, start_pc: u64) -> Result<(), Stop> {
+        let page = start_pc & !4095;
+        loop {
+            let prev_pc = self.arch.pc;
+            self.step_t0(board)?;
+            let next_pc = self.arch.pc;
+            if self.countdown <= 0
+                || next_pc != prev_pc.wrapping_add(4)
+                || (next_pc & !4095) != page
+            {
+                return Ok(());
+            }
+        }
     }
 
     fn run_loop(&mut self, board: &Board) -> Stop {
@@ -1395,101 +1362,16 @@ impl Cpu {
                         };
                         match lookup {
                             JitLookup::Hit(f, tier) => {
-                                self.tlb.service_pending_grow();
-                                if let Some(diag) = self.diag.as_deref_mut() {
-                                    diag.jit_execs += 1;
-                                }
-                                let cd_before = self.countdown;
-                                let hardware = if self.kvm.is_some()
-                                    && (self.countdown == POLL_INTERVAL
-                                        || self.jit.mode != jit::JitMode::Async)
-                                    && let Some(mut v) = self.kvm.take()
-                                {
-                                    let result = v.dispatch(self, board, tier);
-                                    self.kvm = Some(v);
-                                    match result {
-                                        Ok(status) => status,
-                                        Err(e) => {
-                                            return Self::finish_stop(
-                                                board,
-                                                Stop::Accelerator(e.to_string()),
-                                            );
-                                        }
-                                    }
-                                } else {
-                                    None
-                                };
-                                // SAFETY: `f` lives in `board.jit`'s RX arena: T1 uses the
-                                // zero-prologue persistent frame via `enter_t1`, T2 uses `JitFn`.
-                                let status = hardware.unwrap_or_else(|| unsafe {
-                                    if tier == 1 {
-                                        let enter = jit::enter_t1_addr_to_fn(
-                                            board.jit.t1_trampolines().enter_t1,
-                                        );
-                                        enter(self as *mut Cpu, board as *const Board, f as usize)
-                                    } else {
-                                        f(self as *mut Cpu, board as *const Board)
-                                    }
-                                });
-                                self.instructions += (cd_before - self.countdown) as u64;
-                                match status {
-                                    jit::EXIT_CONTINUE => {
-                                        if board.is_stopped() {
-                                            return Stop::PowerOff;
-                                        }
-                                        continue;
-                                    }
-                                    jit::EXIT_IRQ_YIELD => {
-                                        self.countdown = 0;
-                                        if board.is_stopped() {
-                                            return Stop::PowerOff;
-                                        }
-                                        break;
-                                    }
-                                    jit::EXIT_FAULT | jit::EXIT_SP_ALIGN => {
-                                        let fault = if status == jit::EXIT_SP_ALIGN {
-                                            Fault::SpAlignment
-                                        } else {
-                                            self.pending_fault
-                                                .take()
-                                                .expect("JIT fault exit without pending fault")
-                                        };
-                                        if let Err(stop) = self.handle_fault(board, fault) {
-                                            return Self::finish_stop(board, stop);
-                                        }
-                                        if board.is_stopped() {
-                                            return Stop::PowerOff;
-                                        }
-                                        continue;
-                                    }
-                                    _ => {
-                                        // `EXIT_FALLBACK`: execute the non-lifted instruction in T0.
-                                        if let Some(diag) = self.diag.as_deref_mut() {
-                                            diag.jit_fallbacks += 1;
-                                        }
-                                        if self.countdown <= 0 {
-                                            break;
-                                        }
-                                    }
+                                match self.run_jit_hit(board, f, tier, flags) {
+                                    JitExitAction::Continue => continue,
+                                    JitExitAction::Break => break,
+                                    JitExitAction::Fallback => (),
+                                    JitExitAction::Stop(stop) => return stop,
                                 }
                             }
                             JitLookup::Cold => {
-                                // Run the cold basic block in T0 until the next control-flow
-                                // change or page boundary so straight-line instructions never
-                                // probe the shared JIT cache or trigger overlapping compiles.
-                                let page = pc & !4095;
-                                loop {
-                                    let prev_pc = self.arch.pc;
-                                    if let Err(stop) = self.step_t0(board) {
-                                        return Self::finish_stop(board, stop);
-                                    }
-                                    let next_pc = self.arch.pc;
-                                    if self.countdown <= 0
-                                        || next_pc != prev_pc.wrapping_add(4)
-                                        || (next_pc & !4095) != page
-                                    {
-                                        break;
-                                    }
+                                if let Err(stop) = self.run_cold_block(board, pc) {
+                                    return Self::finish_stop(board, stop);
                                 }
                                 continue;
                             }
@@ -1627,11 +1509,13 @@ pub mod tests {
         let f = board
             .jit
             .publish(
-                pa,
-                0,
-                pfn,
-                board.ram.page_epoch(pfn),
-                board.ram.ic_all_epoch(),
+                jit::BlockMeta {
+                    phys_addr: pa,
+                    flags: 0,
+                    pfn,
+                    page_epoch: board.ram.page_epoch(pfn),
+                    ic_all_epoch: board.ram.ic_all_epoch(),
+                },
                 code,
             )
             .unwrap();

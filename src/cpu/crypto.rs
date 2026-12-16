@@ -152,31 +152,94 @@ pub fn fused_aes_stub(encrypt: bool) -> unsafe extern "C" fn(*mut u128, *const u
 // Zero stack frame, zero runtime dispatch, zero callee-saved register clobbers.
 // ---------------------------------------------------------------------------
 
-#[unsafe(naked)]
-unsafe extern "C" fn asm_aese(_vd: *mut u128, _vn: *const u128) {
-    naked_asm!(
-        "movdqu xmm0, [rdi]",
-        "movdqu xmm1, [rsi]",
-        "pxor xmm0, xmm1",
-        "pxor xmm1, xmm1",
-        "aesenclast xmm0, xmm1",
-        "movdqu [rdi], xmm0",
-        "ret",
-    );
+macro_rules! def_asm_aes_xor_round {
+    ($name:ident, $insn:literal) => {
+        #[unsafe(naked)]
+        unsafe extern "C" fn $name(_vd: *mut u128, _vn: *const u128) {
+            naked_asm!(
+                "movdqu xmm0, [rdi]",
+                "movdqu xmm1, [rsi]",
+                "pxor xmm0, xmm1",
+                "pxor xmm1, xmm1",
+                concat!($insn, " xmm0, xmm1"),
+                "movdqu [rdi], xmm0",
+                "ret",
+            );
+        }
+    };
 }
 
-#[unsafe(naked)]
-unsafe extern "C" fn asm_aesd(_vd: *mut u128, _vn: *const u128) {
-    naked_asm!(
-        "movdqu xmm0, [rdi]",
-        "movdqu xmm1, [rsi]",
-        "pxor xmm0, xmm1",
-        "pxor xmm1, xmm1",
-        "aesdeclast xmm0, xmm1",
-        "movdqu [rdi], xmm0",
-        "ret",
-    );
+macro_rules! def_asm_pmull {
+    ($name:ident, $imm:literal) => {
+        #[unsafe(naked)]
+        unsafe extern "C" fn $name(_vd: *mut u128, _vn: *const u128, _vm: *const u128) {
+            naked_asm!(
+                "movdqu xmm0, [rsi]",
+                "movdqu xmm1, [rdx]",
+                concat!("pclmulqdq xmm0, xmm1, ", $imm),
+                "movdqu [rdi], xmm0",
+                "ret",
+            );
+        }
+    };
 }
+
+macro_rules! def_asm_sha1_rnds {
+    ($name:ident, $kconst:literal, $func:literal) => {
+        #[unsafe(naked)]
+        unsafe extern "C" fn $name(_vd: *mut u128, _vn: *const u128, _vm: *const u128) {
+            naked_asm!(
+                "movdqu xmm0, [rdi]",
+                "pshufd xmm0, xmm0, 0x1b",
+                "movdqu xmm1, [rdx]",
+                "pshufd xmm1, xmm1, 0x1b",
+                "movd xmm2, dword ptr [rsi]",
+                "pslldq xmm2, 12",
+                "paddd xmm1, xmm2",
+                concat!("mov eax, ", $kconst),
+                "movd xmm2, eax",
+                "pshufd xmm2, xmm2, 0x00",
+                "psubd xmm1, xmm2",
+                concat!("sha1rnds4 xmm0, xmm1, ", $func),
+                "pshufd xmm0, xmm0, 0x1b",
+                "movdqu [rdi], xmm0",
+                "ret",
+            );
+        }
+    };
+}
+
+macro_rules! def_asm_sha256h {
+    ($name:ident, $load_xmm1:literal, $load_xmm2:literal, $merge:literal) => {
+        #[unsafe(naked)]
+        unsafe extern "C" fn $name(_vd: *mut u128, _vn: *const u128, _vm: *const u128) {
+            naked_asm!(
+                $load_xmm1,
+                $load_xmm2,
+                "movdqa xmm3, xmm2",
+                "punpcklqdq xmm2, xmm1",
+                "punpckhqdq xmm3, xmm1",
+                "pshufd xmm2, xmm2, 0xb1",
+                "pshufd xmm3, xmm3, 0xb1",
+                "movdqu xmm0, [rdx]",
+                "sha256rnds2 xmm3, xmm2, xmm0",
+                "psrldq xmm0, 8",
+                "sha256rnds2 xmm2, xmm3, xmm0",
+                $merge,
+                "pshufd xmm2, xmm2, 0xb1",
+                "movdqu [rdi], xmm2",
+                "ret",
+            );
+        }
+    };
+}
+
+def_asm_aes_xor_round!(asm_aese, "aesenclast");
+def_asm_aes_xor_round!(asm_aesd, "aesdeclast");
+// Fused `AESE Vd, Vn` + `AESMC Vd, Vd` -> single hardware `aesenc` round.
+def_asm_aes_xor_round!(asm_aese_aesmc, "aesenc");
+// Fused `AESD Vd, Vn` + `AESIMC Vd, Vd` -> single hardware `aesdec` round.
+def_asm_aes_xor_round!(asm_aesd_aesimc, "aesdec");
 
 #[unsafe(naked)]
 unsafe extern "C" fn asm_aesmc(_vd: *mut u128, _vn: *const u128) {
@@ -200,55 +263,8 @@ unsafe extern "C" fn asm_aesimc(_vd: *mut u128, _vn: *const u128) {
     );
 }
 
-/// Fused `AESE Vd, Vn` + `AESMC Vd, Vd` -> single hardware `aesenc` round!
-#[unsafe(naked)]
-unsafe extern "C" fn asm_aese_aesmc(_vd: *mut u128, _vn: *const u128) {
-    naked_asm!(
-        "movdqu xmm0, [rdi]",
-        "movdqu xmm1, [rsi]",
-        "pxor xmm0, xmm1",
-        "pxor xmm1, xmm1",
-        "aesenc xmm0, xmm1",
-        "movdqu [rdi], xmm0",
-        "ret",
-    );
-}
-
-/// Fused `AESD Vd, Vn` + `AESIMC Vd, Vd` -> single hardware `aesdec` round!
-#[unsafe(naked)]
-unsafe extern "C" fn asm_aesd_aesimc(_vd: *mut u128, _vn: *const u128) {
-    naked_asm!(
-        "movdqu xmm0, [rdi]",
-        "movdqu xmm1, [rsi]",
-        "pxor xmm0, xmm1",
-        "pxor xmm1, xmm1",
-        "aesdec xmm0, xmm1",
-        "movdqu [rdi], xmm0",
-        "ret",
-    );
-}
-
-#[unsafe(naked)]
-unsafe extern "C" fn asm_pmull(_vd: *mut u128, _vn: *const u128, _vm: *const u128) {
-    naked_asm!(
-        "movdqu xmm0, [rsi]",
-        "movdqu xmm1, [rdx]",
-        "pclmulqdq xmm0, xmm1, 0x00",
-        "movdqu [rdi], xmm0",
-        "ret",
-    );
-}
-
-#[unsafe(naked)]
-unsafe extern "C" fn asm_pmull2(_vd: *mut u128, _vn: *const u128, _vm: *const u128) {
-    naked_asm!(
-        "movdqu xmm0, [rsi]",
-        "movdqu xmm1, [rdx]",
-        "pclmulqdq xmm0, xmm1, 0x11",
-        "movdqu [rdi], xmm0",
-        "ret",
-    );
-}
+def_asm_pmull!(asm_pmull, "0x00");
+def_asm_pmull!(asm_pmull2, "0x11");
 
 #[unsafe(naked)]
 unsafe extern "C" fn asm_sha1h(_vd: *mut u128, _vn: *const u128) {
@@ -262,68 +278,9 @@ unsafe extern "C" fn asm_sha1h(_vd: *mut u128, _vn: *const u128) {
     );
 }
 
-#[unsafe(naked)]
-unsafe extern "C" fn asm_sha1c(_vd: *mut u128, _vn: *const u128, _vm: *const u128) {
-    naked_asm!(
-        "movdqu xmm0, [rdi]",
-        "pshufd xmm0, xmm0, 0x1b",
-        "movdqu xmm1, [rdx]",
-        "pshufd xmm1, xmm1, 0x1b",
-        "movd xmm2, dword ptr [rsi]",
-        "pslldq xmm2, 12",
-        "paddd xmm1, xmm2",
-        "mov eax, 0x5a827999",
-        "movd xmm2, eax",
-        "pshufd xmm2, xmm2, 0x00",
-        "psubd xmm1, xmm2",
-        "sha1rnds4 xmm0, xmm1, 0",
-        "pshufd xmm0, xmm0, 0x1b",
-        "movdqu [rdi], xmm0",
-        "ret",
-    );
-}
-
-#[unsafe(naked)]
-unsafe extern "C" fn asm_sha1p(_vd: *mut u128, _vn: *const u128, _vm: *const u128) {
-    naked_asm!(
-        "movdqu xmm0, [rdi]",
-        "pshufd xmm0, xmm0, 0x1b",
-        "movdqu xmm1, [rdx]",
-        "pshufd xmm1, xmm1, 0x1b",
-        "movd xmm2, dword ptr [rsi]",
-        "pslldq xmm2, 12",
-        "paddd xmm1, xmm2",
-        "mov eax, 0x6ed9eba1",
-        "movd xmm2, eax",
-        "pshufd xmm2, xmm2, 0x00",
-        "psubd xmm1, xmm2",
-        "sha1rnds4 xmm0, xmm1, 1",
-        "pshufd xmm0, xmm0, 0x1b",
-        "movdqu [rdi], xmm0",
-        "ret",
-    );
-}
-
-#[unsafe(naked)]
-unsafe extern "C" fn asm_sha1m(_vd: *mut u128, _vn: *const u128, _vm: *const u128) {
-    naked_asm!(
-        "movdqu xmm0, [rdi]",
-        "pshufd xmm0, xmm0, 0x1b",
-        "movdqu xmm1, [rdx]",
-        "pshufd xmm1, xmm1, 0x1b",
-        "movd xmm2, dword ptr [rsi]",
-        "pslldq xmm2, 12",
-        "paddd xmm1, xmm2",
-        "mov eax, 0x8f1bbcdc",
-        "movd xmm2, eax",
-        "pshufd xmm2, xmm2, 0x00",
-        "psubd xmm1, xmm2",
-        "sha1rnds4 xmm0, xmm1, 2",
-        "pshufd xmm0, xmm0, 0x1b",
-        "movdqu [rdi], xmm0",
-        "ret",
-    );
-}
+def_asm_sha1_rnds!(asm_sha1c, "0x5a827999", "0");
+def_asm_sha1_rnds!(asm_sha1p, "0x6ed9eba1", "1");
+def_asm_sha1_rnds!(asm_sha1m, "0x8f1bbcdc", "2");
 
 #[unsafe(naked)]
 unsafe extern "C" fn asm_sha1su0(_vd: *mut u128, _vn: *const u128, _vm: *const u128) {
@@ -353,47 +310,18 @@ unsafe extern "C" fn asm_sha1su1(_vd: *mut u128, _vn: *const u128) {
     );
 }
 
-#[unsafe(naked)]
-unsafe extern "C" fn asm_sha256h(_vd: *mut u128, _vn: *const u128, _vm: *const u128) {
-    naked_asm!(
-        "movdqu xmm1, [rdi]",
-        "movdqu xmm2, [rsi]",
-        "movdqa xmm3, xmm2",
-        "punpcklqdq xmm2, xmm1",
-        "punpckhqdq xmm3, xmm1",
-        "pshufd xmm2, xmm2, 0xb1",
-        "pshufd xmm3, xmm3, 0xb1",
-        "movdqu xmm0, [rdx]",
-        "sha256rnds2 xmm3, xmm2, xmm0",
-        "psrldq xmm0, 8",
-        "sha256rnds2 xmm2, xmm3, xmm0",
-        "punpckhqdq xmm2, xmm3",
-        "pshufd xmm2, xmm2, 0xb1",
-        "movdqu [rdi], xmm2",
-        "ret",
-    );
-}
-
-#[unsafe(naked)]
-unsafe extern "C" fn asm_sha256h2(_vd: *mut u128, _vn: *const u128, _vm: *const u128) {
-    naked_asm!(
-        "movdqu xmm1, [rsi]",
-        "movdqu xmm2, [rdi]",
-        "movdqa xmm3, xmm2",
-        "punpcklqdq xmm2, xmm1",
-        "punpckhqdq xmm3, xmm1",
-        "pshufd xmm2, xmm2, 0xb1",
-        "pshufd xmm3, xmm3, 0xb1",
-        "movdqu xmm0, [rdx]",
-        "sha256rnds2 xmm3, xmm2, xmm0",
-        "psrldq xmm0, 8",
-        "sha256rnds2 xmm2, xmm3, xmm0",
-        "punpcklqdq xmm2, xmm3",
-        "pshufd xmm2, xmm2, 0xb1",
-        "movdqu [rdi], xmm2",
-        "ret",
-    );
-}
+def_asm_sha256h!(
+    asm_sha256h,
+    "movdqu xmm1, [rdi]",
+    "movdqu xmm2, [rsi]",
+    "punpckhqdq xmm2, xmm3"
+);
+def_asm_sha256h!(
+    asm_sha256h2,
+    "movdqu xmm1, [rsi]",
+    "movdqu xmm2, [rdi]",
+    "punpcklqdq xmm2, xmm3"
+);
 
 #[unsafe(naked)]
 unsafe extern "C" fn asm_sha256su0(_vd: *mut u128, _vn: *const u128) {
@@ -425,60 +353,70 @@ unsafe extern "C" fn asm_sha256su1(_vd: *mut u128, _vn: *const u128, _vm: *const
 // Software fallback `extern "C"` stubs (matching naked-asm ABI)
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn sw_aese(vd: *mut u128, vn: *const u128) {
-    unsafe { *vd = aes_sw(CryptoOp::Aese, *vd, *vn) };
+macro_rules! def_sw_2 {
+    ($name:ident, |$vd:ident, $vn:ident| $body:expr) => {
+        #[cold]
+        unsafe extern "C" fn $name(vd: *mut u128, vn: *const u128) {
+            // SAFETY: caller passes valid pointers to guest vector registers.
+            unsafe {
+                let out = {
+                    let ($vd, $vn) = (*vd, *vn);
+                    $body
+                };
+                *vd = out;
+            }
+        }
+    };
 }
-unsafe extern "C" fn sw_aesd(vd: *mut u128, vn: *const u128) {
-    unsafe { *vd = aes_sw(CryptoOp::Aesd, *vd, *vn) };
+
+macro_rules! def_sw_3 {
+    ($name:ident, |$vd:ident, $vn:ident, $vm:ident| $body:expr) => {
+        #[cold]
+        unsafe extern "C" fn $name(vd: *mut u128, vn: *const u128, vm: *const u128) {
+            // SAFETY: caller passes valid pointers to guest vector registers.
+            unsafe {
+                let out = {
+                    let ($vd, $vn, $vm) = (*vd, *vn, *vm);
+                    $body
+                };
+                *vd = out;
+            }
+        }
+    };
 }
-unsafe extern "C" fn sw_aesmc(vd: *mut u128, vn: *const u128) {
-    unsafe { *vd = aes_sw(CryptoOp::Aesmc, *vd, *vn) };
-}
-unsafe extern "C" fn sw_aesimc(vd: *mut u128, vn: *const u128) {
-    unsafe { *vd = aes_sw(CryptoOp::Aesimc, *vd, *vn) };
-}
-unsafe extern "C" fn sw_aese_aesmc(vd: *mut u128, vn: *const u128) {
-    unsafe {
-        let mid = aes_sw(CryptoOp::Aese, *vd, *vn);
-        *vd = aes_sw(CryptoOp::Aesmc, mid, mid);
-    }
-}
-unsafe extern "C" fn sw_aesd_aesimc(vd: *mut u128, vn: *const u128) {
-    unsafe {
-        let mid = aes_sw(CryptoOp::Aesd, *vd, *vn);
-        *vd = aes_sw(CryptoOp::Aesimc, mid, mid);
-    }
-}
-unsafe extern "C" fn sw_pmull(vd: *mut u128, vn: *const u128, vm: *const u128) {
-    unsafe { *vd = pmull_sw(false, *vn, *vm) };
-}
-unsafe extern "C" fn sw_pmull2(vd: *mut u128, vn: *const u128, vm: *const u128) {
-    unsafe { *vd = pmull_sw(true, *vn, *vm) };
-}
-unsafe extern "C" fn sw_sha1c(vd: *mut u128, vn: *const u128, vm: *const u128) {
-    unsafe { *vd = sha1_sw(CryptoOp::Sha1c, *vd, *vn, *vm) };
-}
-unsafe extern "C" fn sw_sha1p(vd: *mut u128, vn: *const u128, vm: *const u128) {
-    unsafe { *vd = sha1_sw(CryptoOp::Sha1p, *vd, *vn, *vm) };
-}
-unsafe extern "C" fn sw_sha1m(vd: *mut u128, vn: *const u128, vm: *const u128) {
-    unsafe { *vd = sha1_sw(CryptoOp::Sha1m, *vd, *vn, *vm) };
-}
-unsafe extern "C" fn sw_sha1su1(vd: *mut u128, vn: *const u128) {
-    unsafe { *vd = sha1_sw(CryptoOp::Sha1su1, *vd, *vn, 0) };
-}
-unsafe extern "C" fn sw_sha256h(vd: *mut u128, vn: *const u128, vm: *const u128) {
-    unsafe { *vd = sha256_sw(CryptoOp::Sha256h, *vd, *vn, *vm) };
-}
-unsafe extern "C" fn sw_sha256h2(vd: *mut u128, vn: *const u128, vm: *const u128) {
-    unsafe { *vd = sha256_sw(CryptoOp::Sha256h2, *vd, *vn, *vm) };
-}
-unsafe extern "C" fn sw_sha256su0(vd: *mut u128, vn: *const u128) {
-    unsafe { *vd = sha256_sw(CryptoOp::Sha256su0, *vd, *vn, 0) };
-}
-unsafe extern "C" fn sw_sha256su1(vd: *mut u128, vn: *const u128, vm: *const u128) {
-    unsafe { *vd = sha256_sw(CryptoOp::Sha256su1, *vd, *vn, *vm) };
-}
+
+def_sw_2!(sw_aese, |d, n| aes_sw(CryptoOp::Aese, d, n));
+def_sw_2!(sw_aesd, |d, n| aes_sw(CryptoOp::Aesd, d, n));
+def_sw_2!(sw_aesmc, |d, n| aes_sw(CryptoOp::Aesmc, d, n));
+def_sw_2!(sw_aesimc, |d, n| aes_sw(CryptoOp::Aesimc, d, n));
+def_sw_2!(sw_aese_aesmc, |d, n| {
+    let mid = aes_sw(CryptoOp::Aese, d, n);
+    aes_sw(CryptoOp::Aesmc, mid, mid)
+});
+def_sw_2!(sw_aesd_aesimc, |d, n| {
+    let mid = aes_sw(CryptoOp::Aesd, d, n);
+    aes_sw(CryptoOp::Aesimc, mid, mid)
+});
+def_sw_3!(sw_pmull, |_d, n, m| pmull_sw(false, n, m));
+def_sw_3!(sw_pmull2, |_d, n, m| pmull_sw(true, n, m));
+def_sw_3!(sw_sha1c, |d, n, m| sha1_sw(CryptoOp::Sha1c, d, n, m));
+def_sw_3!(sw_sha1p, |d, n, m| sha1_sw(CryptoOp::Sha1p, d, n, m));
+def_sw_3!(sw_sha1m, |d, n, m| sha1_sw(CryptoOp::Sha1m, d, n, m));
+def_sw_2!(sw_sha1su1, |d, n| sha1_sw(CryptoOp::Sha1su1, d, n, 0));
+def_sw_3!(sw_sha256h, |d, n, m| sha256_sw(CryptoOp::Sha256h, d, n, m));
+def_sw_3!(sw_sha256h2, |d, n, m| sha256_sw(
+    CryptoOp::Sha256h2,
+    d,
+    n,
+    m
+));
+def_sw_2!(sw_sha256su0, |d, n| sha256_sw(CryptoOp::Sha256su0, d, n, 0));
+def_sw_3!(sw_sha256su1, |d, n, m| sha256_sw(
+    CryptoOp::Sha256su1,
+    d,
+    n,
+    m
+));
 
 // ---------------------------------------------------------------------------
 // Portable pure-Rust software reference implementations

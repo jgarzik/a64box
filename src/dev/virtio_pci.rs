@@ -181,12 +181,20 @@ impl VirtioPci {
     /// caller holds the device lock.
     pub fn deliver(&self, interrupts: &mut Interrupts, host: &dyn Host) {
         let mut delivery = self.delivery.lock().unwrap();
+        self.deliver_locked(&mut delivery, interrupts, host);
+    }
+
+    fn deliver_locked(
+        &self,
+        delivery: &mut Delivery,
+        interrupts: &mut Interrupts,
+        host: &dyn Host,
+    ) {
         if !delivery.msix.enabled() {
             let level = interrupts.line() && !delivery.intx_disabled;
             self.lines.set(self.slot, level, host);
             return;
         }
-        self.lines.set(self.slot, false, host);
         let mut causes = interrupts.take_causes();
         while causes != 0 {
             let cause = causes.trailing_zeros();
@@ -224,13 +232,16 @@ impl VirtioPci {
             bar.store(config.bar(index).unwrap_or(UNMAPPED), Ordering::Release);
         }
         let mut device = self.device.lock().unwrap();
-        {
-            let mut delivery = self.delivery.lock().unwrap();
-            delivery.intx_disabled = config.intx_disabled();
-            let control = config.read(self.msix_control, 2) as u16;
-            delivery.msix.set_control(control, host);
+        let mut delivery = self.delivery.lock().unwrap();
+        let was_msix = delivery.msix.enabled();
+        delivery.intx_disabled = config.intx_disabled();
+        let control = config.read(self.msix_control, 2) as u16;
+        delivery.msix.set_control(control, host);
+        if !was_msix && delivery.msix.enabled() {
+            // Deassert INTx once on MSI-X transition instead of locking `Lines` per IRQ.
+            self.lines.set(self.slot, false, host);
         }
-        self.deliver(device.interrupts_mut(), host);
+        self.deliver_locked(&mut delivery, device.interrupts_mut(), host);
     }
 
     /// The BAR 0 offset behind the window's data register, if `at` names it.
@@ -311,6 +322,7 @@ impl VirtioPci {
 
     fn write_virtio(&self, offset: u64, value: u32, ram: &Ram, host: &dyn Host) {
         let mut device = self.device.lock().unwrap();
+        let before = *device.interrupts_mut();
         match offset {
             ..ISR => self.write_common(&mut device, offset, value, ram),
             DEVICE_CONFIG..NOTIFY => {
@@ -323,7 +335,10 @@ impl VirtioPci {
             }
             _ => (),
         }
-        self.deliver(device.interrupts_mut(), host);
+        let interrupts = device.interrupts_mut();
+        if *interrupts != before {
+            self.deliver(interrupts, host);
+        }
     }
 
     fn write_common(&self, device: &mut VirtioDev, field: u64, value: u32, ram: &Ram) {

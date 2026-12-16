@@ -2,7 +2,6 @@
 name = "a64box"
 version = "0.8.0"
 edition = "2024"
-rust-version = "1.96"
 authors = ["Jeff Garzik"]
 description = "Full-system AArch64 emulator for x86-64-v3 Linux hosts"
 license = "GPL-3.0-only"
@@ -14,13 +13,13 @@ categories = ["emulators", "virtualization"]
 exclude = [".github/", ".config/", "AGENTS.md"]
 
 [dependencies]
-cranelift-codegen = "=0.136.7"
-cranelift-frontend = "=0.136.7"
-cranelift-native = "=0.136.7"
-libc = "0.2"
-memmap2 = "0.9"
-miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
-vm-fdt = "0.3"
+cranelift-codegen = "0"
+cranelift-frontend = "0"
+cranelift-native = "0"
+libc = "0"
+memmap2 = "0"
+miniz_oxide = { version = "0", default-features = false, features = ["with-alloc"] }
+vm-fdt = "0"
 
 [profile.release]
 lto = "thin"

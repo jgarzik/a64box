@@ -47,6 +47,14 @@ const KVM_CHECK_EXTENSION: u64 = 0xae03;
 
 const KVM_CAP_SYNC_REGS: usize = 74;
 const KVM_SYNC_X86_REGS: u64 = 1;
+const KVM_EXIT_HLT: u32 = 5;
+
+const PF_VECTOR: usize = 14;
+const PF_ERR_WRITE: u64 = 1 << 1;
+
+const PTE_PRESENT: u64 = 1 << 0;
+const PTE_RW: u64 = 1 << 1;
+const PTE_PS: u64 = 1 << 7;
 
 // kvm_run has a fixed header and a 256-byte exit union before the sync area.
 #[repr(C)]
@@ -190,7 +198,7 @@ pub(crate) fn create(ram: Arc<Ram>, n: usize) -> Result<Vec<Vcpu>> {
     let mut vm = Vm {
         fd: device(&sys, KVM_CREATE_VM, 0)?,
         ram,
-        memory: Vec::new(),
+        memory: Vec::with_capacity(n),
     };
     let ptr = vm
         .ram
@@ -258,10 +266,19 @@ impl Vcpu {
         self.reload = true;
         let pa = (self.id * SLOT) as u64;
         self.mem()[ROOT..ROOT + 3 * PAGE].fill(0);
-        self.put(ROOT + 256 * 8, pa + (ROOT + PAGE) as u64 + 3);
-        self.put(ROOT + PAGE, pa + (ROOT + 2 * PAGE) as u64 + 3);
-        self.put(ROOT + 2 * PAGE, pa | 0x81); // RX
-        self.put(ROOT + 2 * PAGE + 8, (pa + 2 * M as u64) | NX | 0x83); // RW, NX
+        self.put(
+            ROOT + 256 * 8,
+            (pa + (ROOT + PAGE) as u64) | PTE_PRESENT | PTE_RW,
+        );
+        self.put(
+            ROOT + PAGE,
+            (pa + (ROOT + 2 * PAGE) as u64) | PTE_PRESENT | PTE_RW,
+        );
+        self.put(ROOT + 2 * PAGE, pa | PTE_PS | PTE_PRESENT); // RX
+        self.put(
+            ROOT + 2 * PAGE + 8,
+            (pa + 2 * M as u64) | NX | PTE_PS | PTE_RW | PTE_PRESENT,
+        ); // RW, NX
         self.next = ROOT + 3 * PAGE;
     }
     fn init(&mut self) -> Result<()> {
@@ -285,10 +302,10 @@ impl Vcpu {
         self.put(3 * M + 16, 0x00cf93000000ffff);
         let handler = BASE + PF as u64;
         self.put(
-            3 * M + PAGE + 14 * 16,
+            3 * M + PAGE + PF_VECTOR * 16,
             0x8e00_0008_0000 | (handler & 0xffff),
         );
-        self.put(3 * M + PAGE + 14 * 16 + 8, handler >> 32);
+        self.put(3 * M + PAGE + PF_VECTOR * 16 + 8, handler >> 32);
         let mut s = Special::default();
         ioctl(&self.fd, KVM_GET_SREGS, &raw mut s as usize)?;
         s.cs = Segment {
@@ -350,11 +367,11 @@ impl Vcpu {
             mapping = rewalk;
         }
         let pa = mapping.pa;
-        let Some(pfn) = ram.pfn(pa) else { return false };
         // The VM maps RAM but not ROM.
-        if ram.page_ptr(pa).is_none() {
+        let Some(page) = ram.page_ptr(pa) else {
             return false;
-        }
+        };
+        let pfn = ram.pfn_of_host_ptr(page);
         if write && ram.is_code_page(pfn) {
             return false;
         }
@@ -368,7 +385,7 @@ impl Vcpu {
             if shift == 21 && entry == 0 && !write && mapping.shift >= 21 {
                 let block = pa & !0x1f_ffff;
                 if self.vm.ram.host_range(block, 2 * M).is_some() {
-                    self.put(off, block | NX | 0x81);
+                    self.put(off, block | NX | PTE_PS | PTE_PRESENT);
                     self.fills += 1;
                     return true;
                 }
@@ -377,14 +394,19 @@ impl Vcpu {
                 table = self.next;
                 self.next += PAGE;
                 self.mem()[table..table + PAGE].fill(0);
-                self.put(off, (base + table) as u64 | 3);
+                self.put(off, (base + table) as u64 | PTE_RW | PTE_PRESENT);
             } else {
                 table = (entry as usize & !4095) - base
             }
         }
+        let perms = if write {
+            PTE_RW | PTE_PRESENT
+        } else {
+            PTE_PRESENT
+        };
         self.put(
             table + ((addr >> 12) as usize & 511) * 8,
-            (pa & !4095) | NX | if write { 3 } else { 1 },
+            (pa & !4095) | NX | perms,
         );
         self.fills += 1;
         true
@@ -433,7 +455,7 @@ impl Vcpu {
             } else {
                 ioctl(&self.fd, KVM_GET_REGS, &raw mut r as usize)?;
             }
-            if reason != 5 {
+            if reason != KVM_EXIT_HLT {
                 return Err(Error::other(format!("KVM exit {reason} at {:#x}", r.rip)));
             }
             if r.rip == BASE + CALL + 4 {
@@ -454,7 +476,7 @@ impl Vcpu {
             let expected = if t2 {
                 rip == PROBE_ADDR && error == 0
             } else {
-                region.contains(&rip) && error == if s.cr2 >= WRITE { 2 } else { 0 }
+                region.contains(&rip) && error == if s.cr2 >= WRITE { PF_ERR_WRITE } else { 0 }
             };
             if !expected || s.cr2 >= 2 * WRITE {
                 return Err(Error::other(format!(

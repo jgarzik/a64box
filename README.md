@@ -4,7 +4,6 @@
 [![Release](https://img.shields.io/github/v/release/jgarzik/a64box)](https://github.com/jgarzik/a64box/releases)
 [![crates.io](https://img.shields.io/crates/v/a64box.svg)](https://crates.io/crates/a64box)
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
-[![MSRV: 1.96](https://img.shields.io/badge/rust-1.96%2B-orange.svg)](Cargo.toml)
 
 a64box is a fast, pure-Rust full-system AArch64 emulator for x86-64-v3 Linux
 hosts. It targets `qemu-system-aarch64` workloads — ARM servers, kernel
@@ -52,8 +51,8 @@ reproduction with `tools/bench` and `tools/bench-ci`):
   `MOVBE`, `LZCNT`, `CMPXCHG16B`). Optional `AES-NI`, `PCLMULQDQ`, and
   `SHA-NI` accelerate guest ARMv8 Crypto automatically.
 - **Runtime / build:** glibc 2.34+ and libgcc for prebuilt binaries (single
-  binary, no extra runtime files); Rust 1.96+ (2024 edition) to build from
-  source.
+  binary, no extra runtime files); current stable Rust (2024 edition) to build
+  from source.
 - **Accelerator:** No privileges or KVM required by default; `-accel kvm`
   requires read/write access to `/dev/kvm`.
 
@@ -79,7 +78,7 @@ a container image at `ghcr.io/jgarzik/a64box`, and the crate can be installed
 with `cargo install --locked a64box`. See the
 [admin guide](doc/admin-guide.md#install).
 
-To build from source, install Rust 1.96 or newer. Then boot an arm64 `Image`
+To build from source, install current stable Rust. Then boot an arm64 `Image`
 with an initramfs:
 
 ```bash

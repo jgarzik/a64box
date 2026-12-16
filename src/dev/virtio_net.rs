@@ -12,6 +12,7 @@ use crate::dev::virtio::{
     DeviceWorker, FEATURE_VERSION_1, InterruptSink, QUEUE_MAX, VirtioMmio, WorkerSignal,
 };
 use crate::ram::Ram;
+use std::ops::Range;
 use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -62,7 +63,10 @@ impl NetBackend {
 
     /// Polls host sockets/TAP and pops up to `limit` incoming frames into `out`.
     fn poll_rx_batch(&mut self, limit: usize, out: &mut Vec<RxFrame>, tap_scratch: &mut [u8]) {
-        out.clear();
+        match self {
+            Self::User(u) => u.recycle_rx_frames(out.drain(..)),
+            Self::Tap(_) => out.clear(),
+        }
         if limit == 0 {
             return;
         }
@@ -87,6 +91,12 @@ impl NetBackend {
                     });
                 }
             }
+        }
+    }
+
+    fn requeue_rx(&mut self, frames: impl DoubleEndedIterator<Item = RxFrame>) {
+        if let Self::User(u) = self {
+            u.requeue_rx(frames);
         }
     }
 
@@ -158,15 +168,15 @@ impl VirtioNet {
     }
 
     fn rx_avail_count(&self, ram: &Ram) -> usize {
-        if !self.mmio.queues[0].ready || !self.mmio.driver_ok() {
+        if !self.mmio.queues[RX].ready || !self.mmio.driver_ok() {
             return 0;
         }
-        self.mmio.queues[0]
+        self.mmio.queues[RX]
             .available
             .checked_add(2)
             .and_then(|pa| crate::dev::virtio::u16_at(ram, pa))
             .map_or(0, |avail| {
-                avail.wrapping_sub(self.mmio.queues[0].next) as usize
+                avail.wrapping_sub(self.mmio.queues[RX].next) as usize
             })
     }
 
@@ -212,10 +222,16 @@ impl VirtioNet {
             net.worker_signal = Some(Arc::clone(&signal));
             (backend, signal)
         };
-        let worker_signal = Arc::clone(&signal);
+        let worker = NetWorker {
+            slot,
+            backend,
+            ram,
+            signal: Arc::clone(&signal),
+            irq_cb,
+        };
         let handle = std::thread::Builder::new()
             .name("a64box-net".into())
-            .spawn(move || net_worker_loop(slot, backend, ram, worker_signal, irq_cb))
+            .spawn(move || worker.run())
             .expect("failed to spawn virtio-net worker thread");
         Some(DeviceWorker::new(signal, handle))
     }
@@ -234,12 +250,12 @@ impl VirtioNet {
         };
         let (guest_csum, guest_tso4) = self.negotiated_offloads();
         backend.set_offloads(guest_csum, guest_tso4);
-        let ok = if qidx == 1 {
+        let ok = if qidx == TX {
             self.drain_tx(ram, &mut backend).is_some()
         } else {
             self.drain_rx(ram, &mut backend).is_some()
         };
-        if ok && qidx == 1 {
+        if ok && qidx == TX {
             // Immediately deliver any synchronous replies (ARP/DHCP/ICMP) if RX is ready.
             let _ = self.drain_rx(ram, &mut backend);
         }
@@ -249,48 +265,63 @@ impl VirtioNet {
         }
     }
 
-    fn pop_tx_frame(&mut self, ram: &Ram, out: &mut Vec<u8>) -> Option<Option<u16>> {
-        if !self.mmio.queues[1].ready || !self.mmio.driver_ok() {
+    /// Reads one TX descriptor chain directly into `slab`, returning the
+    /// descriptor head and the byte range of the Ethernet frame (past `NET_HDR_LEN`).
+    fn pop_tx_frame_into(
+        &mut self,
+        ram: &Ram,
+        slab: &mut Vec<u8>,
+    ) -> Option<Option<(u16, Range<usize>)>> {
+        if !self.mmio.queues[TX].ready || !self.mmio.driver_ok() {
             return Some(None);
         }
-        let head = match self.mmio.queues[1].pop_avail(ram) {
+        let head = match self.mmio.queues[TX].pop_avail(ram) {
             Ok(Some(h)) => h,
             Ok(None) => return Some(None),
             Err(()) => return None,
         };
-        self.mmio.queues[1].collect_chain(ram, head, &mut self.segments)?;
-        out.clear();
+        self.mmio.queues[TX].collect_chain(ram, head, &mut self.segments)?;
+        let base = slab.len();
+        let mut frame_len = 0usize;
         for &(pa, len, writable) in &self.segments {
             if writable {
+                slab.truncate(base);
                 return None;
             }
-            if out.len().saturating_add(len) > MAX_FRAME_LEN + NET_HDR_LEN {
+            if frame_len.saturating_add(len) > MAX_FRAME_LEN + NET_HDR_LEN {
+                slab.truncate(base);
                 return None;
             }
-            let start = out.len();
-            out.resize(start + len, 0);
-            ram.read_bytes(pa, &mut out[start..])?;
+            let start = slab.len();
+            slab.resize(start + len, 0);
+            if ram.read_bytes(pa, &mut slab[start..]).is_none() {
+                slab.truncate(base);
+                return None;
+            }
+            frame_len += len;
         }
-        if out.len() < NET_HDR_LEN {
+        if frame_len < NET_HDR_LEN {
+            slab.truncate(base);
             return None;
         }
-        Some(Some(head))
+        Some(Some((head, (base + NET_HDR_LEN)..(base + frame_len))))
     }
 
     fn drain_tx(&mut self, ram: &Ram, backend: &mut NetBackend) -> Option<()> {
         let mut buf = Vec::with_capacity(2048);
-        let old_used = self.mmio.queues[1].used_index;
-        let limit = (self.mmio.queues[1].size as usize).min(MAX_TX_BATCH);
+        let old_used = self.mmio.queues[TX].used_index;
+        let limit = (self.mmio.queues[TX].size as usize).min(MAX_TX_BATCH);
         let mut count = 0usize;
         while count < limit {
-            let Some(head) = self.pop_tx_frame(ram, &mut buf)? else {
+            buf.clear();
+            let Some((head, range)) = self.pop_tx_frame_into(ram, &mut buf)? else {
                 break;
             };
-            backend.send_frame(&buf[NET_HDR_LEN..]);
-            self.mmio.queues[1].push_used(ram, head, 0)?;
+            backend.send_frame(&buf[range]);
+            self.mmio.queues[TX].push_used(ram, head, 0)?;
             count += 1;
         }
-        if self.mmio.queues[1].should_notify_guest(ram, old_used)? {
+        if self.mmio.queues[TX].should_notify_guest(ram, old_used)? {
             self.mmio.interrupts.raise_queue(TX);
         }
         Some(())
@@ -302,15 +333,15 @@ impl VirtioNet {
         hdr_prefix: &[u8; 10],
         frame: &[u8],
     ) -> Option<RxOutcome> {
-        if !self.mmio.queues[0].ready || !self.mmio.driver_ok() {
+        if !self.mmio.queues[RX].ready || !self.mmio.driver_ok() {
             return Some(RxOutcome::NoBuffer);
         }
-        let head = match self.mmio.queues[0].peek_avail(ram) {
+        let head = match self.mmio.queues[RX].peek_avail(ram) {
             Ok(Some(h)) => h,
             Ok(None) => return Some(RxOutcome::NoBuffer),
             Err(()) => return None,
         };
-        self.mmio.queues[0].collect_chain(ram, head, &mut self.segments)?;
+        self.mmio.queues[RX].collect_chain(ram, head, &mut self.segments)?;
         let total = NET_HDR_LEN + frame.len();
         let mut capacity = 0usize;
         for &(_, len, writable) in &self.segments {
@@ -325,7 +356,7 @@ impl VirtioNet {
             // the guest provides valid RX buffers.
             return Some(RxOutcome::Undersized);
         }
-        self.mmio.queues[0].next = self.mmio.queues[0].next.wrapping_add(1);
+        self.mmio.queues[RX].next = self.mmio.queues[RX].next.wrapping_add(1);
         let mut hdr = [0u8; NET_HDR_LEN];
         hdr[..10].copy_from_slice(hdr_prefix);
         hdr[10..12].copy_from_slice(&1u16.to_le_bytes()); // num_buffers = 1
@@ -352,7 +383,7 @@ impl VirtioNet {
             }
         }
         let used_len = u32::try_from(written).ok()?;
-        self.mmio.queues[0].push_used(ram, head, used_len)?;
+        self.mmio.queues[RX].push_used(ram, head, used_len)?;
         Some(RxOutcome::Delivered)
     }
 
@@ -361,173 +392,186 @@ impl VirtioNet {
         if avail == 0 {
             return Some(());
         }
-        let old_used = self.mmio.queues[0].used_index;
+        let old_used = self.mmio.queues[RX].used_index;
         let mut batch = Vec::with_capacity(avail);
         let mut tap_scratch = [0u8; 2048];
         backend.poll_rx_batch(avail, &mut batch, &mut tap_scratch);
+        let mut delivered = 0usize;
         for frame in &batch {
             match self.deliver_rx_frame(ram, &frame.hdr, &frame.data)? {
-                RxOutcome::Delivered => {}
+                RxOutcome::Delivered => delivered += 1,
                 RxOutcome::NoBuffer | RxOutcome::Undersized => break,
             }
         }
-        if self.mmio.queues[0].should_notify_guest(ram, old_used)? {
+        if delivered < batch.len() {
+            backend.requeue_rx(batch.drain(delivered..));
+        }
+        if self.mmio.queues[RX].should_notify_guest(ram, old_used)? {
             self.mmio.interrupts.raise_queue(RX);
         }
         Some(())
     }
 }
 
-fn net_worker_loop(
+struct NetWorker {
     slot: Arc<Mutex<crate::dev::VirtioDev>>,
-    mut backend: NetBackend,
+    backend: NetBackend,
     ram: Arc<Ram>,
     signal: Arc<WorkerSignal>,
     irq_cb: InterruptSink,
-) {
-    let mut tx_frames: Vec<Vec<u8>> = Vec::with_capacity(16);
-    let mut tx_scratch = Vec::with_capacity(2048);
-    let mut rx_batch: Vec<RxFrame> = Vec::with_capacity(64);
-    let mut tap_scratch = vec![0u8; 2048];
+}
 
-    let mut busy = false;
-    let mut rx_had_space = true;
-    let mut last_gen = 0u64;
-    loop {
-        if !busy {
-            if let Some(wake_fd) = signal.event_fd() {
-                match signal.poll_before_wait(|efd| backend.drain_eventfd(efd)) {
-                    Some(true) => return,
-                    Some(false) => {}
-                    None => {
-                        backend.wait_ready(wake_fd, rx_had_space);
-                        if signal.is_shutdown() {
-                            return;
-                        }
-                    }
-                }
-            } else if signal.wait_timeout(Duration::from_millis(2)) {
-                return;
-            }
-        } else if signal.is_shutdown() {
-            return;
+impl NetWorker {
+    /// Returns `true` when the worker should shut down.
+    fn wait_for_work(&mut self, busy: bool, rx_had_space: bool) -> bool {
+        if busy {
+            return self.signal.is_shutdown();
         }
-        // 1. Acquire `slot.lock()` ONCE to pop a bounded batch of TX frames, read
-        //    negotiated offloads + device generation, and check available guest RX buffers.
-        tx_frames.clear();
-        let (rx_budget, offloads, generation) = {
-            let mut guard = slot.lock().unwrap();
-            let crate::dev::VirtioDev::Net(net) = &mut *guard else {
-                return;
-            };
-            let old_tx_used = net.mmio.queues[1].used_index;
-            let mut tx_failed = false;
-            while tx_frames.len() < MAX_TX_BATCH {
-                match net.pop_tx_frame(&ram, &mut tx_scratch) {
-                    Some(Some(head)) => {
-                        tx_frames.push(tx_scratch[NET_HDR_LEN..].to_vec());
-                        if net.mmio.queues[1].push_used(&ram, head, 0).is_none() {
-                            net.mmio.fail();
-                            tx_failed = true;
-                            break;
-                        }
-                    }
-                    Some(None) => break,
-                    None => {
+        if let Some(wake_fd) = self.signal.event_fd() {
+            match self
+                .signal
+                .poll_before_wait(|efd| self.backend.drain_eventfd(efd))
+            {
+                Some(shutdown) => return shutdown,
+                None => {
+                    self.backend.wait_ready(wake_fd, rx_had_space);
+                    return self.signal.is_shutdown();
+                }
+            }
+        }
+        self.signal.wait_timeout(Duration::from_millis(2))
+    }
+
+    /// Pops a bounded TX batch into `tx_slab`/`tx_ranges` and snapshots RX budget,
+    /// negotiated offloads, and device generation under a single `slot.lock()`.
+    fn pop_tx_batch(
+        &self,
+        tx_slab: &mut Vec<u8>,
+        tx_ranges: &mut Vec<Range<usize>>,
+    ) -> Option<(usize, (bool, bool), u64)> {
+        tx_slab.clear();
+        tx_ranges.clear();
+        let mut guard = self.slot.lock().unwrap();
+        let crate::dev::VirtioDev::Net(net) = &mut *guard else {
+            return None;
+        };
+        let old_tx_used = net.mmio.queues[TX].used_index;
+        let mut tx_failed = false;
+        while tx_ranges.len() < MAX_TX_BATCH {
+            match net.pop_tx_frame_into(&self.ram, tx_slab) {
+                Some(Some((head, range))) => {
+                    tx_ranges.push(range);
+                    if net.mmio.queues[TX].push_used(&self.ram, head, 0).is_none() {
                         net.mmio.fail();
                         tx_failed = true;
                         break;
                     }
                 }
-            }
-            // Update GIC level while holding `slot.lock()` (matching `Board::write`'s
-            // `slot -> gic` lock order) so a concurrent `INTERRUPT_ACK` cannot race.
-            if tx_failed {
-                irq_cb(&mut net.mmio.interrupts);
-            } else if net.mmio.queues[1].used_index != old_tx_used {
-                match net.mmio.queues[1].should_notify_guest(&ram, old_tx_used) {
-                    Some(true) => {
-                        net.mmio.interrupts.raise_queue(TX);
-                        irq_cb(&mut net.mmio.interrupts);
-                    }
-                    Some(false) => {}
-                    None => {
-                        net.mmio.fail();
-                        irq_cb(&mut net.mmio.interrupts);
-                    }
+                Some(None) => break,
+                None => {
+                    net.mmio.fail();
+                    tx_failed = true;
+                    break;
                 }
             }
-            (
-                net.rx_avail_count(&ram).min(64),
-                net.negotiated_offloads(),
-                net.mmio.generation,
-            )
+        }
+        net.mmio
+            .complete_queue_batch(TX, &self.ram, old_tx_used, tx_failed, &self.irq_cb);
+        Some((
+            net.rx_avail_count(&self.ram).min(64),
+            net.negotiated_offloads(),
+            net.mmio.generation,
+        ))
+    }
+
+    /// Delivers `rx_batch` under a single `slot.lock()`. Returns `None` if the
+    /// device slot vanished, or `Some((delivered, rx_had_space, stale_reset))`.
+    fn deliver_rx_batch(
+        &self,
+        generation: u64,
+        rx_batch: &[RxFrame],
+    ) -> Option<(usize, bool, bool)> {
+        let mut guard = self.slot.lock().unwrap();
+        let crate::dev::VirtioDev::Net(net) = &mut *guard else {
+            return None;
         };
-        if generation != last_gen {
-            backend.reset_rx();
-            last_gen = generation;
+        if net.mmio.generation != generation {
+            return Some((0, false, true));
         }
-        backend.set_offloads(offloads.0, offloads.1);
-
-        // 2. Outside the lock: transmit TX frames and poll host sockets via `io_uring`.
-        for frame in &tx_frames {
-            backend.send_frame(frame);
-        }
-        backend.poll_rx_batch(rx_budget, &mut rx_batch, &mut tap_scratch);
-
-        // 3. Acquire `slot.lock()` ONCE to deliver the entire RX batch and raise one IRQ.
+        let old_rx_used = net.mmio.queues[RX].used_index;
         let mut delivered = 0usize;
-        if !rx_batch.is_empty() {
-            let mut guard = slot.lock().unwrap();
-            let crate::dev::VirtioDev::Net(net) = &mut *guard else {
+        let mut rx_failed = false;
+        let mut undersized = false;
+        for frame in rx_batch {
+            match net.deliver_rx_frame(&self.ram, &frame.hdr, &frame.data) {
+                Some(RxOutcome::Delivered) => delivered += 1,
+                Some(RxOutcome::NoBuffer) => break,
+                Some(RxOutcome::Undersized) => {
+                    undersized = true;
+                    break;
+                }
+                None => {
+                    net.mmio.fail();
+                    rx_failed = true;
+                    break;
+                }
+            }
+        }
+        let rx_had_space = !undersized && net.rx_avail_count(&self.ram) > 0;
+        net.mmio
+            .complete_queue_batch(RX, &self.ram, old_rx_used, rx_failed, &self.irq_cb);
+        Some((delivered, rx_had_space, false))
+    }
+
+    fn run(mut self) {
+        let mut tx_slab = Vec::with_capacity(64 * 1024);
+        let mut tx_ranges: Vec<Range<usize>> = Vec::with_capacity(MAX_TX_BATCH);
+        let mut rx_batch: Vec<RxFrame> = Vec::with_capacity(64);
+        let mut tap_scratch = vec![0u8; 2048];
+
+        let mut busy = false;
+        let mut rx_had_space = true;
+        let mut last_gen = 0u64;
+        loop {
+            if self.wait_for_work(busy, rx_had_space) {
+                return;
+            }
+            let Some((rx_budget, offloads, generation)) =
+                self.pop_tx_batch(&mut tx_slab, &mut tx_ranges)
+            else {
                 return;
             };
-            if net.mmio.generation != generation {
-                // Device reset occurred while polling outside the lock; discard stale RX batch.
-                rx_had_space = false;
-            } else {
-                let old_rx_used = net.mmio.queues[0].used_index;
-                let mut rx_failed = false;
-                let mut undersized = false;
-                for frame in &rx_batch {
-                    match net.deliver_rx_frame(&ram, &frame.hdr, &frame.data) {
-                        Some(RxOutcome::Delivered) => {
-                            delivered += 1;
-                        }
-                        Some(RxOutcome::NoBuffer) => break,
-                        Some(RxOutcome::Undersized) => {
-                            undersized = true;
-                            break;
-                        }
-                        None => {
-                            net.mmio.fail();
-                            rx_failed = true;
-                            break;
-                        }
-                    }
-                }
-                rx_had_space = !undersized && net.rx_avail_count(&ram) > 0;
-                if rx_failed {
-                    irq_cb(&mut net.mmio.interrupts);
-                } else if net.mmio.queues[0].used_index != old_rx_used {
-                    match net.mmio.queues[0].should_notify_guest(&ram, old_rx_used) {
-                        Some(true) => {
-                            net.mmio.interrupts.raise_queue(RX);
-                            irq_cb(&mut net.mmio.interrupts);
-                        }
-                        Some(false) => {}
-                        None => {
-                            net.mmio.fail();
-                            irq_cb(&mut net.mmio.interrupts);
-                        }
-                    }
-                }
+            if generation != last_gen {
+                self.backend.reset_rx();
+                last_gen = generation;
             }
-        } else {
-            rx_had_space = rx_budget > 0;
+            self.backend.set_offloads(offloads.0, offloads.1);
+
+            for range in &tx_ranges {
+                self.backend.send_frame(&tx_slab[range.clone()]);
+            }
+            self.backend
+                .poll_rx_batch(rx_budget, &mut rx_batch, &mut tap_scratch);
+
+            let mut delivered = 0usize;
+            if !rx_batch.is_empty() {
+                let Some((count, has_space, stale_reset)) =
+                    self.deliver_rx_batch(generation, &rx_batch)
+                else {
+                    return;
+                };
+                delivered = count;
+                rx_had_space = has_space;
+                if !stale_reset && delivered < rx_batch.len() {
+                    self.backend.requeue_rx(rx_batch.drain(delivered..));
+                }
+            } else {
+                rx_had_space = rx_budget > 0;
+            }
+            busy = delivered >= 64
+                || !tx_ranges.is_empty()
+                || (rx_had_space && self.backend.has_queued_rx());
         }
-        busy =
-            delivered >= 64 || !tx_frames.is_empty() || (rx_had_space && backend.has_queued_rx());
     }
 }
 
