@@ -1146,8 +1146,7 @@ impl UserNet {
             while self.tcp_conns.len() + accepted.len() < MAX_TCP_CONNS {
                 match self.ring.accept_nonblock(fwd.listener.as_raw_fd()) {
                     Ok(fd) => {
-                        // SAFETY: `fd` is a newly accepted non-blocking `SOCK_CLOEXEC` socket.
-                        let stream = unsafe { TcpStream::from_raw_fd(fd) };
+                        let stream = TcpStream::from(fd);
                         if stream.set_nodelay(true).is_ok() {
                             accepted.push((stream, fwd.guest_ip, fwd.guest_port));
                         }
