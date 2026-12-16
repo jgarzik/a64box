@@ -200,7 +200,6 @@ pub fn build_shared_trampolines() -> (Vec<u8>, T1TrampOffsets) {
     //     In: rax = next_pc, rcx = extra_retired, rdx = 0 (EXIT_CONTINUE), rsi = flags.
     let ret_off = a.pos();
     a.sub_rr(false, COUNTDOWN_REG, Reg::Rcx);
-    a.test_rr(false, COUNTDOWN_REG, COUNTDOWN_REG);
     a.jcc(Cc::Le, ret_lbl);
 
     // Pop `cpu.jit.rsb[(rsb_top - 1) & (RSB_SLOTS - 1)]`.
@@ -2414,8 +2413,14 @@ impl T1Env<'_> {
         let br_idx = idx + 1;
         let taken_idx = page_target_idx(br_idx, offset);
         let fall_idx = (blk_end < 1024).then_some(blk_end);
-        let taken_kills = taken_idx.is_some_and(|t| target_kills_nzcv(insns, t));
-        let fall_kills = fall_idx.is_some_and(|f| target_kills_nzcv(insns, f));
+        // Only elide `NZCV` packing on strictly forward intra-region edges so
+        // `countdown <= 0` backedge yields and region exits always expose exact
+        // architectural `cpu.nzcv` to `Cpu::poll()` / IRQs / KVM shadow exits.
+        let taken_kills = taken_idx.is_some_and(|t| {
+            t > br_idx && self.find_block_label(t).is_some() && target_kills_nzcv(insns, t)
+        });
+        let fall_kills = fall_idx
+            .is_some_and(|f| self.find_block_label(f).is_some() && target_kills_nzcv(insns, f));
 
         // Exact-fit self-loop: invert loop-exit branch into an out-of-line
         // `SelfLoopExit` stub so the hot backedge falls straight through into
@@ -2597,10 +2602,17 @@ impl T1Env<'_> {
                 imm,
                 ..
             } => {
-                self.read_zr_into(rn, Reg::Rax, None);
-                self.emit_logic_imm_op(wide, op, Reg::Rax, imm, rd == 31);
-                if rd < 31 {
-                    self.write_zr(rd, Reg::Rax);
+                let fits_i32 =
+                    !wide || ((imm as i64) >= i32::MIN as i64 && (imm as i64) <= i32::MAX as i64);
+                if fits_i32 && rd == 31 && op == Logic::And {
+                    let (_, r_rn) = self.read_zr_reg(rn, Reg::Rax, 0);
+                    self.a.test_ri(wide, r_rn, imm as i32);
+                } else {
+                    self.read_zr_into(rn, Reg::Rax, None);
+                    self.emit_logic_imm_op(wide, op, Reg::Rax, imm, rd == 31);
+                    if rd < 31 {
+                        self.write_zr(rd, Reg::Rax);
+                    }
                 }
             }
             Insn::LogicReg {
@@ -4291,8 +4303,9 @@ impl T1Env<'_> {
                     self.a.mov_rr(wide, r, r_rn);
                     (s, r)
                 };
-                self.a.sar_ri(wide, r_rd, immr as u8);
-                if !wide && immr == 0 && rd == rn {
+                if immr != 0 {
+                    self.a.sar_ri(wide, r_rd, immr as u8);
+                } else if !wide && rd == rn {
                     self.a.mov_rr(false, r_rd, r_rd);
                 }
                 self.commit_dst_zr(rd, s_rd, r_rd);

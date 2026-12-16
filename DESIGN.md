@@ -304,18 +304,26 @@ Translation architecture:
   callee-saved `r13` as a 5th guest GPR cache slot alongside `r8..r11`, while
   KVM shadow mode retains `r13` as `SHADOW_BASE_REG` with 4 slots). The GPR
   cache uses an O(N) per-block reverse liveness pass for future-aware next-use
-  eviction and dead-register write bypass, lowers hot ALU/shift/address ops
-  directly in cached slots with x86-64-v3 BMI1/BMI2 (`ANDN`, `SHLX`/`SHRX`/
-  `SARX`, `RORX`) and `LEA`/`LEA SIB`, fuses `MOVZ`/`MOVN`+`MOVK` constant chains
-  and `ADRP`/`ADR`+`ADD`/`SUB` address pairs, and preserves resident GPRs across
-  exact-fit self-loop backedges with zero per-iteration spills/reloads. T1 blocks emit zero
+  eviction and dead-register write bypass, lowers hot ALU/shift/bitfield/
+  immediate-logic/address ops (`UXTB`/`UXTH`/`SXTB`/`SXTH`/`SXTW`, `LSL`/`LSR`/
+  `ASR`, `TST` and in-place `AND`/`ORR`/`EOR`, register-offset `[rn, rm, lsl #0..3]`
+  `LEA SIB`, and x86-64-v3 BMI1/BMI2 `ANDN`/`SHLX`/`SHRX`/`SARX`/`RORX`)
+  directly in cached slots, moves cold `LoadMiss` sign-extension out-of-line,
+  fuses `MOVZ`/`MOVN`+`MOVK` constant chains and `ADRP`/`ADR`+`ADD`/`SUB`
+  address pairs, eliminates redundant `jmp` on adjacent forward block
+  fall-throughs, shares countdown decrements across adjacent conditional
+  fall-throughs to preserve `cmp`/`test`+`jcc` macro-fusion, inverts
+  multi-block loop exits with 2-byte `jcc_short` so hot backedges fall into
+  `sub ebx, N; jg`, and preserves resident GPRs across exact-fit self-loop
+  backedges with out-of-line `SelfLoopExit` flushes and cold backedge yields. T1 blocks emit zero
   prologue/epilogue and zero `pc`/`countdown` memory commits across T1→T1
   `JitL1`/`RSB` chains and patched `JMP rel32` direct exits; `L1Slot::rx_off`
   and `RsbEntry::rx_off` carry `ENTRY_TIER2_BIT` (`0x8000_0000`) so T1↔T2
   transitions bridge transparently. T1 compiles up to 16 basic blocks / 256
   instructions / 8 direct exits per 4 KiB page, fuses consecutive same-base
   scalar/pair loads and stores (2–8 instructions within 4 KiB) under one inline
-  TLB probe with sequential slow-path replay, lifts hot EL1/EL0
+  TLB probe—loading/storing directly into/from cached GPR slots on the fast path
+  with sequential slow-path replay and cache resynchronization—lifts hot EL1/EL0
   sysregs (`SPSR_EL1`, `ELR_EL1`, `ESR_EL1`, `FAR_EL1`, `VBAR_EL1`,
   `TTBR0/1_EL1` reads and block-terminating EL1 `MSR TTBR0/1_EL1` via
   `jit_write_ttbr`, `SP_EL0`, `CTR_EL0`, `DAIF` + `DAIFSET`/`DAIFCLR` with

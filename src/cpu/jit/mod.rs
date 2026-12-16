@@ -6275,11 +6275,12 @@ mod tests {
         // Exercises all T1 control-flow layout paths in one region:
         // 1. Exact-fit self-loop with fused `subs + b.ne` exiting via `ColdStub::SelfLoopExit`
         //    to an adjacent intra-region block while preserving `NZCV` (read via `mrs nzcv`)!
-        // 2. Adjacent forward intra-region `cmp + b.eq` / `cbz` / `tbz` fall-through (zero `jmp`).
-        // 3. Multi-block backward loop backedge (`jcc_short` inverted loop-exit + `sub ebx; jg rel8`
-        //    + cold countdown yield across >4096 instructions).
-        // 4. General two-arm `subs + b.ne` where `fall_idx == next_blk_start` so the first arm
-        //    must NOT fall through into `taken_lbl`.
+        // 2. Multi-block backward loop via `cbnz` hitting `emit_cond_branch_layout` `t <= br_idx`
+        //    (`jcc_short` inverted loop-exit + `sub ebx; jg rel8` + cold countdown yield across >4096 insns).
+        // 3. Forward intra-region `cmp + b.eq` diamond where BOTH taken and fallthrough targets
+        //    start with flag-setters (directly exercising `rd_is_zr && taken_kills && fall_kills`).
+        // 4. Forward `cbz` over adjacent block + general two-arm `subs + b.ne` where
+        //    `fall_idx == next_blk_start` so the first arm must NOT fall through into `taken_lbl`.
         let prog = [
             // 0x00 (idx 0): Exact-fit self-loop (`x0` = 3000 -> crosses countdown yield, exits to idx 2)
             0xf100_0400u32, // 0: subs x0, x0, #1
@@ -6291,23 +6292,29 @@ mod tests {
             0x3600_0041, // 4: tbz w1, #0, +8 (idx 6 -> skip odd add, falls through to idx 5!)
             0x9100_0884, // 5: add x4, x4, #2 (falls through into idx 6!)
             0xd100_0421, // 6: sub x1, x1, #1 (idx 6)
-            0xf100_003f, // 7: cmp x1, #0
-            0x54ff_ff61, // 8: b.ne -20 (idx 3 -> multi-block backward edge, falls through to idx 9!)
-            // 0x24 (idx 9): Forward `cbz` over idx 10 into idx 11 (shared `sub ebx` + fall-through)
-            0xb400_0045, // 9: cbz x5, +8 (idx 11)
-            0x9100_1ce6, // 10: add x6, x6, #7 (skipped when x5 == 0)
-            // 0x2c (idx 11): Non-self-loop `subs + b.ne` general two-arm path (falls through to idx 13!)
-            0xf100_04e7, // 11: subs x7, x7, #1
-            0x5400_0061, // 12: b.ne +12 (idx 15)
-            // 0x34 (idx 13): fall-through arm when x7 reaches 0
-            0x9100_2d08, // 13: add x8, x8, #11
-            0x1400_0002, // 14: b +8 (idx 16)
-            // 0x3c (idx 15): taken arm when x7 != 0
-            0x9100_4d08, // 15: add x8, x8, #19
-            // 0x40 (idx 16): PSCI_SYSTEM_OFF
-            0xd2b0_8000, // 16: movz x0, #0x8400, lsl #16
-            0xf280_0100, // 17: movk x0, #0x0008
-            0xd400_0002, // 18: hvc #0
+            0xb5ff_ff81, // 7: cbnz x1, -16 (idx 3 -> `emit_cond_branch_layout` t <= br_idx!)
+            // 0x20 (idx 8): Forward `cmp + b.eq` diamond where BOTH arms start with `adds`
+            //               (exercises `rd_is_zr && taken_kills && fall_kills`!)
+            0xf100_00bf, // 8: cmp x5, #0
+            0x5400_0060, // 9: b.eq +12 (idx 12)
+            0xb100_0ce6, // 10: adds x6, x6, #3 (fallthrough kills NZCV!)
+            0x1400_0002, // 11: b +8 (idx 13)
+            0xb100_14e6, // 12: adds x6, x6, #5 (taken kills NZCV!)
+            // 0x34 (idx 13): Forward `cbz` over idx 14 into idx 15 (shared `sub ebx` + fall-through)
+            0xb400_0045, // 13: cbz x5, +8 (idx 15)
+            0x9100_1ce6, // 14: add x6, x6, #7 (skipped when x5 == 0)
+            // 0x3c (idx 15): Non-self-loop `subs + b.ne` general two-arm path (`fall == next_blk_start`)
+            0xf100_04e7, // 15: subs x7, x7, #1
+            0x5400_0061, // 16: b.ne +12 (idx 19)
+            // 0x44 (idx 17): fall-through arm when x7 reaches 0
+            0x9100_2d08, // 17: add x8, x8, #11
+            0x1400_0002, // 18: b +8 (idx 20)
+            // 0x4c (idx 19): taken arm when x7 != 0
+            0x9100_4d08, // 19: add x8, x8, #19
+            // 0x50 (idx 20): PSCI_SYSTEM_OFF
+            0xd2b0_8000, // 20: movz x0, #0x8400, lsl #16
+            0xf280_0100, // 21: movk x0, #0x0008
+            0xd400_0002, // 22: hvc #0
         ];
         for (init_x5, init_x7) in [(0u64, 1u64), (1u64, 3u64)] {
             let run = |mode: JitMode| {
@@ -6346,11 +6353,12 @@ mod tests {
 
     #[test]
     fn t1_direct_cache_bitfield_logic_imm_reg_lea_memrun_and_cold_sign_ext_match_t0() {
-        // Exercises all T1 direct-in-cache idioms in one block + cold TLB-miss
-        // sign-extended loads (`LDRSB`/`LDRSH`/`LDRSW` into `Sign64` and `Sign32`)
-        // and fused `T1MemRun` direct-cache `STP`/`LDP`/`STR`/`LDR`.
+        // Exercises all T1 direct-in-cache idioms + BOTH cold `MemRunMiss` (iter 1)
+        // and warm direct-cache `T1MemRun` fast paths (iter 2) + cold TLB-miss
+        // sign-extended loads (`LDRSB`/`LDRSH`/`LDRSW` into `Sign64` and `Sign32`).
         let prog = [
-            // 1. Direct-in-cache `Bitfield` (`UXTB`, `UXTH`, `SXTB`, `SXTH`, `SXTW`, `LSL`, `LSR`, `ASR`)
+            // 1. Direct-in-cache `Bitfield` (`UXTB`, `UXTH`, `SXTB`, `SXTH`, `SXTW`,
+            //    `LSL`/`LSR`/`ASR` with `rd == rn` & `rd != rn`, 32-bit `ASR #0`, `rd == 31`)
             0x5300_1c02u32, // uxtb w2, w0
             0x5300_3c03,    // uxth w3, w0
             0x9340_1c04,    // sxtb x4, w0
@@ -6362,25 +6370,44 @@ mod tests {
             0xd342_fc42,    // lsr x2, x2, #2 (rd == rn)
             0x9343_fc84,    // asr x4, x4, #3 (rd == rn)
             0x1304_7ca5,    // asr w5, w5, #4 (32-bit rd == rn)
-            // 2. Direct-in-cache `LogicImm` (`AND`, `ORR`, `EOR`, `TST`)
+            0x1300_7ca5,    // asr w5, w5, #0 (32-bit immr == 0 rd == rn)
+            0xd37c_ec4a,    // lsl x10, x2, #4 (rd != rn)
+            0xd341_fc5f,    // lsr xzr, x2, #1 (rd == 31 no-op)
+            // 2. Direct-in-cache `LogicImm` (`AND`, `ORR`, `EOR`, `ANDS` rd == rn, `TST`)
             0x9240_1c63, // and x3, x3, #0xff (rd == rn)
             0xb240_0463, // orr x3, x3, #3 (rd == rn)
             0xd240_0063, // eor x3, x3, #1 (rd == rn)
+            0xf240_1c63, // ands x3, x3, #0xff (flags && rd == rn)
             0xf240_0c7f, // tst x3, #0xf (sets NZCV)
             0xd53b_4209, // mrs x9, nzcv
-            // 3. Fused `T1MemRun` direct-cache `STP` + `LDP` + `STR` + `LDR`
+            // 3. 2-iteration loop over `0x4001_0000`: iter 1 hits `MemRunMiss` (cold TLB),
+            //    iter 2 hits the direct-cache `T1MemRun` fast paths (`STP`, `LDP`, scalar `STR`/`LDR`,
+            //    `XZR` store)!
+            0xd280_0054, // movz x20, #2 (loop counter)
+            // loop_hdr (idx 21):
             0xa900_0c22, // stp x2, x3, [x1]
             0xa901_1424, // stp x4, x5, [x1, #16]
+            0xa902_7c3f, // stp xzr, xzr, [x1, #32] (rt == 31, rt2 == 31)
+            0xf900_1826, // str x6, [x1, #48] (scalar Store run)
+            0xf900_1c27, // str x7, [x1, #56]
             0xa940_2c2a, // ldp x10, x11, [x1]
             0xa941_342c, // ldp x12, x13, [x1, #16]
-            // 4. `Address::Register` `LEA SIB` (`LSL #3` + `LSL #0`)
-            0xf86e_782f, // ldr x15, [x1, x14, lsl #3] (idx 2 -> x4!)
+            0xf940_1835, // ldr x21, [x1, #48] (scalar Load run)
+            0xf940_1c36, // ldr x22, [x1, #56]
+            0xf100_0694, // subs x20, x20, #1
+            0x54ff_fec1, // b.ne -40 (idx 21)
+            // 4. `Address::Register` `LEA SIB`: `LSL #3`, `LSL #0`, and `rm == 31` (`XZR`)
+            0xf86e_782f, // ldr x15, [x1, x14, lsl #3] (idx 2 -> +16 = x4!)
             0xf82e_7826, // str x6, [x1, x14, lsl #3]
             0xf86e_7830, // ldr x16, [x1, x14, lsl #3] (reads back x6!)
-            // 5. Cold TLB-miss sign-extended loads (`Sign64` + `Sign32` on fresh page `x17`)
-            0x3980_0231, // ldrsb x17, [x17] (negative byte -> Sign64)
-            0x79c0_0252, // ldrsh w18, [x18] (negative halfword -> Sign32)
-            0xb980_0273, // ldrsw x19, [x19] (negative word -> Sign64)
+            0xf877_6838, // ldr x24, [x1, x23, lsl #0] (S=0 -> lsl #0, +8 = x3!)
+            0xf87f_6839, // ldr x25, [x1, xzr, lsl #0] (rm == 31 -> +0 = x2!)
+            // 5. Cold TLB-miss sign-extended loads (`Sign64` + `Sign32` across byte/half/word)
+            0x3980_0231, // ldrsb x17, [x17] (Sign64 byte)
+            0x79c0_0252, // ldrsh w18, [x18] (Sign32 halfword)
+            0xb980_0273, // ldrsw x19, [x19] (Sign64 word)
+            0x39c0_035a, // ldrsb w26, [x26] (Sign32 byte)
+            0x7980_037b, // ldrsh x27, [x27] (Sign64 halfword)
             // PSCI_SYSTEM_OFF
             0xd2b0_8000,
             0xf280_0100,
@@ -6395,15 +6422,21 @@ mod tests {
             cpu.x[17] = 0x4002_0000;
             cpu.x[18] = 0x4003_0000;
             cpu.x[19] = 0x4004_0000;
+            cpu.x[23] = 8; // byte offset 8 via lsl #0
+            cpu.x[26] = 0x4005_0000;
+            cpu.x[27] = 0x4006_0000;
             write_words(&board, 0x4000_0000, &prog);
             write_words(&board, 0x4002_0000, &[0x0000_0085]);
             write_words(&board, 0x4003_0000, &[0x0000_8005]);
             write_words(&board, 0x4004_0000, &[0x8000_0005]);
+            write_words(&board, 0x4005_0000, &[0x0000_00fe]);
+            write_words(&board, 0x4006_0000, &[0x0000_fff0]);
             cpu.run(&board);
             [
                 cpu.x[2], cpu.x[3], cpu.x[4], cpu.x[5], cpu.x[6], cpu.x[7], cpu.x[8], cpu.x[9],
                 cpu.x[10], cpu.x[11], cpu.x[12], cpu.x[13], cpu.x[15], cpu.x[16], cpu.x[17],
-                cpu.x[18], cpu.x[19],
+                cpu.x[18], cpu.x[19], cpu.x[21], cpu.x[22], cpu.x[24], cpu.x[25], cpu.x[26],
+                cpu.x[27],
             ]
         };
         let t0 = run(JitMode::Off);
@@ -6417,5 +6450,7 @@ mod tests {
         assert_eq!(t0[14], (-123i8) as i64 as u64);
         assert_eq!(t0[15], ((-32763i16) as i32 as u32) as u64);
         assert_eq!(t0[16], (0x8000_0005u32 as i32) as i64 as u64);
+        assert_eq!(t0[21], ((-2i8) as i32 as u32) as u64);
+        assert_eq!(t0[22], (-16i16) as i64 as u64);
     }
 }
