@@ -68,9 +68,8 @@ reproduction with `tools/bench` and `tools/bench-ci`):
 
 ## Non-goals
 
-- Hosts other than x86-64-v3 Linux, or guests other than AArch64.
+- Hosts other than x86-64-v3, or guests other than AArch64.
 - User-mode emulation in the style of `qemu-user`.
-- A kernel-boot demo. Booting Linux is a milestone, not the product.
 
 ## Quick start
 
