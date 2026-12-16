@@ -10,7 +10,7 @@ the [user guide](user-guide.md).
   `-C target-cpu=x86-64-v3` and startup verifies all required features.
   Optional `AES-NI`, `PCLMULQDQ` and `SHA-NI` extensions accelerate guest
   ARMv8 Crypto automatically when present.
-- Rust 1.96 or newer (2024 edition).
+- Current stable Rust (2024 edition).
 - The default accelerator needs no privileges or KVM. TAP networking
   requires a pre-configured TAP device.
 - `-accel kvm` requires an x86 KVM host with virtualization
@@ -47,7 +47,7 @@ sha256sum --ignore-missing -c SHA256SUMS
 gh attestation verify FILE --repo jgarzik/a64box
 ```
 
-To install from crates.io (Rust 1.96 or newer):
+To install from crates.io (current stable Rust):
 
 ```bash
 cargo install --locked a64box

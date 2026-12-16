@@ -10,7 +10,7 @@ other documents only when a task needs them.
 
 ## Setup
 
-a64box builds on x86-64-v3 Linux with Rust 1.96 or newer. The guest checks
+a64box builds on x86-64-v3 Linux with current stable Rust. The guest checks
 and benchmark also need Python 3 and these Ubuntu packages.
 
 ```bash

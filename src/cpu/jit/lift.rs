@@ -34,7 +34,7 @@ use super::{
 };
 use crate::board::Board;
 use crate::cpu::Cpu;
-use cranelift_codegen::FinalizedRelocTarget;
+use cranelift_codegen::RelocTarget;
 use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::immediates::Imm64;
@@ -6399,7 +6399,7 @@ impl Compiler {
 
         let user_funcs = &self.ctx.func.params.user_named_funcs();
         for reloc in compiled.buffer.relocs() {
-            let FinalizedRelocTarget::ExternalName(ExternalName::User(uref)) = &reloc.target else {
+            let RelocTarget::ExternalName(ExternalName::User(uref)) = &reloc.target else {
                 return None;
             };
             let uname = &user_funcs[*uref];
