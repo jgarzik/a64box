@@ -152,6 +152,11 @@ def session(address, at):
     yield "fresh memory", ask(f"m{at['scratch']:x},8")
     yield "one thread", "01" in threads(ask)
     yield "running", go("tick")
+    yield "reset", ask(f"M{at['ending']:x},4:{PSCI_RESET.to_bytes(4, 'little').hex()}")
+    yield "call", go("call")
+    # Only QEMU has a boot loader there.
+    yield "step over a reset", ask("vCont;s:1")
+    yield "running", go("tick")
     yield "off", ask(f"M{at['ending']:x},4:{PSCI_OFF.to_bytes(4, 'little').hex()}")
     yield "exit", ask("c")
 

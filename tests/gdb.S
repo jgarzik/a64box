@@ -57,6 +57,7 @@ defined:
 2:  bl tick
     ldr w0, ending
     cbz w0, 2b
+call:
     hvc #0
     b .
 

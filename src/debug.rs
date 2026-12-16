@@ -43,6 +43,8 @@ struct State {
     board: Option<Arc<Board>>,
     stations: Vec<Station>,
     breakpoints: Arc<[u64]>,
+    /// The debugger let the machine go, and nothing has halted it since.
+    running: bool,
     finished: bool,
 }
 
@@ -68,6 +70,7 @@ impl Debugger {
                 board: None,
                 stations: (0..vcpus).map(|_| Station::default()).collect(),
                 breakpoints: Arc::new([]),
+                running: !halted,
                 finished: false,
             }),
             changed: Condvar::new(),
@@ -90,6 +93,11 @@ impl Debugger {
         let mut state = self.state();
         state.board = None;
         state.stations.fill_with(Station::default);
+        // A running machine also runs after a reset, even if the debugger
+        // held some of its vCPUs.
+        if state.running {
+            self.hold_all(false);
+        }
     }
 
     /// No machine will follow the last one.
@@ -105,6 +113,12 @@ impl Debugger {
         self.changed.notify_all();
     }
 
+    fn hold_all(&self, held: bool) {
+        for hold in &self.holds {
+            hold.store(held, Ordering::Release);
+        }
+    }
+
     // The vCPU side.
 
     #[inline]
@@ -116,11 +130,15 @@ impl Debugger {
         Arc::clone(&self.state().breakpoints)
     }
 
-    /// Holds `vcpu` and reports that it trapped. The report comes before the
-    /// vCPU halts, so [`Self::halt`] returns after every report. Those that
-    /// arrive while the machine is halted are therefore old news.
+    /// Holds the machine, also across a reset, and reports that `vcpu`
+    /// trapped. The report comes before the vCPU halts or powers off, so
+    /// [`Self::halt`] returns after every report. Those that arrive while the
+    /// machine is halted are therefore old news.
     pub fn trap(&self, vcpu: usize) {
-        self.holds[vcpu].store(true, Ordering::Release);
+        let mut state = self.state();
+        state.running = false;
+        self.hold_all(true);
+        drop(state);
         (self.on_trap)(vcpu);
     }
 
@@ -135,7 +153,11 @@ impl Debugger {
         }
         loop {
             if board.is_stopped() {
-                state.stations[vcpu] = Station::default();
+                let dropped = std::mem::take(&mut state.stations[vcpu]).order;
+                drop(state);
+                if matches!(dropped, Some(Order::Step)) {
+                    self.trap(vcpu);
+                }
                 return None;
             }
             if let Some(order) = state.stations[vcpu].order.take() {
@@ -150,10 +172,9 @@ impl Debugger {
     /// Halts every vCPU that is powered on, and guest time. Returns false
     /// when the machine is gone.
     pub fn halt(&self) -> bool {
-        for hold in &self.holds {
-            hold.store(true, Ordering::Release);
-        }
         let mut state = self.state();
+        state.running = false;
+        self.hold_all(true);
         loop {
             if state.finished {
                 return false;
@@ -179,6 +200,7 @@ impl Debugger {
     /// powered off, for when they start.
     pub fn resume(&self, motion: impl Fn(usize) -> Motion) {
         let mut state = self.state();
+        state.running = true;
         if let Some(board) = &state.board {
             board.clock.resume();
         }

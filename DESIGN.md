@@ -515,7 +515,10 @@ original instruction. Changing a breakpoint invalidates all translated code,
 as `IC IALLU` does. Without breakpoints none of this costs anything, and guest
 memory never shows them.
 
-The server outlives a machine reset, and so do its breakpoints.
+The server outlives a machine reset, and so do its breakpoints. A step that
+resets the machine, or powers its vCPU off, is reported like any other. The new
+machine then waits at its first instruction. Any other reset releases the vCPUs
+that the debugger held, because they no longer exist.
 
 ## Board
 

@@ -285,6 +285,58 @@ fn four_vcpus_halt_step_and_trap_together() {
 }
 
 #[test]
+fn a_vcpu_that_ends_its_step_by_stopping_is_reported() {
+    const PSCI_OFF: u32 = 0x8400_0002;
+    const PSCI_RESET: u32 = 0x8400_0009;
+    const RESET_PC: u64 = 0x4000_0000;
+
+    // The second vCPU makes the PSCI call that the debugger puts in x0.
+    let mut a = Asm::new();
+    a.mov_imm64(0, 0xc400_0003); // CPU_ON
+    a.mov_imm64(1, 1);
+    a.emit(0x1000_0082); // adr x2, call
+    a.mov_imm64(3, 0);
+    a.hvc0();
+    a.b_rel(0);
+    let call = 0x4000_0000 + 4 * a.pos() as u64;
+    a.hvc0();
+    a.b_rel(-1);
+    let guest = Guest::boot("gdb-psci", a, &["-smp", "2"]);
+    let mut gdb = guest.connect();
+    let mut call_from_second = |function: u32, motion: &str, stop_at: Option<u64>| {
+        assert_eq!(gdb.ask(&format!("Z0,{call:x},4")), "OK");
+        assert_eq!(gdb.ask("vCont;c"), "T05thread:02;");
+        assert_eq!(gdb.register(PC), call);
+        assert_eq!(gdb.ask(&format!("z0,{call:x},4")), "OK");
+        let function = u64::from(function).swap_bytes();
+        assert_eq!(gdb.ask(&format!("P0={function:016x}")), "OK");
+        if let Some(pc) = stop_at {
+            assert_eq!(gdb.ask(&format!("Z0,{pc:x},4")), "OK");
+        }
+        let stop = gdb.ask(motion);
+        if let Some(pc) = stop_at {
+            assert_eq!(gdb.ask(&format!("z0,{pc:x},4")), "OK");
+        }
+        (stop, gdb.register(PC), gdb.ask("qfThreadInfo"))
+    };
+
+    // A reset leaves the first vCPU, at the first instruction.
+    let first = |pc| ("T05thread:01;".to_string(), pc, "m01".to_string());
+    for motion in ["vCont;s:2", "vCont;s:2;c"] {
+        let stopped = call_from_second(PSCI_RESET, motion, None);
+        assert_eq!(stopped, first(RESET_PC), "{motion}");
+    }
+    // Holding the other vCPU does not hold the machine after the reset.
+    let stopped = call_from_second(PSCI_RESET, "vCont;c:2", Some(ENTRY));
+    assert_eq!(stopped, first(ENTRY));
+
+    let (stop, _, threads) = call_from_second(PSCI_OFF, "vCont;s:2", None);
+    assert_eq!((stop.as_str(), threads.as_str()), ("T05thread:01;", "m01"));
+    assert_eq!(gdb.ask("vKill;1"), "OK");
+    guest.finish();
+}
+
+#[test]
 fn a_busy_port_is_an_error() {
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("tcp::{}", taken.local_addr().unwrap().port());

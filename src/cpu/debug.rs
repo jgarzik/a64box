@@ -79,8 +79,13 @@ impl Cpu {
                     self.adopt_breakpoints(board);
                     // A step may start at a breakpoint and leaves it.
                     self.breakpoints = Arc::new([]);
-                    self.step_t0(board)?;
-                    debugger.trap(vcpu);
+                    let stepped = self.step_t0(board);
+                    // The step is also over when it powered this vCPU off or
+                    // reset the machine. The debugger waits for a report.
+                    if let Ok(()) | Err(Stop::CpuOff | Stop::Reset) = stepped {
+                        debugger.trap(vcpu);
+                    }
+                    stepped?;
                 }
                 Some(Order::Continue) => {
                     self.adopt_breakpoints(board);
