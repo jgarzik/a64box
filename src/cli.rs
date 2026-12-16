@@ -13,7 +13,7 @@ pub const USAGE: &str = "armemu -kernel Image [-initrd FILE] [-append CMDLINE] [
 [-device virtio-blk-device,drive=ID | virtio-net-device,netdev=ID[,mac=..] | virtio-rng-device] \
 [-M|-machine virt[,gic-version=2|3|max][,accel=tcg|kvm]] [-accel tcg[,thread=multi]|kvm] [-enable-kvm] \
 [-cpu cortex-a57|neoverse-n1] [-smp 1..=64] [-nographic] [-nodefaults] [-display none] \
-[-serial stdio|mon:stdio] [-monitor none] [-no-reboot] [--version] [--help]";
+[-serial stdio|mon:stdio] [-monitor none] [-no-reboot] [-version] [-help]";
 const MAX_MIB: u64 = 64 << 10;
 const MAX_SMP: usize = 64;
 
@@ -337,226 +337,246 @@ pub enum Action {
     Version,
 }
 
+/// Splits `key=value` items, as QEMU option lists write them.
+fn properties(list: &str) -> impl Iterator<Item = (&str, &str)> {
+    list.split(',')
+        .filter(|item| !item.is_empty())
+        .map(|item| item.split_once('=').unwrap_or((item, "")))
+}
+
+/// A parsed `-device` option.
+#[derive(Debug, PartialEq, Eq)]
+enum Device {
+    Block {
+        drive: String,
+    },
+    Net {
+        netdev: String,
+        mac: Option<[u8; 6]>,
+    },
+    Rng,
+}
+
+fn parse_device(text: &str) -> Result<Device, String> {
+    let (model, list) = text.split_once(',').unwrap_or((text, ""));
+    let (mut drive, mut netdev, mut mac) = (None, None, None);
+    for (key, value) in properties(list) {
+        match (model, key) {
+            (_, "id") if !value.is_empty() => (),
+            ("virtio-blk-device", "drive") => drive = Some(value.to_owned()),
+            ("virtio-net-device", "netdev") => netdev = Some(value.to_owned()),
+            ("virtio-net-device", "mac") => mac = Some(parse_mac(value)?),
+            _ => return Err(format!("unsupported option {key:?} in -device {text:?}")),
+        }
+    }
+    let missing = |key| format!("-device {model} needs {key}=ID");
+    match model {
+        "virtio-blk-device" => Ok(Device::Block {
+            drive: drive.ok_or_else(|| missing("drive"))?,
+        }),
+        "virtio-net-device" => Ok(Device::Net {
+            netdev: netdev.ok_or_else(|| missing("netdev"))?,
+            mac,
+        }),
+        "virtio-rng-device" => Ok(Device::Rng),
+        _ => Err(format!("unsupported device {text:?}")),
+    }
+}
+
+/// Requires each back end to have a distinct ID and exactly one front end.
+fn check_pairs(kind: &str, backends: &[&str], devices: &[&str]) -> Result<(), String> {
+    for (i, id) in backends.iter().enumerate() {
+        if id.is_empty() || backends[..i].contains(id) {
+            return Err(format!("invalid or duplicate {kind} id {id:?}"));
+        }
+        match devices.iter().filter(|device| *device == id).count() {
+            1 => (),
+            0 => return Err(format!("expected a -device with {kind}={id}")),
+            _ => return Err(format!("duplicate -device for {kind} {id:?}")),
+        }
+    }
+    match devices.iter().find(|id| !backends.contains(id)) {
+        Some(id) => Err(format!("no {kind} has the id {id:?} that a -device names")),
+        None => Ok(()),
+    }
+}
+
+/// QEMU's default MAC address for the network device at `index`.
+fn default_mac(index: usize) -> [u8; 6] {
+    [
+        0x52,
+        0x54,
+        0x00,
+        0x12,
+        0x34,
+        0x56u8.wrapping_add(index as u8),
+    ]
+}
+
+/// The options seen so far. `None` means that the default applies.
+#[derive(Default)]
+struct Options {
+    kernel: Option<PathBuf>,
+    initrd: Option<PathBuf>,
+    cmdline: Option<String>,
+    mib: Option<u64>,
+    smp: Option<usize>,
+    cpu: Option<Profile>,
+    kvm: Option<bool>,
+    gic: Option<gic::Version>,
+    no_reboot: bool,
+    drives: Vec<Drive>,
+    netdevs: Vec<NetdevSpec>,
+    devices: Vec<Device>,
+    help: bool,
+    version: bool,
+}
+
+impl Options {
+    /// Applies one option. `value` fetches its argument.
+    fn apply(
+        &mut self,
+        option: &OsString,
+        mut value: impl FnMut() -> Result<OsString, String>,
+    ) -> Result<(), String> {
+        let mut text = || value()?.into_string().map_err(|_| USAGE.to_owned());
+        // QEMU accepts one dash or two.
+        let name = option.to_str().and_then(|name| name.strip_prefix('-'));
+        let name = name.map(|name| name.strip_prefix('-').unwrap_or(name));
+        match name {
+            Some("accel") => self.select_kvm(parse_accel(&text()?)?)?,
+            Some("enable-kvm") => self.select_kvm(true)?,
+            Some("kernel") => self.kernel = Some(value()?.into()),
+            Some("initrd") => self.initrd = Some(value()?.into()),
+            Some("append") => self.cmdline = Some(text()?),
+            Some("m") => self.mib = Some(parse_mem_mib(&text()?)?),
+            Some("smp") => self.smp = Some(parse_smp(&text()?)?),
+            Some("drive") => self.drives.push(parse_drive(&text()?)?),
+            Some("netdev") => self.netdevs.push(parse_netdev(&text()?)?),
+            Some("device") => self.devices.push(parse_device(&text()?)?),
+            Some("machine" | "M") => {
+                let spec = parse_machine(&text()?)?;
+                self.gic = spec.gic.or(self.gic);
+                if let Some(kvm) = spec.kvm {
+                    self.select_kvm(kvm)?;
+                }
+            }
+            Some("cpu") => {
+                self.cpu = Some(match text()?.as_str() {
+                    "cortex-a57" => Profile::CortexA57,
+                    "neoverse-n1" => Profile::NeoverseN1,
+                    model => return Err(format!("unsupported argument {model:?}\n{USAGE}")),
+                });
+            }
+            Some("no-reboot") => self.no_reboot = true,
+            Some("nographic" | "nodefaults") => (),
+            Some("display" | "monitor") => only(option, &text()?, &["none"])?,
+            Some("serial") => only(option, &text()?, &["stdio", "mon:stdio"])?,
+            Some("help" | "h") => self.help = true,
+            Some("version") => self.version = true,
+            _ => return Err(format!("unsupported argument {option:?}\n{USAGE}")),
+        }
+        Ok(())
+    }
+
+    fn select_kvm(&mut self, kvm: bool) -> Result<(), String> {
+        match self.kvm.replace(kvm) {
+            Some(_) => Err("duplicate accelerator selection".into()),
+            None => Ok(()),
+        }
+    }
+
+    fn check_devices(&self) -> Result<(), String> {
+        let detached: Vec<&str> = self
+            .drives
+            .iter()
+            .filter_map(|drive| drive.detached.as_deref())
+            .collect();
+        let netdevs: Vec<&str> = self.netdevs.iter().map(NetdevSpec::id).collect();
+        let (mut drive_users, mut netdev_users) = (Vec::new(), Vec::new());
+        for device in &self.devices {
+            match device {
+                Device::Block { drive } => drive_users.push(drive.as_str()),
+                Device::Net { netdev, .. } => netdev_users.push(netdev.as_str()),
+                Device::Rng => (),
+            }
+        }
+        check_pairs("drive", &detached, &drive_users)?;
+        check_pairs("netdev", &netdevs, &netdev_users)?;
+
+        let attached = self.drives.len() - detached.len();
+        if attached + self.devices.len() > MAX_VIRTIO {
+            return Err(format!("at most {MAX_VIRTIO} VirtIO devices are supported"));
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Config, String> {
+        let mib = self.mib.unwrap_or(2048);
+        let cmdline = self.cmdline.unwrap_or_else(|| "console=ttyAMA0".into());
+        if !(128..=MAX_MIB).contains(&mib) || cmdline.len() >= 2048 {
+            return Err(format!(
+                "expected 128–{MAX_MIB} MiB and a command line under 2048 bytes"
+            ));
+        }
+        let smp = self.smp.unwrap_or(1);
+
+        let mut net_devices = Vec::new();
+        let mut rng_count = 0;
+        for device in self.devices {
+            match device {
+                Device::Block { .. } => (),
+                Device::Net { netdev, mac } => {
+                    let mac = mac.unwrap_or_else(|| default_mac(net_devices.len()));
+                    net_devices.push(NetDeviceSpec { netdev, mac });
+                }
+                Device::Rng => rng_count += 1,
+            }
+        }
+        Ok(Config {
+            kvm: self.kvm.unwrap_or(false),
+            no_reboot: self.no_reboot,
+            kernel: self.kernel.ok_or_else(|| USAGE.to_owned())?,
+            initrd: self.initrd,
+            cmdline,
+            mib,
+            smp,
+            gic: choose_gic(self.gic, smp)?,
+            cpu: self.cpu.unwrap_or(Profile::CortexA57),
+            drives: self.drives,
+            netdevs: self.netdevs,
+            net_devices,
+            rng_count,
+        })
+    }
+}
+
+/// Rejects an argument that asks for something armemu does not do.
+fn only(option: &OsString, value: &str, supported: &[&str]) -> Result<(), String> {
+    if supported.contains(&value) {
+        return Ok(());
+    }
+    let supported = supported.join(" or ");
+    Err(format!(
+        "unsupported {option:?} {value:?}, expected {supported}"
+    ))
+}
+
 /// Parses the command line.
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
     let mut args = args.into_iter();
-    let mut kernel = None;
-    let mut kvm = None;
-    let mut gic = None;
-    let mut no_reboot = false;
-    let mut initrd = None;
-    let mut mib = 2048;
-    let mut smp = 1;
-    let mut cpu = Profile::CortexA57;
-    let mut cmdline = "console=ttyAMA0".to_owned();
-    let mut drives: Vec<Drive> = Vec::new();
-    let mut blk_devices: Vec<String> = Vec::new();
-    let mut netdevs: Vec<NetdevSpec> = Vec::new();
-    let mut net_devices: Vec<NetDeviceSpec> = Vec::new();
-    let mut rng_count = 0usize;
-    let mut show_help = false;
-    let mut show_version = false;
-    let usage = || USAGE.to_owned();
+    let mut options = Options::default();
     while let Some(option) = args.next() {
-        let mut value = || args.next().ok_or_else(usage);
-        match option.to_str() {
-            Some("-accel" | "-enable-kvm") => {
-                let enable = if option == "-enable-kvm" {
-                    true
-                } else {
-                    parse_accel(value()?.to_str().ok_or_else(usage)?)?
-                };
-                if kvm.replace(enable).is_some() {
-                    return Err("duplicate accelerator selection".into());
-                }
-            }
-            Some("-kernel") => kernel = Some(PathBuf::from(value()?)),
-            Some("-initrd") => initrd = Some(PathBuf::from(value()?)),
-            Some("-append") => cmdline = value()?.into_string().map_err(|_| usage())?,
-            Some("-m") => {
-                mib = parse_mem_mib(value()?.to_str().ok_or_else(usage)?)?;
-            }
-            Some("-drive") => {
-                drives.push(parse_drive(value()?.to_str().ok_or_else(usage)?)?);
-            }
-            Some("-netdev") => {
-                netdevs.push(parse_netdev(value()?.to_str().ok_or_else(usage)?)?);
-            }
-            Some("-device") => {
-                let text = value()?.into_string().map_err(|_| usage())?;
-                if let Some(rest) = text.strip_prefix("virtio-blk-device,") {
-                    let mut drive_id = None;
-                    for item in rest.split(',') {
-                        match item.split_once('=') {
-                            Some(("drive", id)) if !id.is_empty() => drive_id = Some(id.to_owned()),
-                            Some(("id", id)) if !id.is_empty() => (),
-                            _ => return Err(format!("unsupported device option {item:?}")),
-                        }
-                    }
-                    let id = drive_id.ok_or_else(|| format!("unsupported device {text:?}"))?;
-                    blk_devices.push(id);
-                } else if let Some(rest) = text.strip_prefix("virtio-net-device,") {
-                    let mut netdev_id = None;
-                    let idx = net_devices.len() as u8;
-                    let mut mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56u8.wrapping_add(idx)];
-                    for item in rest.split(',') {
-                        match item.split_once('=') {
-                            Some(("netdev", id)) if !id.is_empty() => {
-                                netdev_id = Some(id.to_owned())
-                            }
-                            Some(("mac", m)) => mac = parse_mac(m)?,
-                            Some(("id", id)) if !id.is_empty() => (),
-                            _ => return Err(format!("unsupported device option {item:?}")),
-                        }
-                    }
-                    let netdev = netdev_id.ok_or_else(|| format!("unsupported device {text:?}"))?;
-                    net_devices.push(NetDeviceSpec { netdev, mac });
-                } else if text == "virtio-rng-device" || text.starts_with("virtio-rng-device,") {
-                    if let Some(rest) = text.strip_prefix("virtio-rng-device,") {
-                        for item in rest.split(',') {
-                            match item.split_once('=') {
-                                Some(("id", id)) if !id.is_empty() => (),
-                                _ => return Err(format!("unsupported device option {item:?}")),
-                            }
-                        }
-                    }
-                    rng_count += 1;
-                } else {
-                    return Err(format!("unsupported device {text:?}"));
-                }
-            }
-            Some("-machine" | "-M") => {
-                let spec = parse_machine(value()?.to_str().ok_or_else(usage)?)?;
-                gic = spec.gic.or(gic);
-                if let Some(enable) = spec.kvm
-                    && kvm.replace(enable).is_some()
-                {
-                    return Err("duplicate accelerator selection".into());
-                }
-            }
-            Some("-cpu") => {
-                let model = value()?;
-                cpu = match model.to_str() {
-                    Some("cortex-a57") => Profile::CortexA57,
-                    Some("neoverse-n1") => Profile::NeoverseN1,
-                    _ => return Err(format!("unsupported argument {model:?}\n{USAGE}")),
-                };
-            }
-            Some("-smp") => {
-                smp = parse_smp(value()?.to_str().ok_or_else(usage)?)?;
-            }
-            Some("-nographic" | "-nodefaults") => (),
-            Some("-display") => {
-                let val = value()?;
-                if val != "none" {
-                    return Err(format!(
-                        "unsupported -display {val:?} (only 'none' is supported)"
-                    ));
-                }
-            }
-            Some("-serial") => {
-                let val = value()?;
-                if val != "stdio" && val != "mon:stdio" {
-                    return Err(format!(
-                        "unsupported -serial {val:?} (only 'stdio' and 'mon:stdio' are supported)"
-                    ));
-                }
-            }
-            Some("-monitor") => {
-                let val = value()?;
-                if val != "none" {
-                    return Err(format!(
-                        "unsupported -monitor {val:?} (only 'none' is supported)"
-                    ));
-                }
-            }
-            Some("-no-reboot") => no_reboot = true,
-            Some("--help") => show_help = true,
-            Some("--version" | "-version") => show_version = true,
-            _ => return Err(format!("unsupported argument {option:?}\n{USAGE}")),
-        }
+        options.apply(&option, || args.next().ok_or_else(|| USAGE.to_owned()))?;
     }
-    if show_help {
+    if options.help {
         return Ok(Action::Help);
     }
-    if show_version {
+    if options.version {
         return Ok(Action::Version);
     }
-    if !(128..=MAX_MIB).contains(&mib) || cmdline.len() >= 2048 {
-        return Err(format!(
-            "expected 128–{MAX_MIB} MiB and a command line under 2048 bytes"
-        ));
-    }
-    // Every `if=none` drive must match a unique `-device virtio-blk-device,drive=ID`.
-    let mut detached_ids: Vec<&str> = Vec::new();
-    for drive in &drives {
-        if let Some(id) = &drive.detached {
-            if id.is_empty() || detached_ids.contains(&id.as_str()) {
-                return Err(format!("invalid or duplicate drive id {id:?}"));
-            }
-            detached_ids.push(id.as_str());
-        }
-    }
-    let mut matched = vec![false; detached_ids.len()];
-    for dev_id in &blk_devices {
-        let Some(pos) = detached_ids.iter().position(|&id| id == dev_id.as_str()) else {
-            return Err(format!(
-                "expected -drive if=none,id={dev_id} for -device virtio-blk-device,drive={dev_id}"
-            ));
-        };
-        if matched[pos] {
-            return Err(format!("duplicate -device for drive {dev_id:?}"));
-        }
-        matched[pos] = true;
-    }
-    if matched.iter().any(|&m| !m) {
-        return Err(
-            "expected -device virtio-blk-device,drive=ID for a drive with if=none,id=ID".into(),
-        );
-    }
-    // Every `-netdev` must match a unique `-device virtio-net-device,netdev=ID`.
-    let mut netdev_ids: Vec<&str> = Vec::new();
-    for nd in &netdevs {
-        let id = nd.id();
-        if netdev_ids.contains(&id) {
-            return Err(format!("duplicate netdev id {id:?}"));
-        }
-        netdev_ids.push(id);
-    }
-    let mut net_matched = vec![false; netdev_ids.len()];
-    for dev in &net_devices {
-        let Some(pos) = netdev_ids.iter().position(|&id| id == dev.netdev.as_str()) else {
-            return Err(format!(
-                "expected -netdev ...,id={} for -device virtio-net-device,netdev={}",
-                dev.netdev, dev.netdev
-            ));
-        };
-        if net_matched[pos] {
-            return Err(format!("duplicate -device for netdev {:?}", dev.netdev));
-        }
-        net_matched[pos] = true;
-    }
-    if net_matched.iter().any(|&m| !m) {
-        return Err("expected -device virtio-net-device,netdev=ID for every -netdev".into());
-    }
-    if drives.len() + net_devices.len() + rng_count > MAX_VIRTIO {
-        return Err(format!("at most {MAX_VIRTIO} VirtIO devices are supported"));
-    }
-    Ok(Action::Run(Box::new(Config {
-        kvm: kvm.unwrap_or(false),
-        no_reboot,
-        kernel: kernel.ok_or_else(usage)?,
-        initrd,
-        cmdline,
-        mib,
-        smp,
-        gic: choose_gic(gic, smp)?,
-        cpu,
-        drives,
-        netdevs,
-        net_devices,
-        rng_count,
-    })))
+    options.check_devices()?;
+    Ok(Action::Run(Box::new(options.finish()?)))
 }
 
 #[cfg(test)]
@@ -652,6 +672,9 @@ mod tests {
         let v3 = run_config(&["-M", "virt,gic-version=3", "-kernel", "Image"]);
         assert_eq!((v3.gic, v3.smp), (gic::Version::V3, 1));
         assert_eq!(args(&["--help"]), Ok(Action::Help));
+        assert_eq!(args(&["-help"]), Ok(Action::Help));
+        assert_eq!(args(&["-h"]), Ok(Action::Help));
+        assert_eq!(run_config(&["--kernel", "Image", "--smp", "2"]).smp, 2);
         assert_eq!(args(&["--version"]), Ok(Action::Version));
         assert_eq!(args(&["-version"]), Ok(Action::Version));
     }
@@ -768,6 +791,9 @@ mod tests {
         assert!(pair("virtio-blk-device,drive=d1").is_err());
         assert!(pair("virtio-net-device").is_err());
         assert!(args(&["-kernel", "Image", "-device", "virtio-blk-device,drive=d0"]).is_err());
+        let twice = ["virtio-blk-device,drive=d0"; 2];
+        let drive = ["-kernel", "Image", "-drive", "file=a.img,if=none,id=d0"];
+        assert!(args(&[&drive[..], &["-device", twice[0], "-device", twice[1]]].concat()).is_err());
         // Multiple drives and virtio-rng-device are supported up to MAX_VIRTIO.
         let multi = run_config(&[
             "-kernel",
