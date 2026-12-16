@@ -135,7 +135,6 @@ fn link_direct_impl(
 /// atomically patching `patch_rx_addr` into `JMP rel32` when the target is also T2
 /// (`dst_tier >= 2` and same `WxArena` half), and returns the T2 `JitFn` address
 /// (or `(func | 1)` for T1, or `0` if uncompiled).
-#[cold]
 pub(super) unsafe extern "C" fn jit_link_direct(
     cpu: *mut Cpu,
     board: *const Board,
@@ -152,7 +151,6 @@ pub(super) unsafe extern "C" fn jit_link_direct(
 /// - If target is T2 (`dst_tier >= 2`): populates per-vCPU `JitL1` and returns `(func as usize) | 1`
 ///   so `link_direct_t1` tears down the persistent T1 frame and tail-jumps into T2.
 /// - Otherwise returns `0` (`EXIT_CONTINUE`).
-#[cold]
 pub(super) unsafe extern "C" fn jit_link_direct_t1(
     cpu: *mut Cpu,
     board: *const Board,
@@ -169,7 +167,6 @@ pub(super) unsafe extern "C" fn jit_link_direct_t1(
 /// continuation `ret_va`, patches the slot when compiled in the same half
 /// (including non-promotable pure-scalar T1 targets for T2 callers), and
 /// returns the resolved `rx_off` (or `u32::MAX` if not yet compiled).
-#[cold]
 pub(super) unsafe extern "C" fn jit_patch_rsb_slot(
     cpu: *mut Cpu,
     board: *const Board,
@@ -226,7 +223,6 @@ pub(super) unsafe extern "C" fn jit_patch_rsb_slot(
 /// Cold helper called from promotable T1 entries every 16 hits: either upgrades this
 /// vCPU's `JitL1` slot to an already-published T2 Cranelift region or enqueues
 /// async background T2 compilation.
-#[cold]
 pub(super) unsafe extern "C" fn jit_promote_t1(
     cpu: *mut Cpu,
     board: *const Board,
@@ -276,7 +272,6 @@ pub(super) unsafe extern "C" fn jit_promote_t1(
 /// Writes the loaded value into `*out_ptr` on success and returns `STATUS_OK`,
 /// or records `cpu.pending_fault` and returns `STATUS_FAULT` so the shared
 /// JIT exit block flushes exact pre-instruction architectural state first.
-#[cold]
 pub(super) unsafe extern "C" fn jit_load_slow(
     cpu: *mut Cpu,
     board: *const Board,
@@ -300,7 +295,6 @@ pub(super) unsafe extern "C" fn jit_load_slow(
 /// Cold helper: slow guest store (TLB miss, page crossing, code page SMC, or MMIO).
 /// Returns `STATUS_OK`, `STATUS_FAULT` (with `cpu.pending_fault` set), or
 /// `STATUS_SMC` (succeeded, but invalidated code pages or `JitL1`).
-#[cold]
 pub(super) unsafe extern "C" fn jit_store_slow(
     cpu: *mut Cpu,
     board: *const Board,
@@ -318,7 +312,6 @@ pub(super) unsafe extern "C" fn jit_store_slow(
 }
 
 /// Cold helper: slow guest integer `LDP`/`LDPSW` (`size_and_user = size | (user << 8)`).
-#[cold]
 pub(super) unsafe extern "C" fn jit_ldp_slow(
     cpu: *mut Cpu,
     board: *const Board,
@@ -347,7 +340,6 @@ pub(super) unsafe extern "C" fn jit_ldp_slow(
 }
 
 /// Cold helper: slow guest integer `STP` (`size_and_user = size | (user << 8)`).
-#[cold]
 pub(super) unsafe extern "C" fn jit_stp_slow(
     cpu: *mut Cpu,
     board: *const Board,
@@ -375,7 +367,6 @@ pub(super) extern "C" fn jit_crc(value: u64, data: u64, bytes: u64, castagnoli: 
 }
 
 /// Cold helper: slow vector load (`LDR b/h/s/d/q`) writing directly to `cpu.arch.v[rt]`.
-#[cold]
 pub(super) unsafe extern "C" fn jit_vload_slow(
     cpu: *mut Cpu,
     board: *const Board,
@@ -396,7 +387,6 @@ pub(super) unsafe extern "C" fn jit_vload_slow(
 }
 
 /// Cold helper: slow vector store (`STR b/h/s/d/q`) reading directly from `cpu.arch.v[rt]`.
-#[cold]
 pub(super) unsafe extern "C" fn jit_vstore_slow(
     cpu: *mut Cpu,
     board: *const Board,
@@ -415,7 +405,6 @@ pub(super) unsafe extern "C" fn jit_vstore_slow(
 }
 
 /// Cold helper: slow vector pair load (`LDP s/d/q`, `size_and_user = size | (user << 8)`).
-#[cold]
 pub(super) unsafe extern "C" fn jit_vldp_slow(
     cpu: *mut Cpu,
     board: *const Board,
@@ -439,7 +428,6 @@ pub(super) unsafe extern "C" fn jit_vldp_slow(
 }
 
 /// Cold helper: slow vector pair store (`STP s/d/q`, `size_and_user = size | (user << 8)`).
-#[cold]
 pub(super) unsafe extern "C" fn jit_vstp_slow(
     cpu: *mut Cpu,
     board: *const Board,
@@ -471,7 +459,6 @@ pub(super) unsafe extern "C" fn jit_vstp_slow(
 
 /// Cold helper: applies pending cross-vCPU TLB/IC shootdowns and code-epoch
 /// invalidations on a barrier.
-#[cold]
 pub(super) unsafe extern "C" fn jit_sync_tlb(cpu: *mut Cpu, board: *const Board) {
     // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
     let (cpu, board) = unsafe { (&mut *cpu, &*board) };
@@ -483,7 +470,6 @@ pub(super) unsafe extern "C" fn jit_sync_tlb(cpu: *mut Cpu, board: *const Board)
 /// Cold helper for T1 `DSB`/`ISB`: drains pending shootdowns and code epochs,
 /// returning `0` iff `tlb_epoch`, `code_epoch`, and `JitL1` are all unchanged
 /// so T1 can continue inline without re-entering `JitL1`.
-#[cold]
 pub(super) unsafe extern "C" fn jit_sync_tlb_status(cpu: *mut Cpu, board: *const Board) -> u64 {
     // SAFETY: `cpu` and `board` are valid pointers passed from T1 trampoline.
     let (cpu, board) = unsafe { (&mut *cpu, &*board) };
@@ -501,7 +487,6 @@ pub(super) unsafe extern "C" fn jit_sync_tlb_status(cpu: *mut Cpu, board: *const
 }
 
 /// Helper: clears the per-vCPU exclusive reservation (`CLREX`).
-#[cold]
 pub(super) unsafe extern "C" fn jit_clrex(cpu: *mut Cpu) {
     // SAFETY: `cpu` is a valid pointer passed from JIT code.
     let cpu = unsafe { &mut *cpu };
@@ -516,7 +501,6 @@ pub(super) unsafe extern "C" fn jit_clock_now(board: *const Board) -> u64 {
 }
 
 /// Helper: EL1 `MSR TTBR0_EL1` (`which == 0`) or `MSR TTBR1_EL1` (`which == 1`).
-#[cold]
 pub(super) unsafe extern "C" fn jit_write_ttbr(
     cpu: *mut Cpu,
     board: *const Board,
@@ -531,7 +515,6 @@ pub(super) unsafe extern "C" fn jit_write_ttbr(
 /// Cold helper: EL1 `DC CVAC`/`DC CVAU`/`DC CIVAC` (`is_ic == 0`) or
 /// `IC IVAU` (`is_ic != 0`). Returns `STATUS_OK`, `STATUS_FAULT`, or
 /// `STATUS_SMC` (when `IC IVAU` invalidated a code page or broadcast `CodeSync`).
-#[cold]
 pub(super) unsafe extern "C" fn jit_cache_maint_slow(
     cpu: *mut Cpu,
     board: *const Board,
@@ -561,7 +544,6 @@ pub(super) unsafe extern "C" fn jit_cache_maint_slow(
 }
 
 /// Cold helper: slow `DC ZVA` (Write-TLB miss, code page SMC, or MMIO/abort).
-#[cold]
 pub(super) unsafe extern "C" fn jit_dc_zva_slow(
     cpu: *mut Cpu,
     board: *const Board,
@@ -590,7 +572,6 @@ pub(super) unsafe extern "C" fn jit_dc_zva_slow(
 
 /// Helper: `LDXR`/`LDAXR`/`LDXP`/`LDAXP`/`LDAR`.
 /// `packed = size | (pair << 8) | (exclusive << 16)`.
-#[cold]
 pub(super) unsafe extern "C" fn jit_ldxr(
     cpu: *mut Cpu,
     board: *const Board,
@@ -645,7 +626,6 @@ pub(super) unsafe extern "C" fn jit_ldxr(
 /// `packed = size | (pair << 8) | (exclusive << 16)`.
 /// Returns `STATUS_OK` (stored, `rs=0`), `STATUS_EXCL_FAIL` (failed, `rs=1`),
 /// `STATUS_SMC` (stored + invalidated code/MMIO, `rs=0`), or `STATUS_FAULT`.
-#[cold]
 pub(super) unsafe extern "C" fn jit_stxr(
     cpu: *mut Cpu,
     board: *const Board,
@@ -695,7 +675,6 @@ pub(super) unsafe extern "C" fn jit_stxr(
 /// Helper: ARMv8.1 LSE `CAS`/`CASP`.
 /// `packed = size | (pair << 8)`.
 /// Reads expected from `*exp_io`, new from `*new_in`, writes old back to `*exp_io`.
-#[cold]
 pub(super) unsafe extern "C" fn jit_cas(
     cpu: *mut Cpu,
     board: *const Board,
@@ -744,7 +723,6 @@ pub(super) unsafe extern "C" fn jit_cas(
 
 /// Helper: ARMv8.1 LSE `LD<op>`/`ST<op>`/`SWP`.
 /// `packed = size | ((op as u64) << 8)`.
-#[cold]
 pub(super) unsafe extern "C" fn jit_atomic_rmw(
     cpu: *mut Cpu,
     board: *const Board,
@@ -781,7 +759,6 @@ pub(super) unsafe extern "C" fn jit_atomic_rmw(
 }
 
 /// Cold FP helper: scalar `FSQRT` fallback on NaN/negative/subnormal/non-default FPCR/unflagged FPSR.
-#[cold]
 pub(super) unsafe extern "C" fn jit_fp_sqrt_slow(cpu: *mut Cpu, double: u64, a: u64) -> u64 {
     // SAFETY: `cpu` is a valid vCPU pointer passed from JIT code.
     let cpu = unsafe { &mut *cpu };
@@ -793,7 +770,6 @@ pub(super) unsafe extern "C" fn jit_fp_sqrt_slow(cpu: *mut Cpu, double: u64, a: 
 
 /// Cold FP helper: scalar `FADD`/`FSUB`/`FMUL`/`FNMUL`/`FDIV` fallback.
 /// `packed = op_code | (double << 8)` where `op_code`: 0=Add, 1=Sub, 2=Mul, 3=NegMul, 4=Div.
-#[cold]
 pub(super) unsafe extern "C" fn jit_fp_binary_slow(
     cpu: *mut Cpu,
     packed: u64,
@@ -818,7 +794,6 @@ pub(super) unsafe extern "C" fn jit_fp_binary_slow(
 
 /// Cold FP helper: scalar `FMADD`/`FMSUB`/`FNMADD`/`FNMSUB` fallback.
 /// `packed = double | (neg_product << 1) | (neg_addend << 2)`.
-#[cold]
 pub(super) unsafe extern "C" fn jit_fp_fma_slow(
     cpu: *mut Cpu,
     packed: u64,
@@ -842,7 +817,6 @@ pub(super) unsafe extern "C" fn jit_fp_fma_slow(
 
 /// Cold FP helper: scalar `FCMP`/`FCMPE` fallback on NaN or non-default FPCR.
 /// `packed = double | (signaling << 1)`. Returns `nzcv as u64`.
-#[cold]
 pub(super) unsafe extern "C" fn jit_fp_cmp_slow(cpu: *mut Cpu, packed: u64, a: u64, b: u64) -> u64 {
     // SAFETY: `cpu` is a valid vCPU pointer passed from JIT code.
     let cpu = unsafe { &mut *cpu };
@@ -859,7 +833,6 @@ pub(super) unsafe extern "C" fn jit_fp_cmp_slow(cpu: *mut Cpu, packed: u64, a: u
 /// - kind=0 (`FpConvert`): arg1=from, arg2=to
 /// - kind=1 (`IntToFp`): arg1=wide, arg2=double, arg3=signed
 /// - kind=2 (`FpToInt` Round::Zero): arg1=wide, arg2=double, arg3=signed
-#[cold]
 pub(super) unsafe extern "C" fn jit_fp_cvt_slow(cpu: *mut Cpu, packed: u64, val: u64) -> u64 {
     // SAFETY: `cpu` is a valid vCPU pointer passed from JIT code.
     let cpu = unsafe { &mut *cpu };
@@ -897,7 +870,6 @@ pub(super) unsafe extern "C" fn jit_fp_cvt_slow(cpu: *mut Cpu, packed: u64, val:
 /// Cold FP helper: vector AdvSIMD FP fallback calling `simd::execute` on edge cases.
 /// Caller guarantees `word` is a valid non-memory AdvSIMD FP op with FP enabled,
 /// and all input/dest vector registers have been flushed to `cpu.v`.
-#[cold]
 pub(super) unsafe extern "C" fn jit_simd_fp_slow(cpu: *mut Cpu, board: *const Board, word: u64) {
     // SAFETY: `cpu` and `board` are valid pointers passed from JIT code.
     let (cpu, board) = unsafe { (&mut *cpu, &*board) };
@@ -907,7 +879,6 @@ pub(super) unsafe extern "C" fn jit_simd_fp_slow(cpu: *mut Cpu, board: *const Bo
 /// Cold helper: materializes deferred cross-block lazy `NZCV` flags into
 /// `cpu.arch.nzcv` when a fault/yield/SMC exits a loop header before its
 /// flag-setting instruction executes.
-#[cold]
 pub(super) unsafe extern "C" fn jit_lazy_nzcv(cpu: *mut Cpu, tag: u64, a: u64, b: u64) {
     let nzcv = match tag {
         1 => {
