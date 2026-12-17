@@ -208,3 +208,42 @@ fn psci_system_reset_reboots_in_place_and_persists_disk_writes() {
     let raw = std::fs::read(&disk).unwrap();
     assert_eq!(&raw[0..4], &0x5245_4254u32.to_le_bytes());
 }
+
+#[test]
+fn dumpdtb_describes_the_machine_without_starting_it() {
+    let dir = TempDir::new("dumpdtb");
+    let path = dir.path().join("virt.dtb");
+    let machine = format!("virt,dumpdtb={}", path.display());
+    let out = a64box(&["-M", &machine, "-smp", "18", "-device", "virtio-rng-device"]);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let tree = std::fs::read(&path).unwrap();
+    assert_eq!(&tree[..4], &0xd00d_feedu32.to_be_bytes());
+    assert_eq!(&tree[4..8], &(tree.len() as u32).to_be_bytes());
+    for name in ["cpu@101", "arm,gic-v3", "virtio_mmio@a000000"] {
+        assert!(
+            tree.windows(name.len()).any(|s| s == name.as_bytes()),
+            "{name}"
+        );
+    }
+
+    let kernel = dir.write("Image", &hello_image(b"must not run"));
+    let initrd = dir.write("initrd", b"data");
+    let out = a64box(&[
+        "-machine",
+        &machine,
+        "-kernel",
+        kernel.to_str().unwrap(),
+        "-initrd",
+        initrd.to_str().unwrap(),
+        "-append",
+        "test_bootargs",
+    ]);
+    assert!(out.status.success() && out.stdout.is_empty());
+    let tree = std::fs::read(&path).unwrap();
+    for name in ["linux,initrd-start", "linux,initrd-end", "test_bootargs"] {
+        assert!(tree.windows(name.len()).any(|s| s == name.as_bytes()));
+    }
+    for bad in ["virt,dumpdtb=", "virt,dumpdtb=a,dumpdtb=b"] {
+        assert!(!a64box(&["-M", bad]).status.success());
+    }
+}

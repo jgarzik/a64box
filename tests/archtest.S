@@ -84,6 +84,59 @@
     stlr \reg, [x15]
 .endm
 
+// With 32 VA bits both granules start at L2. Identity-map the code and
+// tables, then remap a page at 0x60000000 and read its last 4 KiB slice.
+.macro check_granule tg, page, block
+    ldr x4, =0x41800000
+    ldr x5, =0x41810000
+    ldr x0, =(0x40000000 | DESC_BLOCK)
+    str x0, [x4, #((0x40000000 >> \block) * 8)]
+    orr x0, x5, #DESC_TABLE
+    str x0, [x4, #((0x60000000 >> \block) * 8)]
+    ldr x0, =(0x42100000 | DESC_PAGE)
+    str x0, [x5]
+    ldr x0, =(0x42100000 + (1 << \page) - 8)
+    str x4, [x0]
+    ldr x0, =(0x42200000 + (1 << \page) - 8)
+    str x5, [x0]
+    dsb ishst
+
+    mov x0, #0xff
+    msr mair_el1, x0
+    ldr x0, =((2 << 32) | (1 << 23) | (\tg << 14) | 0x3520)
+    msr tcr_el1, x0
+    msr ttbr0_el1, x4
+    isb
+    tlbi vmalle1
+    dsb ish
+    isb
+    mrs x6, sctlr_el1
+    orr x0, x6, #1
+    msr sctlr_el1, x0
+    isb
+
+    ldr x1, =(0x60000000 + (1 << \page) - 8)
+    warm_load
+    mov x7, x13
+    str xzr, [x5]
+    dsb ishst
+    mov x0, #(0x60000000 >> 12)
+    tlbi vaae1, x0
+    dsb ish
+    isb
+    ldr x0, =(0x42200000 | DESC_PAGE)
+    str x0, [x5]
+    dsb ishst
+    isb
+    warm_load
+    msr sctlr_el1, x6
+    isb
+    cmp x7, x4
+    b.ne fail_tlbi
+    cmp x13, x5
+    b.ne fail_tlbi
+.endm
+
 .text
     b start
     .long 0
@@ -101,6 +154,9 @@ start:
     ldr x0, =STACK0
     mov sp, x0
 
+    bl test_guest_debug
+    check_granule 2, 14, 25
+    check_granule 1, 16, 29
     bl test_mmu_pan_tlbi
     bl test_el0_irq_timer
     bl test_crypto_vecs
@@ -119,6 +175,78 @@ fail:
     // x0 = failure label string
     bl print_str
     b power_off
+
+// Run one EL0 instruction. The synchronous vector records the exception
+// and returns to EL1, even if a missed debug event falls through to SVC.
+.macro debug_el0 syndrome, step=0, bp=0
+.if \bp
+    adr x0, .Lprobe\@
+    msr dbgbvr0_el1, x0
+    mov x0, #0x1e5                  // instruction address, EL0
+    msr dbgbcr0_el1, x0
+    isb
+.endif
+    adr x0, el0_return_pc
+    adr x1, .Lresume\@
+    str x1, [x0]
+    adr x0, .Lprobe\@
+    msr elr_el1, x0
+    mov x0, #(\step << 21)
+    msr spsr_el1, x0
+    eret
+.Lprobe\@:
+    str x8, [x9]
+    svc #0
+.Lresume\@:
+    adr x0, last_exc
+    ldr x0, [x0]
+    ldr x1, =\syndrome
+    cmp x0, x1
+    b.ne fail_debug
+.endm
+
+test_guest_debug:
+    msr oslar_el1, xzr
+    ldr x9, =0x41010000
+    mov x8, #42
+    str xzr, [x9]
+    msr dbgwvr0_el1, x9
+    mov x0, #0x1ff5                 // all bytes, EL0 writes
+    msr dbgwcr0_el1, x0
+    mov x0, #0x8000
+    msr mdscr_el1, x0
+    isb
+    debug_el0 0xd2000062
+    mrs x0, far_el1
+    cmp x0, x9
+    b.ne fail_debug
+    ldr x0, [x9]
+    cbnz x0, fail_debug
+    msr dbgwcr0_el1, xzr
+
+    debug_el0 0xc2000022, 0, 1
+    ldr x0, [x9]
+    cbnz x0, fail_debug
+    msr dbgbcr0_el1, xzr
+
+    mov x0, #1
+    msr mdscr_el1, x0
+    isb
+    debug_el0 0xca000022
+    ldr x0, [x9]
+    cbnz x0, fail_debug
+    debug_el0 0xcb000022, 1
+    msr mdscr_el1, xzr
+    isb
+    ldr x0, [x9]
+    cmp x0, x8
+    b.ne fail_debug
+    ret
+fail_debug:
+    adr x0, msg_f_debug
+    b fail
+msg_f_debug: .asciz "FAIL guest_debug\n"
+.balign 4
 
 // ===========================================================================
 // Helper: zero 4 KiB page at x0

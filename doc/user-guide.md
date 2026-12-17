@@ -15,16 +15,18 @@ a64box -kernel Image [-initrd initrd] [-append CMDLINE] | -bios FILE
        [-device virtio-blk-pci|virtio-blk-device,drive=ID
         | virtio-net-pci|virtio-net-device,netdev=ID[,mac=...]
         | virtio-rng-pci|virtio-rng-device]
-       [-M|-machine virt[,gic-version=2|3|max][,accel=tcg|kvm]] [-cpu cortex-a57|neoverse-n1]
+       [-M|-machine virt[,gic-version=2|3|max][,accel=tcg|kvm][,dumpdtb=FILE]]
+       [-cpu cortex-a57|neoverse-n1]
        [-smp 1..=64] [-nographic] [-nodefaults] [-display none]
        [-serial stdio|mon:stdio] [-monitor none] [-no-reboot]
        [-accel tcg[,thread=multi]|kvm | -enable-kvm]
        [-s | -gdb tcp:[HOST]:PORT] [-S] [-version] [-help]
+a64box -machine|-cpu|-accel|-netdev|-device help
 ```
 
 | Option | Meaning |
 |---|---|
-| `-kernel FILE` | arm64 Linux `Image`: raw, gzip or gzip EFI zboot. Required without firmware. |
+| `-kernel FILE` | arm64 Linux `Image`: raw, gzip or gzip EFI zboot. Required for direct boot. |
 | `-bios FILE` | Firmware to boot instead of a kernel. See [UEFI firmware](#uefi-firmware). |
 | `-initrd FILE` | Initial ramdisk. |
 | `-append TEXT` | Kernel command line. Default `console=ttyAMA0`. |
@@ -38,6 +40,7 @@ a64box -kernel Image [-initrd initrd] [-append CMDLINE] | -bios FILE
 | `-accel kvm`, `-enable-kvm` | Hardware-assisted address translation. See [KVM acceleration](#kvm-acceleration). |
 | `-M`/`-machine virt[,gic-version=...][,accel=...]` | Virt board (accepts versioned `virt-*` aliases). GICv2 serves up to 8 vCPUs and is the default there. GICv3 (`3` or `max`) serves up to 64 and is the default above 8. |
 | `-nographic`, `-nodefaults`, `-display none`, `-serial stdio\|mon:stdio`, `-monitor none` | Accepted for drop-in QEMU headless console compatibility. |
+| `-machine virt,dumpdtb=FILE` | Write the guest device tree and exit. |
 | `-no-reboot` | Exit cleanly on PSCI `SYSTEM_RESET` instead of rebooting in place. |
 | `-gdb tcp:[HOST]:PORT` | Serve GDB. See [Debugging a guest](#debugging-a-guest). |
 | `-s` | Short for `-gdb tcp::1234`. |
@@ -47,6 +50,12 @@ a64box -kernel Image [-initrd initrd] [-append CMDLINE] | -bios FILE
 
 Option names match `qemu-system-aarch64`. Any other option or value is an
 error; a64box never ignores an argument.
+
+Run `a64box -cpu help` to list CPU models. You can also pass `help` to
+`-machine` (`-M`), `-accel`, `-netdev` and `-device`. These queries list
+the choices built into a64box without opening guest files or checking
+host permissions. For example, `-accel help` lists `kvm` even when the
+current user cannot open `/dev/kvm`.
 
 ## KVM acceleration
 
@@ -68,7 +77,7 @@ root resets, `kvm_fallback` counts exits requesting interpretation, and
 
 | Component | Provided |
 |---|---|
-| CPU | 1–64 cores (`cortex-a57` ARMv8.0 or `neoverse-n1` + LSE atomics, `FEAT_PAN`, AES/PMULL/SHA1/SHA256); FP, AdvSIMD, CRC32; EL0/EL1; 4 KiB pages |
+| CPU | 1–64 cores (`cortex-a57` ARMv8.0 or `neoverse-n1` + LSE atomics, `FEAT_PAN`, AES/PMULL/SHA1/SHA256); FP, AdvSIMD, CRC32; EL0/EL1; 4, 16 and 64 KiB pages |
 | Interrupts | GICv2, or GICv3 with system registers (no LPIs or ITS) |
 | Timers | ARM generic timers on host wall-clock time |
 | Console | PL011 at `ttyAMA0` |
@@ -156,9 +165,26 @@ the code. Without a variables image, they last until a64box exits.
 Firmware gets a device tree but no ACPI tables, and excludes `-kernel`,
 `-initrd` and `-append`.
 
+## Inspect the device tree
+
+Use `dumpdtb` to inspect the configured hardware without starting the guest.
+For example, view the CPU and interrupt controller nodes with `dtc` from
+the `device-tree-compiler` package.
+
+```bash
+a64box -machine virt,gic-version=3,dumpdtb=virt.dtb -smp 18 -m 2048
+dtc -I dtb -O dts virt.dtb
+```
+
+The dump replaces the output file. You can omit the kernel and firmware.
+Supply `-kernel`, `-initrd` and `-append` as for a direct boot to include the
+initramfs addresses and boot arguments. The dump checks the hardware
+configuration without opening disk or network backends. Each boot and dump
+gets fresh random seeds.
+
 ## Boot files
 
-The kernel must be a little-endian, 4 KiB-page arm64 `Image`. a64box unpacks
+The kernel must be a little-endian arm64 `Image`. a64box unpacks
 a gzip `vmlinuz` and a gzip EFI zboot image itself. Unpack other forms first, such as a
 zstd zboot image or the PE wrapper around Ubuntu's `vmlinuz`.
 
@@ -202,6 +228,14 @@ a64box restores the terminal when it exits. Piped input passes through
 unchanged. A guest `poweroff -f` also ends the process.
 
 ## Debugging a guest
+
+Inside Linux, use `gdb` or `perf` with guest software stepping, six hardware
+breakpoints and four watchpoints per vCPU. The vCPU runs in the interpreter
+while the kernel enables single stepping or monitor debug events. Address
+comparators can link to a context ID. Unlinked context and VMID breakpoints
+are unsupported.
+
+### Connecting from the host
 
 With `-s`, GDB attaches to the running machine. Add `-S` to debug from the
 first instruction:

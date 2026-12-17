@@ -18,7 +18,7 @@ pub const EXTERNAL_WALK: u8 = 0x14;
 
 const SCTLR_M: u64 = 1;
 pub(super) const SCTLR_WXN: u64 = 1 << 19;
-const OUTPUT: u64 = 0x0000_ffff_ffff_f000;
+const OUTPUT: u64 = 0x0000_ffff_ffff_ffff;
 /// Physical address bits this profile reports in ID_AA64MMFR0_EL1.
 pub const PA_BITS: u32 = 40;
 
@@ -37,7 +37,7 @@ pub struct Regime {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mapping {
     pub pa: u64,
-    /// Log2 of the leaf mapping size (12, 21 or 30).
+    /// Log2 of the leaf mapping size in bytes.
     pub shift: u8,
     /// Descriptor bit 11 (nG): true if the translation is ASID-specific.
     pub non_global: bool,
@@ -112,13 +112,23 @@ impl Regime {
         if top >> bits != 0 || self.tcr >> (7 + 16 * high) & 1 != 0 {
             return Err(TRANSLATION);
         }
-        let mut level = 4 - (bits - 12).div_ceil(9);
-        let mut table = self.ttbr[high as usize] & OUTPUT;
-        let mut index_bits = bits - (12 + 9 * (3 - level));
+        // TG0 and TG1 use different encodings. Reserved values select 4 KiB.
+        let granule = match (high, self.tcr >> (14 + 16 * high) & 3) {
+            (0, 2) | (1, 1) => 14,
+            (0, 1) | (1, 3) => 16,
+            _ => 12,
+        };
+        let stride = granule - 3;
+        let mut level = 4 - (bits - granule).div_ceil(stride);
+        let mut index_bits = bits - (granule + stride * (3 - level));
+        // A partial root table only needs alignment to its own byte size.
+        let root_mask = (1 << (index_bits + 3)) - 1;
+        let mut table = self.ttbr[high as usize] & OUTPUT & !root_mask;
+        let table_mask = OUTPUT << granule & OUTPUT;
         // Hierarchical limits from table descriptors: PXN, UXN, no-EL0, RO.
         let mut limits = 0;
         loop {
-            let shift = 12 + 9 * (3 - level);
+            let shift = granule + stride * (3 - level);
             let index = va >> shift & ((1 << index_bits) - 1);
             let fault = |code: u8| Err(code | level as u8);
             if table >> ips_bits != 0 {
@@ -128,14 +138,15 @@ impl Regime {
                 return fault(EXTERNAL_WALK);
             };
             let kind = descriptor & 3;
-            if kind & 1 == 0 || level == 3 && kind == 1 || level == 0 && kind == 1 {
+            let block_allowed = level == 2 || (level == 1 && granule == 12);
+            if kind & 1 == 0 || kind == 1 && !block_allowed {
                 return fault(TRANSLATION);
             }
             if kind == 3 && level < 3 {
                 limits |= descriptor >> 59 & 15;
-                table = descriptor & OUTPUT;
+                table = descriptor & table_mask;
                 level += 1;
-                index_bits = 9;
+                index_bits = stride;
                 continue;
             }
             let offset = (1u64 << shift) - 1;

@@ -14,8 +14,6 @@ import os
 from pathlib import Path
 import re
 import select
-import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -100,6 +98,39 @@ def run_sh(vm, cmd: str, marker: str, timeout: float = 180.0) -> str:
         if not chunk:
             raise RuntimeError(f"EOF waiting for {marker}; tail={buf[-1500:]!r}")
         buf.extend(chunk)
+
+
+def soak_alpine(vm, seconds, http_port):
+    """Verify HTTP data through both disks, preserving the reboot marker."""
+    command = f"""
+for d in /sys/block/vd*; do
+    case $(cat "$d/size") in
+        32768) RAW_DEV=/dev/$(basename "$d") ;;
+        40960) QCOW_DEV=/dev/$(basename "$d") ;;
+    esac
+done
+wget -q -O /tmp/blob http://10.0.2.2:{http_port}/16m
+echo
+sha256sum /tmp/blob
+dd if=/dev/urandom of=/tmp/blob bs=4096 count=1 conv=notrunc 2>/dev/null
+dd if=/tmp/blob bs=64K count=63 2>/dev/null | sha256sum
+for disk in "$RAW_DEV" "$QCOW_DEV"; do
+    dd if=/tmp/blob of="$disk" bs=64K seek=1 count=63 2>/dev/null
+done
+sync
+echo 3 > /proc/sys/vm/drop_caches
+for disk in "$RAW_DEV" "$QCOW_DEV"; do
+    dd if="$disk" bs=64K skip=1 count=63 2>/dev/null | sha256sum
+done
+"""
+
+    def batch():
+        output = run_sh(vm, command, "SOAK")
+        sums = re.findall(r"^([a-f0-9]{64}) ", output, re.MULTILINE)
+        if len(sums) != 4 or sums[0] != SHA256_16M or len(set(sums[1:])) != 1:
+            raise RuntimeError(f"Alpine soak digest mismatch: {output[-1000:]}")
+
+    return ec.run_soak(vm, seconds, batch)
 
 
 def run_one(engine: str, round_idx: int, args, http_port: int) -> dict:
@@ -245,6 +276,11 @@ def run_one(engine: str, round_idx: int, args, http_port: int) -> dict:
             timings["alpine_ns_overlay"] = round(time.monotonic() - t0, 3)
             print(f"  {'alpine_ns_overlay':<22} ok ({timings['alpine_ns_overlay']:.2f}s)", file=sys.stderr)
 
+            soak = None
+            if args.soak_seconds:
+                soak = soak_alpine(vm, args.soak_seconds, http_port)
+                timings["soak"] = soak["seconds"]
+
             # 6. Live in-place PSCI `reboot` and post-reboot persistence verification!
             t0 = time.monotonic()
             vm.stdin.write(b"reboot\n")
@@ -288,6 +324,7 @@ def run_one(engine: str, round_idx: int, args, http_port: int) -> dict:
 
         ec.qemu_img_check(qcow_disk)
         return {
+            **({"soak": soak} if soak else {}),
             "engine": engine,
             "round": round_idx,
             "timings": timings,
@@ -309,7 +346,9 @@ def main() -> int:
     parser.add_argument("--small-cache", action="store_true")
     parser.add_argument("--stats-dir", type=Path)
     parser.add_argument("--json-out", type=Path)
+    parser.add_argument("--soak-seconds", type=int, help="minimum mixed load duration")
     args = parser.parse_args()
+    ec.check_soak_args(parser, args)
 
     http_port, srv, srv_thread = start_http_server()
     try:
@@ -327,6 +366,8 @@ def main() -> int:
             "alpine_ns_overlay",
             "alpine_psci_reboot",
         ]
+        if args.soak_seconds:
+            stages.append("soak")
         return ec.summarize_ab("bench-alpine", samples, stages, args.json_out)
     finally:
         srv.shutdown()

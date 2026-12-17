@@ -73,7 +73,8 @@ impl Cpu {
     /// Whether the page of `va` has to stay out of the TLB for data.
     pub(super) fn watches_page(&self, va: u64) -> bool {
         let mut watchpoints = self.watchpoints.iter();
-        watchpoints.any(|watchpoint| watchpoint.overlaps(va & !4095, 4096))
+        self.guest_watches_page(va)
+            || watchpoints.any(|watchpoint| watchpoint.overlaps(va & !4095, 4096))
     }
 
     /// Stops an access to `[va, va + size)` that a watchpoint covers.
@@ -82,6 +83,7 @@ impl Cpu {
         va: u64,
         size: usize,
         access: Access,
+        user: bool,
     ) -> Result<(), Fault> {
         let exempt = match access {
             Access::Read => Watch::Write,
@@ -91,6 +93,7 @@ impl Cpu {
         let mut watchpoints = self.watchpoints.iter();
         match watchpoints.find(|w| w.kind != exempt && w.overlaps(va, size as u64)) {
             Some(&watchpoint) => Err(Fault::Watchpoint(watchpoint)),
+            None if self.monitor_debug_enabled() => self.check_guest_watch(va, size, access, user),
             None => Ok(()),
         }
     }
@@ -172,6 +175,7 @@ impl Cpu {
                 };
                 self.nzcv = (low >> 28) as u8 & 15;
                 self.daif = (low >> 6) as u8 & 15;
+                self.sys.ss = low >> 21 & 1 != 0;
                 self.illegal = low >> 20 & 1 != 0;
                 if self.profile.has_pan() {
                     self.set_pan(low >> 22 & 1 != 0);

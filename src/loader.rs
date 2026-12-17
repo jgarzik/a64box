@@ -1,6 +1,7 @@
 //! Direct Linux boot: places the kernel, initramfs and device tree in RAM.
 
 use crate::board::{RAM_BASE, ROM_SIZE, Topology};
+use crate::cli::Boot;
 use crate::cpu::crc32;
 use crate::io_uring::IoRing;
 use crate::ram::Ram;
@@ -36,8 +37,8 @@ impl Layout {
         }
         let field = |i| u64::from_le_bytes(image[i..i + 8].try_into().unwrap());
         let (kernel, size, flags) = (field(8), field(16), field(24));
-        if kernel & 3 != 0 || size == 0 || !matches!(flags & 7, 0 | 2) {
-            return Err("expected a little-endian 4 KiB arm64 Image with image_size");
+        if kernel & 3 != 0 || size == 0 || flags & 1 != 0 {
+            return Err("expected a little-endian arm64 Image with image_size");
         }
         let overflow = "boot files exceed guest RAM";
         let initrd = kernel
@@ -177,6 +178,41 @@ pub fn fill_random(buf: &mut [u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+fn device_tree(
+    ram: u64,
+    topology: &Topology,
+    initrd: Option<std::ops::Range<u64>>,
+    cmdline: &str,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut seed = [0; SEED];
+    fill_random(&mut seed)?;
+    let tree = crate::fdt::build(ram, initrd, cmdline, &seed, topology)?;
+    if tree.len() as u64 > ALIGN {
+        return Err("device tree exceeds 2 MiB".into());
+    }
+    Ok(tree)
+}
+
+/// Build the same tree as a boot without allocating guest RAM or opening
+/// device backends. Only direct boot needs file sizes to place the initrd.
+pub fn dump_dtb(
+    path: &Path,
+    ram: u64,
+    topology: &Topology,
+    boot: Option<&Boot>,
+) -> Result<(), Box<dyn Error>> {
+    let tree = match boot {
+        Some(Boot::Kernel {
+            kernel,
+            initrd,
+            cmdline,
+        }) => prepare_kernel(kernel, initrd.as_deref(), cmdline, ram, topology)?.tree,
+        _ => device_tree(ram, topology, None, "")?,
+    };
+    std::fs::write(path, tree).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(())
+}
+
 /// Puts firmware in ROM and the device tree at the start of RAM, where
 /// firmware for QEMU's `virt` machine looks for it.
 pub fn load_firmware(
@@ -189,24 +225,32 @@ pub fn load_firmware(
     ram.load_rom(&image)
         .ok_or_else(|| format!("{name}: larger than a {} MiB flash bank", ROM_SIZE >> 20))?;
 
-    let mut seed = [0; SEED];
-    fill_random(&mut seed)?;
-    let tree = crate::fdt::build(ram.len(), None, "", &seed, topology)?;
+    let tree = device_tree(ram.len(), topology, None, "")?;
     ram.write_bytes(RAM_BASE, &tree)
         .ok_or("device tree exceeds guest RAM")?;
     Ok(())
 }
 
-/// Loads the boot files and returns the entry point and tree address.
-pub fn load(
-    ram: &Ram,
+struct KernelPlan {
+    ring: IoRing,
+    kernel: File,
+    kernel_len: u64,
+    header: [u8; 64],
+    unpacked: Option<Vec<u8>>,
+    initrd: Option<(File, u64)>,
+    layout: Layout,
+    tree: Vec<u8>,
+}
+
+fn prepare_kernel(
     kernel: &Path,
     initrd: Option<&Path>,
     cmdline: &str,
+    ram: u64,
     topology: &Topology,
-) -> Result<(u64, u64), Box<dyn Error>> {
+) -> Result<KernelPlan, Box<dyn Error>> {
     let (mut kernel, file_len) = open(kernel)?;
-    let unpacked = unpack(&mut kernel, ram.len() as usize)?;
+    let unpacked = unpack(&mut kernel, ram as usize)?;
     let kernel_len = unpacked
         .as_ref()
         .map_or(file_len, |image| image.len() as u64);
@@ -221,38 +265,54 @@ pub fn load(
         }
         None => ring.read_exact_at(kernel.as_raw_fd(), 0, &mut header)?,
     }
-    let layout = Layout::new(&header, kernel_len, initrd_len, ram.len())?;
+    let layout = Layout::new(&header, kernel_len, initrd_len, ram)?;
 
     let start = RAM_BASE + layout.initrd;
-    let mut seed = [0; SEED];
-    fill_random(&mut seed)?;
     let range = initrd.is_some().then_some(start..start + initrd_len);
-    let tree = crate::fdt::build(ram.len(), range, cmdline, &seed, topology)?;
-    if tree.len() as u64 > ALIGN {
-        return Err("device tree exceeds 2 MiB".into());
-    }
+    let tree = device_tree(ram, topology, range, cmdline)?;
+    Ok(KernelPlan {
+        ring,
+        kernel,
+        kernel_len,
+        header,
+        unpacked,
+        initrd,
+        layout,
+        tree,
+    })
+}
 
+/// Loads the boot files and returns the entry point and tree address.
+pub fn load(
+    ram: &Ram,
+    kernel: &Path,
+    initrd: Option<&Path>,
+    cmdline: &str,
+    topology: &Topology,
+) -> Result<(u64, u64), Box<dyn Error>> {
+    let mut plan = prepare_kernel(kernel, initrd, cmdline, ram.len(), topology)?;
+    let start = RAM_BASE + plan.layout.initrd;
     let missing = "boot files exceed guest RAM";
-    let kernel_pa = RAM_BASE + layout.kernel;
-    if let Some(image) = &unpacked {
+    let kernel_pa = RAM_BASE + plan.layout.kernel;
+    if let Some(image) = &plan.unpacked {
         ram.write_bytes(kernel_pa, image).ok_or(missing)?;
     } else {
-        ram.write_bytes(kernel_pa, &header).ok_or(missing)?;
+        ram.write_bytes(kernel_pa, &plan.header).ok_or(missing)?;
         ram.read_from_fd_with_ring(
-            &mut ring,
+            &mut plan.ring,
             kernel_pa + 64,
-            kernel.as_raw_fd(),
+            plan.kernel.as_raw_fd(),
             64,
-            (kernel_len - 64) as usize,
+            (plan.kernel_len - 64) as usize,
         )
         .ok_or(missing)??;
     }
-    if let Some((file, len)) = &initrd {
-        ram.read_from_fd_with_ring(&mut ring, start, file.as_raw_fd(), 0, *len as usize)
+    if let Some((file, len)) = &plan.initrd {
+        ram.read_from_fd_with_ring(&mut plan.ring, start, file.as_raw_fd(), 0, *len as usize)
             .ok_or(missing)??;
     }
-    let tree_address = RAM_BASE + layout.tree;
-    ram.write_bytes(tree_address, &tree).ok_or(missing)?;
+    let tree_address = RAM_BASE + plan.layout.tree;
+    ram.write_bytes(tree_address, &plan.tree).ok_or(missing)?;
     Ok((kernel_pa, tree_address))
 }
 
@@ -292,8 +352,9 @@ mod tests {
             );
             assert!(Layout::new(&image, length, ALIGN + 1, 4 * ALIGN).is_err());
         }
-        // The initramfs is optional.
-        assert!(Layout::new(&header(0, 64, 0), 64, 0, 4 * ALIGN).is_ok());
+        for flags in [0, 2, 4, 6] {
+            assert!(Layout::new(&header(0, 64, flags), 64, 0, 4 * ALIGN).is_ok());
+        }
     }
 
     #[test]
@@ -301,8 +362,7 @@ mod tests {
         for image in [
             [0; 64],
             header(0, 64, 1),
-            header(0, 64, 4),
-            header(0, 64, 6),
+            header(0, 64, 7),
             header(1, 64, 0),
             header(0, 0, 0),
             header(4, u64::MAX, 0),

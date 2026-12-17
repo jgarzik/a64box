@@ -1,7 +1,10 @@
 //! a64box: a full-system AArch64 emulator for x86-64 Linux.
 
+#![deny(unsafe_code)]
+
 mod board;
 mod cli;
+#[expect(unsafe_code)]
 mod console;
 mod cpu;
 mod debug;
@@ -10,9 +13,13 @@ mod fdt;
 #[cfg(test)]
 mod fuzz_tests;
 mod gdb;
+#[expect(unsafe_code)]
 mod host;
+#[expect(unsafe_code)]
 mod io_uring;
+#[expect(unsafe_code)]
 mod loader;
+#[expect(unsafe_code)]
 mod ram;
 
 use board::{Board, Devices, RAM_BASE, ROM_BASE, ROM_SIZE, Topology};
@@ -235,12 +242,14 @@ fn run_machines(config: &Config, server: Option<&gdb::Server>) -> Result<(), Box
 fn main() -> ExitCode {
     let result = match cli::parse(std::env::args_os().skip(1)) {
         Ok(Action::Run(config)) => run(*config),
-        Ok(Action::Help) => {
-            println!("{}", cli::USAGE);
-            Ok(())
-        }
-        Ok(Action::Version) => {
-            println!("{}", cli::VERSION);
+        Ok(Action::DumpDtb {
+            path,
+            ram,
+            topology,
+            boot,
+        }) => loader::dump_dtb(&path, ram, &topology, boot.as_ref()),
+        Ok(Action::Print(text)) => {
+            println!("{text}");
             Ok(())
         }
         Err(message) => Err(message.into()),

@@ -16,11 +16,12 @@ import os
 from pathlib import Path
 import re
 import shutil
-import socket
 import statistics
 import subprocess
 import sys
 import time
+
+import e2e_common as ec
 
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_A64BOX = REPO / "target" / "release" / "a64box"
@@ -56,38 +57,11 @@ def require_host_tools(qemu_bin: str, need_qemu: bool) -> bool:
     return has_working_pgbench()
 
 
-def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def pg_env() -> dict[str, str]:
     env = os.environ.copy()
     env["PGPASSWORD"] = PG_PASS
     env["PGCONNECT_TIMEOUT"] = "5"
     return env
-
-
-def ssh_run(
-    port: int, key: Path, script: str, timeout: int = 600
-) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [
-            "ssh", "-i", str(key), "-p", str(port),
-            "-o", "StrictHostKeyChecking=no",
-            "-o", "UserKnownHostsFile=/dev/null",
-            "-o", "BatchMode=yes",
-            "-o", "ConnectTimeout=5",
-            "-o", "ServerAliveInterval=15",
-            "ubuntu@127.0.0.1",
-            "bash", "-euo", "pipefail", "-s",
-        ],
-        input=script,
-        text=True,
-        capture_output=True,
-        timeout=timeout,
-    )
 
 
 def psql_query(port: int, sql: str, timeout: int = 300) -> str:
@@ -105,24 +79,6 @@ def psql_query(port: int, sql: str, timeout: int = 300) -> str:
     if res.returncode != 0:
         raise RuntimeError(f"psql failed:\n{res.stderr}\nsql={sql[:200]}")
     return res.stdout.strip()
-
-
-def wait_for_ssh(
-    vm: subprocess.Popen, port: int, key: Path, timeout: int = 300
-) -> float:
-    t0 = time.monotonic()
-    deadline = t0 + timeout
-    while time.monotonic() < deadline:
-        if vm.poll() is not None:
-            raise RuntimeError(f"VM exited early rc={vm.returncode} (SSH)")
-        try:
-            res = ssh_run(port, key, "echo SSH_OK", timeout=10)
-            if res.returncode == 0 and "SSH_OK" in res.stdout:
-                return time.monotonic() - t0
-        except subprocess.TimeoutExpired:
-            pass
-        time.sleep(0.5)
-    raise TimeoutError(f"SSH not ready within {timeout}s")
 
 
 def wait_for_pg(
@@ -152,33 +108,11 @@ def vm_command(
     ssh_port: int,
     pg_port: int,
 ) -> list[str]:
-    cmdline = f"console=ttyAMA0 root=UUID={root_uuid} rw"
-    netdev = (
-        f"user,id=n0,"
-        f"hostfwd=tcp:127.0.0.1:{ssh_port}-:22,"
-        f"hostfwd=tcp:127.0.0.1:{pg_port}-:5432"
+    return ec.build_ubuntu_vm_cmd(
+        engine, args.a64box, args.qemu, guest_dir, overlay, root_uuid,
+        args.cpu, args.smp, args.mem, ssh_port,
+        extra_hostfwds=[f"hostfwd=tcp:127.0.0.1:{pg_port}-:5432"],
     )
-    common = [
-        "-cpu", args.cpu,
-        "-smp", str(args.smp),
-        "-m", str(args.mem),
-        "-kernel", str(guest_dir / "Image"),
-        "-initrd", str(guest_dir / "initrd.img"),
-        "-append", cmdline,
-        "-drive", f"file={overlay},format=qcow2,if=none,id=d0",
-        "-device", "virtio-blk-device,drive=d0",
-        "-device", "virtio-rng-device",
-        "-netdev", netdev,
-        "-device", "virtio-net-device,netdev=n0",
-    ]
-    if engine == "a64box":
-        return [str(args.a64box), "-machine", "virt", "-nographic"] + common
-    return [
-        args.qemu,
-        "-accel", "tcg,thread=multi",
-        "-machine", "virt-8.2,gic-version=2",
-        "-nodefaults", "-display", "none", "-serial", "stdio",
-    ] + common
 
 
 def install_and_configure_pg(ssh_port: int, key: Path) -> float:
@@ -222,7 +156,7 @@ if ! sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='{PG_DB
   sudo -u postgres createdb -O {PG_USER} {PG_DB}
 fi
 """
-    res = ssh_run(ssh_port, key, script, timeout=900)
+    res = ec.ssh_run(ssh_port, key, script, timeout=900)
     if res.returncode != 0:
         raise RuntimeError(
             f"PG setup failed:\n{res.stdout}\n{res.stderr}"
@@ -231,7 +165,7 @@ fi
 
 
 def check_guest_health(ssh_port: int, key: Path, smp: int) -> None:
-    res = ssh_run(
+    res = ec.ssh_run(
         ssh_port,
         key,
         """
@@ -382,7 +316,7 @@ def run_pgbench(
 
 
 def psql_tpcb_init(pg_port: int, scale: int) -> float:
-    """Initialize standard TPC-B tables via host psql when pgbench is absent."""
+    """Initialize standard TPC-B tables via host psql."""
     t0 = time.monotonic()
     sql = f"""
 DROP TABLE IF EXISTS pgbench_history, pgbench_tellers,
@@ -580,46 +514,6 @@ def verify_pg_invariants(pg_port: int, copy_rows: int, scale: int) -> str:
     return out
 
 
-def shutdown_and_check(
-    vm: subprocess.Popen, ssh_port: int, key: Path, overlay: Path
-) -> tuple[float, float]:
-    """Read VmHWM, cleanly power off guest via PSCI, and qemu-img check."""
-    status = Path(f"/proc/{vm.pid}/status").read_text()
-    m = re.search(r"VmHWM:\s+(\d+)", status)
-    peak_mib = int(m.group(1)) / 1024.0 if m else 0.0
-    t0 = time.monotonic()
-    try:
-        ssh_run(ssh_port, key, "sudo poweroff", timeout=15)
-    except (subprocess.TimeoutExpired, OSError):
-        pass
-    rc = vm.wait(timeout=90)
-    dt = time.monotonic() - t0
-    if rc != 0:
-        raise RuntimeError(f"unclean guest poweroff rc={rc}")
-    chk = subprocess.run(
-        ["qemu-img", "check", str(overlay)],
-        text=True,
-        capture_output=True,
-    )
-    if chk.returncode != 0 or "No errors were found" not in chk.stdout:
-        raise RuntimeError(f"qemu-img check failed:\n{chk.stdout}\n{chk.stderr}")
-    return dt, peak_mib
-
-
-def launch_vm(
-    cmd: list[str], env: dict[str, str], log_path: Path
-) -> tuple[subprocess.Popen, object]:
-    log_f = log_path.open("wb")
-    vm = subprocess.Popen(
-        cmd,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=log_f,
-        stderr=subprocess.STDOUT,
-    )
-    return vm, log_f
-
-
 def prepare_base_image(
     args: argparse.Namespace, guest_dir: Path, base: Path, dest: Path
 ) -> int:
@@ -633,24 +527,16 @@ def prepare_base_image(
     root_uuid = (guest_dir / "root-uuid").read_text().strip()
     tmp_overlay = base.parent / f".pg-prep-{os.getpid()}.qcow2"
     log_path = base.parent / f".pg-prep-{os.getpid()}.log"
-    subprocess.run(
-        [
-            "qemu-img", "create", "-f", "qcow2",
-            "-b", base.name, "-F", "qcow2", str(tmp_overlay),
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-    )
-    ssh_port, pg_port = free_port(), free_port()
+    ec.create_cow_overlay(base, tmp_overlay)
+    ssh_port, pg_port = ec.free_port(), ec.free_port()
     cmd = vm_command(
         "a64box", args, guest_dir, tmp_overlay, root_uuid, ssh_port, pg_port
     )
     failed = False
     try:
         print(f"=== Preparing PostgreSQL base image -> {dest} ===", file=sys.stderr)
-        vm, log_f = launch_vm(cmd, os.environ.copy(), log_path)
-        try:
-            boot_s = wait_for_ssh(vm, ssh_port, key)
+        with ec.run_vm(cmd, os.environ.copy(), log_path) as vm:
+            boot_s = ec.wait_for_ssh(vm, ssh_port, key)
             print(f"  boot_to_ssh         ok ({boot_s:.2f}s)", file=sys.stderr)
             inst_s = install_and_configure_pg(ssh_port, key)
             print(f"  install_config_pg   ok ({inst_s:.2f}s)", file=sys.stderr)
@@ -658,7 +544,7 @@ def prepare_base_image(
             ver = psql_query(pg_port, "SELECT version();")
             print(f"  pg_ready            ok ({pg_s:.2f}s) {ver.split(',')[0]}",
                   file=sys.stderr)
-            ssh_run(
+            ec.ssh_run(
                 ssh_port,
                 key,
                 "sudo systemctl mask --now apt-daily.timer apt-daily-upgrade.timer "
@@ -666,13 +552,8 @@ def prepare_base_image(
                 timeout=30,
             )
             psql_query(pg_port, "CHECKPOINT;")
-            off_s, _ = shutdown_and_check(vm, ssh_port, key, tmp_overlay)
+            off_s, _ = ec.poweroff_and_check(vm, ssh_port, key, [tmp_overlay])
             print(f"  poweroff+check      ok ({off_s:.2f}s)", file=sys.stderr)
-        finally:
-            if vm.poll() is None:
-                vm.kill()
-                vm.wait()
-            log_f.close()
         tmp_overlay.replace(dest)
         print(f"  saved base image    {dest}", file=sys.stderr)
         return 0
@@ -683,6 +564,42 @@ def prepare_base_image(
         tmp_overlay.unlink(missing_ok=True)
         if not failed and not args.keep_logs:
             log_path.unlink(missing_ok=True)
+
+
+def soak_postgres(vm, args, pg_port, ssh_port, key):
+    """Overlap concurrent TCP transactions with verified filesystem writes."""
+    script = """
+python3 - <<'PYTHON'
+import os
+import tempfile
+
+with tempfile.TemporaryFile(dir=os.environ["HOME"]) as f:
+    data = os.urandom(8 << 20)
+    f.write(data)
+    f.flush()
+    os.fsync(f.fileno())
+    os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    f.seek(0)
+    if f.read() != data:
+        raise RuntimeError("file readback mismatch")
+PYTHON
+"""
+
+    def batch():
+        # Bound history size and balances across weeks of repeated transactions.
+        psql_tpcb_init(pg_port, args.scale)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            io = pool.submit(ec.ssh_run, ssh_port, key, script)
+            psql_tpcb_run(pg_port, args.scale, args.clients, args.rw_txns, False)
+            result = io.result()
+            if result.returncode:
+                raise RuntimeError(f"guest file check failed: {result.stderr}")
+        verify_pg_invariants(pg_port, args.copy_rows, args.scale)
+        history = psql_query(pg_port, "SELECT count(*) FROM pgbench_history")
+        if int(history) != args.clients * args.rw_txns:
+            raise RuntimeError(f"unexpected transaction count {history}")
+
+    return ec.run_soak(vm, args.soak_seconds, batch)
 
 
 def run_one(
@@ -699,14 +616,7 @@ def run_one(
     overlay = base.parent / f".overlay-{tag}.qcow2"
     log1 = base.parent / f".console-{tag}-1.log"
     log2 = base.parent / f".console-{tag}-2.log"
-    subprocess.run(
-        [
-            "qemu-img", "create", "-f", "qcow2",
-            "-b", base.name, "-F", "qcow2", str(overlay),
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-    )
+    ec.create_cow_overlay(base, overlay)
     env1 = os.environ.copy()
     env2 = os.environ.copy()
     if engine == "a64box" and args.stats_dir:
@@ -724,12 +634,11 @@ def run_one(
     )
     try:
         # Boot 1: setup (if needed), COPY I/O, pgbench RW+RO, analytical, poweroff.
-        ssh_port, pg_port = free_port(), free_port()
+        ssh_port, pg_port = ec.free_port(), ec.free_port()
         cmd = vm_command(
             engine, args, guest_dir, overlay, root_uuid, ssh_port, pg_port
         )
-        vm, log_f = launch_vm(cmd, env1, log1)
-        try:
+        with ec.run_vm(cmd, env1, log1) as vm:
             boot_s = wait_for_pg(vm, pg_port, timeout=300)
             timings["boot_to_pg"] = round(boot_s, 3)
             print(f"  {'boot_to_pg':<22} ok ({boot_s:.2f}s)", file=sys.stderr)
@@ -795,6 +704,13 @@ def run_one(
                 file=sys.stderr,
             )
 
+            if args.soak_seconds:
+                verify_pg_invariants(pg_port, args.copy_rows, args.scale)
+                sample = soak_postgres(vm, args, pg_port, ssh_port, key)
+                timings["soak"] = sample["seconds"]
+                metrics["soak_batches"] = sample["batches"]
+                check_guest_health(ssh_port, key, args.smp)
+
             dt, ana_digest = stage_analytical(pg_port)
             timings["pg_analytical"] = round(dt, 3)
             metrics["analytical_md5"] = ana_digest
@@ -805,26 +721,20 @@ def run_one(
 
             pre_inv = verify_pg_invariants(pg_port, args.copy_rows, args.scale)
             psql_query(pg_port, "CHECKPOINT;")
-            off1_s, peak1 = shutdown_and_check(vm, ssh_port, key, overlay)
+            off1_s, peak1 = ec.poweroff_and_check(vm, ssh_port, key, [overlay])
             timings["poweroff_1"] = round(off1_s, 3)
             print(
                 f"  {'poweroff_1+check':<22} ok ({off1_s:.2f}s, rss={peak1:.0f} MiB)",
                 file=sys.stderr,
             )
-        finally:
-            if vm.poll() is None:
-                vm.kill()
-                vm.wait()
-            log_f.close()
 
         # Boot 2: verify persisted data & invariants survive full OS reboot.
-        ssh_port2, pg_port2 = free_port(), free_port()
+        ssh_port2, pg_port2 = ec.free_port(), ec.free_port()
         cmd2 = vm_command(
             engine, args, guest_dir, overlay, root_uuid, ssh_port2, pg_port2
         )
         t_rb = time.monotonic()
-        vm2, log_f2 = launch_vm(cmd2, env2, log2)
-        try:
+        with ec.run_vm(cmd2, env2, log2) as vm2:
             wait_for_pg(vm2, pg_port2, timeout=300)
             check_guest_health(ssh_port2, key, args.smp)
             post_inv = verify_pg_invariants(pg_port2, args.copy_rows, args.scale)
@@ -837,15 +747,10 @@ def run_one(
                 raise RuntimeError(
                     f"post-reboot analytical drift: {ana_digest} != {ana_post}"
                 )
-            _, peak2 = shutdown_and_check(vm2, ssh_port2, key, overlay)
+            _, peak2 = ec.poweroff_and_check(vm2, ssh_port2, key, [overlay])
             rb_s = time.monotonic() - t_rb
             timings["reboot_durability"] = round(rb_s, 3)
             print(f"  {'reboot_durability':<22} ok ({rb_s:.2f}s)", file=sys.stderr)
-        finally:
-            if vm2.poll() is None:
-                vm2.kill()
-                vm2.wait()
-            log_f2.close()
 
         peak_mib = round(max(peak1, peak2), 1)
         total_s = round(sum(timings.values()), 3)
@@ -950,7 +855,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--stats-dir", type=Path, default=None)
     p.add_argument("--json-out", type=Path, default=None)
     p.add_argument("--keep-logs", action="store_true")
-    return p.parse_args()
+    p.add_argument("--soak-seconds", type=int, help="minimum mixed load duration")
+    args = p.parse_args()
+    ec.check_soak_args(p, args)
+    if args.soak_seconds and min(args.clients, args.rw_txns, args.scale) < 1:
+        p.error("soak needs positive clients, transactions and scale")
+    if args.soak_seconds and args.prepare_base:
+        p.error("prepare the base before running a soak")
+    return args
 
 
 def main() -> int:

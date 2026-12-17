@@ -42,30 +42,7 @@ jobs:
           git tag -l --format='%(contents:body)' "${TAG}" > "$RUNNER_TEMP/notes.md"
           grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"
 
-      - name: Check runtime sources
-        run: |
-          if git ls-files | grep -Ei '\.(c|cc|cpp|cxx|h|hpp)$'; then exit 1; fi
-          cargo tree --locked --prefix none > "$RUNNER_TEMP/deps"
-          if grep -E '^(cc|cmake|bindgen) ' "$RUNNER_TEMP/deps"; then exit 1; fi
-
-      - run: cargo fmt --check
-      - run: cargo clippy --release --locked --all-targets -- -D warnings
-      - run: cargo test --release --locked
-      - run: cargo test --locked
-
-      - name: Install the reference emulator and cross binutils
-        run: |
-          # The runner image ships a packages.microsoft.com apt source this job
-          # never uses; when that mirror fails (e.g. 403) apt-get update aborts.
-          sudo grep -rlZ packages.microsoft.com /etc/apt/sources.list.d \
-            | sudo xargs -0r rm -f
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            binutils-aarch64-linux-gnu gdb-multiarch qemu-efi-aarch64 \
-            qemu-system-arm \
-            qemu-user-static rpm
-
-      - run: cargo build --release --locked
+      - uses: ./.github/actions/check
 
       - name: Verify release binary version
         env:
@@ -77,23 +54,6 @@ jobs:
             echo "Expected '${want}', got '${got}'" >&2
             exit 1
           fi
-
-      - run: tools/check-host
-      - run: tools/check-entry
-      - run: tools/check-gicv3
-      - run: tools/check-uefi
-      - run: tools/check-gdb --gdb gdb-multiarch
-      - run: tools/difftest
-      - name: JIT differential tests (T1 x86-64)
-        env:
-          A64BOX_DEBUG: "t1-sync"
-        run: tools/difftest --count 50
-      - name: JIT differential tests (Cranelift T2)
-        env:
-          A64BOX_DEBUG: "jit-sync"
-        run: tools/difftest --count 50
-      - run: tools/risu --count 40
-      - run: tools/archtest
 
       - run: tools/package --out dist
       - run: tools/check-packages --dist dist

@@ -1,14 +1,18 @@
 //! Device models for the virt board.
 
 pub mod gic;
+#[expect(unsafe_code)]
 pub mod net_tap;
 pub mod net_user;
 pub mod pci;
 pub mod pflash;
 pub mod pl011;
 pub mod pl031;
+#[expect(unsafe_code)]
 pub mod qcow2;
+#[expect(unsafe_code)]
 pub mod virtio;
+#[expect(unsafe_code)]
 pub mod virtio_blk;
 pub mod virtio_net;
 pub mod virtio_pci;

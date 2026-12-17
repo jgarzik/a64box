@@ -30,6 +30,24 @@ fn unimplemented_instruction_stops_the_machine() {
 }
 
 #[test]
+fn lists_supported_models_without_opening_guest_files() {
+    for (flag, expected) in [
+        ("-M", "virt "),
+        ("--machine", "virt "),
+        ("-cpu", "  cortex-a57\n  neoverse-n1"),
+        ("-accel", "tcg\nkvm"),
+        ("-netdev", "tap\nuser"),
+        ("-device", r#"name "virtio-net-pci", bus PCI"#),
+    ] {
+        let result = a64box(&["-kernel", "missing-image", flag, "help"]);
+        assert!(result.status.success(), "{result:?}");
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert!(text.contains(expected), "{flag} help returned {text:?}");
+    }
+    assert!(!a64box(&["-cpu", "help", "-bogus"]).status.success());
+}
+
+#[test]
 fn rejects_bad_invocations() {
     let dir = TempDir::new("boot-reject");
     let help = a64box(&["--help"]);

@@ -5,6 +5,7 @@
 //! atomic memory primitives (`mod.rs`).
 
 mod tlb;
+#[forbid(unsafe_code)]
 mod walk;
 
 pub use tlb::Tlb;
@@ -289,7 +290,7 @@ impl Cpu {
         user: bool,
     ) -> Result<Result<*mut u8, u64>, Fault> {
         let resolved = self.resolve(board, va, access, user)?;
-        self.check_watchpoints(va, size, access)?;
+        self.check_watchpoints(va, size, access, user)?;
         Ok(resolved)
     }
 
@@ -836,7 +837,7 @@ impl Cpu {
         } else {
             let resolved = self.resolve_data(board, va, bytes, Access::Write, user)?;
             if exclusive.is_none() {
-                self.check_watchpoints(va, bytes, Access::Read)?;
+                self.check_watchpoints(va, bytes, Access::Read, user)?;
             }
             (resolved, false)
         };
@@ -909,7 +910,7 @@ impl Cpu {
             (Ok(host), true)
         } else {
             let resolved = self.resolve_data(board, va, bytes, Access::Write, user)?;
-            self.check_watchpoints(va, bytes, Access::Read)?;
+            self.check_watchpoints(va, bytes, Access::Read, user)?;
             (resolved, false)
         };
         match host {
@@ -1095,6 +1096,64 @@ mod tests {
             walk(&tables, &regime, 0x1000, Access::Read, false),
             Err(EXTERNAL_WALK | 2)
         );
+    }
+
+    #[test]
+    fn large_granules_and_partial_roots() {
+        for (page, tg0, tg1) in [(14, 2, 1), (16, 1, 3)] {
+            let block = 2 * page - 3;
+            for high in [false, true] {
+                let mut regime = regime();
+                regime.tcr = 32 | tg0 << 14 | 32 << 16 | tg1 << 30;
+                // Both 32-bit regions start at L2 with a short root.
+                regime.ttbr = [0x8400, 0x8800];
+                let root = regime.ttbr[high as usize];
+                let base = if high { u64::MAX << 32 } else { 0 };
+                let va = base | 1 << block | ((2 << page) - 1);
+                let tables =
+                    HashMap::from([(root + 8, 0x1_0000 | 3), (0x1_0008, 0x2_0000 | VALID)]);
+                let leaf = regime
+                    .walk_mapping(|pa| tables.get(&pa).copied(), va, Access::Read, false)
+                    .unwrap();
+                assert_eq!(leaf.shift, page);
+                assert_eq!(leaf.pa, 0x2_0000 + (1 << page) - 1);
+                let desc = 0x4000_0000 | 1 << 10 | 1;
+                let leaf = regime
+                    .walk_mapping(|_| Some(desc), va, Access::Read, false)
+                    .unwrap();
+                assert_eq!(leaf.shift, block);
+                assert_eq!(leaf.pa, 0x4000_0000 + (2 << page) - 1);
+
+                // Without LPA/LPA2 these granules cannot map L1 blocks.
+                regime.tcr = 20 | tg0 << 14 | 20 << 16 | tg1 << 30;
+                assert_eq!(
+                    regime.walk(|_| Some(desc), va, Access::Read, false),
+                    Err(TRANSLATION | 1)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tlbi_covers_every_slice_of_large_pages_and_blocks() {
+        for shift in [14, 16, 25, 29] {
+            let mut tlb = Tlb::default();
+            let mut page = [0u8; 4096];
+            let next = 1 << shift;
+            for va in [next - 4096, next] {
+                tlb.insert(
+                    va,
+                    Access::Read,
+                    false,
+                    page.as_mut_ptr(),
+                    0,
+                    mapping(shift, true, false),
+                );
+            }
+            assert!(tlb.flush_page(0, None));
+            assert!(tlb.lookup(next - 4096, Access::Read, false).is_none());
+            assert!(tlb.lookup(next, Access::Read, false).is_some());
+        }
     }
 
     #[test]

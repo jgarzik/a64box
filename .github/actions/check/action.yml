@@ -1,0 +1,112 @@
+name: Check a64box
+description: Build and test the runtime against the reference emulator
+runs:
+  using: composite
+  steps:
+    - name: Normalize build paths
+      shell: bash
+      run: |
+        # Install rust-src so the leak check exercises remapped stdlib paths.
+        rustup component add rust-src
+        # Keep the target CPU flags in .cargo/config.toml.
+        cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+        sysroot="$(rustc --print sysroot)"
+        flags="--remap-path-prefix=$PWD=/a64box"
+        flags+=" --remap-path-prefix=$cargo_home=/cargo"
+        flags+=" --remap-path-prefix=$sysroot=/rust"
+        echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=$flags" >> "$GITHUB_ENV"
+    - name: Check runtime sources
+      shell: bash
+      run: |
+        if git ls-files | grep -Ei '\.(c|cc|cpp|cxx|h|hpp)$'; then exit 1; fi
+        cargo tree --locked --prefix none > "$RUNNER_TEMP/deps"
+        if grep -E '^(cc|cmake|bindgen) ' "$RUNNER_TEMP/deps"; then exit 1; fi
+    - name: Install the reference emulator, qemu-utils and cross binutils
+      shell: bash
+      run: |
+        # The runner image ships a packages.microsoft.com apt source this job
+        # never uses; when that mirror fails (e.g. 403) apt-get update aborts.
+        # grep exits with 1 when the runner has no such source.
+        sources="$RUNNER_TEMP/ms-sources"
+        if sudo grep -rlZ packages.microsoft.com /etc/apt/sources.list.d > "$sources"; then
+          sudo xargs -0r rm -f < "$sources"
+        fi
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          binutils-aarch64-linux-gnu gdb-multiarch qemu-efi-aarch64 \
+          qemu-system-arm qemu-user-static qemu-utils rpm
+        qemu-img --version
+    - name: Test timed workloads
+      shell: bash
+      run: python3 tests/soak.py
+    - name: Run cargo fmt --check
+      shell: bash
+      run: cargo fmt --check
+    - name: Run cargo clippy --release --locked --all-targets -- -D warnings
+      shell: bash
+      run: cargo clippy --release --locked --all-targets -- -D warnings
+    - name: Run cargo test --release --locked
+      shell: bash
+      run: cargo test --release --locked
+    - name: Test with overflow checks
+      shell: bash
+      run: cargo test --locked
+    - name: Run cargo build --release --locked
+      shell: bash
+      run: cargo build --release --locked
+    - name: Check for runner paths in the release binary
+      shell: bash
+      run: |
+        python3 - <<'PYTHON'
+        import os
+        from pathlib import Path
+        import subprocess
+
+        binary = Path("target/release/a64box").read_bytes()
+        cargo = os.environ.get("CARGO_HOME") or (Path.home() / ".cargo")
+        sysroot = subprocess.check_output(
+            ["rustc", "--print", "sysroot"], text=True
+        ).strip()
+        for root in (Path.cwd(), Path(cargo), Path(sysroot)):
+            if os.fsencode(root) + b"/" in binary:
+                raise SystemExit(f"release binary embeds {root}")
+        PYTHON
+    - name: Run tools/check-host
+      shell: bash
+      run: tools/check-host
+    - name: Run tools/check-entry
+      shell: bash
+      run: tools/check-entry
+    - name: Run tools/check-gicv3
+      shell: bash
+      run: tools/check-gicv3
+    - name: Run tools/check-uefi
+      shell: bash
+      run: tools/check-uefi
+    - name: Run tools/check-gdb --gdb gdb-multiarch
+      shell: bash
+      run: tools/check-gdb --gdb gdb-multiarch
+    - name: Run tools/difftest
+      shell: bash
+      run: tools/difftest
+    - name: JIT differential tests (T1 x86-64)
+      env:
+        A64BOX_DEBUG: "t1-sync"
+      shell: bash
+      run: tools/difftest --count 50
+    - name: JIT differential tests (Cranelift T2)
+      env:
+        A64BOX_DEBUG: "jit-sync"
+      shell: bash
+      run: tools/difftest --count 50
+    - name: RISU multi-block, FP/SIMD, fault, and SMC differential tests
+      shell: bash
+      run: tools/risu --count 40
+    - name: Bare-metal architectural and SMP litmus tests
+      shell: bash
+      run: |
+        if test -r /dev/kvm && test -w /dev/kvm; then
+          tools/archtest --kvm
+        else
+          tools/archtest
+        fi

@@ -11,18 +11,22 @@
 //! maintenance reuses [`crate::ram::Ram`]'s atomic code-page bitmap and epoch
 //! counters.
 
+#[expect(unsafe_code)]
 mod cache;
 mod common;
 mod fp_lift;
+#[expect(unsafe_code)]
 mod helpers;
 mod lift;
 mod lift_mem;
 mod simd_lift;
+#[expect(unsafe_code)]
 mod state;
 mod t1;
 mod x64_asm;
 
 #[cfg(test)]
+#[expect(unsafe_code)]
 mod tests;
 
 use super::Cpu;
@@ -187,6 +191,7 @@ pub type EnterT1Fn = unsafe extern "C" fn(*mut Cpu, *const Board, usize) -> u64;
 /// # Safety
 /// `addr` must be `T1Trampolines::enter_t1` in mapped RX memory.
 #[inline]
+#[expect(unsafe_code)]
 pub unsafe fn enter_t1_addr_to_fn(addr: usize) -> EnterT1Fn {
     // SAFETY: Caller guarantees `addr` is `T1Trampolines::enter_t1` in RX memory.
     unsafe { std::mem::transmute::<usize, EnterT1Fn>(addr) }
@@ -199,6 +204,7 @@ pub unsafe fn enter_t1_addr_to_fn(addr: usize) -> EnterT1Fn {
 /// `addr` must point to a valid published x86-64 function in `WxArena::rx`
 /// obeying the [`JitFn`] SysV AMD64 ABI.
 #[inline]
+#[expect(unsafe_code)]
 pub(super) unsafe fn code_addr_to_fn(addr: usize) -> JitFn {
     // SAFETY: caller guarantees `addr` is a published `JitFn` entry point.
     unsafe { std::mem::transmute::<usize, JitFn>(addr) }

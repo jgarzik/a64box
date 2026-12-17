@@ -173,11 +173,7 @@ impl TlbTable {
             return;
         }
         let slots = self.slots;
-        let count = match shift {
-            12 => 1,
-            21 => slots.min(512),
-            _ => slots,
-        };
+        let count = slots.min(1 << (shift - 12));
         let first = (va >> 12) as usize & !(count - 1);
         let slot_mask = slots - 1;
         let mut kinds = self.dirty_kinds;
@@ -335,7 +331,9 @@ pub struct Tlb {
     pub(super) sets: Box<[Set]>,
     pub(super) current: usize,
     tick: u64,
-    /// Which 2 MiB and 1 GiB regions may hold pages cached from a block
+    /// TCR changes flush all entries, so each half has one page size.
+    page_shift: [u8; 2],
+    /// Which level-2 and level-1 regions may hold pages cached from a block
     /// mapping, as bitmaps indexed by the low bits of the region number.
     /// Set on insert, cleared only by a full flush; a collision costs a
     /// wider scan and nothing else.
@@ -406,6 +404,7 @@ impl Tlb {
             sets,
             current: 0,
             tick: 1,
+            page_shift: [12; 2],
             medium: [0; 64],
             large: 0,
             write_pfns: vec![0u64; pfn_words].into_boxed_slice(),
@@ -497,14 +496,18 @@ impl Tlb {
         if !user && access != Access::Fetch && mapping.user_access {
             self.el1_has_user_page = true;
         }
-        if mapping.shift > 12 {
-            if mapping.shift > 21 {
-                self.large |= 1 << (va >> 30 & 63);
-            } else {
-                self.medium[(va >> 27 & 63) as usize] |= 1 << (va >> 21 & 63);
+        let high = (va >> 55 & 1) as usize;
+        match mapping.shift {
+            12 => {}
+            14 | 16 => self.page_shift[high] = mapping.shift,
+            30 => self.large |= 1 << (va >> 30 & 63),
+            shift => {
+                // A level-2 block spans a table of 8-byte page descriptors.
+                self.page_shift[high] = (shift + 3) / 2;
+                let block = va >> shift;
+                self.medium[(block >> 6 & 63) as usize] |= 1 << (block & 63);
             }
         }
-        let high = (va >> 55 & 1) as usize;
         if high != 0 {
             if mapping.non_global && !self.kpti_mode {
                 self.kpti_mode = true;
@@ -640,6 +643,7 @@ impl Tlb {
         }
         self.refresh_high();
         self.pending_grow = 0;
+        self.page_shift = [12; 2];
         self.medium = [0; 64];
         self.large = 0;
         self.write_pfns.fill(0);
@@ -736,15 +740,18 @@ impl Tlb {
     /// unless global entries are present in per-ASID tables; when `None`,
     /// every matching set is scanned.
     ///
-    /// Returns `true` if the invalidation widened to a 2 MiB or 1 GiB block.
+    /// Returns `true` if the invalidation covers multiple 4 KiB slots.
     pub fn flush_page(&mut self, va: u64, asid: Option<u16>) -> bool {
         self.shadow_epoch = self.shadow_epoch.wrapping_add(1);
         let large = self.large >> (va >> 30 & 63) & 1 != 0;
-        let medium = self.medium[(va >> 27 & 63) as usize] >> (va >> 21 & 63) & 1 != 0;
+        let page_shift = self.page_shift[(va >> 55 & 1) as usize];
+        let block_shift = 2 * page_shift - 3;
+        let block = va >> block_shift;
+        let medium = self.medium[(block >> 6 & 63) as usize] >> (block & 63) & 1 != 0;
         let shift = match (medium, large) {
-            (_, true) => 30u8,
-            (true, _) => 21u8,
-            _ => 12u8,
+            (_, true) => 30,
+            (true, _) => block_shift,
+            _ => page_shift,
         };
         self.counts.page_flushes += 1;
         let wide = shift > 12;

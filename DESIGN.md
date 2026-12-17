@@ -62,6 +62,10 @@ offset, the initramfs at the next 2 MiB boundary and the tree in the last
 2 MiB. Range arithmetic is checked, so oversized or wrapping inputs fail
 before any guest byte runs.
 
+The loader separates kernel inspection and layout from copying bytes to
+RAM. The `dumpdtb` machine property uses the same layout and tree builder
+before any vCPU, debugger, console or device backend starts.
+
 Every launch reads fresh host entropy for `rng-seed` and `kaslr-seed`.
 Execution follows the
 [arm64 boot protocol](https://docs.kernel.org/arch/arm64/booting.html):
@@ -111,10 +115,7 @@ Cryptographic Extensions `AES`/`PMULL`/`SHA1`/`SHA256`).
   machine with the instruction and PC. Nothing executes as a no-op. Only
   EL1 can hit such a gap: everything EL0 can reach in this profile is
   modelled, so an unknown system register access from EL0 is undefined, and
-  no instruction a guest process executes can stop the machine. Self-hosted
-  debug is the one indirect route left: single-stepping or setting a
-  hardware breakpoint, as `gdb` does through `ptrace`, makes the kernel
-  enable debug features a64box does not model yet, and that stops it.
+  no instruction a guest process executes can stop the machine.
 - **System registers.** Registers are keyed by their packed encoding. EL0
   access rules and the EL1 trap controls apply before any side effect, and
   registers of absent extensions are undefined, matching the ID registers.
@@ -152,8 +153,8 @@ advertised only when complete.
 | Feature | Priority |
 |---|---|
 | A64 integer, FP and NEON; EL0/EL1; generic timer | Essential |
-| LSE, CRC32, AES, SHA | Standard |
-| 16 and 64 KiB granules; FP16; dot product | Product target |
+| 4, 16 and 64 KiB granules, LSE, CRC32, AES, SHA | Standard |
+| FP16; dot product | Product target |
 | Pointer authentication, SVE/SVE2, MTE | Later |
 | AArch32, EL2 nested virtualization | Not planned |
 
@@ -199,11 +200,11 @@ recycle order; writes to `SCTLR` or `TCR` clear everything.
 `TLBI` by address respects ASID scoping on `VAE1`/`VALE1` (scanning only
 the matching set or shared global table unless global entries exist in
 per-ASID tables) and scans all sets on `VAAE1`/`VAALE1`, ignoring the tag
-byte. Entries are 4 KiB pages even when the guest mapped a 2 MiB or 1 GiB
-block, and a guest invalidates a block with one instruction. Once pages
-from a block are cached, the TLB marks their 2 MiB or 1 GiB region in a
-small bitmap, and invalidation by address inside a marked region clears
-the whole region. Elsewhere it stays a single-slot operation.
+byte. The walker selects a 4, 16 or 64 KiB granule independently for each
+address half. The TLB and code caches keep 4 KiB slots so the JIT, code
+epochs and RAM tracking share one page size. A single invalidation covers
+the entire guest page or block. The TLB tracks block regions in bitmaps.
+A collision can widen a flush but cannot leave a stale translation.
 
 ### Hardware-assisted translation
 
@@ -500,6 +501,18 @@ drain incoming shootdowns while waiting so concurrent shootdowns never deadlock.
 
 ## Debugging
 
+Guest kernels control software stepping, six breakpoint comparators and
+four watchpoint comparators through the EL1 debug registers. These events
+enter guest exception vectors independently of the host GDB server. While
+`MDSCR_EL1.SS` or `MDE` is set, the vCPU runs in the interpreter. This keeps
+instruction boundaries precise without embedding per-vCPU breakpoints in
+shared translations. A change to monitor enable or an active watch register
+flushes the local TLB. Watched data pages stay uncached even while debug
+exceptions are masked, so a change of privilege or context cannot bypass
+a watchpoint.
+
+### Host GDB server
+
 `-gdb` starts a server for GDB's remote protocol (`gdb.rs`). It never touches a
 vCPU from outside. A held vCPU leaves its run loop between two instructions and
 runs the debugger's requests on its own thread (`debug.rs`, `cpu/debug.rs`).
@@ -581,7 +594,9 @@ address range, with no dynamic dispatch on the access path.
 The target is a versioned QEMU `virt` baseline: VirtIO block and
 network over MMIO and PCI, raw and QCOW2 images, UEFI firmware, user-mode
 networking and TAP. Supported QEMU command lines work after substituting
-the executable; unsupported options fail with a clear error. Device
+the executable. Unsupported options fail with a clear error. Model queries
+such as `-device help` validate option syntax and return before guest setup
+so they need no images or access to host devices. Device
 infrastructure comes from the [rust-vmm](https://github.com/rust-vmm)
 crates where they fit an emulated ARM machine.
 

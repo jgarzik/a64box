@@ -15,15 +15,16 @@ and benchmark also need Python 3 and these Ubuntu packages.
 
 ```bash
 sudo apt install binutils-aarch64-linux-gnu gdb-multiarch qemu-efi-aarch64 \
-    qemu-system-arm qemu-user-static xorriso zstd
+    qemu-system-arm qemu-user-static qemu-utils xorriso zstd
 ```
 
 ## Build and test
 
-Run every check before you commit. CI runs the same formatting and test
-steps.
+Run every check before you commit. CI and release builds share the checks in
+[the check action](.github/actions/check/action.yml).
 
 ```bash
+python3 tests/soak.py
 cargo fmt --check
 cargo clippy --release --locked --all-targets -- -D warnings
 cargo test --release --locked
@@ -79,6 +80,11 @@ after a reset. Pass `--firmware DIRECTORY` if AAVMF is not in
 every answer must match. One debugs `tests/gdb.S`. The other sets watchpoints
 in `tests/watch.S`, which accesses memory with every kind of instruction. With
 `--gdb`, a real GDB debugs that guest as `tests/gdb_session.py` says.
+
+To test the guest kernel's debug interface, run
+`ssh HOST python3 - < tests/guest_debug.py` against an AArch64 Linux guest.
+The test uses `ptrace` to step a child, stop at its next instruction, then
+watch and resume a store. It needs Python 3 and permission to trace a child.
 
 `tools/difftest` is the instruction oracle. It draws random encodings from
 each A64 instruction class and runs every one alone, from random register
@@ -144,14 +150,19 @@ looks like a timeout.
 ## Changes
 
 - Keep commits small and bisectable. Each one builds and passes the checks.
-- Keep `unsafe` ring-fenced to five boundaries: guest RAM raw-pointer access
-  (`ram.rs`, `cpu/mmu.rs`, `cpu/cache.rs`, `cpu/mod.rs`), W^X JIT
-  emission/dispatch/helpers (`cpu/jit/mod.rs`, `cpu/mod.rs`), host x86-64 ISA asm (`cpu/crypto.rs`, `cpu/fp.rs`,
-  `cpu/exec.rs`, `host.rs`), Linux syscalls (`cpu/kvm/mod.rs`, `io_uring.rs`, `console.rs`, `loader.rs`,
-  `dev/net_tap.rs`, `dev/net_user.rs`, `dev/virtio.rs`), and DMA scatter-gather
-  (`dev/virtio.rs`, `dev/qcow2.rs`). Keep decoders, lifters, and pure device
-  logic 100% safe Rust, prefer typed function pointers over `transmute`, and
-  prefer `libc` over hand-coded syscall `asm!`.
+- Keep decoders, lifters and pure device logic in safe Rust. The crate
+  denies `unsafe_code` by default. Each `#[expect(unsafe_code)]` marks a
+  module or function that needs review at one of five boundaries.
+  - Guest RAM and decoded pages in `ram.rs`, `cpu/mmu/`, `cpu/cache.rs`
+    and `cpu/mod.rs`.
+  - W^X code storage, JIT dispatch and helpers in `cpu/jit/` and `cpu/mod.rs`.
+  - Host instructions in `cpu/crypto.rs`, `cpu/fp.rs`, `cpu/exec.rs` and
+    `host.rs`.
+  - Linux system calls in `cpu/kvm/`, `io_uring.rs`, `console.rs`, `loader.rs`,
+    `dev/net_tap.rs` and `dev/virtio.rs`.
+  - Scatter-gather DMA in `dev/virtio_blk.rs` and `dev/qcow2.rs`.
+- Prefer typed function pointers over `transmute` and `libc` over hand-coded
+  syscall `asm!`.
 - Write a one-line summary, then a body covering what changed, why, and how
   you verified it.
 - Add a test with every semantic change. Prefer checks against an
@@ -167,6 +178,27 @@ looks like a timeout.
 - Keep the runtime in Rust. CI rejects C and C++ sources and the `cc`,
   `cmake` and `bindgen` crates.
 - Open pull requests against `main`.
+
+## Comparing release builds
+
+CI remaps the checkout, Cargo home and active Rust sysroot paths while
+preserving relative source filenames and line numbers. To compare two
+builds, extract the same source archive into two directories without spaces.
+Run these commands in each directory with the same Rust toolchain (including
+`rust-src` state), linker and locked dependencies.
+
+```bash
+flags="--remap-path-prefix=$PWD=/a64box"
+flags+=" --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+flags+=" --remap-path-prefix=$(rustc --print sysroot)=/rust"
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="$flags" \
+    cargo build --release --locked
+sha256sum target/release/a64box
+```
+
+The target-specific variable preserves the CPU flags in
+[`.cargo/config.toml`](.cargo/config.toml). Unset `RUSTFLAGS` and
+`CARGO_ENCODED_RUSTFLAGS` first if your environment sets either one.
 
 ## Releasing
 

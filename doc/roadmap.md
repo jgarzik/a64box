@@ -4,16 +4,6 @@ Remaining work, nearest first. Completed architecture, translation, SMP, and
 device details live in [DESIGN.md](../DESIGN.md); benchmark harnesses and
 methodology live in [benchmark.md](benchmark.md).
 
-## Guest boot and hardware expansion
-
-- **Page granules.** Add the 16 KiB and 64 KiB translation granules.
-
-## Guest debugging
-
-- **Hardware debug.** Model software step, hardware breakpoints, and
-  watchpoints so `gdb` and `perf` breakpoints inside the guest work instead of
-  stopping the machine.
-
 ## Selective translation and accelerator work
 
 - **AdvSIMD / FP tail.** Lift remaining AdvSIMD/FP edge-case forms only when
@@ -26,6 +16,7 @@ methodology live in [benchmark.md](benchmark.md).
 
 - **Host coverage.** Measure sustained server throughput, recovery, isolation,
   and resource bounds on both Intel and AMD hosts under mixed workloads.
-- **Long-duration soak.** Extend the verified Ubuntu 26.04 LTS and Alpine
-  testbeds to multi-day and 30-day mixed database, file, and network soaks.
+- **Long-duration soak.** Run the [mixed workloads](benchmark.md#sustained-load)
+  on Ubuntu 26.04 LTS and Alpine for multiple days and for 30 days. Verify
+  resource bounds and data integrity after reboot.
 - **Security review.** Complete a full emulator security review.

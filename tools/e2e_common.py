@@ -6,6 +6,7 @@ peak RSS (VmHWM) tracking, clean PSCI poweroff + `qemu-img check`, alternating
 A/B round ordering, and ratio summary reporting.
 """
 
+from collections.abc import Callable
 from contextlib import contextmanager
 import json
 import os
@@ -114,6 +115,37 @@ def vm_peak_rss_mib(pid: int) -> float:
         return 0.0
 
 
+def run_soak(vm, seconds: int, workload: Callable[[], None]) -> dict:
+    """Keep one VM under load. Finish and verify the last batch at the deadline."""
+    started = time.monotonic()
+    report = started
+    batches = 0
+    while True:
+        workload()
+        batches += 1
+        now = time.monotonic()
+        if now >= report or now - started >= seconds:
+            if vm.poll() is not None:
+                raise RuntimeError(f"guest exited during soak (rc={vm.returncode})")
+            sample = {
+                "seconds": round(now - started, 3),
+                "batches": batches,
+                "peak_rss_mib": vm_peak_rss_mib(vm.pid),
+                "open_fds": len(os.listdir(f"/proc/{vm.pid}/fd")),
+            }
+            print("soak", json.dumps(sample), file=sys.stderr, flush=True)
+            if now - started >= seconds:
+                return sample
+            report = now + 60
+
+
+def check_soak_args(parser, args):
+    if args.soak_seconds is None:
+        return
+    if args.soak_seconds <= 0 or not args.only or args.runs != 1:
+        parser.error("--soak-seconds needs a positive duration, --only and --runs 1")
+
+
 def qemu_img_check(path: Path) -> None:
     chk = subprocess.run(
         ["qemu-img", "check", str(path)],
@@ -192,21 +224,16 @@ def build_ubuntu_vm_cmd(
 
 @contextmanager
 def run_vm(cmd: list[str], env: dict[str, str], log_path: Path):
-    log_f = log_path.open("wb")
-    vm = subprocess.Popen(
-        cmd,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=log_f,
-        stderr=subprocess.STDOUT,
-    )
-    try:
-        yield vm
-    finally:
-        if vm.poll() is None:
-            vm.kill()
-            vm.wait()
-        log_f.close()
+    with log_path.open("wb") as log:
+        with subprocess.Popen(
+            cmd, env=env, stdin=subprocess.DEVNULL,
+            stdout=log, stderr=subprocess.STDOUT,
+        ) as vm:
+            try:
+                yield vm
+            finally:
+                if vm.poll() is None:
+                    vm.kill()
 
 
 def poweroff_and_check(

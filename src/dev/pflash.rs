@@ -5,7 +5,7 @@
 //! backing file at once, so variables survive a crash.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::fs::FileExt;
 
 pub const BANK_SIZE: usize = 64 << 20;
@@ -72,15 +72,15 @@ impl Pflash {
     }
 
     /// A bank that stores its contents in `file`, which has the bank's size.
-    pub fn open(mut file: File, read_only: bool) -> io::Result<Self> {
+    pub fn open(file: File, read_only: bool) -> io::Result<Self> {
         if file.metadata()?.len() != BANK_SIZE as u64 {
             let size = BANK_SIZE >> 20;
             return Err(io::Error::other(format!(
                 "expected a {size} MiB flash image"
             )));
         }
-        let mut contents = Vec::with_capacity(BANK_SIZE);
-        file.read_to_end(&mut contents)?;
+        let mut contents = vec![0; BANK_SIZE];
+        file.read_exact_at(&mut contents, 0)?;
         Ok(Self::with_contents(contents, Some(file), read_only))
     }
 
@@ -187,11 +187,11 @@ impl Pflash {
 
     fn program(&mut self, words: &[(usize, usize, u32)]) {
         for &(offset, size, value) in words {
-            let end = (offset + size).min(BANK_SIZE);
-            if self.read_only || offset >= end {
+            if self.read_only || offset >= BANK_SIZE || !(1..=4).contains(&size) {
                 self.errors |= PROGRAM_ERROR;
                 return;
             }
+            let end = (offset + size).min(BANK_SIZE);
             let bytes = value.to_le_bytes();
             self.contents[offset..end].copy_from_slice(&bytes[..end - offset]);
             if !self.save(offset, end) {
@@ -201,11 +201,11 @@ impl Pflash {
     }
 
     fn erase(&mut self, start: usize) {
-        let end = start + SECTOR_SIZE;
-        if self.read_only || end > BANK_SIZE {
+        if self.read_only || start > BANK_SIZE - SECTOR_SIZE {
             self.errors |= ERASE_ERROR;
             return;
         }
+        let end = start + SECTOR_SIZE;
         self.contents[start..end].fill(0xff);
         if !self.save(start, end) {
             self.errors |= ERASE_ERROR;
@@ -336,15 +336,41 @@ mod tests {
             flash.write(8, 4, 0xabcd);
             let failed = flash.read(8, 4) & PROGRAM_ERROR as u32 != 0;
             assert_eq!(failed, read_only);
-            let stored = Pflash::open(file(), true).unwrap().read(8, 4);
+            let mut image = file();
+            std::io::Seek::seek(&mut image, std::io::SeekFrom::End(0)).unwrap();
+            let stored = Pflash::open(image, true).unwrap().read(8, 4);
             assert_eq!(stored, if read_only { 0 } else { 0xabcd });
         }
         std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
+    fn invalid_program_cycles_report_errors_without_writing() {
+        let mut flash = Pflash::blank();
+        for (offset, width) in [(0, 0), (0, 8), (u64::MAX, 4)] {
+            for op in [command::PROGRAM, command::BUFFERED_PROGRAM] {
+                send(&mut flash, 0, op);
+                if op == command::BUFFERED_PROGRAM {
+                    flash.write(0, 4, 0);
+                }
+                flash.write(offset, width, 0);
+                if op == command::BUFFERED_PROGRAM {
+                    send(&mut flash, 0, command::CONFIRM);
+                }
+                assert_ne!(flash.read(0, 4) & PROGRAM_ERROR as u32, 0);
+                send(&mut flash, 0, command::CLEAR_STATUS);
+                assert_eq!(flash.read(0, 4), u32::MAX);
+            }
+        }
+    }
+
+    #[test]
     fn writes_past_the_end_fail_cleanly() {
         let mut flash = Pflash::blank();
+        send(&mut flash, 0, command::ERASE);
+        send(&mut flash, u64::MAX, command::CONFIRM);
+        assert_ne!(flash.read(0, 4) & ERASE_ERROR as u32, 0);
+        flash.reset();
         let last = BANK_SIZE as u64 - 2;
         send(&mut flash, last, command::PROGRAM);
         flash.write(last, 4, 0);

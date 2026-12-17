@@ -151,8 +151,43 @@ tools/bench-storage --runs 2
 tools/bench-net --runs 2
 tools/bench-fp --runs 2
 tools/bench-ci --runs 2
-tools/bench-pg ~/.cache/a64box/ubuntu-26.04 --runs 2 --json-out pg-results.json
+guest=~/.cache/a64box/ubuntu-26.04
+tools/bench-pg "$guest" --base "$guest/base.qcow2" \
+    --prepare-base "$guest/ubuntu-26.04-pg.qcow2"
+tools/bench-pg "$guest" --runs 2 --json-out pg-results.json
 ```
+
+## Sustained load
+
+Prepare the guests with `tools/guest-prep` and the PostgreSQL base as above.
+Use disposable test images. The PostgreSQL setup enables a benchmark
+superuser with a public test password. Keep forwarding on loopback.
+
+Run each workload on one engine with one boot for the load phase. The
+duration in seconds excludes startup and reboot. Each run finishes its last
+batch and checks persistence across a reboot. Start with a short run, then
+use `2592000` seconds for 30 days. Budget host disk writes and log space
+before long runs.
+
+```bash
+seconds=300
+tools/bench-pg "$guest" --only a64box --runs 1 --soak-seconds "$seconds" \
+    --json-out pg-soak.json 2>pg-soak.log
+tools/bench-alpine --only a64box --runs 1 --soak-seconds "$seconds" \
+    --json-out alpine-soak.json 2>alpine-soak.log
+```
+
+- Ubuntu runs concurrent `psql` transactions over TCP alongside file writes,
+  `fsync` and readback. Each batch rebuilds the transaction tables to bound
+  history growth, then checks row counts, balances and transaction count.
+- Alpine checks a 16 MiB HTTP download, changes its first page and compares
+  hashes after writing a portion to raw and QCOW2 disks and dropping caches.
+
+Capture the commit, host CPU, kernel, command and logs with each result.
+Lines starting with `soak` on stderr report elapsed seconds, completed batches,
+peak emulator RSS and open file descriptors after the first batch, about
+once per minute and at completion. Compare batch rates and resource trends
+on matched hosts. A short run only checks the harness.
 
 ## Planned workloads
 

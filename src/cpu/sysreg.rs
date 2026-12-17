@@ -32,8 +32,8 @@ const ID_AA64DFR0: u64 = 0x1030_5006;
 /// CRC32 (Cortex-A57) and AES+PMULL+SHA1+SHA256+CRC32+LSE (Neoverse-N1).
 const ID_AA64ISAR0_A57: u64 = 0x0001_0000;
 const ID_AA64ISAR0_N1: u64 = 0x0021_1120;
-/// 4 KiB granule only, 16-bit ASIDs, 40-bit physical addresses.
-const ID_AA64MMFR0: u64 = 0x0f00_0022;
+/// 4, 16 and 64 KiB granules, 16-bit ASIDs, 40-bit physical addresses.
+const ID_AA64MMFR0: u64 = 0x0010_0022;
 /// ARMv8.1 `FEAT_PAN` (bits 23:20 = 1) on Neoverse-N1.
 const ID_AA64MMFR1_N1: u64 = 0x0010_0000;
 /// 64-byte cache lines, 16-byte exclusive reservation granule.
@@ -45,13 +45,8 @@ pub(super) const DCZID_DZP: u64 = 1 << 4;
 const ZERO_BLOCK: u64 = 64;
 
 /// Number of hardware breakpoints (`ID_AA64DFR0.BRPs + 1`) and watchpoints (`WRPs + 1`).
-const NUM_BREAKPOINTS: u16 = 6;
-const NUM_WATCHPOINTS: u16 = 4;
-
-/// `MDSCR_EL1` enable bits for unmodelled self-hosted debug features.
-const MDSCR_SS: u64 = 1 << 0;
-const MDSCR_KDE: u64 = 1 << 13;
-const MDSCR_MDE: u64 = 1 << 15;
+pub(super) const NUM_BREAKPOINTS: u16 = 6;
+pub(super) const NUM_WATCHPOINTS: u16 = 4;
 
 /// Effective `DCZID_EL0` value: sets `DZP` (bit 4) at EL0 when `SCTLR_EL1.DZE == 0`.
 #[inline]
@@ -105,9 +100,11 @@ pub struct Sys {
     pub cntv: Timer,
     pub cntp: Timer,
     pub mdscr: u64,
+    pub ss: bool,
     pub os_lock: bool,
+    pub os_double_lock: bool,
     /// Breakpoint and watchpoint value and control registers. Boxed off the
-    /// hot CPU cache lines; they hold what the guest writes and never match.
+    /// hot CPU cache lines.
     pub debug: Box<[[u64; 16]; 4]>,
 }
 
@@ -134,7 +131,9 @@ impl Default for Sys {
             cntv: Timer::default(),
             cntp: Timer::default(),
             mdscr: 0,
+            ss: false,
             os_lock: false,
+            os_double_lock: false,
             debug: Box::new([[0; 16]; 4]),
         }
     }
@@ -331,7 +330,8 @@ impl Cpu {
                 Profile::NeoverseN1 => MIDR_NEOVERSE_N1,
             },
             MPIDR_EL1 => (1 << 31) | affinity(self.vcpu_index()),
-            REVIDR_EL1 | AIDR_EL1 | MDRAR_EL1 | MDCCINT_EL1 | DBGPRCR_EL1 | OSDLR_EL1 => 0,
+            REVIDR_EL1 | AIDR_EL1 | MDRAR_EL1 | MDCCINT_EL1 | DBGPRCR_EL1 => 0,
+            OSDLR_EL1 => self.sys.os_double_lock as u64,
             CCSIDR_EL1 => 0x701f_e01a,
             CLIDR_EL1 => 0x0a20_0023,
             CSSELR_EL1 => self.sys.csselr,
@@ -546,13 +546,10 @@ impl Cpu {
             TPIDR_EL0 => self.sys.tpidr_el0 = value,
             TPIDRRO_EL0 => self.sys.tpidrro_el0 = value,
             CNTKCTL_EL1 => self.sys.cntkctl = value,
-            // Software step and hardware debug events are not modelled.
-            MDSCR_EL1 if value & (MDSCR_SS | MDSCR_KDE | MDSCR_MDE) != 0 => {
-                return Err(Fault::Unimplemented);
-            }
-            MDSCR_EL1 => self.sys.mdscr = value,
+            MDSCR_EL1 => self.write_mdscr(board, value),
+            OSDLR_EL1 => self.sys.os_double_lock = value & 1 != 0,
             OSLAR_EL1 => self.sys.os_lock = value & 1 != 0,
-            OSDLR_EL1 | MDCCINT_EL1 | DBGPRCR_EL1 => (),
+            MDCCINT_EL1 | DBGPRCR_EL1 => (),
             _ if gic::is_interface_register(k) => self.write_gic_register(board, k, value)?,
             _ => {
                 let (op0, op1, crn, crm, op2) = fields(k);
@@ -570,11 +567,14 @@ impl Cpu {
                     self.countdown = 0;
                 } else if (op0, op1, crn) == (2, 0, 0) && op2 >= 4 {
                     let (bank, idx) = Self::debug_reg_slot(op2, crm)?;
-                    // An enabled breakpoint or watchpoint would never fire.
-                    if op2 & 1 != 0 && value & 1 != 0 {
+                    // Address matches and linked context matches only.
+                    if op2 == 5 && value & 1 != 0 && !matches!(value >> 20 & 15, 0 | 1 | 3) {
                         return Err(Fault::Unimplemented);
                     }
                     self.sys.debug[bank][idx] = value;
+                    if op2 >= 6 && self.monitor_debug_enabled() {
+                        self.flush_tlb_all(board);
+                    }
                 } else if absent(k) {
                     // Absent extension registers: a write is undefined.
                     return Err(Fault::Undefined);

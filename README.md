@@ -26,7 +26,8 @@ x86-64-v3 instruction, CPU feature, and Linux kernel facility directly:
 - Debugging of guest kernels with GDB (`-s`, `-S`, `-gdb`): breakpoints
   (including before page tables are enabled), watchpoints (`watch`, `rwatch`,
   `awatch`), and per-vCPU threads.
-- Drop-in QEMU `virt` command-line compatibility.
+- Common [QEMU `virt` options](doc/user-guide.md#synopsis). Run
+  `a64box -cpu help` or `a64box -device help` to list supported models.
 
 The yardstick is an unmodified Ubuntu AArch64 server running PostgreSQL
 under mixed load for months.
