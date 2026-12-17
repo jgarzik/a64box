@@ -1036,7 +1036,7 @@ fn preserve_all_table() -> &'static PreserveAllTable {
         let arena = WxArena::new(4096).expect("allocate PreserveAll trampoline page");
         // SAFETY: `code.len() <= 4096` fits in `arena.rw`.
         unsafe {
-            std::ptr::copy_nonoverlapping(code.as_ptr(), arena.rw.as_ptr(), code.len());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), arena.rw.as_mut_ptr(), code.len());
         }
         std::sync::atomic::fence(Ordering::Release);
         let rx_base = arena.rx.as_ptr() as usize;

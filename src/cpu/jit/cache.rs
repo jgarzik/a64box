@@ -8,11 +8,12 @@ use super::{
 };
 use crate::cpu::decode::Insn;
 use crate::ram::Ram;
+use memmap2::{MmapOptions, MmapRaw};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Error, Write};
-use std::ptr::NonNull;
+use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
@@ -20,81 +21,53 @@ use std::thread::JoinHandle;
 const SHARDS: usize = 64;
 
 /// Dual-mapped W^X anonymous memory arena backed by one Linux `memfd`.
+///
+/// Serialize bulk writes under `arena_state` before publication. Only
+/// aligned atomic patches may modify live code while other vCPUs run it.
 pub(super) struct WxArena {
-    pub(super) rw: NonNull<u8>,
-    pub(super) rx: NonNull<u8>,
-    len: usize,
+    pub(super) rw: MmapRaw,
+    pub(super) rx: MmapRaw,
 }
-
-// SAFETY: `rw` bulk writes are serialized by `JitCache::arena_state` and only
-// target freshly allocated unshared ranges; live direct-link and RSB slot
-// patching (`try_patch_direct_jump`, `try_patch_u32_slot`) uses aligned
-// `AtomicU64`/`AtomicU32` CAS on disjoint already-published slots in the
-// caller's active half. `rx` is read/executed concurrently after Release/Acquire
-// publication.
-unsafe impl Send for WxArena {}
-unsafe impl Sync for WxArena {}
 
 impl WxArena {
     pub(super) fn new(len: usize) -> std::io::Result<Self> {
-        // SAFETY: standard Linux `memfd_create`, `ftruncate`, `mmap`, `close`.
-        unsafe {
-            let fd = libc::memfd_create(c"a64box-jit".as_ptr(), libc::MFD_CLOEXEC);
-            if fd < 0 {
-                return Err(Error::last_os_error());
-            }
-            if libc::ftruncate(fd, len as libc::off_t) != 0 {
-                let err = Error::last_os_error();
-                libc::close(fd);
-                return Err(err);
-            }
-            let rw = libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd,
-                0,
-            );
-            if rw == libc::MAP_FAILED {
-                let err = Error::last_os_error();
-                libc::close(fd);
-                return Err(err);
-            }
-            let rx = libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_EXEC,
-                libc::MAP_SHARED,
-                fd,
-                0,
-            );
-            let rx_err = if rx == libc::MAP_FAILED {
-                Some(Error::last_os_error())
-            } else {
-                None
-            };
-            libc::close(fd);
-            if let Some(err) = rx_err {
-                libc::munmap(rw, len);
-                return Err(err);
-            }
-            Ok(Self {
-                rw: NonNull::new_unchecked(rw.cast()),
-                rx: NonNull::new_unchecked(rx.cast()),
-                len,
-            })
+        if len == 0 {
+            return Err(Error::from(std::io::ErrorKind::InvalidInput));
         }
+        // SAFETY: the name is a terminated C string.
+        let fd = unsafe { libc::memfd_create(c"a64box-jit".as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(Error::last_os_error());
+        }
+        // SAFETY: memfd_create returned a fresh descriptor owned by this call.
+        let file = unsafe { File::from_raw_fd(fd) };
+        file.set_len(len as u64)?;
+
+        let mut options = MmapOptions::new();
+        options.len(len);
+        let rw = options.map_raw(&file)?;
+        // SAFETY: the private file is never resized or written while the
+        // executable view is a Mmap. Convert it to raw before publishing
+        // either alias so no Rust slice overlaps writes through the other.
+        let rx = unsafe { options.map_exec(&file)? }.into();
+        Ok(Self { rw, rx })
     }
 }
 
-impl Drop for WxArena {
-    fn drop(&mut self) {
-        // SAFETY: `rw` and `rx` were mapped with `self.len` bytes in `WxArena::new`.
-        unsafe {
-            libc::munmap(self.rx.as_ptr().cast(), self.len);
-            libc::munmap(self.rw.as_ptr().cast(), self.len);
-        }
+#[test]
+fn arena_separates_write_and_execute_views() {
+    assert!(WxArena::new(0).is_err());
+    let arena = WxArena::new(4096).unwrap();
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    for (view, permissions) in [(&arena.rw, "rw-s"), (&arena.rx, "r-xs")] {
+        let start = format!("{:x}-", view.as_ptr() as usize);
+        let line = maps.lines().find(|line| line.starts_with(&start)).unwrap();
+        assert_eq!(line.split_whitespace().nth(1), Some(permissions));
+    }
+    // SAFETY: both aliases cover this byte and the arena is private to the test.
+    unsafe {
+        arena.rw.as_mut_ptr().write(0xc3);
+        assert_eq!(arena.rx.as_ptr().read(), 0xc3);
     }
 }
 
@@ -425,7 +398,7 @@ impl JitInner {
             // SAFETY: `[aligned .. end)` lies exclusively in the quiescent active half
             // under `self.arena_state`.
             unsafe {
-                let dst = self.arena.rw.as_ptr().add(aligned);
+                let dst = self.arena.rw.as_mut_ptr().add(aligned);
                 std::ptr::copy_nonoverlapping(machine_code.as_ptr(), dst, machine_code.len());
                 for &(pos, target_off) in tramp_relocs {
                     let pos = pos as usize;
@@ -600,7 +573,11 @@ impl JitCache {
         // SAFETY: `[0 .. TRAMP_BYTES)` is permanently reserved at the base of
         // `arena` and is never written again after this copy + Release fence.
         unsafe {
-            std::ptr::copy_nonoverlapping(tramp_code.as_ptr(), arena.rw.as_ptr(), tramp_code.len());
+            std::ptr::copy_nonoverlapping(
+                tramp_code.as_ptr(),
+                arena.rw.as_mut_ptr(),
+                tramp_code.len(),
+            );
         }
         std::sync::atomic::fence(Ordering::Release);
         let tramp_base = arena.rx.as_ptr() as usize;
@@ -811,7 +788,7 @@ impl JitCache {
         target_off: usize,
     ) -> Option<usize> {
         let rx_base = self.inner.arena.rx.as_ptr() as usize;
-        let len = self.inner.arena.len;
+        let len = self.inner.arena.rx.len();
         let slot_off = slot_rx_addr.checked_sub(rx_base)?;
         if slot_off < TRAMP_BYTES
             || target_off < TRAMP_BYTES
@@ -850,7 +827,7 @@ impl JitCache {
         // calling vCPU is actively executing in `patch_off`'s half, preventing
         // epoch-quiescent reclamation of this half during the atomic CAS.
         unsafe {
-            let slot = AtomicU64::from_ptr(self.inner.arena.rw.as_ptr().add(patch_off).cast());
+            let slot = AtomicU64::from_ptr(self.inner.arena.rw.as_mut_ptr().add(patch_off).cast());
             slot.compare_exchange(nop_word, jmp_word, Ordering::Release, Ordering::Relaxed)
                 .is_ok()
         }
@@ -867,7 +844,7 @@ impl JitCache {
         // SAFETY: `slot_off` is 4-byte aligned and in-bounds of `arena.rw`; the
         // calling vCPU is actively executing in `slot_off`'s half.
         unsafe {
-            let slot = AtomicU32::from_ptr(self.inner.arena.rw.as_ptr().add(slot_off).cast());
+            let slot = AtomicU32::from_ptr(self.inner.arena.rw.as_mut_ptr().add(slot_off).cast());
             slot.compare_exchange(
                 u32::MAX,
                 target_rx_off,
