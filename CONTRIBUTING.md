@@ -15,13 +15,13 @@ and benchmark also need Python 3 and these Ubuntu packages.
 
 ```bash
 sudo apt install binutils-aarch64-linux-gnu gdb-multiarch qemu-efi-aarch64 \
-    qemu-system-arm qemu-user-static xorriso zstd
+    qemu-system-arm qemu-user-static qemu-utils xorriso zstd
 ```
 
 ## Build and test
 
-Run every check before you commit. CI runs the same formatting and test
-steps.
+Run every check before you commit. CI and release builds share the checks in
+[the check action](.github/actions/check/action.yml).
 
 ```bash
 cargo fmt --check

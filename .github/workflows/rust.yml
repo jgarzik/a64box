@@ -7,51 +7,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - name: Check runtime sources
-        run: |
-          if git ls-files | grep -Ei '\.(c|cc|cpp|cxx|h|hpp)$'; then exit 1; fi
-          cargo tree --locked --prefix none > "$RUNNER_TEMP/deps"
-          if grep -E '^(cc|cmake|bindgen) ' "$RUNNER_TEMP/deps"; then exit 1; fi
-      - name: Install the reference emulator, qemu-utils and cross binutils
-        run: |
-          # The runner image ships a packages.microsoft.com apt source this job
-          # never uses; when that mirror fails (e.g. 403) apt-get update aborts.
-          sudo grep -rlZ packages.microsoft.com /etc/apt/sources.list.d \
-            | sudo xargs -0r rm -f
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            binutils-aarch64-linux-gnu gdb-multiarch qemu-efi-aarch64 \
-            qemu-system-arm \
-            qemu-user-static qemu-utils rpm
-      - run: cargo fmt --check
-      - run: cargo clippy --release --locked --all-targets -- -D warnings
-      - run: cargo test --release --locked
-      - name: Test with overflow checks
-        run: cargo test --locked
-      - run: cargo build --release --locked
-      - run: tools/check-host
-      - run: tools/check-entry
-      - run: tools/check-gicv3
-      - run: tools/check-uefi
-      - run: tools/check-gdb --gdb gdb-multiarch
-      - run: tools/difftest
-      - name: JIT differential tests (T1 x86-64)
-        env:
-          A64BOX_DEBUG: "t1-sync"
-        run: tools/difftest --count 50
-      - name: JIT differential tests (Cranelift T2)
-        env:
-          A64BOX_DEBUG: "jit-sync"
-        run: tools/difftest --count 50
-      - name: RISU multi-block, FP/SIMD, fault, and SMC differential tests
-        run: tools/risu --count 40
-      - name: Bare-metal architectural and SMP litmus tests
-        run: |
-          if test -r /dev/kvm && test -w /dev/kvm; then
-            tools/archtest --kvm
-          else
-            tools/archtest
-          fi
+      - uses: ./.github/actions/check
       - name: Build the packages and install them in their distributions
         run: |
           tools/package
