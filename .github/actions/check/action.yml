@@ -24,6 +24,9 @@ runs:
           binutils-aarch64-linux-gnu gdb-multiarch qemu-efi-aarch64 \
           qemu-system-arm qemu-user-static qemu-utils rpm
         qemu-img --version
+    - name: Test timed workloads
+      shell: bash
+      run: python3 tests/soak.py
     - name: Run cargo fmt --check
       shell: bash
       run: cargo fmt --check

@@ -24,6 +24,7 @@ Run every check before you commit. CI and release builds share the checks in
 [the check action](.github/actions/check/action.yml).
 
 ```bash
+python3 tests/soak.py
 cargo fmt --check
 cargo clippy --release --locked --all-targets -- -D warnings
 cargo test --release --locked

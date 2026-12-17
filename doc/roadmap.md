@@ -16,6 +16,7 @@ methodology live in [benchmark.md](benchmark.md).
 
 - **Host coverage.** Measure sustained server throughput, recovery, isolation,
   and resource bounds on both Intel and AMD hosts under mixed workloads.
-- **Long-duration soak.** Extend the verified Ubuntu 26.04 LTS and Alpine
-  testbeds to multi-day and 30-day mixed database, file, and network soaks.
+- **Long-duration soak.** Run the [mixed workloads](benchmark.md#sustained-load)
+  on Ubuntu 26.04 LTS and Alpine for multiple days and for 30 days. Verify
+  resource bounds and data integrity after reboot.
 - **Security review.** Complete a full emulator security review.
