@@ -62,6 +62,10 @@ offset, the initramfs at the next 2 MiB boundary and the tree in the last
 2 MiB. Range arithmetic is checked, so oversized or wrapping inputs fail
 before any guest byte runs.
 
+The loader separates kernel inspection and layout from copying bytes to
+RAM. The `dumpdtb` machine property uses the same layout and tree builder
+before any vCPU, debugger, console or device backend starts.
+
 Every launch reads fresh host entropy for `rng-seed` and `kaslr-seed`.
 Execution follows the
 [arm64 boot protocol](https://docs.kernel.org/arch/arm64/booting.html):

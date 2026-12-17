@@ -15,7 +15,8 @@ a64box -kernel Image [-initrd initrd] [-append CMDLINE] | -bios FILE
        [-device virtio-blk-pci|virtio-blk-device,drive=ID
         | virtio-net-pci|virtio-net-device,netdev=ID[,mac=...]
         | virtio-rng-pci|virtio-rng-device]
-       [-M|-machine virt[,gic-version=2|3|max][,accel=tcg|kvm]] [-cpu cortex-a57|neoverse-n1]
+       [-M|-machine virt[,gic-version=2|3|max][,accel=tcg|kvm][,dumpdtb=FILE]]
+       [-cpu cortex-a57|neoverse-n1]
        [-smp 1..=64] [-nographic] [-nodefaults] [-display none]
        [-serial stdio|mon:stdio] [-monitor none] [-no-reboot]
        [-accel tcg[,thread=multi]|kvm | -enable-kvm]
@@ -24,7 +25,7 @@ a64box -kernel Image [-initrd initrd] [-append CMDLINE] | -bios FILE
 
 | Option | Meaning |
 |---|---|
-| `-kernel FILE` | arm64 Linux `Image`: raw, gzip or gzip EFI zboot. Required without firmware. |
+| `-kernel FILE` | arm64 Linux `Image`: raw, gzip or gzip EFI zboot. Required for direct boot. |
 | `-bios FILE` | Firmware to boot instead of a kernel. See [UEFI firmware](#uefi-firmware). |
 | `-initrd FILE` | Initial ramdisk. |
 | `-append TEXT` | Kernel command line. Default `console=ttyAMA0`. |
@@ -38,6 +39,7 @@ a64box -kernel Image [-initrd initrd] [-append CMDLINE] | -bios FILE
 | `-accel kvm`, `-enable-kvm` | Hardware-assisted address translation. See [KVM acceleration](#kvm-acceleration). |
 | `-M`/`-machine virt[,gic-version=...][,accel=...]` | Virt board (accepts versioned `virt-*` aliases). GICv2 serves up to 8 vCPUs and is the default there. GICv3 (`3` or `max`) serves up to 64 and is the default above 8. |
 | `-nographic`, `-nodefaults`, `-display none`, `-serial stdio\|mon:stdio`, `-monitor none` | Accepted for drop-in QEMU headless console compatibility. |
+| `-machine virt,dumpdtb=FILE` | Write the guest device tree and exit. |
 | `-no-reboot` | Exit cleanly on PSCI `SYSTEM_RESET` instead of rebooting in place. |
 | `-gdb tcp:[HOST]:PORT` | Serve GDB. See [Debugging a guest](#debugging-a-guest). |
 | `-s` | Short for `-gdb tcp::1234`. |
@@ -155,6 +157,23 @@ the code. Without a variables image, they last until a64box exits.
 
 Firmware gets a device tree but no ACPI tables, and excludes `-kernel`,
 `-initrd` and `-append`.
+
+## Inspect the device tree
+
+Use `dumpdtb` to inspect the configured hardware without starting the guest.
+For example, view the CPU and interrupt controller nodes with `dtc` from
+the `device-tree-compiler` package.
+
+```bash
+a64box -machine virt,gic-version=3,dumpdtb=virt.dtb -smp 18 -m 2048
+dtc -I dtb -O dts virt.dtb
+```
+
+The dump replaces the output file. You can omit the kernel and firmware.
+Supply `-kernel`, `-initrd` and `-append` as for a direct boot to include the
+initramfs addresses and boot arguments. The dump checks the hardware
+configuration without opening disk or network backends. Each boot and dump
+gets fresh random seeds.
 
 ## Boot files
 

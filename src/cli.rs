@@ -1,6 +1,6 @@
 //! The QEMU-compatible command line.
 
-use crate::board::MAX_VIRTIO;
+use crate::board::{MAX_VIRTIO, Topology};
 use crate::cpu::Profile;
 use crate::dev::{gic, net_user::HostFwd, pci};
 use std::ffi::OsString;
@@ -13,7 +13,7 @@ pub const USAGE: &str = "a64box -kernel Image [-initrd FILE] [-append CMDLINE] |
 [-netdev user,id=ID[,hostfwd=tcp|udp::H-:G] | tap,id=ID,ifname=NAME|fd=N] \
 [-device virtio-blk-pci|virtio-blk-device,drive=ID | virtio-net-pci|virtio-net-device,netdev=ID[,mac=..] \
 | virtio-rng-pci|virtio-rng-device [,addr=SLOT]] \
-[-M|-machine virt[,gic-version=2|3|max][,accel=tcg|kvm]] [-accel tcg[,thread=multi]|kvm] [-enable-kvm] \
+[-M|-machine virt[,gic-version=2|3|max][,accel=tcg|kvm][,dumpdtb=FILE]] [-accel tcg[,thread=multi]|kvm] [-enable-kvm] \
 [-s | -gdb tcp:[HOST]:PORT] [-S] [-cpu cortex-a57|neoverse-n1] [-smp 1..=64] [-nographic] [-nodefaults] [-display none] \
 [-serial stdio|mon:stdio] [-monitor none] [-no-reboot] [-version] [-help]";
 const MAX_MIB: u64 = 64 << 10;
@@ -146,6 +146,7 @@ fn parse_accel(text: &str) -> Result<bool, String> {
 struct MachineSpec {
     kvm: Option<bool>,
     gic: Option<gic::Version>,
+    dumpdtb: Option<PathBuf>,
 }
 
 /// Parses a QEMU `-machine` / `-M` option (`virt`, `virt-8.2`, `virt,gic-version=3,accel=...`).
@@ -164,6 +165,9 @@ fn parse_machine(text: &str) -> Result<MachineSpec, String> {
         match item.split_once('=') {
             Some(("gic-version", "2")) => spec.gic = Some(gic::Version::V2),
             Some(("gic-version", "3" | "max")) => spec.gic = Some(gic::Version::V3),
+            Some(("dumpdtb", path)) if !path.is_empty() && spec.dumpdtb.is_none() => {
+                spec.dumpdtb = Some(path.into());
+            }
             Some(("accel", a)) => {
                 let enable = parse_accel(a)?;
                 if spec.kvm.replace(enable).is_some() {
@@ -383,6 +387,12 @@ fn parse_netdev(text: &str) -> Result<NetdevSpec, String> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     Run(Box<Config>),
+    DumpDtb {
+        path: PathBuf,
+        ram: u64,
+        topology: Topology,
+        boot: Option<Boot>,
+    },
     Help,
     Version,
 }
@@ -534,6 +544,7 @@ struct Options {
     cpu: Option<Profile>,
     kvm: Option<bool>,
     gic: Option<gic::Version>,
+    dumpdtb: Option<PathBuf>,
     no_reboot: bool,
     gdb: Option<(String, u16)>,
     halted: bool,
@@ -573,6 +584,11 @@ impl Options {
             Some("machine" | "M") => {
                 let spec = parse_machine(&text()?)?;
                 self.gic = spec.gic.or(self.gic);
+                if let Some(path) = spec.dumpdtb
+                    && self.dumpdtb.replace(path).is_some()
+                {
+                    return Err("duplicate dumpdtb path".into());
+                }
                 if let Some(kvm) = spec.kvm {
                     self.select_kvm(kvm)?;
                 }
@@ -618,7 +634,7 @@ impl Options {
         }
     }
 
-    fn check_devices(&self) -> Result<(), String> {
+    fn check_devices(&self) -> Result<usize, String> {
         let detached: Vec<&str> = self
             .drives
             .iter()
@@ -638,14 +654,15 @@ impl Options {
 
         let on_mmio = |device: &&Device| device.bus == Bus::Mmio;
         let attached = self.drives.len() - detached.len();
-        if attached + self.devices.iter().filter(on_mmio).count() > MAX_VIRTIO {
+        let count = attached + self.devices.iter().filter(on_mmio).count();
+        if count > MAX_VIRTIO {
             return Err(format!("at most {MAX_VIRTIO} VirtIO-MMIO devices fit"));
         }
-        Ok(())
+        Ok(count)
     }
 
     /// Decides between a kernel and firmware.
-    fn boot(&mut self) -> Result<Boot, String> {
+    fn boot(&mut self) -> Result<Option<Boot>, String> {
         let [code, variables] = std::mem::take(&mut self.flash);
         let code = match (self.bios.take(), code) {
             (Some(_), Some(_)) => return Err("-bios and flash unit 0 are the same memory".into()),
@@ -655,25 +672,29 @@ impl Options {
             if self.kernel.is_some() || self.initrd.is_some() || self.cmdline.is_some() {
                 return Err("firmware boots from a disk, not from -kernel".into());
             }
-            return Ok(Boot::Firmware { code, variables });
+            return Ok(Some(Boot::Firmware { code, variables }));
         }
         if variables.is_some() {
             return Err("flash unit 1 needs firmware in unit 0 or -bios".into());
         }
 
+        if self.kernel.is_none() && self.initrd.is_none() && self.cmdline.is_none() {
+            return Ok(None);
+        }
         let cmdline = self.cmdline.take();
         let cmdline = cmdline.unwrap_or_else(|| "console=ttyAMA0".into());
         if cmdline.len() >= 2048 {
             return Err("expected a command line under 2048 bytes".into());
         }
-        Ok(Boot::Kernel {
+        Ok(Some(Boot::Kernel {
             kernel: self.kernel.take().ok_or_else(|| USAGE.to_owned())?,
             initrd: self.initrd.take(),
             cmdline,
-        })
+        }))
     }
 
-    fn finish(mut self) -> Result<Config, String> {
+    fn finish(mut self) -> Result<Action, String> {
+        let virtio = self.check_devices()?;
         let mib = self.mib.unwrap_or(2048);
         if !(128..=MAX_MIB).contains(&mib) {
             return Err(format!("expected 128–{MAX_MIB} MiB of RAM"));
@@ -684,9 +705,25 @@ impl Options {
         let boot = self.boot()?;
         let smp = self.smp.unwrap_or(1);
 
+        let gic = choose_gic(self.gic, smp)?;
+        let transports = assign_transports(&self.devices)?;
+        if let Some(path) = self.dumpdtb {
+            let topology = Topology {
+                vcpus: smp,
+                gic,
+                virtio,
+                firmware: matches!(boot, Some(Boot::Firmware { .. })),
+            };
+            return Ok(Action::DumpDtb {
+                path,
+                ram: mib << 20,
+                topology,
+                boot,
+            });
+        }
+        let boot = boot.ok_or_else(|| USAGE.to_owned())?;
         let mut net_devices = Vec::new();
         let mut rngs = Vec::new();
-        let transports = assign_transports(&self.devices)?;
         for (device, transport) in self.devices.into_iter().zip(transports) {
             match device.front_end {
                 FrontEnd::Block { drive } => {
@@ -702,7 +739,7 @@ impl Options {
                 FrontEnd::Rng => rngs.push(transport),
             }
         }
-        Ok(Config {
+        Ok(Action::Run(Box::new(Config {
             kvm: self.kvm.unwrap_or(false),
             no_reboot: self.no_reboot,
             gdb: self.gdb,
@@ -710,13 +747,13 @@ impl Options {
             boot,
             mib,
             smp,
-            gic: choose_gic(self.gic, smp)?,
+            gic,
             cpu: self.cpu.unwrap_or(Profile::CortexA57),
             drives: self.drives,
             netdevs: self.netdevs,
             net_devices,
             rngs,
-        })
+        })))
     }
 }
 
@@ -765,8 +802,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String>
     if options.version {
         return Ok(Action::Version);
     }
-    options.check_devices()?;
-    Ok(Action::Run(Box::new(options.finish()?)))
+    options.finish()
 }
 
 #[cfg(test)]

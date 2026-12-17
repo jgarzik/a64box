@@ -235,6 +235,12 @@ fn run_machines(config: &Config, server: Option<&gdb::Server>) -> Result<(), Box
 fn main() -> ExitCode {
     let result = match cli::parse(std::env::args_os().skip(1)) {
         Ok(Action::Run(config)) => run(*config),
+        Ok(Action::DumpDtb {
+            path,
+            ram,
+            topology,
+            boot,
+        }) => loader::dump_dtb(&path, ram, &topology, boot.as_ref()),
         Ok(Action::Help) => {
             println!("{}", cli::USAGE);
             Ok(())
