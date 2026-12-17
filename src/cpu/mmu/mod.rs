@@ -5,6 +5,7 @@
 //! atomic memory primitives (`mod.rs`).
 
 mod tlb;
+#[forbid(unsafe_code)]
 mod walk;
 
 pub use tlb::Tlb;

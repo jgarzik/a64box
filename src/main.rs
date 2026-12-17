@@ -1,7 +1,10 @@
 //! a64box: a full-system AArch64 emulator for x86-64 Linux.
 
+#![deny(unsafe_code)]
+
 mod board;
 mod cli;
+#[expect(unsafe_code)]
 mod console;
 mod cpu;
 mod debug;
@@ -10,9 +13,13 @@ mod fdt;
 #[cfg(test)]
 mod fuzz_tests;
 mod gdb;
+#[expect(unsafe_code)]
 mod host;
+#[expect(unsafe_code)]
 mod io_uring;
+#[expect(unsafe_code)]
 mod loader;
+#[expect(unsafe_code)]
 mod ram;
 
 use board::{Board, Devices, RAM_BASE, ROM_BASE, ROM_SIZE, Topology};

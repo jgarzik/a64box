@@ -4,15 +4,21 @@
 //! untouched and reports a [`Fault`]. Executors therefore perform all
 //! faultable work before their first register write.
 
+#[expect(unsafe_code)]
 mod cache;
+#[expect(unsafe_code)]
 mod crypto;
 pub mod debug;
 pub mod decode;
+#[expect(unsafe_code)]
 mod exec;
+#[expect(unsafe_code)]
 mod fp;
 mod guest_debug;
 pub mod jit;
+#[expect(unsafe_code)]
 pub(crate) mod kvm;
+#[expect(unsafe_code)]
 pub mod mmu;
 mod simd;
 mod stats;
@@ -364,6 +370,7 @@ impl Cpu {
     /// Returns the decoded instruction at `pc` if `fetch_page` is valid for
     /// `(pc, user)` at the current `code_epoch`.
     #[inline]
+    #[expect(unsafe_code)]
     fn fetch_cached(&self, pc: u64, user: bool) -> Option<decode::Insn> {
         if (pc & !4095) == self.fetch_page.va
             && self.fetch_page.user == user
@@ -960,6 +967,7 @@ impl Cpu {
     ///
     /// # Safety
     /// `page` must point to a valid 4 KiB page inside `self.ram`.
+    #[expect(unsafe_code)]
     pub(super) unsafe fn decode_page(
         &mut self,
         board: &Board,
@@ -979,6 +987,7 @@ impl Cpu {
 
     /// Like [`Self::decode_page`], returning an [`Arc`] clone of the decoded page
     /// together with `(code_epoch, page_epoch, ic_all_epoch)` for a RAM PFN.
+    #[expect(unsafe_code)]
     pub(super) fn decode_page_arc(
         &mut self,
         board: &Board,
@@ -1234,6 +1243,7 @@ impl Cpu {
 
     /// Executes a compiled JIT block (or its KVM hardware loop if enabled)
     /// and translates the JIT exit status into a run-loop action.
+    #[expect(unsafe_code)]
     fn run_jit_hit(&mut self, board: &Board, f: jit::JitFn, tier: u8, flags: u8) -> JitExitAction {
         self.tlb.service_pending_grow();
         if let Some(diag) = self.diag.as_deref_mut() {
@@ -1969,6 +1979,7 @@ pub mod tests {
     }
 
     #[test]
+    #[expect(unsafe_code)]
     fn decode_page_refill_shoots_down_remote_write_tlb() {
         let ram = Arc::new(Ram::new(0x4000_0000, 1 << 20).unwrap());
         let board = Arc::new(Board::new(Arc::clone(&ram), 2, None));

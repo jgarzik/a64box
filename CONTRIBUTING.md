@@ -150,14 +150,19 @@ looks like a timeout.
 ## Changes
 
 - Keep commits small and bisectable. Each one builds and passes the checks.
-- Keep `unsafe` ring-fenced to five boundaries: guest RAM raw-pointer access
-  (`ram.rs`, `cpu/mmu.rs`, `cpu/cache.rs`, `cpu/mod.rs`), W^X JIT
-  emission/dispatch/helpers (`cpu/jit/mod.rs`, `cpu/mod.rs`), host x86-64 ISA asm (`cpu/crypto.rs`, `cpu/fp.rs`,
-  `cpu/exec.rs`, `host.rs`), Linux syscalls (`cpu/kvm/mod.rs`, `io_uring.rs`, `console.rs`, `loader.rs`,
-  `dev/net_tap.rs`, `dev/net_user.rs`, `dev/virtio.rs`), and DMA scatter-gather
-  (`dev/virtio.rs`, `dev/qcow2.rs`). Keep decoders, lifters, and pure device
-  logic 100% safe Rust, prefer typed function pointers over `transmute`, and
-  prefer `libc` over hand-coded syscall `asm!`.
+- Keep decoders, lifters and pure device logic in safe Rust. The crate
+  denies `unsafe_code` by default. Each `#[expect(unsafe_code)]` marks a
+  module or function that needs review at one of five boundaries.
+  - Guest RAM and decoded pages in `ram.rs`, `cpu/mmu/`, `cpu/cache.rs`
+    and `cpu/mod.rs`.
+  - W^X code storage, JIT dispatch and helpers in `cpu/jit/` and `cpu/mod.rs`.
+  - Host instructions in `cpu/crypto.rs`, `cpu/fp.rs`, `cpu/exec.rs` and
+    `host.rs`.
+  - Linux system calls in `cpu/kvm/`, `io_uring.rs`, `console.rs`, `loader.rs`,
+    `dev/net_tap.rs` and `dev/virtio.rs`.
+  - Scatter-gather DMA in `dev/virtio_blk.rs` and `dev/qcow2.rs`.
+- Prefer typed function pointers over `transmute` and `libc` over hand-coded
+  syscall `asm!`.
 - Write a one-line summary, then a body covering what changed, why, and how
   you verified it.
 - Add a test with every semantic change. Prefer checks against an
