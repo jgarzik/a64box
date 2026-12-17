@@ -154,6 +154,7 @@ start:
     ldr x0, =STACK0
     mov sp, x0
 
+    bl test_guest_debug
     check_granule 2, 14, 25
     check_granule 1, 16, 29
     bl test_mmu_pan_tlbi
@@ -174,6 +175,78 @@ fail:
     // x0 = failure label string
     bl print_str
     b power_off
+
+// Run one EL0 instruction. The synchronous vector records the exception
+// and returns to EL1, even if a missed debug event falls through to SVC.
+.macro debug_el0 syndrome, step=0, bp=0
+.if \bp
+    adr x0, .Lprobe\@
+    msr dbgbvr0_el1, x0
+    mov x0, #0x1e5                  // instruction address, EL0
+    msr dbgbcr0_el1, x0
+    isb
+.endif
+    adr x0, el0_return_pc
+    adr x1, .Lresume\@
+    str x1, [x0]
+    adr x0, .Lprobe\@
+    msr elr_el1, x0
+    mov x0, #(\step << 21)
+    msr spsr_el1, x0
+    eret
+.Lprobe\@:
+    str x8, [x9]
+    svc #0
+.Lresume\@:
+    adr x0, last_exc
+    ldr x0, [x0]
+    ldr x1, =\syndrome
+    cmp x0, x1
+    b.ne fail_debug
+.endm
+
+test_guest_debug:
+    msr oslar_el1, xzr
+    ldr x9, =0x41010000
+    mov x8, #42
+    str xzr, [x9]
+    msr dbgwvr0_el1, x9
+    mov x0, #0x1ff5                 // all bytes, EL0 writes
+    msr dbgwcr0_el1, x0
+    mov x0, #0x8000
+    msr mdscr_el1, x0
+    isb
+    debug_el0 0xd2000062
+    mrs x0, far_el1
+    cmp x0, x9
+    b.ne fail_debug
+    ldr x0, [x9]
+    cbnz x0, fail_debug
+    msr dbgwcr0_el1, xzr
+
+    debug_el0 0xc2000022, 0, 1
+    ldr x0, [x9]
+    cbnz x0, fail_debug
+    msr dbgbcr0_el1, xzr
+
+    mov x0, #1
+    msr mdscr_el1, x0
+    isb
+    debug_el0 0xca000022
+    ldr x0, [x9]
+    cbnz x0, fail_debug
+    debug_el0 0xcb000022, 1
+    msr mdscr_el1, xzr
+    isb
+    ldr x0, [x9]
+    cmp x0, x8
+    b.ne fail_debug
+    ret
+fail_debug:
+    adr x0, msg_f_debug
+    b fail
+msg_f_debug: .asciz "FAIL guest_debug\n"
+.balign 4
 
 // ===========================================================================
 // Helper: zero 4 KiB page at x0

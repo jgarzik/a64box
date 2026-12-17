@@ -289,7 +289,7 @@ impl Cpu {
         user: bool,
     ) -> Result<Result<*mut u8, u64>, Fault> {
         let resolved = self.resolve(board, va, access, user)?;
-        self.check_watchpoints(va, size, access)?;
+        self.check_watchpoints(va, size, access, user)?;
         Ok(resolved)
     }
 
@@ -836,7 +836,7 @@ impl Cpu {
         } else {
             let resolved = self.resolve_data(board, va, bytes, Access::Write, user)?;
             if exclusive.is_none() {
-                self.check_watchpoints(va, bytes, Access::Read)?;
+                self.check_watchpoints(va, bytes, Access::Read, user)?;
             }
             (resolved, false)
         };
@@ -909,7 +909,7 @@ impl Cpu {
             (Ok(host), true)
         } else {
             let resolved = self.resolve_data(board, va, bytes, Access::Write, user)?;
-            self.check_watchpoints(va, bytes, Access::Read)?;
+            self.check_watchpoints(va, bytes, Access::Read, user)?;
             (resolved, false)
         };
         match host {

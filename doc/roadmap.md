@@ -4,12 +4,6 @@ Remaining work, nearest first. Completed architecture, translation, SMP, and
 device details live in [DESIGN.md](../DESIGN.md); benchmark harnesses and
 methodology live in [benchmark.md](benchmark.md).
 
-## Guest debugging
-
-- **Hardware debug.** Model software step, hardware breakpoints, and
-  watchpoints so `gdb` and `perf` breakpoints inside the guest work instead of
-  stopping the machine.
-
 ## Selective translation and accelerator work
 
 - **AdvSIMD / FP tail.** Lift remaining AdvSIMD/FP edge-case forms only when

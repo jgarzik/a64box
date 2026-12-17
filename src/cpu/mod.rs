@@ -10,6 +10,7 @@ pub mod debug;
 pub mod decode;
 mod exec;
 mod fp;
+mod guest_debug;
 pub mod jit;
 pub(crate) mod kvm;
 pub mod mmu;
@@ -42,6 +43,15 @@ pub enum Fault {
     Unimplemented,
     Svc(u16),
     Brk(u16),
+    GuestBreakpoint,
+    GuestWatch {
+        va: u64,
+        write: bool,
+    },
+    SoftwareStep {
+        completed: bool,
+        exclusive: bool,
+    },
     /// A system instruction trapped by an EL1 control; the field is its key.
     SystemTrap {
         key: u16,
@@ -473,6 +483,7 @@ impl Cpu {
     pub fn pstate(&self) -> u64 {
         (self.nzcv as u64) << 28
             | (self.regime.pan as u64) << 22
+            | (self.sys.ss as u64) << 21
             | (self.illegal as u64) << 20
             | (self.daif as u64) << 6
             | (self.el as u64) << 2
@@ -497,6 +508,7 @@ impl Cpu {
         } else {
             self.illegal = spsr >> 20 & 1 != 0;
             self.set_mode(el, sp_sel);
+            self.sys.ss = spsr & (1 << 21) != 0 && self.stepping();
         }
         if self.irq && self.arch.daif & MASK_I == 0 {
             self.countdown = 0;
@@ -512,6 +524,7 @@ impl Cpu {
             (_, false) => 0,
         };
         self.sys.spsr = self.pstate();
+        self.sys.ss = false;
         self.sys.elr = return_pc;
         self.set_mode(1, true);
         if self.profile.has_pan() && self.regime.sctlr & sysreg::SCTLR_SPAN == 0 {
@@ -534,6 +547,18 @@ impl Cpu {
                 return_pc = return_pc.wrapping_add(4);
                 (0x15, imm as u64)
             }
+            Fault::GuestBreakpoint => (0x30 + !lower as u64, 0x22),
+            Fault::GuestWatch { va, write } => {
+                self.sys.far = va;
+                (0x34 + !lower as u64, 0x22 | (write as u64) << 6)
+            }
+            Fault::SoftwareStep {
+                completed,
+                exclusive,
+            } => (
+                0x32 + !lower as u64,
+                0x22 | (completed as u64) << 24 | (exclusive as u64) << 6,
+            ),
             Fault::Brk(imm) => (0x3c, imm as u64),
             Fault::SystemTrap { key, rt, read } => {
                 let key = key as u64;
@@ -879,29 +904,7 @@ impl Cpu {
         }
     }
 
-    /// Executes one instruction, taking any exception it raises.
-    #[cfg(test)]
-    #[inline]
-    fn step(&mut self, board: &Board) -> Result<(), Stop> {
-        let result = if self.illegal {
-            Err(Fault::IllegalState)
-        } else if self.pc & 3 != 0 {
-            Err(Fault::PcAlignment)
-        } else {
-            let insn = match self.fetch_cached(self.arch.pc, self.arch.el == 0) {
-                Some(insn) => Ok(insn),
-                None => self.fetch_insn_slow(board),
-            };
-            insn.and_then(|insn| self.execute(board, insn))
-        };
-        match result {
-            Ok(()) => Ok(()),
-            Err(fault) => self.handle_fault(board, fault),
-        }
-    }
-
-    /// Runs until the guest powers off, turns off this vCPU, or hits an
-    /// unimplemented instruction.
+    /// Runs until the machine stops or the vCPU powers off.
     pub fn run(&mut self, board: &Board) -> Stop {
         let vcpu = self.vcpu_index();
         self.tlb_epoch = board.register_vcpu(vcpu);
@@ -1186,7 +1189,12 @@ impl Cpu {
             diag.t0_steps += 1;
         }
         let pc = self.arch.pc;
-        let result = if !self.arch.illegal && (pc & 3) == 0 {
+        let result = if self.stepping() && !self.sys.ss {
+            Err(Fault::SoftwareStep {
+                completed: false,
+                exclusive: false,
+            })
+        } else if !self.arch.illegal && (pc & 3) == 0 {
             let insn = match self.fetch_cached(pc, self.arch.el == 0) {
                 Some(insn) => Ok(insn),
                 None => self.fetch_insn_slow(board),
@@ -1196,7 +1204,11 @@ impl Cpu {
                     if self.diag.is_some() {
                         self.record_t0_fallback(insn);
                     }
-                    self.execute(board, insn)
+                    if self.guest_debug() {
+                        self.execute_debug(board, insn)
+                    } else {
+                        self.execute(board, insn)
+                    }
                 }
                 Err(fault) => Err(fault),
             }
@@ -1347,7 +1359,7 @@ impl Cpu {
                 }
                 self.irq = false;
             }
-            if self.jit.mode != jit::JitMode::Off {
+            if self.jit.mode != jit::JitMode::Off && !self.guest_debug() {
                 while self.countdown > 0 {
                     let pc = self.arch.pc;
                     if !self.arch.illegal && (pc & 3) == 0 {
@@ -1483,7 +1495,7 @@ pub mod tests {
             board.ram.write_bytes(pa, &word.to_le_bytes()).unwrap();
         }
         for _ in words {
-            cpu.step(board).unwrap();
+            cpu.step_t0(board).unwrap();
         }
     }
 
@@ -1591,7 +1603,7 @@ pub mod tests {
         run(&mut cpu, &board, &[0]);
         assert_eq!((cpu.sys.esr, cpu.sys.elr), (1 << 25, 0x4000_0000));
         cpu.pc = 0x4000_0002;
-        cpu.step(&board).unwrap();
+        cpu.step_t0(&board).unwrap();
         assert_eq!((cpu.sys.esr >> 26, cpu.sys.far), (0x22, 0x4000_0002));
     }
 
@@ -1615,7 +1627,7 @@ pub mod tests {
         let word = 0xd538f000u32;
         board.ram.write_bytes(cpu.pc, &word.to_le_bytes()).unwrap();
         assert_eq!(
-            cpu.step(&board),
+            cpu.step_t0(&board),
             Err(Stop::Unimplemented {
                 word,
                 pc: 0x4000_0000
@@ -1709,7 +1721,7 @@ pub mod tests {
                     cpu.x[1] = counter_pa;
                     cpu.x[6] = pair_pa;
                     while cpu.pc != end_pc {
-                        cpu.step(&b).unwrap();
+                        cpu.step_t0(&b).unwrap();
                     }
                 })
             })
@@ -1841,7 +1853,7 @@ pub mod tests {
         ram.write_bytes(0x4000_0004, &0xd503_205fu32.to_le_bytes()) // wfe
             .unwrap();
         cpu.set_mode(0, false);
-        cpu.step(&board).unwrap();
+        cpu.step_t0(&board).unwrap();
         assert_eq!(cpu.el, 1);
         assert_eq!(cpu.pc, 0x4000_2400);
         assert_eq!(cpu.sys.elr, 0x4000_0000);
@@ -1851,7 +1863,7 @@ pub mod tests {
 
         cpu.pc = 0x4000_0004;
         cpu.set_mode(0, false);
-        cpu.step(&board).unwrap();
+        cpu.step_t0(&board).unwrap();
         assert_eq!(cpu.el, 1);
         assert_eq!(cpu.sys.elr, 0x4000_0004);
         assert_eq!(cpu.sys.esr >> 26, 0x01);

@@ -80,6 +80,11 @@ every answer must match. One debugs `tests/gdb.S`. The other sets watchpoints
 in `tests/watch.S`, which accesses memory with every kind of instruction. With
 `--gdb`, a real GDB debugs that guest as `tests/gdb_session.py` says.
 
+To test the guest kernel's debug interface, run
+`ssh HOST python3 - < tests/guest_debug.py` against an AArch64 Linux guest.
+The test uses `ptrace` to step a child, stop at its next instruction, then
+watch and resume a store. It needs Python 3 and permission to trace a child.
+
 `tools/difftest` is the instruction oracle. It draws random encodings from
 each A64 instruction class and runs every one alone, from random register
 and memory contents, on QEMU and on a64box. The bare-metal runner in

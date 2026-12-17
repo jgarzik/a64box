@@ -741,7 +741,9 @@ impl Cpu {
                     return Err(Fault::WfiTrap { wfe: false });
                 }
                 self.pc = next;
-                self.wait(board);
+                if !self.stepping() {
+                    self.wait(board);
+                }
                 return Ok(());
             }
             Insn::Clrex => self.exclusive = None,

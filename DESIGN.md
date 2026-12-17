@@ -111,10 +111,7 @@ Cryptographic Extensions `AES`/`PMULL`/`SHA1`/`SHA256`).
   machine with the instruction and PC. Nothing executes as a no-op. Only
   EL1 can hit such a gap: everything EL0 can reach in this profile is
   modelled, so an unknown system register access from EL0 is undefined, and
-  no instruction a guest process executes can stop the machine. Self-hosted
-  debug is the one indirect route left: single-stepping or setting a
-  hardware breakpoint, as `gdb` does through `ptrace`, makes the kernel
-  enable debug features a64box does not model yet, and that stops it.
+  no instruction a guest process executes can stop the machine.
 - **System registers.** Registers are keyed by their packed encoding. EL0
   access rules and the EL1 trap controls apply before any side effect, and
   registers of absent extensions are undefined, matching the ID registers.
@@ -499,6 +496,18 @@ poll/barrier boundaries, sleeping `WFI` vCPUs re-sync on wake, and senders
 drain incoming shootdowns while waiting so concurrent shootdowns never deadlock.
 
 ## Debugging
+
+Guest kernels control software stepping, six breakpoint comparators and
+four watchpoint comparators through the EL1 debug registers. These events
+enter guest exception vectors independently of the host GDB server. While
+`MDSCR_EL1.SS` or `MDE` is set, the vCPU runs in the interpreter. This keeps
+instruction boundaries precise without embedding per-vCPU breakpoints in
+shared translations. A change to monitor enable or an active watch register
+flushes the local TLB. Watched data pages stay uncached even while debug
+exceptions are masked, so a change of privilege or context cannot bypass
+a watchpoint.
+
+### Host GDB server
 
 `-gdb` starts a server for GDB's remote protocol (`gdb.rs`). It never touches a
 vCPU from outside. A held vCPU leaves its run loop between two instructions and

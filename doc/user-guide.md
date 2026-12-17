@@ -203,6 +203,14 @@ unchanged. A guest `poweroff -f` also ends the process.
 
 ## Debugging a guest
 
+Inside Linux, use `gdb` or `perf` with guest software stepping, six hardware
+breakpoints and four watchpoints per vCPU. The vCPU runs in the interpreter
+while the kernel enables single stepping or monitor debug events. Address
+comparators can link to a context ID. Unlinked context and VMID breakpoints
+are unsupported.
+
+### Connecting from the host
+
 With `-s`, GDB attaches to the running machine. Add `-S` to debug from the
 first instruction:
 
