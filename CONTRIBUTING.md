@@ -179,6 +179,27 @@ looks like a timeout.
   `cmake` and `bindgen` crates.
 - Open pull requests against `main`.
 
+## Comparing release builds
+
+CI remaps the checkout, Cargo home and active Rust sysroot paths while
+preserving relative source filenames and line numbers. To compare two
+builds, extract the same source archive into two directories without spaces.
+Run these commands in each directory with the same Rust toolchain (including
+`rust-src` state), linker and locked dependencies.
+
+```bash
+flags="--remap-path-prefix=$PWD=/a64box"
+flags+=" --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+flags+=" --remap-path-prefix=$(rustc --print sysroot)=/rust"
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="$flags" \
+    cargo build --release --locked
+sha256sum target/release/a64box
+```
+
+The target-specific variable preserves the CPU flags in
+[`.cargo/config.toml`](.cargo/config.toml). Unset `RUSTFLAGS` and
+`CARGO_ENCODED_RUSTFLAGS` first if your environment sets either one.
+
 ## Releasing
 
 1. Bump `version` in `Cargo.toml`, refresh `Cargo.lock` (`cargo check --offline`),

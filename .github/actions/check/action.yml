@@ -3,6 +3,18 @@ description: Build and test the runtime against the reference emulator
 runs:
   using: composite
   steps:
+    - name: Normalize build paths
+      shell: bash
+      run: |
+        # Install rust-src so the leak check exercises remapped stdlib paths.
+        rustup component add rust-src
+        # Keep the target CPU flags in .cargo/config.toml.
+        cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+        sysroot="$(rustc --print sysroot)"
+        flags="--remap-path-prefix=$PWD=/a64box"
+        flags+=" --remap-path-prefix=$cargo_home=/cargo"
+        flags+=" --remap-path-prefix=$sysroot=/rust"
+        echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=$flags" >> "$GITHUB_ENV"
     - name: Check runtime sources
       shell: bash
       run: |
@@ -42,6 +54,23 @@ runs:
     - name: Run cargo build --release --locked
       shell: bash
       run: cargo build --release --locked
+    - name: Check for runner paths in the release binary
+      shell: bash
+      run: |
+        python3 - <<'PYTHON'
+        import os
+        from pathlib import Path
+        import subprocess
+
+        binary = Path("target/release/a64box").read_bytes()
+        cargo = os.environ.get("CARGO_HOME") or (Path.home() / ".cargo")
+        sysroot = subprocess.check_output(
+            ["rustc", "--print", "sysroot"], text=True
+        ).strip()
+        for root in (Path.cwd(), Path(cargo), Path(sysroot)):
+            if os.fsencode(root) + b"/" in binary:
+                raise SystemExit(f"release binary embeds {root}")
+        PYTHON
     - name: Run tools/check-host
       shell: bash
       run: tools/check-host
