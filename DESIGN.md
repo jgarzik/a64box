@@ -152,8 +152,8 @@ advertised only when complete.
 | Feature | Priority |
 |---|---|
 | A64 integer, FP and NEON; EL0/EL1; generic timer | Essential |
-| LSE, CRC32, AES, SHA | Standard |
-| 16 and 64 KiB granules; FP16; dot product | Product target |
+| 4, 16 and 64 KiB granules, LSE, CRC32, AES, SHA | Standard |
+| FP16; dot product | Product target |
 | Pointer authentication, SVE/SVE2, MTE | Later |
 | AArch32, EL2 nested virtualization | Not planned |
 
@@ -199,11 +199,11 @@ recycle order; writes to `SCTLR` or `TCR` clear everything.
 `TLBI` by address respects ASID scoping on `VAE1`/`VALE1` (scanning only
 the matching set or shared global table unless global entries exist in
 per-ASID tables) and scans all sets on `VAAE1`/`VAALE1`, ignoring the tag
-byte. Entries are 4 KiB pages even when the guest mapped a 2 MiB or 1 GiB
-block, and a guest invalidates a block with one instruction. Once pages
-from a block are cached, the TLB marks their 2 MiB or 1 GiB region in a
-small bitmap, and invalidation by address inside a marked region clears
-the whole region. Elsewhere it stays a single-slot operation.
+byte. The walker selects a 4, 16 or 64 KiB granule independently for each
+address half. The TLB and code caches keep 4 KiB slots so the JIT, code
+epochs and RAM tracking share one page size. A single invalidation covers
+the entire guest page or block. The TLB tracks block regions in bitmaps.
+A collision can widen a flush but cannot leave a stale translation.
 
 ### Hardware-assisted translation
 

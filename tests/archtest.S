@@ -84,6 +84,59 @@
     stlr \reg, [x15]
 .endm
 
+// With 32 VA bits both granules start at L2. Identity-map the code and
+// tables, then remap a page at 0x60000000 and read its last 4 KiB slice.
+.macro check_granule tg, page, block
+    ldr x4, =0x41800000
+    ldr x5, =0x41810000
+    ldr x0, =(0x40000000 | DESC_BLOCK)
+    str x0, [x4, #((0x40000000 >> \block) * 8)]
+    orr x0, x5, #DESC_TABLE
+    str x0, [x4, #((0x60000000 >> \block) * 8)]
+    ldr x0, =(0x42100000 | DESC_PAGE)
+    str x0, [x5]
+    ldr x0, =(0x42100000 + (1 << \page) - 8)
+    str x4, [x0]
+    ldr x0, =(0x42200000 + (1 << \page) - 8)
+    str x5, [x0]
+    dsb ishst
+
+    mov x0, #0xff
+    msr mair_el1, x0
+    ldr x0, =((2 << 32) | (1 << 23) | (\tg << 14) | 0x3520)
+    msr tcr_el1, x0
+    msr ttbr0_el1, x4
+    isb
+    tlbi vmalle1
+    dsb ish
+    isb
+    mrs x6, sctlr_el1
+    orr x0, x6, #1
+    msr sctlr_el1, x0
+    isb
+
+    ldr x1, =(0x60000000 + (1 << \page) - 8)
+    warm_load
+    mov x7, x13
+    str xzr, [x5]
+    dsb ishst
+    mov x0, #(0x60000000 >> 12)
+    tlbi vaae1, x0
+    dsb ish
+    isb
+    ldr x0, =(0x42200000 | DESC_PAGE)
+    str x0, [x5]
+    dsb ishst
+    isb
+    warm_load
+    msr sctlr_el1, x6
+    isb
+    cmp x7, x4
+    b.ne fail_tlbi
+    cmp x13, x5
+    b.ne fail_tlbi
+.endm
+
 .text
     b start
     .long 0
@@ -101,6 +154,8 @@ start:
     ldr x0, =STACK0
     mov sp, x0
 
+    check_granule 2, 14, 25
+    check_granule 1, 16, 29
     bl test_mmu_pan_tlbi
     bl test_el0_irq_timer
     bl test_crypto_vecs

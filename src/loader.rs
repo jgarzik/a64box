@@ -36,8 +36,8 @@ impl Layout {
         }
         let field = |i| u64::from_le_bytes(image[i..i + 8].try_into().unwrap());
         let (kernel, size, flags) = (field(8), field(16), field(24));
-        if kernel & 3 != 0 || size == 0 || !matches!(flags & 7, 0 | 2) {
-            return Err("expected a little-endian 4 KiB arm64 Image with image_size");
+        if kernel & 3 != 0 || size == 0 || flags & 1 != 0 {
+            return Err("expected a little-endian arm64 Image with image_size");
         }
         let overflow = "boot files exceed guest RAM";
         let initrd = kernel
@@ -292,8 +292,9 @@ mod tests {
             );
             assert!(Layout::new(&image, length, ALIGN + 1, 4 * ALIGN).is_err());
         }
-        // The initramfs is optional.
-        assert!(Layout::new(&header(0, 64, 0), 64, 0, 4 * ALIGN).is_ok());
+        for flags in [0, 2, 4, 6] {
+            assert!(Layout::new(&header(0, 64, flags), 64, 0, 4 * ALIGN).is_ok());
+        }
     }
 
     #[test]
@@ -301,8 +302,7 @@ mod tests {
         for image in [
             [0; 64],
             header(0, 64, 1),
-            header(0, 64, 4),
-            header(0, 64, 6),
+            header(0, 64, 7),
             header(1, 64, 0),
             header(0, 0, 0),
             header(4, u64::MAX, 0),

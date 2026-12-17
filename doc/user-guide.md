@@ -68,7 +68,7 @@ root resets, `kvm_fallback` counts exits requesting interpretation, and
 
 | Component | Provided |
 |---|---|
-| CPU | 1–64 cores (`cortex-a57` ARMv8.0 or `neoverse-n1` + LSE atomics, `FEAT_PAN`, AES/PMULL/SHA1/SHA256); FP, AdvSIMD, CRC32; EL0/EL1; 4 KiB pages |
+| CPU | 1–64 cores (`cortex-a57` ARMv8.0 or `neoverse-n1` + LSE atomics, `FEAT_PAN`, AES/PMULL/SHA1/SHA256); FP, AdvSIMD, CRC32; EL0/EL1; 4, 16 and 64 KiB pages |
 | Interrupts | GICv2, or GICv3 with system registers (no LPIs or ITS) |
 | Timers | ARM generic timers on host wall-clock time |
 | Console | PL011 at `ttyAMA0` |
@@ -158,7 +158,7 @@ Firmware gets a device tree but no ACPI tables, and excludes `-kernel`,
 
 ## Boot files
 
-The kernel must be a little-endian, 4 KiB-page arm64 `Image`. a64box unpacks
+The kernel must be a little-endian arm64 `Image`. a64box unpacks
 a gzip `vmlinuz` and a gzip EFI zboot image itself. Unpack other forms first, such as a
 zstd zboot image or the PE wrapper around Ubuntu's `vmlinuz`.
 
