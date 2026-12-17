@@ -21,6 +21,7 @@ a64box -kernel Image [-initrd initrd] [-append CMDLINE] | -bios FILE
        [-serial stdio|mon:stdio] [-monitor none] [-no-reboot]
        [-accel tcg[,thread=multi]|kvm | -enable-kvm]
        [-s | -gdb tcp:[HOST]:PORT] [-S] [-version] [-help]
+a64box -machine|-cpu|-accel|-netdev|-device help
 ```
 
 | Option | Meaning |
@@ -49,6 +50,12 @@ a64box -kernel Image [-initrd initrd] [-append CMDLINE] | -bios FILE
 
 Option names match `qemu-system-aarch64`. Any other option or value is an
 error; a64box never ignores an argument.
+
+Run `a64box -cpu help` to list CPU models. You can also pass `help` to
+`-machine` (`-M`), `-accel`, `-netdev` and `-device`. These queries list
+the choices built into a64box without opening guest files or checking
+host permissions. For example, `-accel help` lists `kvm` even when the
+current user cannot open `/dev/kvm`.
 
 ## KVM acceleration
 

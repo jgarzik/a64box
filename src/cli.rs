@@ -15,7 +15,8 @@ pub const USAGE: &str = "a64box -kernel Image [-initrd FILE] [-append CMDLINE] |
 | virtio-rng-pci|virtio-rng-device [,addr=SLOT]] \
 [-M|-machine virt[,gic-version=2|3|max][,accel=tcg|kvm][,dumpdtb=FILE]] [-accel tcg[,thread=multi]|kvm] [-enable-kvm] \
 [-s | -gdb tcp:[HOST]:PORT] [-S] [-cpu cortex-a57|neoverse-n1] [-smp 1..=64] [-nographic] [-nodefaults] [-display none] \
-[-serial stdio|mon:stdio] [-monitor none] [-no-reboot] [-version] [-help]";
+[-serial stdio|mon:stdio] [-monitor none] [-no-reboot] [-version] [-help]
+a64box -machine|-cpu|-accel|-netdev|-device help";
 const MAX_MIB: u64 = 64 << 10;
 const MAX_SMP: usize = 64;
 
@@ -393,8 +394,7 @@ pub enum Action {
         topology: Topology,
         boot: Option<Boot>,
     },
-    Help,
-    Version,
+    Print(&'static str),
 }
 
 /// Splits `key=value` items, as QEMU option lists write them.
@@ -551,21 +551,49 @@ struct Options {
     drives: Vec<Drive>,
     netdevs: Vec<NetdevSpec>,
     devices: Vec<Device>,
-    help: bool,
+    help: Option<&'static str>,
     version: bool,
 }
 
+/// List the choices compiled into this binary, even without a guest image.
+fn model_help(option: &str) -> Option<&'static str> {
+    Some(match option {
+        "M" | "machine" => "Supported machines:\nvirt                 ARM Virtual Machine",
+        "cpu" => "Available CPUs:\n  cortex-a57\n  neoverse-n1",
+        "accel" => "Accelerators supported in a64box:\ntcg\nkvm",
+        "netdev" => "Available netdev backend types:\ntap\nuser",
+        "device" => {
+            r#"VirtIO devices:
+name "virtio-blk-device", bus virtio-bus
+name "virtio-blk-pci", bus PCI, alias "virtio-blk"
+name "virtio-net-device", bus virtio-bus
+name "virtio-net-pci", bus PCI, alias "virtio-net"
+name "virtio-rng-device", bus virtio-bus
+name "virtio-rng-pci", bus PCI, alias "virtio-rng""#
+        }
+        _ => return None,
+    })
+}
+
 impl Options {
-    /// Applies one option. `value` fetches its argument.
+    /// Applies one option and consumes its argument if needed.
     fn apply(
         &mut self,
         option: &OsString,
-        mut value: impl FnMut() -> Result<OsString, String>,
+        args: &mut std::iter::Peekable<impl Iterator<Item = OsString>>,
     ) -> Result<(), String> {
-        let mut text = || value()?.into_string().map_err(|_| USAGE.to_owned());
         // QEMU accepts one dash or two.
         let name = option.to_str().and_then(|name| name.strip_prefix('-'));
         let name = name.map(|name| name.strip_prefix('-').unwrap_or(name));
+        if args.peek().is_some_and(|arg| arg == "help")
+            && let Some(help) = name.and_then(model_help)
+        {
+            args.next();
+            self.help = Some(help);
+            return Ok(());
+        }
+        let mut value = || args.next().ok_or_else(|| USAGE.to_owned());
+        let mut text = || value()?.into_string().map_err(|_| USAGE.to_owned());
         match name {
             Some("accel") => self.select_kvm(parse_accel(&text()?)?)?,
             Some("enable-kvm") => self.select_kvm(true)?,
@@ -607,7 +635,7 @@ impl Options {
             Some("nographic" | "nodefaults") => (),
             Some("display" | "monitor") => only(option, &text()?, &["none"])?,
             Some("serial") => only(option, &text()?, &["stdio", "mon:stdio"])?,
-            Some("help" | "h") => self.help = true,
+            Some("help" | "h") => self.help = Some(USAGE),
             Some("version") => self.version = true,
             _ => return Err(format!("unsupported argument {option:?}\n{USAGE}")),
         }
@@ -791,16 +819,16 @@ fn only(option: &OsString, value: &str, supported: &[&str]) -> Result<(), String
 
 /// Parses the command line.
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
     let mut options = Options::default();
     while let Some(option) = args.next() {
-        options.apply(&option, || args.next().ok_or_else(|| USAGE.to_owned()))?;
+        options.apply(&option, &mut args)?;
     }
-    if options.help {
-        return Ok(Action::Help);
+    if let Some(help) = options.help {
+        return Ok(Action::Print(help));
     }
     if options.version {
-        return Ok(Action::Version);
+        return Ok(Action::Print(VERSION));
     }
     options.finish()
 }
@@ -911,12 +939,20 @@ mod tests {
         assert_eq!((gic("8"), gic("9")), (gic::Version::V2, gic::Version::V3));
         let v3 = run_config(&["-M", "virt,gic-version=3", "-kernel", "Image"]);
         assert_eq!((v3.gic, v3.smp), (gic::Version::V3, 1));
-        assert_eq!(args(&["--help"]), Ok(Action::Help));
-        assert_eq!(args(&["-help"]), Ok(Action::Help));
-        assert_eq!(args(&["-h"]), Ok(Action::Help));
+        assert_eq!(
+            run_config(&["-kernel", "Image", "-append", "help"]).boot,
+            Boot::Kernel {
+                kernel: "Image".into(),
+                initrd: None,
+                cmdline: "help".into()
+            }
+        );
+        assert_eq!(args(&["--help"]), Ok(Action::Print(USAGE)));
+        assert_eq!(args(&["-help"]), Ok(Action::Print(USAGE)));
+        assert_eq!(args(&["-h"]), Ok(Action::Print(USAGE)));
         assert_eq!(run_config(&["--kernel", "Image", "--smp", "2"]).smp, 2);
-        assert_eq!(args(&["--version"]), Ok(Action::Version));
-        assert_eq!(args(&["-version"]), Ok(Action::Version));
+        assert_eq!(args(&["--version"]), Ok(Action::Print(VERSION)));
+        assert_eq!(args(&["-version"]), Ok(Action::Print(VERSION)));
     }
 
     #[test]

@@ -248,12 +248,8 @@ fn main() -> ExitCode {
             topology,
             boot,
         }) => loader::dump_dtb(&path, ram, &topology, boot.as_ref()),
-        Ok(Action::Help) => {
-            println!("{}", cli::USAGE);
-            Ok(())
-        }
-        Ok(Action::Version) => {
-            println!("{}", cli::VERSION);
+        Ok(Action::Print(text)) => {
+            println!("{text}");
             Ok(())
         }
         Err(message) => Err(message.into()),

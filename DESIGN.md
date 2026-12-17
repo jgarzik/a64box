@@ -594,7 +594,9 @@ address range, with no dynamic dispatch on the access path.
 The target is a versioned QEMU `virt` baseline: VirtIO block and
 network over MMIO and PCI, raw and QCOW2 images, UEFI firmware, user-mode
 networking and TAP. Supported QEMU command lines work after substituting
-the executable; unsupported options fail with a clear error. Device
+the executable. Unsupported options fail with a clear error. Model queries
+such as `-device help` validate option syntax and return before guest setup
+so they need no images or access to host devices. Device
 infrastructure comes from the [rust-vmm](https://github.com/rust-vmm)
 crates where they fit an emulated ARM machine.
 
