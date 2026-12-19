@@ -141,7 +141,12 @@ server's syscall and I/O mix. The boot-phase guest aborted on a multipath
 configuration error before reaching a shell. Everything here is one Intel host.
 perf attributes JIT code to the code arena without symbol names, so this splits
 native from emulator work, which is what these theories need, but it cannot say
-which guest instructions are hot.
+which guest instructions are hot. It also cannot bound the inline translation
+cost: the software-TLB hit path, block dispatch and register spills are emitted
+inside JIT-generated code and counted there as guest work, so "the whole
+emulator, MMU included, costs 1.28%" measures out-of-line emulator code only.
+The fastmem and SFI deferrals that leaned on this figure are provisional
+pending the attribution work in [roadmap.md](roadmap.md).
 
 ## E6. One supervisor crossing costs about 3.3 microseconds
 
@@ -197,17 +202,18 @@ influences anything. None is merged on assertion.
 
 | # | Theory | Smallest decisive experiment | Status |
 |---|--------|------------------------------|--------|
-| T1 | A protection-key domain switch is cheap enough to sit on a hot path | Measure `WRPKRU` round-trip cost; measure how often a64box would need a switch | **deferred** — E5 shows the path it protects is ~1% of host time |
-| T2 | A costly fault wins if it removes instructions from many later accesses | Measure host SIGSEGV delivery and recovery cost against a64box's real TLB-miss and MMIO rate | **deferred** — E4 gives the rate, E5 shows no headroom |
+| T1 | A protection-key domain switch is cheap enough to sit on a hot path | Measure `WRPKRU` round-trip cost; measure how often a64box would need a switch | **deferred (provisional)** — E5 bounds out-of-line emulator time only; the inline path is unmeasured |
+| T2 | A costly fault wins if it removes instructions from many later accesses | Measure host SIGSEGV delivery and recovery cost against a64box's real TLB-miss and MMIO rate | **deferred (provisional)** — E4 gives the rate; E5's no-headroom reading covers out-of-line code only |
 | T3 | Running translated code inside a small KVM guest beats exiting to the supervisor | Measure `KVM_RUN` entry and exit cost against T1 and T2 dispatch | performance motivation gone per E5; only isolation value remains |
 | T4 | userfaultfd can back lazy guest RAM and dirty tracking | Blocked by E2 on this host | unavailable |
 | T5 | Sandbox-relative addressing costs only a few extra instructions in T1 | Count emitted instructions for the current memory path against an SFI variant | **deferred** — same reasoning as T1 and T2 |
 | T6 | A separate executor process is affordable if IPC crossings stay rare | Measure IPC crossing cost against the current exit frequency | **survivor** — E6 prices a crossing at 3.3 us; crossing count still unmeasured |
 
 E4 settled the demand side: faults and exits are rare in frequency. E5 settled
-the supply side: under sustained load the emulator is 1.28% of host time and the
-translation path does not register. Together they rule out the mechanisms that
-would add cost to protect that path, and they leave one worth testing.
+the supply side for out-of-line code: under sustained load the emulator's own
+code is 1.28% of host time, while the inline translation path remains
+unmeasured. Together they defer the mechanisms that would add cost to the
+out-of-line path, and they leave one worth testing.
 
 ## Next smallest experiment
 
