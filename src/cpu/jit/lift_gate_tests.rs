@@ -481,10 +481,12 @@ fn unconditional_candidates() -> Vec<(Insn, &'static str)> {
                     for rn in REGS {
                         for rm in REGS {
                             // Decoder contract (decode.rs, register group):
-                            // `amount` is a 3-bit field constrained to <= 4;
+                            // the guard tests the low 3 bits of the amount
+                            // field (`<= 4`) and the Insn stores those same
+                            // 3 bits, so the reachable set is exactly 0..=4;
                             // `option` is an unvalidated 3-bit field.
                             for option in 0..=7u8 {
-                                for amount in [0u8, 3, 4] {
+                                for amount in [0u8, 1, 2, 3, 4] {
                                     v.push((
                                         Insn::AddSubExtend {
                                             wide,
