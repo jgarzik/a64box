@@ -149,10 +149,12 @@ which guest instructions are hot.
 enough that rare exits dominate.
 
 **Measurement.** Ping-pong two processes over shared memory plus two eventfds,
-which is the wakeup path the source document proposes: the executor signals the
-supervisor, the supervisor services the request and signals back. The payload
-lives in shared memory, so only the two wakeup syscalls are timed. 20,000 round
-trips after a 2,000-iteration warm-up, dropping the first 500:
+which is the wakeup path the source document proposes: one process writes a
+request into shared memory, signals an eventfd, and the other services the
+request and signals back. The mechanism is symmetric; `tools/bench-ipc` times
+supervisor-initiated crossings. The payload lives in shared memory, so only
+the two wakeup syscalls are timed. 20,000 round trips after a 2,000-iteration
+warm-up, dropping the first 500:
 
 | Statistic | Round trip |
 |---|---:|
