@@ -79,20 +79,40 @@ def main():
         # Executor child: never return through the parent's finally blocks.
         try:
             executor(shmem, to_exec, to_sup)
-        except BaseException:
+        except BaseException as exc:
+            # A silent exit is indistinguishable from a hang at the
+            # supervisor's eventfd_read, so say why the executor died.
+            print(f"executor failed: {exc!r}", file=sys.stderr, flush=True)
             os._exit(1)
         os._exit(0)
 
     # Supervisor parent. The alarm turns a dead executor into an error
-    # instead of a hang on eventfd_read.
-    signal.alarm(30)
+    # instead of a hang on eventfd_read. The budget scales with the request
+    # count so a large --iters run is not killed mid-measurement; the 30s
+    # base carries roughly 30x headroom over a clean default run.
+    budget = 30 + (args.iters + args.warmup) // 1000
+
+    def on_alarm(_signum, _frame):
+        # SystemExit propagates through the finally block below, so cleanup
+        # still runs before the diagnostic reaches stderr.
+        raise SystemExit(
+            f"timeout: no completion within {budget}s - executor dead or host overloaded"
+        )
+
+    signal.signal(signal.SIGALRM, on_alarm)
+    signal.alarm(budget)
     try:
         measured = supervisor(shmem, to_exec, to_sup, args.iters, args.warmup, args.discard)
     finally:
         signal.alarm(0)
         struct.pack_into(FMT, shmem, OFFSET, POISON)
         os.eventfd_write(to_exec, 1)
-        os.waitpid(pid, 0)
+        _, status = os.waitpid(pid, 0)
+        if os.WIFEXITED(status) and os.WEXITSTATUS(status) != 0:
+            print(
+                f"warning: executor exited with status {os.WEXITSTATUS(status)}",
+                file=sys.stderr,
+            )
 
     measured.sort()
     n = len(measured)
