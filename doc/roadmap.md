@@ -11,10 +11,10 @@ review (2026-12), distilled here rather than copied.
 
 ## 1. Multiqueue VirtIO and ring optimizations
 
-The most concrete performance gap in the source: one block queue per disk
-(`VirtioMmio<1>`), one RX/TX pair per NIC (`VirtioMmio<2>`), and a 32-bit
-`causes` word whose config-change bit is 31, leaving at most 31 queue-cause
-slots. Asynchronous workers and io_uring already exist; parallel I/O
+The most concrete performance gap in the source: one block queue per disk and
+one RX/TX pair per NIC. The transport carries a runtime queue count and one
+interrupt cause per queue, but no device exposes more than a single block
+queue. Asynchronous workers and io_uring already exist; parallel I/O
 processing does not.
 
 - **Generalized queue infrastructure.** Bounded, configurable queue count

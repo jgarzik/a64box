@@ -173,23 +173,30 @@ impl Virtqueue {
     }
 }
 
+/// Most virtqueues a device can raise an interrupt cause for. The cause
+/// bitmap reserves its top bit for a configuration change.
+pub const MAX_QUEUE_COUNT: usize = Interrupts::CONFIG_CAUSE as usize;
+
 /// Why a device wants the driver's attention.
 ///
 /// The status bits drive a level-sensitive line. The causes let a transport
-/// with message-signalled interrupts choose a vector for each queue.
+/// with message-signalled interrupts choose a vector for each queue. The
+/// causes stay a fixed-width bitmap so a transport can copy one on every
+/// register access without allocating.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Interrupts {
     status: u32,
-    causes: u32,
+    causes: u128,
 }
 
 impl Interrupts {
     const QUEUE_STATUS: u32 = 1 << 0;
     const CONFIG_STATUS: u32 = 1 << 1;
     /// The cause bit of a configuration change. Lower bits name queues.
-    pub const CONFIG_CAUSE: u32 = 31;
+    pub const CONFIG_CAUSE: u32 = 127;
 
     pub fn raise_queue(&mut self, queue: usize) {
+        debug_assert!(queue < MAX_QUEUE_COUNT, "queue {queue} has no cause bit");
         self.status |= Self::QUEUE_STATUS;
         self.causes |= 1 << queue;
     }
@@ -206,7 +213,7 @@ impl Interrupts {
 
     /// Takes the causes to send as messages. The status bits stay set, so a
     /// driver that polls them still sees them.
-    pub fn take_causes(&mut self) -> u32 {
+    pub fn take_causes(&mut self) -> u128 {
         std::mem::take(&mut self.causes)
     }
 
@@ -227,8 +234,8 @@ impl Interrupts {
 /// Delivers a device's interrupts. Called with the device lock held.
 pub type InterruptSink = Arc<dyn Fn(&mut Interrupts) + Send + Sync>;
 
-/// Shared VirtIO-MMIO v2 register file with `N` split virtqueues.
-pub struct VirtioMmio<const N: usize> {
+/// Shared VirtIO-MMIO v2 register file with a runtime queue count.
+pub struct VirtioMmio {
     pub device_id: u32,
     queue_max: u32,
     pub status: u32,
@@ -236,13 +243,19 @@ pub struct VirtioMmio<const N: usize> {
     pub driver_features: u64,
     pub interrupts: Interrupts,
     queue_select: u32,
-    pub queues: [Virtqueue; N],
+    pub queues: Box<[Virtqueue]>,
     /// Monotonically incremented on reset so async workers discard stale completions.
     pub generation: u64,
 }
 
-impl<const N: usize> VirtioMmio<N> {
-    pub fn new(device_id: u32, queue_max: u32) -> Self {
+impl VirtioMmio {
+    /// A register file exposing `queues` virtqueues, each up to `queue_max`
+    /// descriptors. `queues` must not exceed [`MAX_QUEUE_COUNT`].
+    pub fn new(device_id: u32, queue_max: u32, queues: usize) -> Self {
+        assert!(
+            queues > 0 && queues <= MAX_QUEUE_COUNT,
+            "queue count {queues}"
+        );
         Self {
             device_id,
             queue_max,
@@ -251,9 +264,15 @@ impl<const N: usize> VirtioMmio<N> {
             driver_features: 0,
             interrupts: Interrupts::default(),
             queue_select: 0,
-            queues: [Virtqueue::default(); N],
+            queues: (0..queues).map(|_| Virtqueue::default()).collect(),
             generation: 0,
         }
+    }
+
+    /// Number of virtqueues this device exposes.
+    #[inline]
+    pub fn queue_count(&self) -> usize {
+        self.queues.len()
     }
 
     #[inline]
@@ -309,7 +328,9 @@ impl<const N: usize> VirtioMmio<N> {
         self.driver_features = 0;
         self.interrupts = Interrupts::default();
         self.queue_select = 0;
-        self.queues = [Virtqueue::default(); N];
+        for queue in &mut self.queues {
+            *queue = Virtqueue::default();
+        }
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -402,7 +423,9 @@ impl<const N: usize> VirtioMmio<N> {
                     }
                 }
             }
-            register::QUEUE_NOTIFY if (value as usize) < N => return Some(value as usize),
+            register::QUEUE_NOTIFY if (value as usize) < self.queues.len() => {
+                return Some(value as usize);
+            }
             register::INTERRUPT_ACK => self.interrupts.acknowledge(value),
             register::STATUS if value == 0 => self.reset(),
             register::STATUS => {
@@ -571,5 +594,85 @@ impl Drop for DeviceWorker {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Interrupts, QUEUE_MAX, VirtioMmio, register};
+
+    #[test]
+    fn causes_reach_past_thirty_one_queues() {
+        let mut interrupts = Interrupts::default();
+        let queues = [0u32, 31, 40, 100, 126];
+        for &queue in &queues {
+            interrupts.raise_queue(queue as usize);
+        }
+        interrupts.raise_config();
+        assert!(interrupts.line());
+
+        let causes = interrupts.take_causes();
+        for &queue in &queues {
+            assert_eq!((causes >> queue) & 1, 1, "queue {queue} lost its cause");
+        }
+        assert_eq!((causes >> Interrupts::CONFIG_CAUSE) & 1, 1);
+        assert_eq!(causes.count_ones(), (queues.len() + 1) as u32);
+        // The status bits stay set, so a driver that polls them still sees it.
+        assert!(interrupts.line());
+
+        interrupts.acknowledge(Interrupts::QUEUE_STATUS | Interrupts::CONFIG_STATUS);
+        assert!(!interrupts.line());
+        assert_eq!(interrupts.take_causes(), 0);
+    }
+
+    #[test]
+    fn a_runtime_queue_count_bounds_notify_and_size() {
+        let mut mmio = VirtioMmio::new(2, QUEUE_MAX, 4);
+        assert_eq!(mmio.queue_count(), 4);
+
+        // Every present queue reports the maximum size; the next one does not.
+        for index in 0..4 {
+            mmio.write(register::QUEUE_SELECT, index as u64, 0);
+            assert_eq!(mmio.read_back(register::QUEUE_SIZE_MAX, 0), QUEUE_MAX);
+        }
+        mmio.write(register::QUEUE_SELECT, 4, 0);
+        assert_eq!(mmio.read_back(register::QUEUE_SIZE_MAX, 0), 0);
+
+        // A notify names a queue that exists and nothing beyond it.
+        for index in 0..4 {
+            assert_eq!(
+                mmio.write(register::QUEUE_NOTIFY, index as u64, 0),
+                Some(index)
+            );
+        }
+        assert_eq!(mmio.write(register::QUEUE_NOTIFY, 4, 0), None);
+    }
+
+    #[test]
+    fn reset_clears_every_queue() {
+        let mut mmio = VirtioMmio::new(2, QUEUE_MAX, 3);
+        for index in 0..3 {
+            mmio.write(register::QUEUE_SELECT, index as u64, 0);
+            mmio.write(register::QUEUE_SIZE, 8, 0);
+            mmio.write(register::QUEUE_READY, 1, 0);
+            assert_eq!(mmio.read_back(register::QUEUE_READY, 0), 1);
+        }
+        let generation = mmio.generation;
+
+        mmio.write(register::STATUS, 0, 0);
+
+        assert_eq!(mmio.generation, generation.wrapping_add(1));
+        assert_eq!(mmio.queue_count(), 3);
+        for index in 0..3 {
+            mmio.write(register::QUEUE_SELECT, index as u64, 0);
+            assert_eq!(mmio.read_back(register::QUEUE_READY, 0), 0);
+            assert_eq!(mmio.queues[index].size, 0);
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_queue_count_past_the_cause_bitmap_is_rejected() {
+        VirtioMmio::new(2, QUEUE_MAX, super::MAX_QUEUE_COUNT + 1);
     }
 }

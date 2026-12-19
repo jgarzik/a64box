@@ -191,7 +191,7 @@ impl InflightTracker {
 }
 
 pub struct VirtioBlock {
-    pub(super) mmio: VirtioMmio<1>,
+    pub(super) mmio: VirtioMmio,
     sectors: u64,
     read_only: bool,
     /// Backend is owned here in synchronous mode, or moved to the async worker thread.
@@ -211,7 +211,7 @@ impl VirtioBlock {
     pub fn from_backend(backend: Box<dyn BlockBackend>, read_only: bool) -> Self {
         let sectors = backend.sectors();
         Self {
-            mmio: VirtioMmio::new(DEVICE_BLOCK, QUEUE_MAX),
+            mmio: VirtioMmio::new(DEVICE_BLOCK, QUEUE_MAX, 1),
             sectors,
             read_only,
             backend: Some(backend),
