@@ -149,10 +149,12 @@ which guest instructions are hot.
 enough that rare exits dominate.
 
 **Measurement.** Ping-pong two processes over shared memory plus two eventfds,
-which is the wakeup path the source document proposes: the executor signals the
-supervisor, the supervisor services the request and signals back. The payload
-lives in shared memory, so only the two wakeup syscalls are timed. 20,000 round
-trips after a 2,000-iteration warm-up, dropping the first 500:
+which is the wakeup path the source document proposes: one process writes a
+request into shared memory, signals an eventfd, and the other services the
+request and signals back. The mechanism is symmetric; `tools/bench-ipc` times
+supervisor-initiated crossings. The payload lives in shared memory, so only
+the two wakeup syscalls are timed. 20,000 round trips after a 2,000-iteration
+warm-up, dropping the first 500:
 
 | Statistic | Round trip |
 |---|---:|
@@ -179,6 +181,14 @@ and JIT fallbacks but not MMIO exits, and MMIO is what would actually cross.
 **Caveats.** Timed from Python, so the figure includes interpreter overhead per
 syscall and is an upper bound on the true cost. Two processes on one host, not
 the shared-memory ring buffer a real implementation would use. One Intel host.
+
+**Reproducibility.** The harness is committed as `tools/bench-ipc` and runs
+the documented protocol: 2,000 warm-up crossings, then 20,000 timed ones,
+dropping the first 500. A re-run on this host (python 3.12.3, kernel
+6.8.0-155-generic, under `nice`) gave p50 3.48 us, p90 3.59, p99 3.79, min
+2.83, max 566.65: the same mechanism, run-to-run variation of a few hundred
+nanoseconds against the run above, and the usual preemption outlier at the
+max.
 
 ## Theory queue
 

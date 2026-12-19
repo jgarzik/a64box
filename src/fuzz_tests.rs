@@ -5,7 +5,8 @@
 //! 3. QCOW2 v2/v3 parser, L1/L2/refcount walker, and compressed cluster decoder
 //! 4. `UserNet` Ethernet/ARP/IPv4/ICMP/DHCP/DNS/UDP/TCP parser
 //! 5. Platform MMIO (`GICv2`, `GICv3`, `PL011`, `PL031`, flash, `Board` bus)
-//! 6. Linux Image loader, FDT builder, and CLI argument parser
+//! 6. PCI configuration space (ECAM BARs, virtio PCI messages)
+//! 7. Linux Image loader, FDT builder, and CLI argument parser
 //!
 //! Runs deterministically in CI under `cargo test` (with overflow checks in
 //! debug mode and optimized in release). Set `A64BOX_FUZZ_SEED` and

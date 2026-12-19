@@ -627,6 +627,30 @@ files (requiring explicit `EXT_BACKING_FORMAT` header extensions), and
 `O_NOFOLLOW`/`O_NONBLOCK` file opening. No formal external security audit has
 taken place yet.
 
+The map below enumerates every boundary named above, plus the surfaces the
+fuzz campaign covers. For each: the untrusted input that arrives, what
+validates it, and how failure surfaces. Failure is always an error, a
+guest-visible exception, or a machine stop — never a silent no-op.
+
+| Boundary | Untrusted input | Validation | Failure mode |
+|---|---|---|---|
+| Guest instructions | Every word fetched from guest memory | The decoder maps unallocated and reserved encodings to `Undefined`. The JIT lift gates (`jit::is_lifted`, `t1::is_lifted`) are pinned to lifter coverage by `src/cpu/jit/lift_gate_tests.rs` over single-insn compilation regions: a false gate makes both tiers refuse, and a true gate makes the T2 lifter compile without panicking and - in debug builds, where the Cranelift IR verifier is on - emit verified IR. Multi-insn contexts (fusion pairs, flag carry-over, direct linking) are outside this pin | `Fault::Undefined`/`Fault::Unimplemented` reaches the guest; `Unimplemented` stops the machine with `unimplemented instruction … at …`. A refused region falls back to the T0 interpreter — a speed choice, not a correctness one |
+| Guest addresses | Every load, store and fetch VA | VAs resolve only to guest RAM or device dispatch; MMU walks are bounds-checked against the ranges the loader validated at boot | Out-of-range or permission-violating accesses reach the guest as `Fault::Abort`; they never resolve to host memory |
+| Generated code | JIT-emitted bytes | W^X dual-mapped code arena; entry targets validated before transfer | Invalid entries are unreachable. No single mapping is both writable and executable, but a writable alias of the code persists for the arena's lifetime (the emission path), so host write primitives that reach the alias can alter live code |
+| VirtIO-MMIO rings | Descriptor chains, avail/used indices, guest-supplied buffer addresses | Ring reads are bounds-checked (`peek_avail` returns `Result`); `QUEUE_MAX` = 256 descriptors per ring, `RNG_QUEUE_MAX` = 64; buffer addresses resolve only through guest RAM | A malformed ring yields `Err(())`; the device reports no request or a device error to the guest |
+| QCOW2 images | Headers, L1/L2 tables, backing file paths | `MAX_BACKING_DEPTH` = 16, `MAX_TABLE_BYTES` = 32 MiB, `O_NOFOLLOW`/`O_NONBLOCK` opens, directory confinement, explicit `EXT_BACKING_FORMAT` extensions | Image open is rejected with an error |
+| `io_uring` | SQEs and completions | Submission queue capped at `MAX_SQ_ENTRIES` = 256; ring and op failures are `Result`s | Surfaces as I/O errors, never a host panic |
+| `UserNet`/TAP | Host-injected packets; guest-originated sends | `MAX_TCP_CONNS` = 128; a global `MAX_TOTAL_TCP_BUF` = 32 MiB across connections plus per-connection caps, with saturating arithmetic; IPv4 fragments and spoofed UDP senders are rejected | Segments drop as Linux TCP drops them (out-of-window, early data); caps bound host heap growth |
+| Platform MMIO | Guest MMIO reads/writes (GIC, PL011, PL031, flash, ECAM) | Dispatch is bounded by device address ranges; GIC bank indices derive from the GIC's own pending-interrupt scan, so a bank always exists; pflash rejects invalid program widths before slicing the bus word | An unmapped bus access returns `None`, which the MMU turns into `Fault::Abort` |
+| Firmware, FDT, CLI | FDT blobs, kernel/initrd images, command lines | The loader validates every range; CLI parsing is strict | Startup is rejected before any guest code runs |
+
+Defense in depth: `src/fuzz_tests.rs` covers the seven untrusted surfaces —
+decoder, VirtIO rings, qcow2, `UserNet`, platform MMIO, PCI configuration,
+loader/FDT/CLI — and CI runs a time-boxed structured fuzzing campaign
+(`tools/fuzz`, the "Structured fuzzing campaign" job). `SECURITY.md` carries
+the operational guidance — unprivileged user, cgroup limits, no `-s`/`-gdb`
+for untrusted guests — and the supported-versions table.
+
 ## Prior art
 
 Published speedups predate current QEMU and show feasibility only.

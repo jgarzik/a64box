@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Price one supervisor<->executor IPC crossing for the isolation decision.
+
+This is the E6 harness from doc/experiments.md: ping-pong two processes over
+shared memory plus two eventfds, which is the wakeup path a process-isolated
+executor would use. The supervisor writes a request into shared memory and
+signals an eventfd; the executor wakes, services the request in place, and
+signals back. Only the two wakeup syscalls are timed - the payload never
+crosses a syscall boundary.
+
+Timed from Python, so figures include interpreter overhead per syscall and
+are an upper bound on the true mechanism cost. Two processes on one host;
+outlier maxima are scheduler preemption, not the mechanism.
+
+Usage: tools/bench-ipc [--iters N] [--warmup N] [--discard N]
+"""
+
+import argparse
+import mmap
+import os
+import signal
+import struct
+import sys
+import time
+
+# Request/response slot in shared memory, little-endian u64.
+OFFSET = 0
+FMT = "<Q"
+# Payload value that tells the executor to shut down. Counters never reach it.
+POISON = 0xDEAD_BEEF
+
+
+def executor(shmem, to_exec, to_sup):
+    """Service requests until the supervisor sends the poison pill."""
+    while True:
+        os.eventfd_read(to_exec)
+        (payload,) = struct.unpack_from(FMT, shmem, OFFSET)
+        if payload == POISON:
+            return
+        struct.pack_into(FMT, shmem, OFFSET, payload + 1)
+        os.eventfd_write(to_sup, 1)
+
+
+def supervisor(shmem, to_exec, to_sup, iters, warmup, discard):
+    """Run `warmup` untimed crossings, then time `iters` of them.
+
+    Every crossing verifies its response outside the timed span.
+    """
+    measured = []
+    for i in range(warmup + iters):
+        struct.pack_into(FMT, shmem, OFFSET, i)
+        timed = i >= warmup
+        if timed:
+            start = time.perf_counter_ns()
+        os.eventfd_write(to_exec, 1)
+        os.eventfd_read(to_sup)
+        if timed:
+            elapsed_us = (time.perf_counter_ns() - start) / 1000.0
+            measured.append(elapsed_us)
+        # Mechanism check, after the clock stops: the echoed payload must be
+        # request + 1, or the crossing is not measuring what E6 claims.
+        (response,) = struct.unpack_from(FMT, shmem, OFFSET)
+        if response != i + 1:
+            raise SystemExit(f"crossing {i}: response {response} != {i + 1}")
+    if discard:
+        measured = measured[discard:]
+    return measured
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--iters", type=int, default=20_000, help="timed crossings")
+    ap.add_argument("--warmup", type=int, default=2_000, help="untimed crossings first")
+    ap.add_argument("--discard", type=int, default=500, help="timed crossings to drop")
+    args = ap.parse_args()
+    if args.discard >= args.iters or args.warmup < 0 or args.iters < 1:
+        ap.error("require iters >= 1, warmup >= 0 and discard < iters")
+
+    shmem = mmap.mmap(-1, 4096)
+    to_exec = os.eventfd(0, 0)
+    to_sup = os.eventfd(0, 0)
+
+    pid = os.fork()
+    if pid == 0:
+        # Executor child: never return through the parent's finally blocks.
+        try:
+            executor(shmem, to_exec, to_sup)
+        except BaseException as exc:
+            # A silent exit is indistinguishable from a hang at the
+            # supervisor's eventfd_read, so say why the executor died.
+            print(f"executor failed: {exc!r}", file=sys.stderr, flush=True)
+            os._exit(1)
+        os._exit(0)
+
+    # Supervisor parent. The alarm turns a dead executor into an error
+    # instead of a hang on eventfd_read. The budget scales with the request
+    # count so a large --iters run is not killed mid-measurement; the 30s
+    # base carries roughly 30x headroom over a clean default run.
+    budget = 30 + (args.iters + args.warmup) // 1000
+
+    def on_alarm(_signum, _frame):
+        # SystemExit propagates through the finally block below, so cleanup
+        # still runs before the diagnostic reaches stderr.
+        raise SystemExit(
+            f"timeout: no completion within {budget}s - executor dead or host overloaded"
+        )
+
+    signal.signal(signal.SIGALRM, on_alarm)
+    signal.alarm(budget)
+    try:
+        measured = supervisor(shmem, to_exec, to_sup, args.iters, args.warmup, args.discard)
+    finally:
+        signal.alarm(0)
+        struct.pack_into(FMT, shmem, OFFSET, POISON)
+        os.eventfd_write(to_exec, 1)
+        # The executor can miss the poison pill - it may have read the
+        # payload before POISON landed and then overwrite it, treating the
+        # next wakeup as an ordinary request - or be stopped outright.
+        # Cleanup must never block on it: poll briefly, then SIGKILL.
+        deadline = time.monotonic() + 2.0
+        while True:
+            reaped, status = os.waitpid(pid, os.WNOHANG)
+            if reaped:
+                break
+            if time.monotonic() >= deadline:
+                os.kill(pid, signal.SIGKILL)
+                _, status = os.waitpid(pid, 0)
+                break
+            time.sleep(0.005)
+        if os.WIFEXITED(status) and os.WEXITSTATUS(status) != 0:
+            print(
+                f"warning: executor exited with status {os.WEXITSTATUS(status)}",
+                file=sys.stderr,
+            )
+
+    measured.sort()
+    n = len(measured)
+
+    def pct(fraction):
+        return measured[min(n - 1, int(n * fraction))]
+
+    print("supervisor<->executor crossing: shared memory + two eventfds")
+    print(
+        f"python {sys.version.split()[0]}, kernel {os.uname().release}, "
+        f"{n} samples ({args.iters} timed after {args.warmup} warm-up, "
+        f"first {args.discard} dropped)"
+    )
+    print(f"  p50  {pct(0.50):10.2f} us")
+    print(f"  p90  {pct(0.90):10.2f} us")
+    print(f"  p99  {pct(0.99):10.2f} us")
+    print(f"  min  {measured[0]:10.2f} us")
+    print(f"  max  {measured[-1]:10.2f} us  (scheduler preemption, not the mechanism)")
+
+
+if __name__ == "__main__":
+    main()

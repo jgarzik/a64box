@@ -13,7 +13,7 @@ use crate::cpu::fp;
 use crate::cpu::mmu::Access;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    ConstantData, InstBuilder, MemFlagsData, Type, Value,
+    ConstantData, Endianness, InstBuilder, MemFlagsData, Type, Value,
     types::{I8, I8X16, I16, I16X8, I32, I32X4, I64, I64X2},
 };
 
@@ -1147,12 +1147,24 @@ impl LiftEnv<'_> {
     }
 
     /// Bitcasts a 128-bit vector value to `ty` (no-op if already `ty`).
+    ///
+    /// The explicit little-endian byte order is required: the IR verifier
+    /// rejects a bitcast that changes lane count (e.g. `I8X16` <-> `I64X2`)
+    /// unless the specifier is present, and a bare bitcast here made every
+    /// scalar-FP region fail verification in debug builds - silently
+    /// falling back to T0 - while release builds compiled unverified IR.
+    /// `little` is the byte-preserving reinterpretation on this LE-only
+    /// host.
     #[inline]
     pub(super) fn vcast(&mut self, val: Value, ty: Type) -> Value {
         if self.b.func.dfg.value_type(val) == ty {
             val
         } else {
-            self.b.ins().bitcast(ty, MemFlagsData::new(), val)
+            self.b.ins().bitcast(
+                ty,
+                MemFlagsData::new().with_endianness(Endianness::Little),
+                val,
+            )
         }
     }
 
