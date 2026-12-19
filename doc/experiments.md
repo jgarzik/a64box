@@ -1,0 +1,111 @@
+# Experiment log
+
+Running record for the isolation and fastmem research. Each entry states the
+hypothesis, the measurement and the verdict, so a later session continues from
+data instead of rediscovering the terrain. Decisions that change the product go
+to [roadmap.md](roadmap.md); this file keeps the evidence.
+
+Measurement host: Intel Core Ultra 9 285K (GenuineIntel), kernel
+6.8.0-155-generic, Ubuntu. `/dev/kvm` is read/write for an ordinary user. PKU
+and OSPKE are present. Nothing here is measured on an AMD host.
+
+## Source under test
+
+`userspace-mmu-faults.md` ranks nine user-space fault mechanisms for a64box and
+proposes an architecture built on protection keys and hardware virtualization.
+It states it could not retrieve DESIGN.md or the implementation, and labels its
+cost ordering "qualitative estimates, not measured a64box benchmarks". Every
+claim in it is therefore treated as a hypothesis, not a finding.
+
+## E1. Protection keys are available here but not guaranteed
+
+**Hypothesis.** MPK is attractive for a64box, and PKU is not part of the
+x86-64-v3 baseline the project mandates.
+
+**Measurement.** `pku` and `ospke` both appear in `/proc/cpuinfo` flags on this
+host. Neither is in the baseline that `.cargo/config.toml` enables or that
+`host.rs` verifies, and `tools/check-host --report` now lists them separately.
+
+**Verdict.** Viable here, unguaranteed in general. Any protection-key work must
+detect at runtime and degrade, never assume. Consistent with the source
+document, which reaches the same conclusion independently.
+
+## E2. userfaultfd is restricted and the cited feature does not exist here
+
+**Hypothesis.** `userfaultfd` read-write protection mode makes it close to a
+conventional externally managed MMU.
+
+**Measurement.** The kernel is 6.8.0-155. The document places read-write
+protection notifications at "Linux 7.2", a release this host cannot have.
+`/proc/sys/vm/unprivileged_userfaultfd` is `0`, so an unprivileged process
+needs `CAP_SYS_PTRACE` to create a descriptor at all.
+
+**Verdict.** Unavailable on this host, and the version the document cites could
+not be confirmed. Recorded as unavailable rather than as a negative result:
+this says nothing about whether the mechanism would work elsewhere. The source
+document itself calls userfaultfd "complementary ... rather than a complete
+replacement", since it mediates pages rather than individual operations, so
+effort here is deprioritized.
+
+## E3. /proc/cpuinfo cannot establish the x86-64-v3 baseline
+
+**Hypothesis.** A host report can be derived from `/proc/cpuinfo`.
+
+**Measurement.** `lzcnt` does not appear in this host's flag list at all,
+although the kernel exposes it on leaf `0x8000_0001` ECX bit 5 and `host.rs`
+checks it in assembly from `.preinit_array` before any compiled Rust runs.
+
+**Verdict.** False. `tools/check-host --report` therefore does not re-derive
+the baseline from cpuinfo. It reports the gate as passed when `a64box
+--version` runs at all, which is the authoritative check, and lists only the
+optional features that differ between vendors.
+
+## E4. The software MMU's slow path is already rare
+
+**Hypothesis.** Fastmem and protection keys are worth building because
+a64box pays for translation often enough that removing it wins.
+
+**Measurement.** Boot the Ubuntu Server 26.04.1 arm64 kernel from the ISO's
+`vmlinuz` and `initrd` with `-m 2048 -smp 4 -cpu neoverse-n1` and
+`A64BOX_STATS`. Counters are cumulative, so the final line is the total. Over
+2,625,082,631 guest instructions in about 57 seconds of host wall time:
+
+| Counter | Value | Share |
+|---|---:|---:|
+| Guest instructions | 2,625,082,631 | |
+| TLB page walks (`misses`) | 1,699,638 | 0.065%, one per 1,544 instructions |
+| Interpreter steps (`t0`) | 8,786,424 | 0.33% |
+| JIT fallbacks (`jfb`) | 8,786 | 0.0003% |
+| JIT blocks compiled | 33,037 | 534 ms compile, 56 MiB code |
+| JIT block executions (`jex`) | 2,313,766 | 1,134 instructions each |
+| TLB page flushes | 205,568 | |
+
+**Verdict.** The premise is only half right. The *slow* path is already rare,
+so a mechanism whose payoff is avoiding page walks has little to avoid: at
+1,699,638 walks, even a fault costing thousands of cycles is amortized over
+1,134 instructions per JIT block. What fastmem would actually remove is the
+*hit* path, the per-access lookup that runs on the other 99.935% of the time.
+Frequency data cannot bound that. Only host-time attribution can, which is E5.
+
+**Caveat.** This guest aborted on a multipath configuration error, so the
+profile is kernel boot, not the sustained server load the project targets. Boot
+is translation-heavy early and I/O-heavy later; the mix differs from months of
+PostgreSQL. Treat these rates as one point, not the distribution.
+
+## Theory queue
+
+Each theory below gets a baseline, a measurement and a verdict before it
+influences anything. None is merged on assertion.
+
+| # | Theory | Smallest decisive experiment | Status |
+|---|--------|------------------------------|--------|
+| T1 | A protection-key domain switch is cheap enough to sit on a hot path | Measure `WRPKRU` round-trip cost; measure how often a64box would need a switch | blocked on E5 |
+| T2 | A costly fault wins if it removes instructions from many later accesses | Measure host SIGSEGV delivery and recovery cost against a64box's real TLB-miss and MMIO rate | frequency done in E4; time attribution pending |
+| T3 | Running translated code inside a small KVM guest beats exiting to the supervisor | Measure `KVM_RUN` entry and exit cost against T1 and T2 dispatch | not measured |
+| T4 | userfaultfd can back lazy guest RAM and dirty tracking | Blocked by E2 on this host | unavailable |
+| T5 | Sandbox-relative addressing costs only a few extra instructions in T1 | Count emitted instructions for the current memory path against an SFI variant | not measured |
+| T6 | A separate executor process is affordable if IPC crossings stay rare | Measure IPC crossing cost against the current exit frequency | exit frequency done in E4 |
+
+E4 settled the demand side: faults and exits are rare in frequency. E5 measures
+the supply side, where host time actually goes, which is what decides whether
+T1, T2 and T5 have any headroom at all.
