@@ -262,8 +262,6 @@ so another session can continue.
 - Firmware gets no ACPI tables, so guests that need them do not boot.
 - PCI has no bridges, hot plug or expansion ROMs, and only VirtIO devices.
 
-The [roadmap](roadmap.md) tracks each of these.
-
 ## Troubleshooting
 
 | Message | Cause |
