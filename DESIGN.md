@@ -42,7 +42,7 @@ layer what exists and what it is designed to become.
          +--------------+---------------+
                         |
   guest memory: software TLB [exists]
-                KVM shadow tables [optional], fastmem [planned]
+                KVM shadow tables [optional]
                         |
   board: GICv2/GICv3, timers, PL011, PL031, PSCI, VirtIO-MMIO, PCI Express
          (blk raw/qcow2 via io_uring, net user/tap, rng), firmware flash [exists]
@@ -250,7 +250,7 @@ invalidation generation match. TLBI and code-page write eviction advance
 that generation even if no software entry matched. The existing shootdown
 protocol waits for other vCPUs to leave their bounded execution slices.
 The next entry after invalidation rebuilds the root and reloads CR3.
-PCID retention, finer invalidation and userspace fastmem remain future work.
+PCID retention and finer invalidation remain future work.
 
 Invariants for every mode:
 

@@ -3,6 +3,9 @@
 
 Repeatedly runs `cargo test --release --locked -- fuzz_tests::` with escalating seeds
 and iteration scale for soak/overnight fuzzing without requiring libFuzzer/C.
+
+Each round is independently reproducible: the seed and scale are reported on
+failure together with the exact command that reruns it.
 """
 
 import argparse
@@ -11,29 +14,55 @@ import subprocess
 import sys
 import time
 
+CMD = ["cargo", "test", "--release", "--locked", "--", "fuzz_tests::"]
+
+
+def reproduce(seed: int, scale: int) -> str:
+    """The command that reruns exactly the round that failed."""
+    return (
+        f"A64BOX_FUZZ_SEED={seed} A64BOX_FUZZ_SCALE={scale} "
+        f"{' '.join(CMD)}"
+    )
+
+
+def run_round(seed: int, scale: int) -> int:
+    env = os.environ.copy()
+    env["A64BOX_FUZZ_SEED"] = str(seed)
+    env["A64BOX_FUZZ_SCALE"] = str(scale)
+    return subprocess.run(CMD, env=env).returncode
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=5, help="number of distinct seeds")
     parser.add_argument("--scale", type=int, default=10, help="iteration multiplier per round")
     parser.add_argument("--seed", type=int, default=1, help="starting seed")
+    parser.add_argument(
+        "--minutes",
+        type=float,
+        default=0,
+        help="stop after this many minutes; 0 runs all --rounds. "
+        "The deadline is checked between rounds, so the final round may overrun.",
+    )
     args = parser.parse_args()
 
     t0 = time.monotonic()
+    deadline = t0 + args.minutes * 60 if args.minutes else None
+
     for r in range(args.rounds):
+        # Always run at least one round so a zero budget still exercises the corpus.
+        if deadline is not None and r and time.monotonic() >= deadline:
+            print(f"stopping after {r} round(s), budget exhausted", file=sys.stderr)
+            return 0
         seed = args.seed + r
-        env = os.environ.copy()
-        env["A64BOX_FUZZ_SEED"] = str(seed)
-        env["A64BOX_FUZZ_SCALE"] = str(args.scale)
-        res = subprocess.run(
-            ["cargo", "test", "--release", "--locked", "--", "fuzz_tests::"],
-            env=env,
-        )
-        if res.returncode != 0:
+        if run_round(seed, args.scale) != 0:
             print(f"FUZZ FAILURE on seed={seed} scale={args.scale}", file=sys.stderr)
-            return res.returncode
-        print(f"fuzz round {r + 1}/{args.rounds} (seed={seed}, scale={args.scale}) ok "
-              f"({time.monotonic() - t0:.1f}s)")
+            print(f"reproduce with:\n  {reproduce(seed, args.scale)}", file=sys.stderr)
+            return 1
+        print(
+            f"fuzz round {r + 1}/{args.rounds} (seed={seed}, scale={args.scale}) ok "
+            f"({time.monotonic() - t0:.1f}s)"
+        )
     return 0
 
 
