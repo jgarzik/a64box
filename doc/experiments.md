@@ -92,6 +92,57 @@ profile is kernel boot, not the sustained server load the project targets. Boot
 is translation-heavy early and I/O-heavy later; the mix differs from months of
 PostgreSQL. Treat these rates as one point, not the distribution.
 
+## E5. Under sustained load the emulator is 1.28% of host time
+
+**Hypothesis.** The per-access translation path is expensive enough that
+removing it, or protecting it, changes the picture.
+
+**Measurement.** Build a symbolized release binary into a separate target
+directory (`CARGO_PROFILE_RELEASE_DEBUG=1`, `CARGO_PROFILE_RELEASE_STRIP=none`)
+so the repo's stripped binary is untouched, then `perf record -F 999 -g` two
+workloads. The release profile strips symbols, so the debug and strip
+overrides are both required before any symbol resolves.
+
+| Phase | JIT-generated code | a64box itself | kernel | libc |
+|---|---:|---:|---:|---:|
+| Kernel boot | 57.42% | 31.97% | 8.83% | 1.61% |
+| Sustained mixed load | 98.27% | 1.28% | 0.18% | 0.06% |
+
+The sustained workload is four BusyBox arithmetic loops plus two `dd` streams
+in the initramfs shell reached with `break=pre-multipath`, on 4 vCPUs.
+
+Within the boot phase the emulator's own time is spread across
+`JitCache::lookup_entry` (5.56%), `jit_ldxr` (4.05%), `Cpu::resolve` (2.21%),
+`atomic_load_exclusive` (1.53%) and `TlbTable::grow` (0.74%). Under sustained
+load the largest remaining emulator entries are `Cpu::run` (0.25%),
+`jit_stp_slow` (0.22%) and `JitCache::lookup_entry` (0.21%); `Cpu::resolve`
+falls below 0.05% and does not appear.
+
+**Verdict.** The translation path is not the bottleneck, and the two phases
+disagree sharply about where time goes. Boot is emulator-heavy because it
+translates and compiles. Steady state is almost entirely native: the guest runs
+at 98.27% and the whole emulator, MMU included, costs 1.28%.
+
+That inverts the source document's priorities. Fastmem (T2), protection-key
+domains (T1) and software fault isolation (T5) all attack the memory-access
+path. Under sustained load that path is already native and the emulator's share
+of it is about one percent, so adding domain switches, bounds checks or fault
+recovery to it costs more than it could save. All three are deferred.
+
+T6 moves the other way. A separate executor process is affordable precisely
+because the executor is 98% native and supervisor crossings are rare, so an
+IPC-per-exit model has little to amortize. T3 loses its performance motivation
+entirely; whatever value hardware virtualization retains here is isolation, not
+speed.
+
+**Caveats.** The workload is BusyBox loops and `dd` in an initramfs, not the
+PostgreSQL-under-mixed-load target; it is CPU and memory bound but lacks a real
+server's syscall and I/O mix. The boot-phase guest aborted on a multipath
+configuration error before reaching a shell. Everything here is one Intel host.
+perf attributes JIT code to the code arena without symbol names, so this splits
+native from emulator work, which is what these theories need, but it cannot say
+which guest instructions are hot.
+
 ## Theory queue
 
 Each theory below gets a baseline, a measurement and a verdict before it
@@ -99,13 +150,25 @@ influences anything. None is merged on assertion.
 
 | # | Theory | Smallest decisive experiment | Status |
 |---|--------|------------------------------|--------|
-| T1 | A protection-key domain switch is cheap enough to sit on a hot path | Measure `WRPKRU` round-trip cost; measure how often a64box would need a switch | blocked on E5 |
-| T2 | A costly fault wins if it removes instructions from many later accesses | Measure host SIGSEGV delivery and recovery cost against a64box's real TLB-miss and MMIO rate | frequency done in E4; time attribution pending |
-| T3 | Running translated code inside a small KVM guest beats exiting to the supervisor | Measure `KVM_RUN` entry and exit cost against T1 and T2 dispatch | not measured |
+| T1 | A protection-key domain switch is cheap enough to sit on a hot path | Measure `WRPKRU` round-trip cost; measure how often a64box would need a switch | **deferred** — E5 shows the path it protects is ~1% of host time |
+| T2 | A costly fault wins if it removes instructions from many later accesses | Measure host SIGSEGV delivery and recovery cost against a64box's real TLB-miss and MMIO rate | **deferred** — E4 gives the rate, E5 shows no headroom |
+| T3 | Running translated code inside a small KVM guest beats exiting to the supervisor | Measure `KVM_RUN` entry and exit cost against T1 and T2 dispatch | performance motivation gone per E5; only isolation value remains |
 | T4 | userfaultfd can back lazy guest RAM and dirty tracking | Blocked by E2 on this host | unavailable |
-| T5 | Sandbox-relative addressing costs only a few extra instructions in T1 | Count emitted instructions for the current memory path against an SFI variant | not measured |
-| T6 | A separate executor process is affordable if IPC crossings stay rare | Measure IPC crossing cost against the current exit frequency | exit frequency done in E4 |
+| T5 | Sandbox-relative addressing costs only a few extra instructions in T1 | Count emitted instructions for the current memory path against an SFI variant | **deferred** — same reasoning as T1 and T2 |
+| T6 | A separate executor process is affordable if IPC crossings stay rare | Measure IPC crossing cost against the current exit frequency | **survivor** — E5 makes it more, not less, attractive |
 
-E4 settled the demand side: faults and exits are rare in frequency. E5 measures
-the supply side, where host time actually goes, which is what decides whether
-T1, T2 and T5 have any headroom at all.
+E4 settled the demand side: faults and exits are rare in frequency. E5 settled
+the supply side: under sustained load the emulator is 1.28% of host time and the
+translation path does not register. Together they rule out the mechanisms that
+would add cost to protect that path, and they leave one worth testing.
+
+## Next smallest experiment
+
+T6 is the only theory the data promotes. The question it needs answered is
+whether a supervisor process and an executor process sharing guest RAM through
+a `memfd` can keep the executor at its current 98% native share. The smallest
+decisive test is a microbenchmark of one IPC crossing — a futex or eventfd
+round trip — measured against the exit frequency E4 already recorded, not a
+prototype executor. If a crossing costs microseconds and exits are rare, the
+architecture is affordable; if not, it is not, and the isolation goal needs a
+different mechanism.
