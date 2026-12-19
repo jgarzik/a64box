@@ -259,7 +259,8 @@ so another session can continue.
 
 ## Limitations
 
-- Firmware gets no ACPI tables, so guests that need them do not boot.
+- Firmware gets no ACPI tables, so guests that need them do not boot
+  (ACPI compatibility is planned: [roadmap §13](roadmap.md)).
 - PCI has no bridges, hot plug or expansion ROMs, and only VirtIO devices.
 
 ## Troubleshooting

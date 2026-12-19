@@ -8,9 +8,10 @@ QEMU's TCG with matched machine configurations.
 Both engines boot the same Ubuntu Server 26.04.1 kernel and initramfs with
 matching `-smp` (default 1, up to 8), `-cpu` (`cortex-a57` or
 `neoverse-n1`), 2048 MiB RAM, a GICv2, a serial console and the command
-line `console=ttyAMA0 break=pre-multipath quiet`. QEMU runs `virt-8.2`.
-a64box exposes fewer peripherals, so boot times compare the complete
-configurations, device discovery included.
+line `console=ttyAMA0 break=pre-multipath quiet`. QEMU runs `virt-8.2`;
+re-baselining against the current QEMU release is
+[roadmap §5](roadmap.md). a64box exposes fewer peripherals, so boot times
+compare the complete configurations, device discovery included.
 
 Compare against a pinned QEMU release built with its default TCG backend.
 
