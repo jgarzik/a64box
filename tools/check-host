@@ -13,6 +13,7 @@ Intel and AMD hosts and what a bug report needs.
 """
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
@@ -43,9 +44,12 @@ def version_on(emulator, cpu, a64box):
 
 
 def check(a64box):
-    """Verify the preinit gate accepts a modern CPU and refuses an old one."""
+    """Verify the gate accepts a modern CPU and refuses an old one.
+
+    Returns True when every case behaved as expected, matching report().
+    """
     emulator = find_emulator()
-    failed = False
+    all_passed = True
     for cpu in TOO_OLD + SUPPORTED:
         run = version_on(emulator, cpu, a64box)
         if cpu in SUPPORTED:
@@ -55,8 +59,8 @@ def check(a64box):
         print(f"{cpu}: {'ok' if passed else 'FAILED'}")
         if not passed:
             print(f"  exit {run.returncode}: {run.stderr.strip()}")
-            failed = True
-    return failed
+            all_passed = False
+    return all_passed
 
 
 def cpuinfo():
@@ -76,15 +80,25 @@ def cpuinfo():
 
 
 def kvm_state():
+    """What this user can do with /dev/kvm, not what its mode bits promise.
+
+    A guest may run outside the kvm group, in which case the mode bits report
+    access the process does not actually have.
+    """
     path = Path("/dev/kvm")
     if not path.exists():
         return "absent"
     access = []
-    if path.stat().st_mode & 0o400:
+    if os.access(path, os.R_OK):
         access.append("read")
-    if path.stat().st_mode & 0o200:
+    if os.access(path, os.W_OK):
         access.append("write")
     return "/".join(access) if access else "present, no access"
+
+
+def present(names, flags):
+    """The subset of `names` this host exposes, or none."""
+    return " ".join(name for name in names if name in flags) or "none"
 
 
 def report(a64box):
@@ -100,8 +114,8 @@ def report(a64box):
     print(f"vendor: {info.get('vendor_id', 'unknown')}")
     print(f"kernel: {Path('/proc/sys/kernel/osrelease').read_text().strip()}")
     print(f"x86-64-v3 gate: {'passed' if passed else 'FAILED'}")
-    print(f"crypto: {' '.join(f for f in CRYPTO if f in flags) or 'none'}")
-    print(f"protection keys: {' '.join(f for f in PROTECTION_KEYS if f in flags) or 'none'}")
+    print(f"crypto: {present(CRYPTO, flags)}")
+    print(f"protection keys: {present(PROTECTION_KEYS, flags)}")
     print(f"kvm: {kvm_state()}")
     return passed
 
