@@ -182,11 +182,13 @@ and JIT fallbacks but not MMIO exits, and MMIO is what would actually cross.
 syscall and is an upper bound on the true cost. Two processes on one host, not
 the shared-memory ring buffer a real implementation would use. One Intel host.
 
-**Reproducibility.** The harness is committed as `tools/bench-ipc`. A re-run on
-this host (python 3.12.3, kernel 6.8.0-155-generic, under `nice`) gave p50
-3.61 us, p90 4.63, p99 4.83, min 2.75, max 33.83: the same mechanism with
-run-to-run variation of a few hundred nanoseconds, and far fewer preemption
-outliers than the run above.
+**Reproducibility.** The harness is committed as `tools/bench-ipc` and runs
+the documented protocol: 2,000 warm-up crossings, then 20,000 timed ones,
+dropping the first 500. A re-run on this host (python 3.12.3, kernel
+6.8.0-155-generic, under `nice`) gave p50 3.48 us, p90 3.59, p99 3.79, min
+2.83, max 566.65: the same mechanism, run-to-run variation of a few hundred
+nanoseconds against the run above, and the usual preemption outlier at the
+max.
 
 ## Theory queue
 
