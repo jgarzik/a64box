@@ -12,3 +12,14 @@ jobs:
         run: |
           tools/package
           tools/check-packages
+
+  fuzz:
+    name: Structured fuzzing campaign
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      # Bounded by wall clock rather than round count: a round costs seconds to
+      # minutes depending on the runner, and a fixed round count would either
+      # under-use a fast one or time out a slow one.
+      - name: Fuzz every untrusted input surface
+        run: tools/fuzz --rounds 100 --scale 100 --minutes 10
