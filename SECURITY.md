@@ -21,6 +21,11 @@ Until a security review exists:
 - Apply cgroup memory and CPU limits; `a64box` sets none itself.
 - Keep `-s` and `-gdb` disabled in production (the GDB server has no authentication).
 - Do not boot untrusted kernels, firmware, or disk images on hosts that hold secrets.
+- TAP networking (`-netdev tap`) passes the guest's raw Ethernet frames to the
+  host interface without inspection or limits; a64box does not filter TAP
+  traffic. Isolate untrusted TAP guests with host-side bridge or firewall
+  rules, or use `user`-mode networking, which applies connection, buffer and
+  fragment limits in a64box.
 
 See [DESIGN.md](DESIGN.md#security) and [doc/admin-guide.md](doc/admin-guide.md#security)
 for the security architecture and operational guidance.
