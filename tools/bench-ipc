@@ -42,20 +42,26 @@ def executor(shmem, to_exec, to_sup):
 
 
 def supervisor(shmem, to_exec, to_sup, iters, warmup, discard):
-    """Time `iters` crossings, verifying the response outside the timed span."""
+    """Run `warmup` untimed crossings, then time `iters` of them.
+
+    Every crossing verifies its response outside the timed span.
+    """
     measured = []
-    for i in range(warmup, warmup + iters):
+    for i in range(warmup + iters):
         struct.pack_into(FMT, shmem, OFFSET, i)
-        start = time.perf_counter_ns()
+        timed = i >= warmup
+        if timed:
+            start = time.perf_counter_ns()
         os.eventfd_write(to_exec, 1)
         os.eventfd_read(to_sup)
-        elapsed_us = (time.perf_counter_ns() - start) / 1000.0
+        if timed:
+            elapsed_us = (time.perf_counter_ns() - start) / 1000.0
+            measured.append(elapsed_us)
         # Mechanism check, after the clock stops: the echoed payload must be
         # request + 1, or the crossing is not measuring what E6 claims.
         (response,) = struct.unpack_from(FMT, shmem, OFFSET)
         if response != i + 1:
             raise SystemExit(f"crossing {i}: response {response} != {i + 1}")
-        measured.append(elapsed_us)
     if discard:
         measured = measured[discard:]
     return measured
@@ -107,7 +113,20 @@ def main():
         signal.alarm(0)
         struct.pack_into(FMT, shmem, OFFSET, POISON)
         os.eventfd_write(to_exec, 1)
-        _, status = os.waitpid(pid, 0)
+        # The executor can miss the poison pill - it may have read the
+        # payload before POISON landed and then overwrite it, treating the
+        # next wakeup as an ordinary request - or be stopped outright.
+        # Cleanup must never block on it: poll briefly, then SIGKILL.
+        deadline = time.monotonic() + 2.0
+        while True:
+            reaped, status = os.waitpid(pid, os.WNOHANG)
+            if reaped:
+                break
+            if time.monotonic() >= deadline:
+                os.kill(pid, signal.SIGKILL)
+                _, status = os.waitpid(pid, 0)
+                break
+            time.sleep(0.005)
         if os.WIFEXITED(status) and os.WEXITSTATUS(status) != 0:
             print(
                 f"warning: executor exited with status {os.WEXITSTATUS(status)}",
