@@ -229,9 +229,8 @@ profiling; §5 supplies that profiling.
 ## 13. Firmware and ACPI compatibility
 
 ACPI and enhanced firmware compatibility for guests and tooling that expect
-it. This revises the device-tree-only stance recorded in
-[DESIGN.md](../DESIGN.md) ("there is no `fw_cfg` and no ACPI"); update that
-document when the work starts.
+it. [DESIGN.md](../DESIGN.md) records ACPI as planned future work; the
+device tree remains the machine description until this lands.
 
 ## 14. Production hardening
 

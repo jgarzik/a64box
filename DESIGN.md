@@ -80,8 +80,9 @@ Writes, DMA and the KVM accelerator never get a pointer to it.
 
 A second 64 MiB bank (`dev/pflash.rs`) holds firmware variables behind the
 Intel flash command set. It is a device, so every access to it dispatches to
-the board. Changes go through to the image file at once. There is no `fw_cfg`
-and no ACPI: firmware describes the machine to the guest by device tree.
+the board. Changes go through to the image file at once. There is no `fw_cfg`,
+and firmware describes the machine to the guest by device tree; ACPI
+compatibility is planned future work ([doc/roadmap.md](doc/roadmap.md)).
 
 ## CPU core
 
@@ -155,8 +156,8 @@ advertised only when complete.
 | A64 integer, FP and NEON; EL0/EL1; generic timer | Essential |
 | 4, 16 and 64 KiB granules, LSE, CRC32, AES, SHA | Standard |
 | FP16; dot product | Product target |
-| Pointer authentication, SVE/SVE2, MTE | Later |
-| AArch32, EL2 nested virtualization | Not planned |
+| Pointer authentication, BTI, SVE/SVE2, MTE | Later |
+| AArch32, EL2 nested virtualization, SME | Not planned |
 
 ## Memory
 
@@ -438,9 +439,12 @@ Remaining translation work:
 
 - **Remaining AdvSIMD / FP tail.** Lift rarer AdvSIMD/FP forms (e.g.
   `LD3`/`LD4`/`ST3`/`ST4`, `FMIN`/`FMAX`) only if `fb_top`
-  profiling shows material guest time spent in them.
-- **Optional persistent cache.** Only if profiling on cold-heavy workloads
-  warrants it.
+  profiling shows material guest time spent in them
+  ([doc/roadmap.md](doc/roadmap.md) §12).
+- **Persistent translation cache.** Planned
+  ([doc/roadmap.md](doc/roadmap.md) §10): cached translation hotness
+  profiles first, then an immutable compiled-code cache with the identity
+  and trust model described below.
 
 Host features change performance, never guest-visible behaviour. Detect
 them at run time and test each fallback on Intel and AMD. BMI2, LZCNT,
