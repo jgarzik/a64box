@@ -16,12 +16,25 @@
 //! [`Compiler::compile_region`] and [`T1Compiler::compile_block`] — with
 //! constructed `Insn` values and assert, for every (insn, flags) pair:
 //!
-//!   * gate true  => compiling never panics. `Some` or `None` are both
-//!     acceptable: `None` is the legal "compile failed, fall back" outcome
-//!     and preserves semantics. In debug builds Cranelift's IR verifier is
-//!     enabled, so this also pins "gate true => lifter emits verified IR".
-//!   * gate false => the entry point must refuse (`Compiled` fires the
-//!     `gate` assert below); it may never panic.
+//!   * gate true  => the T2 lifter compiles the insn. `compile_region`
+//!     discards Cranelift errors with `.ok()?`, so accepting a refusal
+//!     here would let a lifter that emits IR the debug-build verifier
+//!     rejects - or that refuses every instruction - pass the pin. In
+//!     debug builds this therefore also pins "gate true => lifter emits
+//!     verified IR".
+//!   * gate false => the T2 entry point must refuse (`Compiled` fires the
+//!     `gate` assert); it may never panic.
+//!   * The shadow backends - `Compiler::shadow()` (KVM guest code) and
+//!     `T1Compiler::shadow()` - are narrower by design: shadow lowering
+//!     refuses insns whose compilation would use a host helper beyond the
+//!     precise fault epilogues, and T1 discovery excludes further classes.
+//!     `Refused` is legal for them even when the gate is true; `Compiled`
+//!     still implies gate true. A panic is never legal for any backend.
+//!
+//! Scope: every page holds one candidate insn terminated by `Trap`,
+//! compiled with zero trampolines, so this pins single-insn compilation
+//! regions. Multi-insn contexts - fusion pairs, `PendingFlags` carry-over,
+//! direct linking, multi-block edges - are outside this pin.
 //!
 //! Coverage is exhaustive over each gate's decision inputs:
 //!
@@ -35,8 +48,7 @@
 //!     (`unreachable!("non-lifted MRS key")`, `..."non-lifted MSR key"`).
 //!   * `MsrImm` (op1/op2/crm) and `Hint` numbers are swept exhaustively.
 //!   * A seeded random-word sample grounds the enumeration in encodings
-//!     that are actually reachable, catching decoder drift, and spot-checks
-//!     the KVM shadow T1 emitter.
+//!     that are actually reachable, catching decoder drift.
 //!
 //! AdvSIMD words ride along in the random sample. The SIMD gate is a single
 //! call to `simd_lift::decode_lifted` and the SIMD lifter re-derives the
@@ -166,33 +178,56 @@ fn compile_t1(t1: &mut T1Compiler, page: &[Insn; 1024], flags: u8) -> Outcome {
     }
 }
 
-/// Checks one candidate insn under each flag set against both backends.
+/// Checks one candidate insn under each flag set against all backends.
 /// Panics (fail-fast, with full context) on the first divergence; the test
 /// aborts there rather than continuing in a possibly-corrupted compiler.
 fn check(
     insn: Insn,
     flags: &[u8],
     t2: &mut Compiler,
+    t2_shadow: &mut Compiler,
     t1: &mut T1Compiler,
     t1_shadow: &mut T1Compiler,
     source: &str,
 ) {
     let page = page_with(insn);
     for &f in flags {
-        // T2 (Cranelift) backend.
         let t2_gate = is_lifted(insn, f);
+        // T2 (Cranelift) backend. Gate true must compile: `compile_region`
+        // turns every non-gate failure into `None` (the Cranelift verifier
+        // rejects invalid IR in debug builds and `.ok()?` discards it), so
+        // accepting a refusal here would let a lifter that emits invalid IR
+        // - or that refuses every instruction - pass the pin.
         match compile_t2(t2, &page, f) {
             Outcome::Compiled => assert!(
                 t2_gate,
                 "T2 compiled {insn:?} under flags {f:#04x} but is_lifted() refuses it ({source})"
             ),
-            // Refused is always legal: for a gated-off insn it is the
-            // required outcome, and for a gated-on insn it is the compile
-            // failure fallback, which preserves semantics.
-            Outcome::Refused => {}
+            Outcome::Refused => assert!(
+                !t2_gate,
+                "T2 refused {insn:?} under flags {f:#04x} but is_lifted() accepts it ({source}): \
+                 compile_region returned None for a lift-eligible insn"
+            ),
             Outcome::Panicked(msg) => panic!(
                 "T2 gate/lifter divergence: is_lifted({insn:?}, {f:#04x}) accepts the insn ({source}) \
                  but compile_region panicked: {msg}"
+            ),
+        }
+
+        // T2 shadow (KVM guest code, see kvm/regions.rs). Shadow lowering
+        // deliberately fails compilation when it would use a host helper
+        // beyond the precise fault epilogues, so `Refused` is legal even
+        // when the gate is true; `Compiled` still implies gate true, and a
+        // panic is never legal.
+        match compile_t2(t2_shadow, &page, f) {
+            Outcome::Compiled => assert!(
+                t2_gate,
+                "T2-shadow compiled {insn:?} under flags {f:#04x} but is_lifted() refuses it ({source})"
+            ),
+            Outcome::Refused => {}
+            Outcome::Panicked(msg) => panic!(
+                "T2-shadow gate/lifter divergence: is_lifted({insn:?}, {f:#04x}) accepts the insn ({source}) \
+                 but the shadow compile_region panicked: {msg}"
             ),
         }
 
@@ -920,6 +955,15 @@ fn gated_candidates() -> Vec<(Insn, &'static str, &'static [u8])> {
     // sizes, 255 pins the gate's exclusion of out-of-range values.
     for from in [0u8, 1, 2, 3, 255] {
         for to in [0u8, 1, 2, 3, 255] {
+            // Decoder contract (decode.rs, float_unary_or_convert): the
+            // size lookup maps to {2, 3} only and `to == from` decodes to
+            // Undefined, so same-type pairs never reach the lifter. They
+            // are latent fragility behind that guard, not live paths:
+            // (2, 2) would emit a type-mismatched fdemote (F32 <- F32)
+            // that fails the debug IR verifier.
+            if from == to {
+                continue;
+            }
             for rd in REGS {
                 for rn in REGS {
                     v.push((Insn::FpConvert { from, to, rd, rn }, "FpConvert", &FP_FLAGS));
@@ -1138,26 +1182,45 @@ impl Rng {
 #[test]
 fn gate_implies_lifter_handles_unconditional_variants() {
     let mut t2 = Compiler::default();
+    let mut t2_shadow = Compiler::shadow();
     let mut t1 = T1Compiler::default();
     let mut t1_shadow = T1Compiler::shadow();
     for (insn, source) in unconditional_candidates() {
-        check(insn, &PLAIN_FLAGS, &mut t2, &mut t1, &mut t1_shadow, source);
+        check(
+            insn,
+            &PLAIN_FLAGS,
+            &mut t2,
+            &mut t2_shadow,
+            &mut t1,
+            &mut t1_shadow,
+            source,
+        );
     }
 }
 
 #[test]
 fn gate_implies_lifter_handles_flag_gated_variants() {
     let mut t2 = Compiler::default();
+    let mut t2_shadow = Compiler::shadow();
     let mut t1 = T1Compiler::default();
     let mut t1_shadow = T1Compiler::shadow();
     for (insn, source, flags) in gated_candidates() {
-        check(insn, flags, &mut t2, &mut t1, &mut t1_shadow, source);
+        check(
+            insn,
+            flags,
+            &mut t2,
+            &mut t2_shadow,
+            &mut t1,
+            &mut t1_shadow,
+            source,
+        );
     }
 }
 
 #[test]
 fn sysreg_and_msr_imm_and_hint_spaces_match_lifter_dispatch() {
     let mut t2 = Compiler::default();
+    let mut t2_shadow = Compiler::shadow();
     let mut t1 = T1Compiler::default();
     let mut t1_shadow = T1Compiler::shadow();
     // Full MRS/MSR key space: the lifter's sysreg arms are key-driven.
@@ -1167,6 +1230,7 @@ fn sysreg_and_msr_imm_and_hint_spaces_match_lifter_dispatch() {
                 Insn::System { read, key, rt: 0 },
                 &SYSREG_FLAGS,
                 &mut t2,
+                &mut t2_shadow,
                 &mut t1,
                 &mut t1_shadow,
                 "sysreg key sweep",
@@ -1180,6 +1244,7 @@ fn sysreg_and_msr_imm_and_hint_spaces_match_lifter_dispatch() {
                     Insn::MsrImm { op1, crm, op2 },
                     &USER_FLAGS,
                     &mut t2,
+                    &mut t2_shadow,
                     &mut t1,
                     &mut t1_shadow,
                     "MsrImm sweep",
@@ -1192,6 +1257,7 @@ fn sysreg_and_msr_imm_and_hint_spaces_match_lifter_dispatch() {
             Insn::Hint(h),
             &USER_FLAGS,
             &mut t2,
+            &mut t2_shadow,
             &mut t1,
             &mut t1_shadow,
             "Hint sweep",
@@ -1202,6 +1268,7 @@ fn sysreg_and_msr_imm_and_hint_spaces_match_lifter_dispatch() {
 #[test]
 fn never_lifted_variants_are_refused_by_both_backends() {
     let mut t2 = Compiler::default();
+    let mut t2_shadow = Compiler::shadow();
     let mut t1 = T1Compiler::default();
     let mut t1_shadow = T1Compiler::shadow();
     for (insn, source) in never_lifted_candidates() {
@@ -1211,6 +1278,7 @@ fn never_lifted_variants_are_refused_by_both_backends() {
             insn,
             &[0, FLAG_USER, FLAG_FP_ENABLED, FLAG_LSE, ALL_FLAGS],
             &mut t2,
+            &mut t2_shadow,
             &mut t1,
             &mut t1_shadow,
             source,
@@ -1221,6 +1289,7 @@ fn never_lifted_variants_are_refused_by_both_backends() {
 #[test]
 fn decoded_word_sample_gate_matches_lifter() {
     let mut t2 = Compiler::default();
+    let mut t2_shadow = Compiler::shadow();
     let mut t1 = T1Compiler::default();
     let mut t1_shadow = T1Compiler::shadow();
     let mut rng = Rng(0x0a64_b00f_71ee_d00d);
@@ -1233,6 +1302,7 @@ fn decoded_word_sample_gate_matches_lifter() {
             insn,
             &SAMPLE_FLAGS,
             &mut t2,
+            &mut t2_shadow,
             &mut t1,
             &mut t1_shadow,
             &format!("random word {w:#010x}"),
