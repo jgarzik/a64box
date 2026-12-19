@@ -26,6 +26,8 @@ mod t1;
 mod x64_asm;
 
 #[cfg(test)]
+mod lift_gate_tests;
+#[cfg(test)]
 #[expect(unsafe_code)]
 mod tests;
 
