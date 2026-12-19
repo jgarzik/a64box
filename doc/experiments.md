@@ -143,6 +143,43 @@ perf attributes JIT code to the code arena without symbol names, so this splits
 native from emulator work, which is what these theories need, but it cannot say
 which guest instructions are hot.
 
+## E6. One supervisor crossing costs about 3.3 microseconds
+
+**Hypothesis.** T6 is affordable if a supervisor and executor crossing is cheap
+enough that rare exits dominate.
+
+**Measurement.** Ping-pong two processes over shared memory plus two eventfds,
+which is the wakeup path the source document proposes: the executor signals the
+supervisor, the supervisor services the request and signals back. The payload
+lives in shared memory, so only the two wakeup syscalls are timed. 20,000 round
+trips after a 2,000-iteration warm-up, dropping the first 500:
+
+| Statistic | Round trip |
+|---|---:|
+| p50 | 3.31 us |
+| p90 | 4.33 us |
+| p99 | 4.60 us |
+| min | 2.57 us |
+| max | 1341 us |
+
+The maximum is a scheduler preemption, not the mechanism.
+
+**Verdict.** The crossing is cheap in absolute terms and, more usefully, it is
+the *same order of magnitude* as the alternatives it would replace: a host
+SIGSEGV delivery and recovery, or a KVM exit to the supervisor. So T6 does not
+trade performance for isolation the way the source document's cost ordering
+implies. It buys a genuine hardware-enforced address-space boundary at roughly
+the price of a hardware fault, which is why E5 promoted it while demoting the
+mechanisms that add cost to a path that is already native.
+
+This is a cost measurement, not a viability verdict. The decisive number is
+still missing: how many crossings a real workload needs. E4 counted TLB walks
+and JIT fallbacks but not MMIO exits, and MMIO is what would actually cross.
+
+**Caveats.** Timed from Python, so the figure includes interpreter overhead per
+syscall and is an upper bound on the true cost. Two processes on one host, not
+the shared-memory ring buffer a real implementation would use. One Intel host.
+
 ## Theory queue
 
 Each theory below gets a baseline, a measurement and a verdict before it
@@ -155,7 +192,7 @@ influences anything. None is merged on assertion.
 | T3 | Running translated code inside a small KVM guest beats exiting to the supervisor | Measure `KVM_RUN` entry and exit cost against T1 and T2 dispatch | performance motivation gone per E5; only isolation value remains |
 | T4 | userfaultfd can back lazy guest RAM and dirty tracking | Blocked by E2 on this host | unavailable |
 | T5 | Sandbox-relative addressing costs only a few extra instructions in T1 | Count emitted instructions for the current memory path against an SFI variant | **deferred** — same reasoning as T1 and T2 |
-| T6 | A separate executor process is affordable if IPC crossings stay rare | Measure IPC crossing cost against the current exit frequency | **survivor** — E5 makes it more, not less, attractive |
+| T6 | A separate executor process is affordable if IPC crossings stay rare | Measure IPC crossing cost against the current exit frequency | **survivor** — E6 prices a crossing at 3.3 us; crossing count still unmeasured |
 
 E4 settled the demand side: faults and exits are rare in frequency. E5 settled
 the supply side: under sustained load the emulator is 1.28% of host time and the
@@ -164,11 +201,12 @@ would add cost to protect that path, and they leave one worth testing.
 
 ## Next smallest experiment
 
-T6 is the only theory the data promotes. The question it needs answered is
-whether a supervisor process and an executor process sharing guest RAM through
-a `memfd` can keep the executor at its current 98% native share. The smallest
-decisive test is a microbenchmark of one IPC crossing — a futex or eventfd
-round trip — measured against the exit frequency E4 already recorded, not a
-prototype executor. If a crossing costs microseconds and exits are rare, the
-architecture is affordable; if not, it is not, and the isolation goal needs a
-different mechanism.
+E6 priced the crossing at 3.3 us but could not price the workload. The missing
+number is how many crossings a real guest needs, because that is what decides
+whether T6 is affordable: at 3.3 us each, 1,000 crossings per second cost 0.33%
+of a core and 100,000 cost 33%.
+
+The smallest decisive step is to count MMIO exits during the sustained workload
+E5 already runs, which needs a counter a64box does not have yet. Counting them
+is cheaper and more informative than building a prototype executor, and it is
+the number every isolation mechanism's cost estimate depends on.
