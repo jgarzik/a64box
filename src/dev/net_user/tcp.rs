@@ -209,10 +209,6 @@ impl TcpTable {
         &self.conns
     }
 
-    pub fn len(&self) -> usize {
-        self.conns.len()
-    }
-
     pub fn contains_key(&self, key: &TcpKey) -> bool {
         self.index.contains_key(key)
     }

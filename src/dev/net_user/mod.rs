@@ -293,11 +293,6 @@ impl UserNet {
         }
     }
 
-    /// Number of active TCP/UDP connections currently owned by this shard.
-    pub fn active_flows(&self) -> usize {
-        self.tcp.len() + self.udp.flows.len()
-    }
-
     pub fn has_inbox_work(&self) -> bool {
         self.cluster.has_inbox_work(self.shard_id)
     }

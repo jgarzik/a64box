@@ -74,6 +74,7 @@ const MAX_CTRL_DATA: usize = 64 * 1024;
 const MAX_MAC_TABLE_ENTRIES: usize = 256;
 const MAX_TX_BATCH: usize = 64;
 const MAX_RX_BATCH: usize = 64;
+const MAX_PENDING_RX_PER_PAIR: usize = 64;
 /// Upper bound on coalesced completions before forcing a check so `u16`
 /// wrap-around in `vring_need_event` can never alias.
 const MAX_COAL_SPAN: u16 = 128;
@@ -216,6 +217,112 @@ impl RxFilter {
     }
 }
 
+#[inline]
+fn select_rx_pair_for(frame: &[u8], active_pairs: usize) -> usize {
+    if active_pairs <= 1 {
+        return 0;
+    }
+    flow_hash(frame).map_or(0, |h| (h as usize) % active_pairs)
+}
+
+/// Bounded per-RX-pair pending frame queues shared by both `UserNet` and `Tap`
+/// workers so one empty/starved RX ring never drops TAP frames or blocks other pairs.
+struct PerPairPendingRx {
+    queues: Vec<VecDeque<RxFrame>>,
+}
+
+impl PerPairPendingRx {
+    fn new(max_pairs: usize) -> Self {
+        Self {
+            queues: (0..max_pairs.max(1)).map(|_| VecDeque::new()).collect(),
+        }
+    }
+
+    fn is_empty_pair(&self, pair: usize) -> bool {
+        self.queues.get(pair).is_none_or(VecDeque::is_empty)
+    }
+
+    fn pair_len(&self, pair: usize) -> usize {
+        self.queues.get(pair).map_or(0, VecDeque::len)
+    }
+
+    fn any_full(&self, active: usize) -> bool {
+        self.queues
+            .iter()
+            .take(active)
+            .any(|q| q.len() >= MAX_PENDING_RX_PER_PAIR)
+    }
+
+    fn has_deliverable(&self, rx_avail: &[usize; MAX_NET_QUEUE_PAIRS], active: usize) -> bool {
+        (0..active).any(|p| rx_avail[p] > 0 && !self.is_empty_pair(p))
+    }
+
+    fn clear(&mut self) {
+        for q in &mut self.queues {
+            q.clear();
+        }
+    }
+
+    fn rebalance(&mut self, active: usize) {
+        let active = active.max(1);
+        for p in active..self.queues.len() {
+            while let Some(frame) = self.queues[p].pop_front() {
+                let dst = select_rx_pair_for(&frame.data, active);
+                self.queues[dst].push_back(frame);
+            }
+        }
+    }
+
+    fn drain_ready(
+        &mut self,
+        rx_avail: &mut [usize; MAX_NET_QUEUE_PAIRS],
+        active: usize,
+        out: &mut Vec<RxFrame>,
+        max_batch: usize,
+    ) {
+        for pair in 0..active.min(self.queues.len()) {
+            while rx_avail[pair] > 0 && out.len() < max_batch {
+                let Some(frame) = self.queues[pair].pop_front() else {
+                    break;
+                };
+                rx_avail[pair] -= 1;
+                out.push(frame);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_polled(
+        &mut self,
+        polled: &mut Vec<RxFrame>,
+        rx_avail: &mut [usize; MAX_NET_QUEUE_PAIRS],
+        active: usize,
+        out: &mut Vec<RxFrame>,
+        max_batch: usize,
+        overflow: &mut Vec<RxFrame>,
+        is_tap: bool,
+    ) {
+        for frame in polled.drain(..) {
+            let pair = select_rx_pair_for(&frame.data, active);
+            if rx_avail[pair] > 0 && self.is_empty_pair(pair) && out.len() < max_batch {
+                rx_avail[pair] -= 1;
+                out.push(frame);
+            } else if is_tap || self.pair_len(pair) < MAX_PENDING_RX_PER_PAIR {
+                self.queues[pair].push_back(frame);
+            } else {
+                overflow.push(frame);
+            }
+        }
+    }
+
+    fn requeue_front(&mut self, frames: Vec<RxFrame>, active: usize) {
+        for frame in frames.into_iter().rev() {
+            let pair = select_rx_pair_for(&frame.data, active);
+            self.queues[pair].push_front(frame);
+        }
+    }
+}
+
 /// Independent per-queue notification coalescing state (`VIRTIO_NET_F_NOTF_COAL`
 /// and `VIRTIO_NET_F_VQ_NOTF_COAL`).
 #[derive(Default, Clone, Copy, Debug)]
@@ -288,6 +395,11 @@ impl QueueCoal {
     fn time_until_deadline(&self, now: Instant) -> Option<Duration> {
         self.deadline.map(|d| d.saturating_duration_since(now))
     }
+
+    #[inline]
+    fn has_deadline(&self) -> bool {
+        self.deadline.is_some()
+    }
 }
 
 /// Pluggable host network backend (`-netdev user` or `-netdev tap`).
@@ -299,6 +411,11 @@ pub enum NetBackend {
 impl NetBackend {
     fn supports_offload(&self) -> bool {
         matches!(self, Self::User(_))
+    }
+
+    #[inline]
+    fn is_tap(&self) -> bool {
+        matches!(self, Self::Tap(_))
     }
 
     fn set_offloads(&mut self, guest_csum: bool, guest_tso4: bool) {
@@ -339,13 +456,6 @@ impl NetBackend {
         match self {
             Self::User(u) => u.has_inbox_work(),
             Self::Tap(_) => false,
-        }
-    }
-
-    fn active_flows(&self) -> usize {
-        match self {
-            Self::User(u) => u.active_flows(),
-            Self::Tap(_) => 0,
         }
     }
 
@@ -1546,13 +1656,14 @@ struct NetWorker {
 struct RxDeliverResult {
     delivered: usize,
     undelivered: Vec<RxFrame>,
-    rx_had_space: bool,
+    rx_avail_after: [usize; MAX_NET_QUEUE_PAIRS],
+    refilled_blocked: bool,
     stale_reset: bool,
     coal_wait: Option<Duration>,
 }
 struct TxBatchMeta {
     active_pairs: usize,
-    rx_budget: usize,
+    rx_avail: [usize; MAX_NET_QUEUE_PAIRS],
     offloads: (bool, bool),
     mac: [u8; 6],
     reset_gen: u64,
@@ -1588,13 +1699,60 @@ impl NetWorker {
         self.signal.wait_timeout(timeout)
     }
 
+    /// Pops up to `limit` frames from TX queue `qidx`, updating `tx_slab` / `tx_ranges`
+    /// and arming `avail_event` on empty rings. Returns `(popped, failed, hit_limit)`.
+    fn pop_one_tx_queue(
+        net: &mut VirtioNet,
+        ram: &Ram,
+        qidx: usize,
+        event_idx: bool,
+        limit: usize,
+        tx_slab: &mut Vec<u8>,
+        tx_ranges: &mut Vec<Range<usize>>,
+    ) -> (usize, bool, bool) {
+        if !net.mmio.queues[qidx].ready || !net.mmio.driver_ok() {
+            return (0, false, false);
+        }
+        let mut popped = 0usize;
+        while popped < limit && tx_ranges.len() < MAX_TX_BATCH {
+            match net.pop_tx_frame_into(qidx, ram, tx_slab) {
+                Some(Some((head, range))) => {
+                    tx_ranges.push(range);
+                    popped += 1;
+                    if net.mmio.queues[qidx].push_used(ram, head, 0).is_none() {
+                        net.mmio.fail();
+                        return (popped, true, false);
+                    }
+                }
+                Some(None) => {
+                    if !net.mmio.queues[qidx].ready || !net.mmio.driver_ok() {
+                        return (popped, false, false);
+                    }
+                    match net.mmio.queues[qidx].arm_avail_event(ram, event_idx) {
+                        Ok(true) => continue,
+                        Ok(false) => return (popped, false, false),
+                        Err(()) => {
+                            net.mmio.fail();
+                            return (popped, true, false);
+                        }
+                    }
+                }
+                None => {
+                    net.mmio.fail();
+                    return (popped, true, false);
+                }
+            }
+        }
+        (popped, false, popped >= limit)
+    }
+
     /// Processes CVQ (on worker 0), flushes expired coalescing timers for this
-    /// worker's queues, pops a bounded TX batch across this worker's active TX
-    /// queues, and snapshots RX budget and device state under a single `slot.lock()`.
+    /// worker's queues, pops a fair round-robin TX batch across owned active TX
+    /// queues, and snapshots per-pair RX availability under a single `slot.lock()`.
     fn pop_tx_batch(
         &self,
-        has_active_flows: bool,
         skip_tx: bool,
+        tx_rr: &mut usize,
         tx_slab: &mut Vec<u8>,
         tx_ranges: &mut Vec<Range<usize>>,
     ) -> Option<TxBatchMeta> {
@@ -1629,67 +1787,76 @@ impl NetWorker {
 
         let active = net.active_pairs();
         let event_idx = net.mmio.event_idx_enabled();
-        let mut owns_any_active = false;
-        for pair in 0..active {
-            if !net.worker_owns_pair(self.worker_id, pair) {
-                continue;
+        let start = *tx_rr % active;
+        *tx_rr = (start + 1) % active;
+        let mut owned_pairs = [0usize; MAX_NET_QUEUE_PAIRS];
+        let mut owned_len = 0usize;
+        for step in 0..active {
+            let pair = (start + step) % active;
+            if net.worker_owns_pair(self.worker_id, pair) {
+                owned_pairs[owned_len] = pair;
+                owned_len += 1;
             }
-            owns_any_active = true;
-            if skip_tx || tx_ranges.len() >= MAX_TX_BATCH {
-                continue;
+        }
+
+        if !skip_tx && owned_len > 0 {
+            let mut old_used = [0u16; MAX_NET_QUEUE_PAIRS];
+            let mut tx_failed = [false; MAX_NET_QUEUE_PAIRS];
+            let mut had_more = [false; MAX_NET_QUEUE_PAIRS];
+            for i in 0..owned_len {
+                old_used[i] = net.mmio.queues[tx_queue(owned_pairs[i])].used_index;
             }
-            let qidx = tx_queue(pair);
-            if !net.mmio.queues[qidx].ready || !net.mmio.driver_ok() {
-                continue;
+            // Pass 1: fair share per owned TX queue so one busy queue cannot starve siblings.
+            let share = (MAX_TX_BATCH / owned_len).max(1);
+            let mut any_failed = false;
+            for i in 0..owned_len {
+                if tx_ranges.len() >= MAX_TX_BATCH {
+                    break;
+                }
+                let qidx = tx_queue(owned_pairs[i]);
+                let (_, failed, more) = Self::pop_one_tx_queue(
+                    net, &self.ram, qidx, event_idx, share, tx_slab, tx_ranges,
+                );
+                tx_failed[i] = failed;
+                had_more[i] = more;
+                if failed {
+                    any_failed = true;
+                    break;
+                }
             }
-            let old_tx_used = net.mmio.queues[qidx].used_index;
-            let mut tx_failed = false;
-            while tx_ranges.len() < MAX_TX_BATCH {
-                match net.pop_tx_frame_into(qidx, &self.ram, tx_slab) {
-                    Some(Some((head, range))) => {
-                        tx_ranges.push(range);
-                        if net.mmio.queues[qidx]
-                            .push_used(&self.ram, head, 0)
-                            .is_none()
-                        {
-                            net.mmio.fail();
-                            tx_failed = true;
-                            break;
-                        }
+            // Pass 2: work-conserving fill of remaining budget if any queue had more work.
+            if !any_failed && tx_ranges.len() < MAX_TX_BATCH {
+                for i in 0..owned_len {
+                    if !had_more[i] || tx_ranges.len() >= MAX_TX_BATCH {
+                        continue;
                     }
-                    Some(None) => {
-                        if !net.mmio.queues[qidx].ready || !net.mmio.driver_ok() {
-                            break;
-                        }
-                        match net.mmio.queues[qidx].arm_avail_event(&self.ram, event_idx) {
-                            Ok(true) => continue,
-                            Ok(false) => break,
-                            Err(()) => {
-                                net.mmio.fail();
-                                tx_failed = true;
-                                break;
-                            }
-                        }
-                    }
-                    None => {
-                        net.mmio.fail();
-                        tx_failed = true;
+                    let rem = MAX_TX_BATCH - tx_ranges.len();
+                    let qidx = tx_queue(owned_pairs[i]);
+                    let (_, failed, _) = Self::pop_one_tx_queue(
+                        net, &self.ram, qidx, event_idx, rem, tx_slab, tx_ranges,
+                    );
+                    tx_failed[i] = failed;
+                    if failed {
                         break;
                     }
                 }
             }
-            net.finish_queue_async(qidx, &self.ram, old_tx_used, tx_failed, now, &self.irq_cb);
-            if tx_failed {
-                break;
+            for i in 0..owned_len {
+                let qidx = tx_queue(owned_pairs[i]);
+                net.finish_queue_async(
+                    qidx,
+                    &self.ram,
+                    old_used[i],
+                    tx_failed[i],
+                    now,
+                    &self.irq_cb,
+                );
             }
         }
 
-        let mut rx_budget = 0usize;
-        for pair in 0..active {
+        let mut rx_avail = [0usize; MAX_NET_QUEUE_PAIRS];
+        for (pair, slot) in rx_avail.iter_mut().enumerate().take(active) {
             let owned = net.worker_owns_pair(self.worker_id, pair);
-            if !owned && (owns_any_active || !has_active_flows) {
-                continue;
-            }
             let qidx = rx_queue(pair);
             let mut avail = net.rx_avail_count(&self.ram, qidx);
             if owned
@@ -1708,11 +1875,11 @@ impl NetWorker {
                     }
                 }
             }
-            rx_budget = rx_budget.saturating_add(avail);
+            *slot = avail;
         }
         Some(TxBatchMeta {
             active_pairs: active,
-            rx_budget: rx_budget.min(MAX_RX_BATCH),
+            rx_avail,
             offloads: net.negotiated_offloads(),
             mac: net.mac,
             reset_gen: net.reset_gen,
@@ -1731,7 +1898,8 @@ impl NetWorker {
             return Some(RxDeliverResult {
                 delivered: 0,
                 undelivered: Vec::new(),
-                rx_had_space: false,
+                rx_avail_after: [0; MAX_NET_QUEUE_PAIRS],
+                refilled_blocked: false,
                 stale_reset: true,
                 coal_wait: net.next_coal_wait(self.worker_id, now),
             });
@@ -1776,20 +1944,30 @@ impl NetWorker {
             }
         }
         let event_idx = net.mmio.event_idx_enabled();
-        let mut any_rx_space = false;
+        let mut rx_avail_after = [0usize; MAX_NET_QUEUE_PAIRS];
+        let mut refilled_blocked = false;
         for pair in 0..active {
             let owned = net.worker_owns_pair(self.worker_id, pair);
+            let qidx = rx_queue(pair);
             if !owned && !touched[pair] {
+                rx_avail_after[pair] = net.rx_avail_count(&self.ram, qidx);
                 continue;
             }
-            let qidx = rx_queue(pair);
             let mut failed = rx_failed[pair];
-            let mut has_space = !undersized[pair] && net.rx_avail_count(&self.ram, qidx) > 0;
+            let mut avail = if undersized[pair] {
+                0
+            } else {
+                net.rx_avail_count(&self.ram, qidx)
+            };
+            if blocked[pair] && !undersized[pair] && avail > 0 {
+                // Guest refilled between NoBuffer and post-loop check: retry immediately.
+                refilled_blocked = true;
+            }
             if blocked[pair] {
                 net.rx_blocked_workers[pair] |= 1u64 << self.worker_id;
             }
             if !failed
-                && !has_space
+                && avail == 0
                 && event_idx
                 && net.mmio.queues[qidx].ready
                 && net.mmio.driver_ok()
@@ -1808,7 +1986,12 @@ impl NetWorker {
                     }
                 } else {
                     match net.mmio.queues[qidx].arm_avail_event(&self.ram, true) {
-                        Ok(true) => has_space = true,
+                        Ok(true) => {
+                            avail = net.rx_avail_count(&self.ram, qidx).max(1);
+                            if blocked[pair] {
+                                refilled_blocked = true;
+                            }
+                        }
                         Ok(false) => (),
                         Err(()) => {
                             net.mmio.fail();
@@ -1817,15 +2000,22 @@ impl NetWorker {
                     }
                 }
             }
-            if has_space && !blocked[pair] {
-                any_rx_space = true;
-            }
+            rx_avail_after[pair] = if undersized[pair] { 0 } else { avail };
             net.finish_queue_async(qidx, &self.ram, old_used[pair], failed, now, &self.irq_cb);
+            // If we started a coalescing deadline on a foreign pair, wake its owner
+            // so the deadline timer is armed immediately instead of waiting 250ms.
+            if !owned && net.coal[qidx].has_deadline() {
+                let owner = net.pair_worker.get(pair).copied().flatten().unwrap_or(0);
+                if let Some(sig) = net.worker_signals.get(owner).and_then(Option::as_ref) {
+                    sig.notify_work();
+                }
+            }
         }
         Some(RxDeliverResult {
             delivered,
             undelivered,
-            rx_had_space: any_rx_space,
+            rx_avail_after,
+            refilled_blocked,
             stale_reset: false,
             coal_wait: net.next_coal_wait(self.worker_id, now),
         })
@@ -1835,21 +2025,26 @@ impl NetWorker {
         let mut tx_slab = Vec::with_capacity(64 * 1024);
         let mut tx_ranges: Vec<Range<usize>> = Vec::with_capacity(MAX_TX_BATCH);
         let mut pending_tx: VecDeque<Vec<u8>> = VecDeque::new();
+        let mut pending_rx = PerPairPendingRx::new(MAX_NET_QUEUE_PAIRS);
         let mut rx_batch: Vec<RxFrame> = Vec::with_capacity(MAX_RX_BATCH);
+        let mut polled_rx: Vec<RxFrame> = Vec::with_capacity(MAX_RX_BATCH);
+        let mut overflow_rx: Vec<RxFrame> = Vec::new();
         let mut tap_scratch = vec![0u8; 2048];
+        let is_tap = self.backend.is_tap();
 
         let mut busy = false;
         let mut rx_had_space = true;
         let mut coal_wait = None;
         let mut last_gen = 0u64;
+        let mut last_active = 1usize;
+        let mut tx_rr = 0usize;
         loop {
             if self.wait_for_work(busy, rx_had_space, coal_wait) {
                 return;
             }
-            let has_flows = self.backend.active_flows() > 0;
             let Some(meta) = self.pop_tx_batch(
-                has_flows,
                 !pending_tx.is_empty(),
+                &mut tx_rr,
                 &mut tx_slab,
                 &mut tx_ranges,
             ) else {
@@ -1859,7 +2054,12 @@ impl NetWorker {
             if meta.reset_gen != last_gen {
                 self.backend.reset_rx();
                 pending_tx.clear();
+                pending_rx.clear();
                 last_gen = meta.reset_gen;
+            }
+            if meta.active_pairs != last_active {
+                pending_rx.rebalance(meta.active_pairs);
+                last_active = meta.active_pairs;
             }
             self.backend.set_offloads(meta.offloads.0, meta.offloads.1);
             self.backend.set_guest_mac(meta.mac);
@@ -1887,35 +2087,83 @@ impl NetWorker {
                     break;
                 }
             }
-            self.backend.poll_rx_batch(
-                meta.rx_budget,
+
+            // First drain already-buffered per-pair RX frames for pairs with ring space.
+            let mut rx_avail = meta.rx_avail;
+            rx_batch.clear();
+            pending_rx.drain_ready(
+                &mut rx_avail,
                 meta.active_pairs,
                 &mut rx_batch,
-                &mut tap_scratch,
+                MAX_RX_BATCH,
             );
 
+            // Poll backend only when at least one non-full pair has space (for TAP, stop
+            // polling whenever any pair's pending queue is full so TAP frames are never dropped).
+            let poll_budget = if is_tap {
+                if pending_rx.any_full(meta.active_pairs)
+                    || !rx_avail[..meta.active_pairs].iter().any(|&a| a > 0)
+                {
+                    0
+                } else {
+                    MAX_RX_BATCH.saturating_sub(rx_batch.len())
+                }
+            } else {
+                let open_avail: usize = (0..meta.active_pairs)
+                    .filter(|&p| pending_rx.pair_len(p) < MAX_PENDING_RX_PER_PAIR)
+                    .map(|p| rx_avail[p])
+                    .sum();
+                open_avail.min(MAX_RX_BATCH.saturating_sub(rx_batch.len()))
+            };
+            self.backend.poll_rx_batch(
+                poll_budget,
+                meta.active_pairs,
+                &mut polled_rx,
+                &mut tap_scratch,
+            );
+            overflow_rx.clear();
+            pending_rx.route_polled(
+                &mut polled_rx,
+                &mut rx_avail,
+                meta.active_pairs,
+                &mut rx_batch,
+                MAX_RX_BATCH,
+                &mut overflow_rx,
+                is_tap,
+            );
+            if !overflow_rx.is_empty() {
+                self.backend.requeue_rx(overflow_rx.drain(..));
+            }
+
             let mut delivered = 0usize;
+            let mut refilled_blocked = false;
+            let rx_avail_after;
             if !rx_batch.is_empty() {
                 let batch = std::mem::take(&mut rx_batch);
                 let Some(res) = self.deliver_rx_batch(meta.reset_gen, batch) else {
                     return;
                 };
                 delivered = res.delivered;
-                let all_requeued =
-                    !res.stale_reset && delivered == 0 && !res.undelivered.is_empty();
-                rx_had_space = if all_requeued {
-                    false
-                } else {
-                    res.rx_had_space
-                };
+                refilled_blocked = res.refilled_blocked;
+                rx_avail_after = res.rx_avail_after;
                 coal_wait = res.coal_wait;
                 if !res.stale_reset && !res.undelivered.is_empty() {
-                    self.backend.requeue_rx(res.undelivered.into_iter());
+                    pending_rx.requeue_front(res.undelivered, meta.active_pairs);
                 }
             } else {
-                rx_had_space = meta.rx_budget > 0;
+                rx_avail_after = rx_avail;
             }
+            rx_had_space = if is_tap {
+                !pending_rx.any_full(meta.active_pairs)
+                    && rx_avail_after[..meta.active_pairs].iter().any(|&a| a > 0)
+            } else {
+                (0..meta.active_pairs).any(|p| {
+                    rx_avail_after[p] > 0 && pending_rx.pair_len(p) < MAX_PENDING_RX_PER_PAIR
+                })
+            };
             busy = delivered >= MAX_RX_BATCH
+                || refilled_blocked
+                || pending_rx.has_deliverable(&rx_avail_after, meta.active_pairs)
                 || (pending_tx.is_empty() && (!tx_ranges.is_empty() || tx_unblocked))
                 || self.backend.has_inbox_work()
                 || (delivered > 0 && rx_had_space && self.backend.has_queued_rx());
@@ -2970,5 +3218,281 @@ mod tests {
 
         dev.write(0x70, 0, &ram);
         assert_eq!(dev.read(register::CONFIG_GENERATION, 4), 0);
+    }
+
+    #[test]
+    fn tx_fair_share_prevents_busy_queue_starving_siblings() {
+        let ram = Arc::new(Ram::new(BASE, 2 * 1024 * 1024).unwrap());
+        let backend = NetBackend::User(Box::new(UserNet::new(MAC, &[]).unwrap()));
+        let mut dev = VirtioNet::with_queues(MAC, backend, 4, 1, true);
+        let feats = FEATURE_VERSION_1 | FEATURE_CTRL_VQ | FEATURE_MQ;
+        negotiate_features(&mut dev, &ram, feats);
+        dev.active_pairs = 4;
+
+        // Configure 4 TX queues (1, 3, 5, 7) with 128-descriptor rings.
+        for pair in 0..4usize {
+            let qidx = tx_queue(pair) as u32;
+            let base = BASE + 0x1_0000 + pair as u64 * 0x1_0000;
+            dev.write(0x30, qidx as u64, &ram);
+            dev.write(0x38, 128, &ram);
+            for (off, addr) in [(0x80, base), (0x90, base + 0x2000), (0xa0, base + 0x4000)] {
+                dev.write(off, addr, &ram);
+                dev.write(off + 4, 0, &ram);
+            }
+            dev.write(0x44, 1, &ram);
+
+            // TX0 gets 64 pending frames; TX1..TX3 each get 4 pending frames.
+            let count = if pair == 0 { 64u16 } else { 4u16 };
+            let pkt_buf = base + 0x6000;
+            let mut buf = vec![0u8; NET_HDR_LEN + 60];
+            buf[NET_HDR_LEN + 12..NET_HDR_LEN + 14].copy_from_slice(&0x0806u16.to_be_bytes());
+            ram.write_bytes(pkt_buf, &buf).unwrap();
+            for i in 0..count {
+                let mut desc = [0u8; 16];
+                desc[..8].copy_from_slice(&pkt_buf.to_le_bytes());
+                desc[8..12].copy_from_slice(&(buf.len() as u32).to_le_bytes());
+                ram.write_bytes(base + i as u64 * 16, &desc).unwrap();
+                ram.write_bytes(base + 0x2000 + 4 + i as u64 * 2, &i.to_le_bytes())
+                    .unwrap();
+            }
+            ram.write_bytes(base + 0x2000 + 2, &count.to_le_bytes())
+                .unwrap();
+        }
+        dev.write(0x70, 1 | 2 | 8 | 4, &ram);
+
+        let slot = Arc::new(Mutex::new(crate::dev::VirtioDev::Net(dev)));
+        let worker = NetWorker {
+            slot: Arc::clone(&slot),
+            worker_id: 0,
+            backend: NetBackend::User(Box::new(UserNet::new(MAC, &[]).unwrap())),
+            ram: Arc::clone(&ram),
+            signal: WorkerSignal::new_with_eventfd(),
+            irq_cb: Arc::new(|_| {}),
+        };
+        let mut tx_rr = 0usize;
+        let mut slab = Vec::new();
+        let mut ranges = Vec::new();
+        let _ = worker
+            .pop_tx_batch(false, &mut tx_rr, &mut slab, &mut ranges)
+            .unwrap();
+        assert_eq!(ranges.len(), MAX_TX_BATCH);
+
+        // Every sibling queue (TX1..TX3) must have made progress in the first pass.
+        for pair in 0..4usize {
+            let used_pa = BASE + 0x1_0000 + pair as u64 * 0x1_0000 + 0x4000 + 2;
+            let used = u16_at(&ram, used_pa).unwrap();
+            if pair == 0 {
+                assert_eq!(
+                    used, 52,
+                    "TX0 should use its fair share plus work-conserving remainder"
+                );
+            } else {
+                assert_eq!(used, 4, "TX{pair} must not be starved by busy TX0");
+            }
+        }
+    }
+
+    #[test]
+    fn per_pair_pending_rx_preserves_tap_frames_and_unblocks_other_pairs() {
+        let mut pending = PerPairPendingRx::new(4);
+        let frame_for_pair = |want: usize| -> RxFrame {
+            let port = (10000u16..20000)
+                .find(|&p| {
+                    let f = make_tcp_frame(MAC, [10, 0, 2, 2], 80, [10, 0, 2, 15], p);
+                    select_rx_pair_for(&f, 4) == want
+                })
+                .unwrap();
+            RxFrame {
+                hdr: [0; 10],
+                data: make_tcp_frame(MAC, [10, 0, 2, 2], 80, [10, 0, 2, 15], port),
+            }
+        };
+
+        // Pair 0 has 0 RX buffers while Pair 2 has 4 RX buffers.
+        let mut rx_avail = [0usize; MAX_NET_QUEUE_PAIRS];
+        rx_avail[2] = 4;
+        let mut polled = vec![
+            frame_for_pair(0),
+            frame_for_pair(0),
+            frame_for_pair(2),
+            frame_for_pair(2),
+        ];
+        let mut batch = Vec::new();
+        let mut overflow = Vec::new();
+        pending.route_polled(
+            &mut polled,
+            &mut rx_avail,
+            4,
+            &mut batch,
+            MAX_RX_BATCH,
+            &mut overflow,
+            true,
+        );
+        // Pair 2 frames go straight to delivery; pair 0 TAP frames are buffered, not dropped.
+        assert_eq!(batch.len(), 2);
+        assert_eq!(pending.pair_len(0), 2);
+        assert_eq!(pending.pair_len(2), 0);
+        assert!(overflow.is_empty());
+
+        // Filling pair 0 to MAX_PENDING_RX_PER_PAIR triggers TAP backpressure (`any_full`),
+        // while draining ready pairs still skips empty pair 0 and drains pair 2 cleanly.
+        for _ in 2..MAX_PENDING_RX_PER_PAIR {
+            pending.queues[0].push_back(frame_for_pair(0));
+        }
+        assert!(pending.any_full(4));
+        pending.queues[2].push_back(frame_for_pair(2));
+        batch.clear();
+        let mut avail2 = [0usize; MAX_NET_QUEUE_PAIRS];
+        avail2[2] = 2;
+        pending.drain_ready(&mut avail2, 4, &mut batch, MAX_RX_BATCH);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(pending.pair_len(2), 0);
+        assert_eq!(pending.pair_len(0), MAX_PENDING_RX_PER_PAIR);
+
+        // Shrinking active_pairs 4 -> 1 migrates queued frames onto pair 0.
+        pending.queues[3].push_back(frame_for_pair(3));
+        pending.rebalance(1);
+        assert_eq!(pending.pair_len(3), 0);
+        assert_eq!(pending.pair_len(0), MAX_PENDING_RX_PER_PAIR + 1);
+    }
+
+    #[test]
+    fn foreign_worker_rx_coalescing_wakes_owning_worker_immediately() {
+        let ram = Arc::new(Ram::new(BASE, 1024 * 1024).unwrap());
+        let user0 = UserNet::new_sharded(MAC, &[], 2).unwrap();
+        let spawner = user0.spawner();
+        let mut dev = VirtioNet::with_queues(MAC, NetBackend::User(Box::new(user0)), 2, 2, true);
+        let feats = FEATURE_VERSION_1
+            | FEATURE_CTRL_VQ
+            | FEATURE_MQ
+            | FEATURE_NOTF_COAL
+            | FEATURE_VQ_NOTF_COAL;
+        negotiate_features(&mut dev, &ram, feats);
+        dev.active_pairs = 2;
+
+        // Setup RX0 and RX1 with 1 buffer each; assign pair 0 -> worker 0, pair 1 -> worker 1.
+        for pair in 0..2usize {
+            let base = BASE + 0x1_0000 + pair as u64 * 0x1_0000;
+            setup_queue(
+                &mut dev,
+                &ram,
+                rx_queue(pair) as u32,
+                base,
+                base + 0x1000,
+                base + 0x2000,
+            );
+            let buf_pa = base + 0x4000;
+            let mut desc = [0u8; 16];
+            desc[..8].copy_from_slice(&buf_pa.to_le_bytes());
+            desc[8..12].copy_from_slice(&2048u32.to_le_bytes());
+            desc[12..14].copy_from_slice(&DESC_WRITE.to_le_bytes());
+            ram.write_bytes(base, &desc).unwrap();
+            ram.write_bytes(base + 0x1000 + 4, &0u16.to_le_bytes())
+                .unwrap();
+            ram.write_bytes(base + 0x1000 + 2, &1u16.to_le_bytes())
+                .unwrap();
+        }
+        dev.write(0x70, 1 | 2 | 8 | 4, &ram);
+
+        let sig0 = WorkerSignal::new_with_eventfd();
+        let sig1 = WorkerSignal::new_with_eventfd();
+        dev.worker_signals[0] = Some(Arc::clone(&sig0));
+        dev.worker_signals[1] = Some(Arc::clone(&sig1));
+        dev.pair_worker[0] = Some(0);
+        dev.pair_worker[1] = Some(1);
+        dev.coal[rx_queue(1)].set_params(4, 50, Instant::now());
+
+        let slot = Arc::new(Mutex::new(crate::dev::VirtioDev::Net(dev)));
+        let worker0 = NetWorker {
+            slot: Arc::clone(&slot),
+            worker_id: 0,
+            backend: NetBackend::User(Box::new(spawner.spawn_shard(0, MAC))),
+            ram: Arc::clone(&ram),
+            signal: sig0,
+            irq_cb: Arc::new(|_| {}),
+        };
+
+        // Pick a frame that hashes onto pair 1 (owned by worker 1).
+        let p1_port = (20000u16..30000)
+            .find(|&p| {
+                let f = make_tcp_frame(MAC, [10, 0, 2, 2], 80, [10, 0, 2, 15], p);
+                select_rx_pair_for(&f, 2) == 1
+            })
+            .unwrap();
+        let frame = RxFrame {
+            hdr: [0; 10],
+            data: make_tcp_frame(MAC, [10, 0, 2, 2], 80, [10, 0, 2, 15], p1_port),
+        };
+        let res = worker0.deliver_rx_batch(0, vec![frame]).unwrap();
+        assert_eq!(res.delivered, 1);
+
+        // RX1 has a 50us coalescing deadline, and worker 1 must already be signaled!
+        {
+            let guard = slot.lock().unwrap();
+            let crate::dev::VirtioDev::Net(net) = &*guard else {
+                unreachable!()
+            };
+            assert!(net.coal[rx_queue(1)].has_deadline());
+        }
+        assert!(
+            sig1.poll_before_wait(|_| {}).is_some(),
+            "foreign worker did not wake worker 1 after arming coalescing deadline on RX1"
+        );
+    }
+
+    #[test]
+    fn deliver_rx_batch_reports_refilled_blocked_on_event_idx_race() {
+        let ram = Arc::new(Ram::new(BASE, 1024 * 1024).unwrap());
+        let backend = NetBackend::User(Box::new(UserNet::new(MAC, &[]).unwrap()));
+        let mut dev = VirtioNet::with_queues(MAC, backend, 2, 1, true);
+        let feats = FEATURE_VERSION_1
+            | crate::dev::virtio::FEATURE_RING_EVENT_IDX
+            | FEATURE_CTRL_VQ
+            | FEATURE_MQ;
+        negotiate_features(&mut dev, &ram, feats);
+        dev.active_pairs = 2;
+        setup_queue(&mut dev, &ram, 0, RX_DESC, RX_AVAIL, RX_USED);
+        dev.write(0x70, 1 | 2 | 8 | 4, &ram);
+
+        // Post 0 descriptors on RX0 so frame hits NoBuffer; then verify `refilled_blocked`
+        // stays false while empty, and becomes true if guest refills.
+        let slot = Arc::new(Mutex::new(crate::dev::VirtioDev::Net(dev)));
+        let worker = NetWorker {
+            slot: Arc::clone(&slot),
+            worker_id: 0,
+            backend: NetBackend::User(Box::new(UserNet::new(MAC, &[]).unwrap())),
+            ram: Arc::clone(&ram),
+            signal: WorkerSignal::new_with_eventfd(),
+            irq_cb: Arc::new(|_| {}),
+        };
+        let make_arp = || RxFrame {
+            hdr: [0; 10],
+            data: vec![0xff; 60],
+        };
+        let res = worker.deliver_rx_batch(0, vec![make_arp()]).unwrap();
+        assert_eq!(res.delivered, 0);
+        assert_eq!(res.undelivered.len(), 1);
+        assert!(!res.refilled_blocked);
+        assert_eq!(res.rx_avail_after[0], 0);
+        // Verify EVENT_IDX avail_event was armed at index 0.
+        assert_eq!(u16_at(&ram, RX_USED + 4 + 8 * 8), Some(0));
+
+        // Post 1 valid descriptor and deliver 2 frames: frame 1 succeeds, frame 2
+        // hits NoBuffer, avail_event is armed at index 1, and refilling index 2
+        // makes the next delivery succeed cleanly.
+        let mut desc = [0u8; 16];
+        desc[..8].copy_from_slice(&RX_BUF.to_le_bytes());
+        desc[8..12].copy_from_slice(&2048u32.to_le_bytes());
+        desc[12..14].copy_from_slice(&DESC_WRITE.to_le_bytes());
+        ram.write_bytes(RX_DESC, &desc).unwrap();
+        ram.write_bytes(RX_AVAIL + 4, &0u16.to_le_bytes()).unwrap();
+        ram.write_bytes(RX_AVAIL + 2, &1u16.to_le_bytes()).unwrap();
+        let res2 = worker
+            .deliver_rx_batch(0, vec![make_arp(), make_arp()])
+            .unwrap();
+        assert_eq!(res2.delivered, 1);
+        assert_eq!(res2.undelivered.len(), 1);
+        assert!(!res2.refilled_blocked);
+        assert_eq!(u16_at(&ram, RX_USED + 4 + 8 * 8), Some(1));
     }
 }
