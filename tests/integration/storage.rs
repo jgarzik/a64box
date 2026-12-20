@@ -299,11 +299,9 @@ fn multiqueue_virtio_pci_qcow2_msix_per_queue_and_qemu_img_check() {
     a.str_w(1, 10, 0x14);
     a.mov_imm64(1, 0x0006); // MEM | MASTER
     a.strh_w(1, 10, 0x04);
-    // Find MSI-X capability (at 0x9c: 4*16-byte + 20-byte VirtIO caps start at 0x40).
     // Walk capability list from 0x34 until id == 0x11 so the test never hardcodes offsets.
     a.ldr_w(13, 10, 0x34);
-    a.mov_imm64(14, 0xff);
-    // and x13, x13, #0xff -> use ldrb loop via add
+    a.emit(0x9240_1dad); // and x13, x13, #0xff
     let cap_loop = a.pos();
     // x15 = ECAM_SLOT1 + x13
     a.emit(0x8b0d_014f); // add x15, x10, x13
