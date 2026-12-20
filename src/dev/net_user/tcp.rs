@@ -23,7 +23,7 @@ const TCP_RTO: Duration = Duration::from_millis(200);
 
 type TcpKey = FlowKey;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TcpState {
     /// Outbound non-blocking `connect()` in progress (`EINPROGRESS`), waiting
     /// for host socket writability before replying `SYN|ACK` to the guest.
@@ -42,6 +42,16 @@ pub(super) struct TcpFwdListener {
     pub guest_port: u16,
 }
 
+#[inline]
+fn seq_lt(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) < 0
+}
+
+#[inline]
+fn seq_le(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) <= 0
+}
+
 pub(super) struct TcpConn {
     pub guest_ip: Ipv4Addr,
     pub guest_port: u16,
@@ -55,11 +65,15 @@ pub(super) struct TcpConn {
     /// tracking and fast/RTO retransmission.
     pub unacked: VecDeque<u8>,
     /// Consecutive duplicate ACKs seen for `guest_ack` (fast retransmit at 3).
-    dup_acks: u8,
+    pub dup_acks: u8,
     /// Next sequence number we expect from the guest.
     pub guest_seq: u32,
     /// Guest's effective advertised receive window in bytes (after RFC-7323 shift).
     pub guest_window: usize,
+    /// RFC 9293 §3.10.7.4 SND.WL1: guest segment sequence of last window update.
+    snd_wl1: u32,
+    /// RFC 9293 §3.10.7.4 SND.WL2: guest segment ack of last window update.
+    snd_wl2: u32,
     /// Negotiated RFC-7323 window scale shift for the guest's receive window (`0..=14`).
     guest_wscale: u8,
     /// Whether the guest offered RFC-7323 Window Scale in its SYN.
@@ -102,6 +116,8 @@ impl TcpConn {
             dup_acks: 0,
             guest_seq: init.guest_seq,
             guest_window: init.guest_window,
+            snd_wl1: init.guest_seq,
+            snd_wl2: init.host_seq,
             guest_wscale: init.guest_wscale,
             guest_wscale_offered: init.guest_wscale_offered,
             state: init.state,
@@ -382,6 +398,8 @@ impl TcpTable {
                 conn.guest_seq = pkt.seq.wrapping_add(1);
                 conn.guest_ack = conn.host_seq;
                 conn.guest_window = raw_win;
+                conn.snd_wl1 = pkt.seq;
+                conn.snd_wl2 = pkt.ack;
                 let offered = parse_tcp_wscale(pkt.opts);
                 conn.guest_wscale = offered.unwrap_or(0);
                 conn.guest_wscale_offered = offered.is_some();
@@ -396,9 +414,9 @@ impl TcpTable {
 
         // Advance sliding send window on cumulative guest ACK, or trigger fast
         // retransmit on 3 duplicate ACKs while data is in flight.
-        // Only update `guest_window` when `pkt.ack` is not behind `guest_ack`
-        // (RFC 9293 §3.10.7.4), preventing cross-queue reordered stale ACKs from
-        // overshooting or zeroing the receiver window.
+        // Order window updates using RFC 9293 §3.10.7.4 (SND.WL1 / SND.WL2):
+        // reject stale ACKs behind `(snd_wl1, snd_wl2)`, while honoring
+        // genuine zero/smaller window updates from non-stale segments.
         if pkt.flags & TCP_ACK != 0 {
             let new_win = if pkt.flags & TCP_SYN == 0 {
                 (raw_win << conn.guest_wscale).min(MAX_SCALED_WINDOW)
@@ -407,58 +425,71 @@ impl TcpTable {
             };
             let in_flight = conn.host_seq.wrapping_sub(conn.guest_ack);
             let advance = pkt.ack.wrapping_sub(conn.guest_ack);
+            let old_win = conn.guest_window;
+            let mut win_changed = false;
+            if advance <= in_flight
+                && (seq_lt(conn.snd_wl1, pkt.seq)
+                    || (conn.snd_wl1 == pkt.seq && seq_le(conn.snd_wl2, pkt.ack)))
+            {
+                conn.guest_window = new_win;
+                conn.snd_wl1 = pkt.seq;
+                conn.snd_wl2 = pkt.ack;
+                win_changed = new_win != old_win;
+            }
             if advance > 0 && advance <= in_flight {
                 let drop_bytes = (advance as usize).min(conn.unacked.len());
                 conn.unacked.drain(..drop_bytes);
                 cluster.release_tcp_buf(drop_bytes);
                 conn.guest_ack = pkt.ack;
-                conn.guest_window = new_win;
                 conn.dup_acks = 0;
                 conn.last_tx = pkt.now;
-            } else if advance == 0 {
-                let win_changed = new_win > conn.guest_window;
-                if win_changed {
-                    conn.guest_window = new_win;
-                }
-                if !win_changed && !conn.unacked.is_empty() && pkt.payload.is_empty() {
-                    conn.dup_acks = conn.dup_acks.saturating_add(1);
-                    if conn.dup_acks == 3 {
-                        conn.last_tx = pkt.now;
-                        conn.emit_unacked_head(emitter);
-                    }
+            } else if advance == 0
+                && !win_changed
+                && !conn.unacked.is_empty()
+                && pkt.payload.is_empty()
+            {
+                conn.dup_acks = conn.dup_acks.saturating_add(1);
+                if conn.dup_acks == 3 {
+                    conn.last_tx = pkt.now;
+                    conn.emit_unacked_head(emitter);
                 }
             }
         }
 
         let mut need_ack = false;
-        if !pkt.payload.is_empty() && pkt.seq == conn.guest_seq && !conn.guest_fin {
-            let room = MAX_TO_HOST_BUF.saturating_sub(conn.to_host.len());
-            let want = pkt.payload.len().min(room);
-            let take = cluster.reserve_tcp_buf(want);
-            if take > 0 {
-                conn.guest_seq = conn.guest_seq.wrapping_add(take as u32);
-                // Fast path: send directly from the guest frame when `to_host` is empty,
-                // buffering only any unsent remainder.
-                let slice = &pkt.payload[..take];
-                if conn.to_host.is_empty() {
-                    match ring.send_nonblock(conn.stream.as_raw_fd(), slice) {
-                        Ok(n) if n >= take => {
-                            cluster.release_tcp_buf(take);
+        if !pkt.payload.is_empty() && !conn.guest_fin {
+            if pkt.seq == conn.guest_seq {
+                let room = MAX_TO_HOST_BUF.saturating_sub(conn.to_host.len());
+                let want = pkt.payload.len().min(room);
+                let take = cluster.reserve_tcp_buf(want);
+                if take > 0 {
+                    conn.guest_seq = conn.guest_seq.wrapping_add(take as u32);
+                    // Fast path: send directly from the guest frame when `to_host` is empty,
+                    // buffering only any unsent remainder.
+                    let slice = &pkt.payload[..take];
+                    if conn.to_host.is_empty() {
+                        match ring.send_nonblock(conn.stream.as_raw_fd(), slice) {
+                            Ok(n) if n >= take => {
+                                cluster.release_tcp_buf(take);
+                            }
+                            Ok(n) => {
+                                cluster.release_tcp_buf(n);
+                                conn.to_host.extend(&slice[n..]);
+                            }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                conn.to_host.extend(slice);
+                            }
+                            Err(_) => {
+                                cluster.release_tcp_buf(take);
+                            }
                         }
-                        Ok(n) => {
-                            cluster.release_tcp_buf(n);
-                            conn.to_host.extend(&slice[n..]);
-                        }
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                            conn.to_host.extend(slice);
-                        }
-                        Err(_) => {
-                            cluster.release_tcp_buf(take);
-                        }
+                    } else {
+                        conn.to_host.extend(slice);
                     }
-                } else {
-                    conn.to_host.extend(slice);
+                    need_ack = true;
                 }
+            } else {
+                // RFC 5681 §3.2: immediately duplicate-ACK out-of-order guest data.
                 need_ack = true;
             }
         }
@@ -546,6 +577,7 @@ impl TcpTable {
                         now,
                     );
                     self.insert_acquired(conn);
+                    self.cluster.register_tcp(key, self.shard_id);
                     emitter.emit_tcp(
                         TcpSegment {
                             src: dst,
@@ -575,6 +607,7 @@ impl TcpTable {
                         now,
                     );
                     self.insert_acquired(conn);
+                    self.cluster.register_tcp(key, self.shard_id);
                 }
             }
             Err(_) => {
@@ -769,6 +802,22 @@ impl TcpTable {
         {
             conn.last_tx = now;
             conn.emit_unacked_head(emitter);
+        }
+
+        // Zero-window persist probe: while the guest advertises window 0,
+        // periodically send a keepalive-style ACK probe so it reports its
+        // reopened window.
+        if conn.guest_window == 0
+            && conn.unacked.is_empty()
+            && !conn.host_eof
+            && now.duration_since(conn.last_tx) >= TCP_RTO
+            && emitter.can_enqueue()
+        {
+            conn.last_tx = now;
+            emitter.emit_tcp(
+                conn.seg(conn.host_seq.wrapping_sub(1), TCP_ACK, rx_window, false),
+                &[],
+            );
         }
 
         // Pull up to 64 KiB per `io_uring` `IORING_OP_RECV` within the guest's

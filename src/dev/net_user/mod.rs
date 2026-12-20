@@ -308,6 +308,12 @@ impl UserNet {
         if !self.cluster.is_multi_worker() {
             return;
         }
+        let evicts = self.cluster.take_udp_evicts(self.shard_id);
+        for _ in 0..evicts {
+            if !self.udp.evict_oldest() {
+                break;
+            }
+        }
         self.inbox_scratch.clear();
         self.cluster
             .drain_inbox(self.shard_id, &mut self.inbox_scratch);
@@ -352,32 +358,38 @@ impl UserNet {
     }
 
     /// Consumes one outbound Ethernet frame transmitted by the guest, routing
-    /// it to its owning shard when multi-worker sharding is active.
+    /// it to its owning shard when multi-worker sharding is active. Returns
+    /// `false` if the target shard's inbox is full (caller applies TX backpressure).
     #[cfg(test)]
     pub fn send_frame(&mut self, frame: &[u8]) {
-        self.send_frame_routed(frame, 1);
+        let _ = self.send_frame_routed(frame, 1);
     }
 
-    pub fn send_frame_routed(&mut self, frame: &[u8], active_pairs: usize) {
+    pub fn send_frame_routed(&mut self, frame: &[u8], active_pairs: usize) -> bool {
         if !self.cluster.is_multi_worker() {
             self.send_frame_local(frame);
-            return;
+            return true;
         }
         let Some(route) = self.route_tx_target(frame, active_pairs) else {
-            return;
+            return true;
         };
         if route.target == self.shard_id {
             self.send_frame_local(frame);
-        } else if !self
-            .cluster
-            .push_msg(route.target, ShardMsg::TxFrame(frame.to_vec()))
-        {
+            return true;
+        }
+        if !self.cluster.push_msg_from(
+            self.shard_id,
+            route.target,
+            ShardMsg::TxFrame(frame.to_vec()),
+        ) {
             match route.cleanup {
                 RouteCleanup::Tcp(key) => self.cluster.unregister_tcp(&key, route.target),
                 RouteCleanup::Udp(key) => self.cluster.unregister_udp(&key, route.target),
                 RouteCleanup::None => (),
             }
+            return false;
         }
+        true
     }
 
     fn route_tx_target(&self, frame: &[u8], active_pairs: usize) -> Option<TxRoute> {
@@ -1518,14 +1530,21 @@ mod tests {
             "stale ACK overwrote guest_window and overshot receiver window right edge"
         );
 
-        // Case 2: Equal-ACK window-open (`win=8192`) followed by reordered `win=0`.
+        // Case 2: Non-stale equal-(seq,ack) zero/smaller window update (RFC 9293 §3.10.7.4)
+        // must be honored so UserNet stops sending when the guest closes its receive window,
+        // and must not be miscounted as a duplicate ACK (RFC 5681 §2).
         send_ack(&mut net, base_seq.wrapping_add(4096), 8192);
+        assert_eq!(net.tcp.conns()[0].guest_window, 8192);
+        send_ack(&mut net, base_seq.wrapping_add(4096), 2048);
+        assert_eq!(net.tcp.conns()[0].guest_window, 2048);
+        assert_eq!(net.tcp.conns()[0].dup_acks, 0);
         send_ack(&mut net, base_seq.wrapping_add(4096), 0);
         assert_eq!(
             net.tcp.conns()[0].guest_window,
-            8192,
-            "reordered win=0 ACK zeroed an open guest_window"
+            0,
+            "genuine zero-window ACK must stop host sending"
         );
+        assert_eq!(net.tcp.conns()[0].dup_acks, 0);
 
         srv.join().unwrap();
     }
@@ -1585,5 +1604,223 @@ mod tests {
             (0, 0),
             "malformed TCP/UDP packets leaked entries into UserNetCluster::router"
         );
+    }
+
+    #[test]
+    fn finwait_4tuple_reuse_keeps_cluster_router_entry_across_shards() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            // Connection 1: close immediately so UserNet emits FIN -> FinWait.
+            let (s1, _) = listener.accept().unwrap();
+            drop(s1);
+            // Connection 2: stay open briefly until guest sends RST.
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4];
+            let _ = s2.read(&mut buf);
+        });
+
+        let mut shard0 = UserNet::new_sharded(TEST_MAC, &[], 4).unwrap();
+        let spawner = shard0.spawner();
+        let mut shard1 = spawner.spawn_shard(1, TEST_MAC);
+        spawner.register_worker(0, crate::dev::virtio::WorkerSignal::new_with_eventfd());
+        spawner.register_worker(1, crate::dev::virtio::WorkerSignal::new_with_eventfd());
+
+        // Pick a guest port that hashes onto shard 1 (so shard 0 forwards to shard 1).
+        let guest_port = (30000u16..31000)
+            .find(|&p| {
+                (super::cluster::ipv4_flow_hash(6, GUEST_IP, p, GATEWAY_IP, port) as usize) % 2 == 1
+            })
+            .unwrap();
+
+        let make_tcp = |seq: u32, ack: u32, flags: u8| {
+            let mut tcp = vec![0u8; 20];
+            tcp[0..2].copy_from_slice(&guest_port.to_be_bytes());
+            tcp[2..4].copy_from_slice(&port.to_be_bytes());
+            tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+            tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+            tcp[12] = 0x50;
+            tcp[13] = flags;
+            tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
+            make_ipv4_frame(GUEST_IP, GATEWAY_IP, IP_PROTO_TCP, &tcp)
+        };
+
+        // 1. Open connection 1 on shard 1 via shard 0 forwarding, then force FinWait.
+        assert!(shard0.send_frame_routed(&make_tcp(1000, 0, TCP_SYN), 2));
+        shard1.drain_inbox();
+        let mut rx = vec![0u8; 2048];
+        let mut host_isn = None;
+        for _ in 0..100 {
+            if let Some(n) = shard1.recv_frame(&mut rx) {
+                let tcp = &rx[ETH_HLEN + 20..n];
+                if tcp[13] & (TCP_SYN | TCP_ACK) == TCP_SYN | TCP_ACK {
+                    host_isn = Some(u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]));
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let host_isn = host_isn.expect("missing SYN-ACK for conn 1");
+        assert!(shard0.send_frame_routed(&make_tcp(1001, host_isn.wrapping_add(1), TCP_ACK), 2));
+        shard1.drain_inbox();
+        // Wait for host EOF -> FIN -> TcpState::FinWait on shard 1.
+        for _ in 0..100 {
+            let _ = shard1.recv_frame(&mut rx);
+            if shard1.tcp.conns().len() == 1 && shard1.tcp.conns()[0].state == TcpState::FinWait {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(shard1.tcp.conns()[0].state, TcpState::FinWait);
+
+        // 2. Reuse the exact same 4-tuple with a new SYN directly on shard 1.
+        assert!(shard1.send_frame_routed(&make_tcp(5000, 0, TCP_SYN), 2));
+        let mut host_isn2 = None;
+        for _ in 0..100 {
+            if let Some(n) = shard1.recv_frame(&mut rx) {
+                let tcp = &rx[ETH_HLEN + 20..n];
+                if tcp[13] & (TCP_SYN | TCP_ACK) == TCP_SYN | TCP_ACK {
+                    host_isn2 = Some(u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]));
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let host_isn2 = host_isn2.expect("missing SYN-ACK for reused 4-tuple");
+
+        // 3. Send the handshake ACK via shard 0: must route to shard 1 (NOT RST on shard 0!).
+        assert!(shard0.send_frame_routed(&make_tcp(5001, host_isn2.wrapping_add(1), TCP_ACK), 2));
+        assert!(
+            shard0.recv_frame(&mut rx).is_none(),
+            "shard 0 emitted unexpected RST instead of routing ACK to shard 1"
+        );
+        shard1.drain_inbox();
+        assert_eq!(shard1.tcp.conns().len(), 1);
+        assert_eq!(shard1.tcp.conns()[0].state, TcpState::Established);
+
+        assert!(shard0.send_frame_routed(&make_tcp(5001, host_isn2.wrapping_add(1), TCP_RST), 2));
+        shard1.drain_inbox();
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn full_shard_inbox_returns_backpressure_instead_of_dropping_frames() {
+        let mut shard0 = UserNet::new_sharded(TEST_MAC, &[], 2).unwrap();
+        let spawner = shard0.spawner();
+        let mut shard1 = spawner.spawn_shard(1, TEST_MAC);
+        spawner.register_worker(0, crate::dev::virtio::WorkerSignal::new_with_eventfd());
+        spawner.register_worker(1, crate::dev::virtio::WorkerSignal::new_with_eventfd());
+
+        // Pick a UDP flow that hashes onto shard 1.
+        let guest_port = (31000u16..32000)
+            .find(|&p| {
+                (super::cluster::ipv4_flow_hash(17, GUEST_IP, p, GATEWAY_IP, 9999) as usize) % 2
+                    == 1
+            })
+            .unwrap();
+        let mut udp = vec![0u8; 12];
+        udp[0..2].copy_from_slice(&guest_port.to_be_bytes());
+        udp[2..4].copy_from_slice(&9999u16.to_be_bytes());
+        udp[4..6].copy_from_slice(&12u16.to_be_bytes());
+        let frame = make_ipv4_frame(GUEST_IP, GATEWAY_IP, IP_PROTO_UDP, &udp);
+
+        // Fill shard 1's 512-entry inbox completely.
+        for _ in 0..512 {
+            assert!(shard0.send_frame_routed(&frame, 2));
+        }
+        // The 513th frame must signal backpressure (false), not silently drop.
+        assert!(!shard0.send_frame_routed(&frame, 2));
+
+        // Once shard 1 drains its inbox, routing resumes cleanly.
+        shard1.drain_inbox();
+        assert!(shard0.send_frame_routed(&frame, 2));
+    }
+
+    #[test]
+    fn udp_flow_limit_evicts_across_shards_when_local_shard_is_empty() {
+        let echo = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        echo.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let echo_thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            if let Ok((n, peer)) = echo.recv_from(&mut buf) {
+                let _ = echo.send_to(&buf[..n], peer);
+            }
+        });
+
+        let mut shard0 = UserNet::new_sharded(TEST_MAC, &[], 2).unwrap();
+        let spawner = shard0.spawner();
+        let mut shard1 = spawner.spawn_shard(1, TEST_MAC);
+        spawner.register_worker(0, crate::dev::virtio::WorkerSignal::new_with_eventfd());
+        spawner.register_worker(1, crate::dev::virtio::WorkerSignal::new_with_eventfd());
+
+        // Fill all 64 cluster UDP slots exclusively on shard 0.
+        let mut filled = 0usize;
+        for port in 40000u16..42000 {
+            if !(super::cluster::ipv4_flow_hash(17, GUEST_IP, port, GATEWAY_IP, 9998) as usize)
+                .is_multiple_of(2)
+            {
+                continue;
+            }
+            let mut udp = vec![0u8; 10];
+            udp[0..2].copy_from_slice(&port.to_be_bytes());
+            udp[2..4].copy_from_slice(&9998u16.to_be_bytes());
+            udp[4..6].copy_from_slice(&10u16.to_be_bytes());
+            assert!(shard0.send_frame_routed(
+                &make_ipv4_frame(GUEST_IP, GATEWAY_IP, IP_PROTO_UDP, &udp),
+                2,
+            ));
+            filled += 1;
+            if filled == super::cluster::MAX_UDP_FLOWS {
+                break;
+            }
+        }
+        assert_eq!(shard0.udp.flows.len(), super::cluster::MAX_UDP_FLOWS);
+        assert_eq!(shard1.udp.flows.len(), 0);
+
+        // Now send a UDP datagram to the live echo server on shard 1 (which has 0 local flows).
+        let s1_port = (42000u16..43000)
+            .find(|&p| {
+                (super::cluster::ipv4_flow_hash(17, GUEST_IP, p, GATEWAY_IP, echo_port) as usize)
+                    % 2
+                    == 1
+            })
+            .unwrap();
+        let mut udp = Vec::new();
+        udp.extend_from_slice(&s1_port.to_be_bytes());
+        udp.extend_from_slice(&echo_port.to_be_bytes());
+        udp.extend_from_slice(&(8u16 + 4).to_be_bytes());
+        udp.extend_from_slice(&0u16.to_be_bytes());
+        udp.extend_from_slice(b"ping");
+        assert!(shard1.send_frame_routed(
+            &make_ipv4_frame(GUEST_IP, GATEWAY_IP, IP_PROTO_UDP, &udp),
+            2,
+        ));
+        assert_eq!(
+            shard1.udp.flows.len(),
+            1,
+            "shard 1 must admit new UDP flow even when shard 0 filled MAX_UDP_FLOWS"
+        );
+
+        // Shard 0 drains its pending cross-cluster eviction so total returns to MAX_UDP_FLOWS.
+        assert!(shard0.has_inbox_work());
+        shard0.drain_inbox();
+        assert_eq!(shard0.udp.flows.len(), super::cluster::MAX_UDP_FLOWS - 1);
+
+        // Verify shard 1 actually receives the echo reply!
+        let mut rx = vec![0u8; 2048];
+        let mut got_reply = false;
+        for _ in 0..100 {
+            if let Some(n) = shard1.recv_frame(&mut rx)
+                && n >= ETH_HLEN + 20 + 8 + 4
+                && &rx[ETH_HLEN + 20 + 8..ETH_HLEN + 20 + 8 + 4] == b"ping"
+            {
+                got_reply = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(got_reply, "did not receive UDP echo reply on shard 1");
+        echo_thread.join().unwrap();
     }
 }

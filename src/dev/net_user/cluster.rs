@@ -8,12 +8,13 @@
 use crate::dev::virtio::WorkerSignal;
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub(super) const MAX_TCP_CONNS: usize = 128;
 pub(super) const MAX_TOTAL_TCP_BUF: usize = 32 * 1024 * 1024;
 pub(super) const MAX_UDP_FLOWS: usize = 64;
+const MAX_UDP_EVICT_INFLIGHT: usize = 16;
 const MAX_INBOX_MSGS: usize = 512;
 
 pub(super) type FlowKey = (Ipv4Addr, u16, Ipv4Addr, u16);
@@ -48,16 +49,22 @@ impl ShardInbox {
         let _ = self.signal.set(signal);
     }
 
+    fn notify(&self) {
+        if let Some(sig) = self.signal.get() {
+            sig.notify_work();
+        }
+    }
+
     fn push(&self, msg: ShardMsg) -> bool {
         let mut q = self.queue.lock().unwrap();
         if q.len() >= MAX_INBOX_MSGS {
+            drop(q);
+            self.notify();
             return false;
         }
         q.push_back(msg);
         drop(q);
-        if let Some(sig) = self.signal.get() {
-            sig.notify_work();
-        }
+        self.notify();
         true
     }
 
@@ -92,6 +99,10 @@ pub(super) struct UserNetCluster {
     seq_seed: AtomicU32,
     router: Mutex<FlowRouter>,
     inboxes: Vec<ShardInbox>,
+    /// Per-target-shard bitmask of sender shards waiting for inbox space (`1 << sender`).
+    inbox_waiters: Vec<AtomicU64>,
+    /// Per-shard count of pending cross-cluster oldest-UDP-flow evictions.
+    pending_udp_evicts: Vec<AtomicUsize>,
 }
 
 impl UserNetCluster {
@@ -102,6 +113,8 @@ impl UserNetCluster {
     ) -> Arc<Self> {
         let workers = num_workers.max(1);
         let inboxes = (0..workers).map(|_| ShardInbox::new()).collect();
+        let inbox_waiters = (0..workers).map(|_| AtomicU64::new(0)).collect();
+        let pending_udp_evicts = (0..workers).map(|_| AtomicUsize::new(0)).collect();
         Arc::new(Self {
             num_workers: workers,
             host_dns,
@@ -117,6 +130,8 @@ impl UserNetCluster {
                 running_workers: vec![0],
             }),
             inboxes,
+            inbox_waiters,
+            pending_udp_evicts,
         })
     }
 
@@ -140,14 +155,58 @@ impl UserNetCluster {
         self.inboxes.get(target).is_some_and(|i| i.push(msg))
     }
 
+    /// Pushes `msg` to `target`'s inbox; if full, records `sender` as a waiter
+    /// so `target` wakes `sender` as soon as it drains its inbox.
+    pub fn push_msg_from(&self, sender: usize, target: usize, msg: ShardMsg) -> bool {
+        let Some(inbox) = self.inboxes.get(target) else {
+            return false;
+        };
+        if inbox.push(msg) {
+            return true;
+        }
+        if sender < 64
+            && let Some(waiters) = self.inbox_waiters.get(target)
+        {
+            waiters.fetch_or(1u64 << sender, Ordering::Release);
+            // Re-check emptiness after registering so a concurrent drain cannot be missed.
+            if inbox.is_empty()
+                && let Some(sender_inbox) = self.inboxes.get(sender)
+            {
+                sender_inbox.notify();
+            }
+        }
+        false
+    }
+
     pub fn drain_inbox(&self, shard_id: usize, out: &mut Vec<ShardMsg>) {
         if let Some(inbox) = self.inboxes.get(shard_id) {
             inbox.drain_into(out);
         }
+        if let Some(waiters) = self.inbox_waiters.get(shard_id) {
+            let mut mask = waiters.swap(0, Ordering::AcqRel);
+            while mask != 0 {
+                let wid = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if let Some(w_inbox) = self.inboxes.get(wid) {
+                    w_inbox.notify();
+                }
+            }
+        }
     }
 
     pub fn has_inbox_work(&self, shard_id: usize) -> bool {
-        self.inboxes.get(shard_id).is_some_and(|i| !i.is_empty())
+        let has_msgs = self.inboxes.get(shard_id).is_some_and(|i| !i.is_empty());
+        let has_evicts = self
+            .pending_udp_evicts
+            .get(shard_id)
+            .is_some_and(|e| e.load(Ordering::Acquire) > 0);
+        has_msgs || has_evicts
+    }
+
+    pub fn take_udp_evicts(&self, shard_id: usize) -> usize {
+        self.pending_udp_evicts
+            .get(shard_id)
+            .map_or(0, |e| e.swap(0, Ordering::AcqRel))
     }
 
     pub fn next_seq(&self) -> u32 {
@@ -263,6 +322,55 @@ impl UserNetCluster {
         self.total_udp_flows.fetch_sub(1, Ordering::AcqRel);
     }
 
+    /// Admits a new UDP flow when `total_udp_flows >= MAX_UDP_FLOWS` and the
+    /// requesting shard holds no local flows to evict: picks the busiest sibling
+    /// shard, queues an async oldest-flow eviction on it (waking it immediately),
+    /// and borrows a bounded slot (`<= MAX_UDP_FLOWS + MAX_UDP_EVICT_INFLIGHT`).
+    pub fn try_acquire_udp_flow_with_evict(&self, requester: usize) -> bool {
+        if self.try_acquire_udp_flow() {
+            return true;
+        }
+        let victim = {
+            let router = self.router.lock().unwrap();
+            let mut counts: HashMap<usize, usize> = HashMap::new();
+            for &owner in router.udp_owners.values() {
+                if owner != requester {
+                    *counts.entry(owner).or_insert(0) += 1;
+                }
+            }
+            counts
+                .into_iter()
+                .max_by_key(|&(_, c)| c)
+                .map(|(owner, _)| owner)
+        };
+        let Some(victim) = victim else {
+            return false;
+        };
+        let hard_cap = MAX_UDP_FLOWS + MAX_UDP_EVICT_INFLIGHT;
+        let mut cur = self.total_udp_flows.load(Ordering::Relaxed);
+        loop {
+            if cur >= hard_cap {
+                return false;
+            }
+            match self.total_udp_flows.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(v) => cur = v,
+            }
+        }
+        if let Some(evicts) = self.pending_udp_evicts.get(victim) {
+            evicts.fetch_add(1, Ordering::Release);
+        }
+        if let Some(inbox) = self.inboxes.get(victim) {
+            inbox.notify();
+        }
+        true
+    }
+
     pub fn is_udp_fwd_reply(&self, guest_port: u16, local_port: u16) -> bool {
         self.udp_fwd_ports
             .iter()
@@ -320,6 +428,14 @@ impl UserNetCluster {
             }
         }
         None
+    }
+
+    pub fn register_tcp(&self, key: FlowKey, owner: usize) {
+        if !self.is_multi_worker() {
+            return;
+        }
+        let mut router = self.router.lock().unwrap();
+        router.tcp_owners.insert(key, owner);
     }
 
     pub fn unregister_tcp(&self, key: &FlowKey, owner: usize) {

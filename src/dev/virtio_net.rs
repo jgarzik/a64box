@@ -14,6 +14,7 @@ use crate::dev::virtio::{
     VirtioMmio, WorkerSignal, register,
 };
 use crate::ram::Ram;
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex, Weak};
@@ -318,10 +319,13 @@ impl NetBackend {
         }
     }
 
-    fn send_frame(&mut self, frame: &[u8], active_pairs: usize) {
+    fn send_frame(&mut self, frame: &[u8], active_pairs: usize) -> bool {
         match self {
             Self::User(u) => u.send_frame_routed(frame, active_pairs),
-            Self::Tap(t) => t.send_frame(frame),
+            Self::Tap(t) => {
+                t.send_frame(frame);
+                true
+            }
         }
     }
 
@@ -1365,7 +1369,7 @@ impl VirtioNet {
                 break;
             };
             let active = self.active_pairs();
-            backend.send_frame(&buf[range], active);
+            let _ = backend.send_frame(&buf[range], active);
             self.mmio.queues[qidx].push_used(ram, head, 0)?;
         }
         self.finish_queue_sync(qidx, ram, old_used, now)
@@ -1590,6 +1594,7 @@ impl NetWorker {
     fn pop_tx_batch(
         &self,
         has_active_flows: bool,
+        skip_tx: bool,
         tx_slab: &mut Vec<u8>,
         tx_ranges: &mut Vec<Range<usize>>,
     ) -> Option<TxBatchMeta> {
@@ -1630,8 +1635,8 @@ impl NetWorker {
                 continue;
             }
             owns_any_active = true;
-            if tx_ranges.len() >= MAX_TX_BATCH {
-                break;
+            if skip_tx || tx_ranges.len() >= MAX_TX_BATCH {
+                continue;
             }
             let qidx = tx_queue(pair);
             if !net.mmio.queues[qidx].ready || !net.mmio.driver_ok() {
@@ -1829,6 +1834,7 @@ impl NetWorker {
     fn run(mut self) {
         let mut tx_slab = Vec::with_capacity(64 * 1024);
         let mut tx_ranges: Vec<Range<usize>> = Vec::with_capacity(MAX_TX_BATCH);
+        let mut pending_tx: VecDeque<Vec<u8>> = VecDeque::new();
         let mut rx_batch: Vec<RxFrame> = Vec::with_capacity(MAX_RX_BATCH);
         let mut tap_scratch = vec![0u8; 2048];
 
@@ -1841,22 +1847,45 @@ impl NetWorker {
                 return;
             }
             let has_flows = self.backend.active_flows() > 0;
-            let Some(meta) = self.pop_tx_batch(has_flows, &mut tx_slab, &mut tx_ranges) else {
+            let Some(meta) = self.pop_tx_batch(
+                has_flows,
+                !pending_tx.is_empty(),
+                &mut tx_slab,
+                &mut tx_ranges,
+            ) else {
                 return;
             };
             coal_wait = meta.coal_wait;
             if meta.reset_gen != last_gen {
                 self.backend.reset_rx();
+                pending_tx.clear();
                 last_gen = meta.reset_gen;
             }
             self.backend.set_offloads(meta.offloads.0, meta.offloads.1);
             self.backend.set_guest_mac(meta.mac);
 
-            // Drain earlier cross-shard inbox traffic ahead of freshly popped local TX.
+            // Drain earlier cross-shard inbox traffic ahead of local TX.
             self.backend.drain_inbox();
-            for range in &tx_ranges {
-                self.backend
-                    .send_frame(&tx_slab[range.clone()], meta.active_pairs);
+            let mut tx_unblocked = false;
+            while let Some(frame) = pending_tx.front() {
+                if self.backend.send_frame(frame, meta.active_pairs) {
+                    pending_tx.pop_front();
+                    tx_unblocked = true;
+                } else {
+                    break;
+                }
+            }
+            for (idx, range) in tx_ranges.iter().enumerate() {
+                if !pending_tx.is_empty()
+                    || !self
+                        .backend
+                        .send_frame(&tx_slab[range.clone()], meta.active_pairs)
+                {
+                    for rem in &tx_ranges[idx..] {
+                        pending_tx.push_back(tx_slab[rem.clone()].to_vec());
+                    }
+                    break;
+                }
             }
             self.backend.poll_rx_batch(
                 meta.rx_budget,
@@ -1887,7 +1916,7 @@ impl NetWorker {
                 rx_had_space = meta.rx_budget > 0;
             }
             busy = delivered >= MAX_RX_BATCH
-                || !tx_ranges.is_empty()
+                || (pending_tx.is_empty() && (!tx_ranges.is_empty() || tx_unblocked))
                 || self.backend.has_inbox_work()
                 || (delivered > 0 && rx_had_space && self.backend.has_queued_rx());
         }

@@ -82,6 +82,14 @@ impl UdpTable {
         self.cluster.unregister_udp(&key, self.shard_id);
     }
 
+    pub fn evict_oldest(&mut self) -> bool {
+        if self.flows.is_empty() {
+            return false;
+        }
+        self.remove_flow(0);
+        true
+    }
+
     pub fn handle_packet(
         &mut self,
         ring: &mut IoRing,
@@ -141,7 +149,7 @@ impl UdpTable {
                         .unregister_udp(&(src, src_port, dst, dst_port), self.shard_id);
                     return;
                 }
-            } else {
+            } else if !self.cluster.try_acquire_udp_flow_with_evict(self.shard_id) {
                 self.cluster
                     .unregister_udp(&(src, src_port, dst, dst_port), self.shard_id);
                 return;
