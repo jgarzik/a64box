@@ -395,8 +395,16 @@ fn virtio_net_pci_multiqueue_cvq_msix_and_cross_queue_arp() {
     a.mov_imm64(11, rx_buf + 12);
     a.ldr_x(0, 11, 0);
     a.print_hex64(0);
+    // Wait for all three MSI-X writes (SPIs 80, 81, 82 -> GICD_ISPENDR2 bits 16..18)
+    // to land after the final RX0 used-ring DMA update.
     a.mov_imm64(11, GICD_ISPENDR2);
+    a.mov_imm64(2, 0b111 << 16);
+    let wait_irq = a.pos();
     a.ldr_w(0, 11, 0);
+    a.emit(0x8a02_0001); // and x1, x0, x2
+    a.cmp_reg(1, 2);
+    let back = (wait_irq as i32) - (a.pos() as i32);
+    a.b_cond_rel(0x1, back); // b.ne wait_irq
     a.print_hex64(0);
     a.psci_power_off();
 

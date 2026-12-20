@@ -8,7 +8,7 @@
 //! moderation.
 
 use crate::dev::net_tap::TapBackend;
-use crate::dev::net_user::{RxFrame, UserNet, UserNetSpawner};
+use crate::dev::net_user::{RxFrame, UserNet, UserNetSpawner, downgrade_rx_frame};
 use crate::dev::virtio::{
     DeviceWorker, FEATURE_VERSION_1, InterruptSink, MAX_QUEUE_COUNT, QUEUE_MAX, STATUS_FEATURES_OK,
     VirtioMmio, WorkerSignal, register,
@@ -321,6 +321,19 @@ impl PerPairPendingRx {
             self.queues[pair].push_front(frame);
         }
     }
+
+    fn downgrade_offloads(&mut self, guest_csum: bool, guest_tso4: bool) {
+        for q in &mut self.queues {
+            if q.is_empty() {
+                continue;
+            }
+            let mut rebuilt = VecDeque::with_capacity(q.len());
+            while let Some(frame) = q.pop_front() {
+                downgrade_rx_frame(frame, guest_csum, guest_tso4, &mut rebuilt);
+            }
+            *q = rebuilt;
+        }
+    }
 }
 
 /// Independent per-queue notification coalescing state (`VIRTIO_NET_F_NOTF_COAL`
@@ -564,6 +577,12 @@ pub struct VirtioNet {
     segments: Vec<(u64, usize, bool)>,
     pci_vectors: Option<usize>,
     reset_gen: u64,
+    /// Incremented only on explicit `CTRL_MAC_ADDR_SET` or device reset so
+    /// workers never overwrite a guest MAC learned dynamically from TX frames.
+    mac_gen: u64,
+    /// Incremented on feature negotiation, `CTRL_GUEST_OFFLOADS_SET`, or reset
+    /// so cross-worker in-flight RX frames are downgraded before delivery.
+    offload_gen: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -620,6 +639,8 @@ impl VirtioNet {
             segments: Vec::with_capacity(24),
             pci_vectors: None,
             reset_gen: 0,
+            mac_gen: 0,
+            offload_gen: 1,
         }
     }
 
@@ -751,6 +772,8 @@ impl VirtioNet {
         }
         self.rx_blocked_workers.fill(0);
         self.reset_gen = self.reset_gen.wrapping_add(1);
+        self.mac_gen = self.mac_gen.wrapping_add(1);
+        self.offload_gen = self.offload_gen.wrapping_add(1);
     }
 
     #[inline]
@@ -779,8 +802,12 @@ impl VirtioNet {
         if is_reset {
             self.reset_state();
             self.wake_all_workers();
-        } else if checking_features && !self.feature_deps_ok() {
-            self.mmio.status &= !STATUS_FEATURES_OK;
+        } else if checking_features {
+            if !self.feature_deps_ok() {
+                self.mmio.status &= !STATUS_FEATURES_OK;
+            } else if self.mmio.status & STATUS_FEATURES_OK != 0 {
+                self.offload_gen = self.offload_gen.wrapping_add(1);
+            }
         }
         if let Some(qidx) = notified {
             self.notify(qidx, ram);
@@ -1302,6 +1329,7 @@ impl VirtioNet {
                     return CTRL_ERR;
                 }
                 self.mac = mac;
+                self.mac_gen = self.mac_gen.wrapping_add(1);
                 self.mmio.bump_config_generation();
                 CTRL_OK
             }
@@ -1342,6 +1370,7 @@ impl VirtioNet {
             return CTRL_ERR;
         }
         self.dynamic_guest_offloads = Some((guest_csum, guest_tso4));
+        self.offload_gen = self.offload_gen.wrapping_add(1);
         CTRL_OK
     }
 
@@ -1665,7 +1694,9 @@ struct TxBatchMeta {
     active_pairs: usize,
     rx_avail: [usize; MAX_NET_QUEUE_PAIRS],
     offloads: (bool, bool),
+    offload_gen: u64,
     mac: [u8; 6],
+    mac_gen: u64,
     reset_gen: u64,
     coal_wait: Option<Duration>,
 }
@@ -1881,14 +1912,21 @@ impl NetWorker {
             active_pairs: active,
             rx_avail,
             offloads: net.negotiated_offloads(),
+            offload_gen: net.offload_gen,
             mac: net.mac,
+            mac_gen: net.mac_gen,
             reset_gen: net.reset_gen,
             coal_wait: net.next_coal_wait(self.worker_id, now),
         })
     }
 
     /// Delivers `rx_batch` across active RX queues under a single `slot.lock()`.
-    fn deliver_rx_batch(&self, reset_gen: u64, rx_batch: Vec<RxFrame>) -> Option<RxDeliverResult> {
+    fn deliver_rx_batch(
+        &self,
+        reset_gen: u64,
+        offload_gen: u64,
+        rx_batch: Vec<RxFrame>,
+    ) -> Option<RxDeliverResult> {
         let now = Instant::now();
         let mut guard = self.slot.lock().unwrap();
         let crate::dev::VirtioDev::Net(net) = &mut *guard else {
@@ -1904,6 +1942,16 @@ impl NetWorker {
                 coal_wait: net.next_coal_wait(self.worker_id, now),
             });
         }
+        let rx_batch = if net.offload_gen != offload_gen {
+            let (guest_csum, guest_tso4) = net.negotiated_offloads();
+            let mut rebuilt = Vec::with_capacity(rx_batch.len());
+            for frame in rx_batch {
+                downgrade_rx_frame(frame, guest_csum, guest_tso4, &mut rebuilt);
+            }
+            rebuilt
+        } else {
+            rx_batch
+        };
         let active = net.active_pairs();
         let mut old_used = [0u16; MAX_NET_QUEUE_PAIRS];
         for (pair, slot) in old_used.iter_mut().enumerate().take(active) {
@@ -2036,6 +2084,8 @@ impl NetWorker {
         let mut rx_had_space = true;
         let mut coal_wait = None;
         let mut last_gen = 0u64;
+        let mut last_mac_gen = 0u64;
+        let mut last_offload_gen = 0u64;
         let mut last_active = 1usize;
         let mut tx_rr = 0usize;
         loop {
@@ -2061,8 +2111,15 @@ impl NetWorker {
                 pending_rx.rebalance(meta.active_pairs);
                 last_active = meta.active_pairs;
             }
-            self.backend.set_offloads(meta.offloads.0, meta.offloads.1);
-            self.backend.set_guest_mac(meta.mac);
+            if meta.offload_gen != last_offload_gen {
+                self.backend.set_offloads(meta.offloads.0, meta.offloads.1);
+                pending_rx.downgrade_offloads(meta.offloads.0, meta.offloads.1);
+                last_offload_gen = meta.offload_gen;
+            }
+            if meta.mac_gen != last_mac_gen {
+                self.backend.set_guest_mac(meta.mac);
+                last_mac_gen = meta.mac_gen;
+            }
 
             // Drain earlier cross-shard inbox traffic ahead of local TX.
             self.backend.drain_inbox();
@@ -2140,7 +2197,8 @@ impl NetWorker {
             let rx_avail_after;
             if !rx_batch.is_empty() {
                 let batch = std::mem::take(&mut rx_batch);
-                let Some(res) = self.deliver_rx_batch(meta.reset_gen, batch) else {
+                let Some(res) = self.deliver_rx_batch(meta.reset_gen, meta.offload_gen, batch)
+                else {
                     return;
                 };
                 delivered = res.delivered;
@@ -3423,7 +3481,7 @@ mod tests {
             hdr: [0; 10],
             data: make_tcp_frame(MAC, [10, 0, 2, 2], 80, [10, 0, 2, 15], p1_port),
         };
-        let res = worker0.deliver_rx_batch(0, vec![frame]).unwrap();
+        let res = worker0.deliver_rx_batch(0, 1, vec![frame]).unwrap();
         assert_eq!(res.delivered, 1);
 
         // RX1 has a 50us coalescing deadline, and worker 1 must already be signaled!
@@ -3469,7 +3527,7 @@ mod tests {
             hdr: [0; 10],
             data: vec![0xff; 60],
         };
-        let res = worker.deliver_rx_batch(0, vec![make_arp()]).unwrap();
+        let res = worker.deliver_rx_batch(0, 1, vec![make_arp()]).unwrap();
         assert_eq!(res.delivered, 0);
         assert_eq!(res.undelivered.len(), 1);
         assert!(!res.refilled_blocked);
@@ -3488,11 +3546,121 @@ mod tests {
         ram.write_bytes(RX_AVAIL + 4, &0u16.to_le_bytes()).unwrap();
         ram.write_bytes(RX_AVAIL + 2, &1u16.to_le_bytes()).unwrap();
         let res2 = worker
-            .deliver_rx_batch(0, vec![make_arp(), make_arp()])
+            .deliver_rx_batch(0, 1, vec![make_arp(), make_arp()])
             .unwrap();
         assert_eq!(res2.delivered, 1);
         assert_eq!(res2.undelivered.len(), 1);
         assert!(!res2.refilled_blocked);
         assert_eq!(u16_at(&ram, RX_USED + 4 + 8 * 8), Some(1));
+    }
+
+    #[test]
+    fn mac_gen_preserves_learned_mac_and_deliver_rx_downgrades_stale_offload_gen() {
+        let ram = Arc::new(Ram::new(BASE, 1024 * 1024).unwrap());
+        let user = UserNet::new(MAC, &[]).unwrap();
+        let mut dev = VirtioNet::with_queues(MAC, NetBackend::User(Box::new(user)), 2, 1, true);
+        let feats = FEATURE_VERSION_1
+            | FEATURE_CTRL_VQ
+            | FEATURE_CTRL_MAC_ADDR
+            | FEATURE_CTRL_GUEST_OFFLOADS
+            | FEATURE_GUEST_CSUM
+            | FEATURE_GUEST_TSO4;
+        negotiate_features(&mut dev, &ram, feats);
+        setup_queue(&mut dev, &ram, 0, RX_DESC, RX_AVAIL, RX_USED);
+        let mut ctrl = CtrlRing {
+            cvq: 2,
+            desc: BASE + 0x1_0000,
+            avail: BASE + 0x1_1000,
+            used: BASE + 0x1_2000,
+            slot: 0,
+        };
+        setup_queue(&mut dev, &ram, ctrl.cvq, ctrl.desc, ctrl.avail, ctrl.used);
+        dev.write(0x70, 1 | 2 | 8 | 4, &ram);
+
+        // 1. mac_gen stays 0 during normal operation (so a worker does not overwrite
+        //    a dynamically learned MAC), and increments on CTRL_MAC_ADDR_SET.
+        assert_eq!(dev.mac_gen, 0);
+        let updated_mac = [0x52, 0x54, 0x00, 0xde, 0xad, 0xbe];
+        let (_, r) = ctrl.send(
+            &mut dev,
+            &ram,
+            CTRL_CLASS_MAC,
+            CTRL_MAC_ADDR_SET,
+            &updated_mac,
+            1,
+        );
+        assert_eq!(r, vec![CTRL_OK]);
+        assert_eq!(dev.mac_gen, 1);
+
+        // 2. Capture offload_gen while GUEST_CSUM|GUEST_TSO4 are enabled, then turn
+        //    offloads off via CVQ (bumping offload_gen).
+        let stale_offload_gen = dev.offload_gen;
+        let (_, r) = ctrl.send(
+            &mut dev,
+            &ram,
+            CTRL_CLASS_GUEST_OFFLOADS,
+            CTRL_GUEST_OFFLOADS_SET,
+            &0u64.to_le_bytes(),
+            1,
+        );
+        assert_eq!(r, vec![CTRL_OK]);
+        assert_ne!(dev.offload_gen, stale_offload_gen);
+
+        // Post 4 RX descriptors on RX0 so a 3000-byte stale GSO frame splits into 3 segments.
+        for i in 0..4u64 {
+            let buf_pa = RX_BUF + i * 2048;
+            let mut desc = [0u8; 16];
+            desc[..8].copy_from_slice(&buf_pa.to_le_bytes());
+            desc[8..12].copy_from_slice(&2048u32.to_le_bytes());
+            desc[12..14].copy_from_slice(&DESC_WRITE.to_le_bytes());
+            ram.write_bytes(RX_DESC + i * 16, &desc).unwrap();
+            ram.write_bytes(RX_AVAIL + 4 + i * 2, &(i as u16).to_le_bytes())
+                .unwrap();
+        }
+        ram.write_bytes(RX_AVAIL + 2, &4u16.to_le_bytes()).unwrap();
+
+        // Build a 3000-byte GSO TCPv4 frame under the old offload settings.
+        let mut gso_data = make_tcp_frame(updated_mac, [10, 0, 2, 2], 80, [10, 0, 2, 15], 50000);
+        gso_data.extend(std::iter::repeat_n(0xab, 3000));
+        let ip_len = (gso_data.len() - 14) as u16;
+        gso_data[14 + 2..14 + 4].copy_from_slice(&ip_len.to_be_bytes());
+        let mut gso_hdr = [0u8; 10];
+        gso_hdr[0] = crate::dev::net_user::VIRTIO_NET_HDR_F_NEEDS_CSUM;
+        gso_hdr[1] = crate::dev::net_user::VIRTIO_NET_HDR_GSO_TCPV4;
+        gso_hdr[2..4].copy_from_slice(&54u16.to_le_bytes());
+        gso_hdr[4..6].copy_from_slice(&1460u16.to_le_bytes());
+        gso_hdr[6..8].copy_from_slice(&34u16.to_le_bytes());
+        gso_hdr[8..10].copy_from_slice(&16u16.to_le_bytes());
+
+        let slot = Arc::new(Mutex::new(crate::dev::VirtioDev::Net(dev)));
+        let worker = NetWorker {
+            slot: Arc::clone(&slot),
+            worker_id: 0,
+            backend: NetBackend::User(Box::new(UserNet::new(MAC, &[]).unwrap())),
+            ram: Arc::clone(&ram),
+            signal: WorkerSignal::new_with_eventfd(),
+            irq_cb: Arc::new(|_| {}),
+        };
+        let res = worker
+            .deliver_rx_batch(
+                0,
+                stale_offload_gen,
+                vec![RxFrame {
+                    hdr: gso_hdr,
+                    data: gso_data,
+                }],
+            )
+            .unwrap();
+        // 3000 bytes / 1460 MSS -> 3 software-segmented frames (1460 + 1460 + 80),
+        // every one delivered with zeroed VirtIO offload header!
+        assert_eq!(res.delivered, 3);
+        for i in 0..3u64 {
+            let mut got_hdr = [0xffu8; 10];
+            ram.read_bytes(RX_BUF + i * 2048, &mut got_hdr).unwrap();
+            assert_eq!(
+                got_hdr, [0u8; 10],
+                "stale GSO/CSUM header leaked into RX ring"
+            );
+        }
     }
 }

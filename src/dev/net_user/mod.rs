@@ -14,6 +14,7 @@ mod packet;
 mod tcp;
 mod udp;
 
+pub(crate) use packet::downgrade_rx_frame;
 #[cfg(test)]
 pub use packet::{GATEWAY_IP, GATEWAY_MAC, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4};
 pub use packet::{GUEST_IP, RxFrame};
@@ -1817,5 +1818,102 @@ mod tests {
         }
         assert!(got_reply, "did not receive UDP echo reply on shard 1");
         echo_thread.join().unwrap();
+    }
+
+    #[test]
+    fn disabling_offloads_rebuilds_queued_gso_and_csum_frames_without_dropping() {
+        let mut net = UserNet::new(TEST_MAC, &[]).unwrap();
+        net.set_offloads(true, true);
+
+        // 1. Queue a 4000-byte GSO TCPv4 super-packet AND a NEEDS_CSUM SYN-ACK.
+        let payload: Vec<u8> = (0..4000usize)
+            .map(|i| ((i * 73) ^ (i >> 3)) as u8)
+            .collect();
+        let seg = packet::TcpSegment {
+            src: GATEWAY_IP,
+            src_port: 8080,
+            dst: GUEST_IP,
+            dst_port: 45000,
+            seq: 0x1000_0000,
+            ack: 0x2000_0001,
+            flags: packet::TCP_PSH | TCP_ACK,
+            rx_window: 65535,
+            send_wscale: false,
+        };
+        net.emitter.emit_tcp(seg, &payload);
+        let synack_seg = packet::TcpSegment {
+            src: GATEWAY_IP,
+            src_port: 8081,
+            dst: GUEST_IP,
+            dst_port: 45001,
+            seq: 0x3000_0000,
+            ack: 0x4000_0001,
+            flags: TCP_SYN | TCP_ACK,
+            rx_window: 65535,
+            send_wscale: true,
+        };
+        net.emitter.emit_tcp(synack_seg, &[]);
+        assert_eq!(net.emitter.rx_queue.len(), 2);
+        assert_eq!(net.emitter.rx_queue[0].hdr[1], VIRTIO_NET_HDR_GSO_TCPV4);
+        assert_eq!(net.emitter.rx_queue[1].hdr[0], VIRTIO_NET_HDR_F_NEEDS_CSUM);
+
+        // 2. Disable TSO4 + GUEST_CSUM live (as CTRL_GUEST_OFFLOADS_SET does).
+        net.set_offloads(false, false);
+
+        // Must rebuild into 3 MSS-sized segments (1460 + 1460 + 1080) + 1 SYN-ACK = 4 frames!
+        let mut frames = Vec::new();
+        while let Some(f) = net.pop_rx_frame() {
+            frames.push(f);
+        }
+        assert_eq!(
+            frames.len(),
+            4,
+            "queued GSO/CSUM frames must be rebuilt, not dropped"
+        );
+
+        let mut reassembled = Vec::new();
+        let mut expected_seq = 0x1000_0000u32;
+        for (i, f) in frames[..3].iter().enumerate() {
+            assert_eq!(f.hdr, [0u8; 10], "offload header must be cleared");
+            let ip = &f.data[ETH_HLEN..ETH_HLEN + 20];
+            assert_eq!(internet_checksum(ip), 0, "IPv4 header checksum invalid");
+            let tcp = &f.data[ETH_HLEN + 20..];
+            assert_eq!(
+                packet::transport_checksum(GATEWAY_IP, GUEST_IP, IP_PROTO_TCP, tcp),
+                0,
+                "software TCP checksum invalid on segment {i}"
+            );
+            let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+            assert_eq!(seq, expected_seq);
+            let chunk = &tcp[20..];
+            assert!(chunk.len() <= packet::TCP_MSS);
+            if i < 2 {
+                assert_eq!(
+                    tcp[13] & packet::TCP_PSH,
+                    0,
+                    "PSH cleared on non-final segment"
+                );
+            } else {
+                assert_ne!(
+                    tcp[13] & packet::TCP_PSH,
+                    0,
+                    "PSH preserved on final segment"
+                );
+            }
+            reassembled.extend_from_slice(chunk);
+            expected_seq = expected_seq.wrapping_add(chunk.len() as u32);
+        }
+        assert_eq!(reassembled, payload);
+
+        // Verify the SYN-ACK was preserved with valid software TCP checksum.
+        let sa = &frames[3];
+        assert_eq!(sa.hdr, [0u8; 10]);
+        let sa_tcp = &sa.data[ETH_HLEN + 20..];
+        assert_eq!(sa_tcp[13] & (TCP_SYN | TCP_ACK), TCP_SYN | TCP_ACK);
+        assert_eq!(
+            packet::transport_checksum(GATEWAY_IP, GUEST_IP, IP_PROTO_TCP, sa_tcp),
+            0,
+            "software TCP checksum invalid on downgraded SYN-ACK"
+        );
     }
 }
