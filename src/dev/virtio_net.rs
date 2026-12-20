@@ -480,7 +480,7 @@ impl NetWorker {
         Some((
             net.rx_avail_count(&self.ram).min(64),
             net.negotiated_offloads(),
-            net.mmio.generation,
+            net.mmio.queues[RX].generation,
         ))
     }
 
@@ -495,7 +495,7 @@ impl NetWorker {
         let crate::dev::VirtioDev::Net(net) = &mut *guard else {
             return None;
         };
-        if net.mmio.generation != generation {
+        if net.mmio.queues[RX].generation != generation {
             return Some((0, false, true));
         }
         let old_rx_used = net.mmio.queues[RX].used_index;

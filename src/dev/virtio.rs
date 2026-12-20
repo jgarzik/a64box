@@ -75,6 +75,10 @@ pub struct Virtqueue {
     /// Next available-ring entry to consume and next used index to fill.
     pub next: u16,
     pub used_index: u16,
+    /// Monotonically incremented when this queue is deactivated or the device
+    /// resets, so async workers discard stale completions without affecting
+    /// sibling queues.
+    pub generation: u64,
 }
 
 impl Virtqueue {
@@ -244,8 +248,6 @@ pub struct VirtioMmio {
     pub interrupts: Interrupts,
     queue_select: u32,
     pub queues: Box<[Virtqueue]>,
-    /// Monotonically incremented on reset so async workers discard stale completions.
-    pub generation: u64,
 }
 
 impl VirtioMmio {
@@ -265,7 +267,6 @@ impl VirtioMmio {
             interrupts: Interrupts::default(),
             queue_select: 0,
             queues: (0..queues).map(|_| Virtqueue::default()).collect(),
-            generation: 0,
         }
     }
 
@@ -329,9 +330,12 @@ impl VirtioMmio {
         self.interrupts = Interrupts::default();
         self.queue_select = 0;
         for queue in &mut self.queues {
-            *queue = Virtqueue::default();
+            let next_generation = queue.generation.wrapping_add(1);
+            *queue = Virtqueue {
+                generation: next_generation,
+                ..Virtqueue::default()
+            };
         }
-        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn read(&self, offset: u64, size: usize, features: u64, config: &[u8]) -> u64 {
@@ -419,7 +423,7 @@ impl VirtioMmio {
                     let size = q.size;
                     q.ready = value & 1 != 0 && size.is_power_of_two() && size <= self.queue_max;
                     if was_ready && !q.ready {
-                        self.generation = self.generation.wrapping_add(1);
+                        q.generation = q.generation.wrapping_add(1);
                     }
                 }
             }
@@ -657,17 +661,33 @@ mod tests {
             mmio.write(register::QUEUE_READY, 1, 0);
             assert_eq!(mmio.read_back(register::QUEUE_READY, 0), 1);
         }
-        let generation = mmio.generation;
-
         mmio.write(register::STATUS, 0, 0);
 
-        assert_eq!(mmio.generation, generation.wrapping_add(1));
         assert_eq!(mmio.queue_count(), 3);
         for index in 0..3 {
             mmio.write(register::QUEUE_SELECT, index as u64, 0);
             assert_eq!(mmio.read_back(register::QUEUE_READY, 0), 0);
             assert_eq!(mmio.queues[index].size, 0);
+            assert_eq!(mmio.queues[index].generation, 1);
         }
+
+        // Disabling one queue advances only that queue's generation.
+        for index in 0..3 {
+            mmio.write(register::QUEUE_SELECT, index as u64, 0);
+            mmio.write(register::QUEUE_SIZE, 8, 0);
+            mmio.write(register::QUEUE_READY, 1, 0);
+        }
+        mmio.write(register::QUEUE_SELECT, 2, 0);
+        mmio.write(register::QUEUE_READY, 0, 0);
+        assert_eq!(mmio.queues[0].generation, 1);
+        assert_eq!(mmio.queues[1].generation, 1);
+        assert_eq!(mmio.queues[2].generation, 2);
+
+        // A subsequent device reset preserves and increments each queue's counter.
+        mmio.write(register::STATUS, 0, 0);
+        assert_eq!(mmio.queues[0].generation, 2);
+        assert_eq!(mmio.queues[1].generation, 2);
+        assert_eq!(mmio.queues[2].generation, 3);
     }
 
     #[test]

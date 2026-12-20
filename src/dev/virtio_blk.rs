@@ -661,7 +661,7 @@ impl VirtioBlock {
         let mut header = [0u8; 16];
         ram.read_bytes(header_pa, &mut header)?;
         out.head = head;
-        out.generation = self.mmio.generation;
+        out.generation = self.mmio.queues[queue].generation;
         out.kind = u32::from_le_bytes(header[..4].try_into().unwrap());
         out.sector = u64::from_le_bytes(header[8..].try_into().unwrap());
         out.status_pa = status_pa;
@@ -823,9 +823,10 @@ impl BlockWorker {
         req: &ParsedRequest,
         written: Option<u32>,
     ) -> bool {
-        // Discard completion silently if the guest reset/deactivated the device mid-flight.
+        // Discard completion silently if the guest reset the device or
+        // deactivated this queue mid-flight.
         let vq = &mut blk.mmio.queues[queue];
-        if blk.mmio.generation != req.generation || !vq.ready {
+        if vq.generation != req.generation || !vq.ready {
             return true;
         }
         let old_used = vq.used_index;
@@ -1867,5 +1868,93 @@ mod tests {
             !h0.flush() && !h1.flush(),
             "later flushes on either handle must stay failed once page cache is inconsistent"
         );
+    }
+
+    #[test]
+    fn disabling_another_queue_does_not_drop_inflight_completion() {
+        use std::sync::Barrier;
+
+        struct GateBackend {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+        }
+        impl BlockBackend for GateBackend {
+            fn sectors(&self) -> u64 {
+                32
+            }
+            fn read_segments(&mut self, ram: &Ram, segs: &[(u64, usize, u64)]) -> Option<bool> {
+                self.entered.wait();
+                self.release.wait();
+                for &(pa, len, _) in segs {
+                    ram.fill_bytes(pa, len, 0x77)?;
+                }
+                Some(true)
+            }
+            fn write_segments(&mut self, _ram: &Ram, _segs: &[(u64, usize, u64)]) -> Option<bool> {
+                Some(true)
+            }
+            fn flush(&mut self) -> bool {
+                true
+            }
+            fn clone_worker(&self) -> Option<std::io::Result<Box<dyn BlockBackend>>> {
+                Some(Ok(Box::new(Self {
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                })))
+            }
+        }
+
+        let ram = Arc::new(Ram::new(BASE, 1 << 20).unwrap());
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let backend = GateBackend {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        };
+        let mut dev = VirtioBlock::from_backend_with_queues(Box::new(backend), false, 4, 4);
+        start_queues(&mut dev, &ram, 4);
+        let slot = Arc::new(Mutex::new(crate::dev::VirtioDev::Block(dev)));
+        let workers = Arc::new(Mutex::new(Vec::new()));
+        let q0_irq = Arc::new(AtomicBool::new(false));
+        let q0_irq_cb = Arc::clone(&q0_irq);
+        {
+            let mut guard = slot.lock().unwrap();
+            let crate::dev::VirtioDev::Block(blk) = &mut *guard else {
+                unreachable!()
+            };
+            blk.attach_async(
+                Arc::downgrade(&slot),
+                Arc::clone(&ram),
+                Arc::new(move |interrupts: &mut Interrupts| {
+                    if interrupts.take_causes() & 1 != 0 {
+                        q0_irq_cb.store(true, Ordering::Release);
+                    }
+                }),
+                Arc::downgrade(&workers),
+            );
+        }
+
+        // Start a read on queue 0 and hold it inside `read_segments`.
+        enqueue_on_queue(&ram, 0, REQUEST_IN, 0, &[0u8; 512]);
+        slot.lock().unwrap().write(0x50, 0, &ram);
+        entered.wait();
+
+        // Disable queue 3 (QueueReady = 0) while queue 0's read is in flight.
+        {
+            let mut g = slot.lock().unwrap();
+            g.write(0x30, 3, &ram);
+            g.write(0x44, 0, &ram);
+        }
+
+        // Release queue 0's read: queue 0 must still complete and raise its interrupt.
+        release.wait();
+        wait_used(&ram, 0, 1);
+        assert!(q0_irq.load(Ordering::Acquire), "queue 0 interrupt was lost");
+        let mut data = [0u8; 512];
+        ram.read_bytes(queue_base(0) + 0x4000, &mut data).unwrap();
+        assert!(data.iter().all(|&b| b == 0x77));
+
+        let joined = std::mem::take(&mut *workers.lock().unwrap());
+        drop(joined);
     }
 }
