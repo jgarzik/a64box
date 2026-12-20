@@ -229,12 +229,19 @@ pub struct VirtioBlock {
     /// Prototype/sync backend: owned directly in sync mode, cloned for earlier
     /// workers in async mode and moved into the final worker once all spawn.
     backend: Option<Box<dyn BlockBackend>>,
-    /// Configured backend worker count (`1..=queues`), mapped via `queue % num_workers`.
+    /// Configured backend worker count (`1..=queues`).
     num_workers: usize,
     spawned_workers: usize,
     worker_signals: Vec<Option<Arc<WorkerSignal>>>,
+    /// Virtqueues served by each worker (read under `slot.lock()`).
+    worker_queues: Vec<Vec<usize>>,
+    /// Active worker serving each virtqueue (`None` until first notify).
+    queue_worker: Vec<Option<usize>>,
     async_ctx: Option<AsyncContext>,
     inflight: Arc<InflightTracker>,
+    logged_fallback: bool,
+    #[cfg(test)]
+    fail_spawn_after: Option<Arc<AtomicUsize>>,
 }
 
 impl VirtioBlock {
@@ -280,8 +287,13 @@ impl VirtioBlock {
             num_workers,
             spawned_workers: 0,
             worker_signals: vec![None; num_workers],
+            worker_queues: vec![Vec::new(); num_workers],
+            queue_worker: vec![None; queues],
             async_ctx: None,
             inflight: InflightTracker::new(),
+            logged_fallback: false,
+            #[cfg(test)]
+            fail_spawn_after: None,
         }
     }
 
@@ -347,24 +359,75 @@ impl VirtioBlock {
         });
     }
 
-    fn take_worker_backend(&mut self) -> Option<Box<dyn BlockBackend>> {
+    fn pick_running_worker(&self, queue: usize) -> Option<usize> {
+        let running: Vec<usize> = self
+            .worker_signals
+            .iter()
+            .enumerate()
+            .filter_map(|(id, sig)| sig.is_some().then_some(id))
+            .collect();
+        if running.is_empty() {
+            None
+        } else {
+            Some(running[queue % running.len()])
+        }
+    }
+
+    fn assign_to_existing_worker(&mut self, queue: usize, worker_id: usize) -> Arc<WorkerSignal> {
+        self.queue_worker[queue] = Some(worker_id);
+        if !self.worker_queues[worker_id].contains(&queue) {
+            self.worker_queues[worker_id].push(queue);
+        }
+        Arc::clone(self.worker_signals[worker_id].as_ref().unwrap())
+    }
+
+    /// Acquires a backend for a new worker, returning `(backend, from_prototype)`.
+    /// Returns `Err(Some(io_err))` when cloning failed with a host error, or
+    /// `Err(None)` when the backend is non-cloneable or already consumed.
+    fn acquire_worker_backend(
+        &mut self,
+    ) -> Result<(Box<dyn BlockBackend>, bool), Option<std::io::Error>> {
         let remaining = self.num_workers - self.spawned_workers;
         if remaining <= 1 {
-            return self.backend.take();
+            return self.backend.take().map(|b| (b, true)).ok_or(None);
         }
-        match self.backend.as_ref()?.clone_worker() {
-            Some(Ok(cloned)) => Some(cloned),
-            Some(Err(_)) => None,
-            // Non-cloneable backend (e.g. unit-test mock): collapse to a single worker.
+        let Some(proto) = self.backend.as_ref() else {
+            return Err(None);
+        };
+        match proto.clone_worker() {
+            Some(Ok(cloned)) => Ok((cloned, false)),
+            Some(Err(err)) => Err(Some(err)),
             None => {
-                self.num_workers = 1;
-                self.worker_signals.truncate(1);
-                self.backend.take()
+                // Non-cloneable backend (e.g. unit-test mock): use prototype for one worker.
+                self.backend.take().map(|b| (b, true)).ok_or(None)
             }
         }
     }
 
-    fn spawn_worker_locked(&mut self, worker_id: usize) -> Option<Arc<WorkerSignal>> {
+    fn spawn_worker_thread(
+        &self,
+        worker_id: usize,
+        f: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        #[cfg(test)]
+        if let Some(allowed) = &self.fail_spawn_after {
+            let left = allowed.load(Ordering::Acquire);
+            if left == 0 {
+                return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
+            }
+            allowed.fetch_sub(1, Ordering::AcqRel);
+        }
+        std::thread::Builder::new()
+            .name(format!("a64box-blk-{worker_id}"))
+            .spawn(f)
+    }
+
+    fn assign_or_spawn_worker_locked(&mut self, queue: usize) -> Option<Arc<WorkerSignal>> {
+        let preferred = queue % self.num_workers;
+        if self.worker_signals[preferred].is_some() {
+            return Some(self.assign_to_existing_worker(queue, preferred));
+        }
+
         let (slot, ram, irq_cb, workers) = {
             let ctx = self.async_ctx.as_ref()?;
             (
@@ -374,20 +437,33 @@ impl VirtioBlock {
                 ctx.workers.upgrade()?,
             )
         };
-        let backend = self.take_worker_backend()?;
-        let worker_id = worker_id % self.num_workers;
-        if let Some(existing) = &self.worker_signals[worker_id] {
-            return Some(Arc::clone(existing));
-        }
+
+        let (backend, from_prototype) = match self.acquire_worker_backend() {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Some(err) = err
+                    && !self.logged_fallback
+                {
+                    self.logged_fallback = true;
+                    eprintln!(
+                        "a64box: virtio-blk worker {preferred} clone failed ({err}); falling back"
+                    );
+                }
+                if let Some(fallback) = self.pick_running_worker(queue) {
+                    return Some(self.assign_to_existing_worker(queue, fallback));
+                }
+                // No worker is running yet: fall back to the already-open prototype
+                // so the first worker needs no extra file descriptor.
+                (self.backend.take()?, true)
+            }
+        };
+
         let signal = WorkerSignal::new();
-        self.worker_signals[worker_id] = Some(Arc::clone(&signal));
-        self.spawned_workers += 1;
+        let handoff = Arc::new(Mutex::new(Some(backend)));
+        let worker_handoff = Arc::clone(&handoff);
         let worker = BlockWorker {
             slot,
-            worker_id,
-            num_workers: self.num_workers,
-            num_queues: self.mmio.queue_count(),
-            backend,
+            worker_id: preferred,
             read_only: self.read_only,
             sectors: self.sectors,
             ram,
@@ -395,10 +471,37 @@ impl VirtioBlock {
             inflight: Arc::clone(&self.inflight),
             irq_cb,
         };
-        let handle = std::thread::Builder::new()
-            .name(format!("a64box-blk-{worker_id}"))
-            .spawn(move || worker.run())
-            .expect("failed to spawn virtio-blk worker thread");
+        let handle = match self.spawn_worker_thread(preferred, move || {
+            let backend = worker_handoff
+                .lock()
+                .unwrap()
+                .take()
+                .expect("worker backend missing");
+            worker.run(backend);
+        }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                if !self.logged_fallback {
+                    self.logged_fallback = true;
+                    eprintln!(
+                        "a64box: virtio-blk worker {preferred} spawn failed ({err}); falling back"
+                    );
+                }
+                if let Some(recovered) = handoff.lock().unwrap().take()
+                    && (from_prototype || self.backend.is_none())
+                {
+                    self.backend = Some(recovered);
+                }
+                return self
+                    .pick_running_worker(queue)
+                    .map(|fallback| self.assign_to_existing_worker(queue, fallback));
+            }
+        };
+
+        self.worker_signals[preferred] = Some(Arc::clone(&signal));
+        self.worker_queues[preferred].push(queue);
+        self.queue_worker[queue] = Some(preferred);
+        self.spawned_workers += 1;
         workers
             .lock()
             .unwrap()
@@ -406,33 +509,40 @@ impl VirtioBlock {
         Some(signal)
     }
 
-    fn notify(&mut self, queue: usize, ram: &Ram) {
-        if !self.mmio.queues[queue].ready || !self.mmio.driver_ok() {
+    fn drain_sync_locked(&mut self, queue: usize, ram: &Ram) {
+        let Some(mut backend) = self.backend.take() else {
+            self.mmio.fail();
             return;
-        }
-        let worker_id = queue % self.num_workers;
-        if let Some(signal) = &self.worker_signals[worker_id] {
-            signal.notify_work();
-            return;
-        }
-        if self.async_ctx.is_some() {
-            if let Some(signal) = self.spawn_worker_locked(worker_id) {
-                signal.notify_work();
-            } else {
-                self.mmio.fail();
-            }
-            return;
-        }
-        // Synchronous path (used by unit tests without a Board worker).
-        let mut backend = self
-            .backend
-            .take()
-            .expect("VirtioBlock missing backend in sync mode");
+        };
         let ok = self.drain_sync(queue, ram, &mut *backend).is_some();
         self.backend = Some(backend);
         if !ok {
             self.mmio.fail();
         }
+    }
+
+    fn notify(&mut self, queue: usize, ram: &Ram) {
+        if !self.mmio.queues[queue].ready || !self.mmio.driver_ok() {
+            return;
+        }
+        if let Some(worker_id) = self.queue_worker[queue]
+            && let Some(signal) = &self.worker_signals[worker_id]
+        {
+            signal.notify_work();
+            return;
+        }
+        if self.async_ctx.is_some() {
+            if let Some(signal) = self.assign_or_spawn_worker_locked(queue) {
+                signal.notify_work();
+            } else {
+                // No worker thread could be spawned at all: fall back to
+                // synchronous drain with the preserved prototype backend.
+                self.drain_sync_locked(queue, ram);
+            }
+            return;
+        }
+        // Synchronous path (used by unit tests without a Board worker).
+        self.drain_sync_locked(queue, ram);
     }
 
     fn drain_sync(
@@ -609,9 +719,6 @@ fn execute_request(
 struct BlockWorker {
     slot: Arc<Mutex<crate::dev::VirtioDev>>,
     worker_id: usize,
-    num_workers: usize,
-    num_queues: usize,
-    backend: Box<dyn BlockBackend>,
     read_only: bool,
     sectors: u64,
     ram: Arc<Ram>,
@@ -621,36 +728,28 @@ struct BlockWorker {
 }
 
 impl BlockWorker {
-    fn advance_queue(&self, queue: usize) -> usize {
-        let next = queue + self.num_workers;
-        if next < self.num_queues {
-            next
-        } else {
-            self.worker_id
-        }
-    }
-
     fn pop_next_locked(
         &self,
         blk: &mut VirtioBlock,
-        next_queue: &mut usize,
+        next_cursor: &mut usize,
         segments: &mut Vec<(u64, usize, bool)>,
         req: &mut ParsedRequest,
     ) -> Result<Option<usize>, ()> {
-        let mut queue = *next_queue;
-        loop {
+        let count = blk.worker_queues[self.worker_id].len();
+        if count == 0 {
+            return Ok(None);
+        }
+        let start = *next_cursor % count;
+        for step in 0..count {
+            let idx = (start + step) % count;
+            let queue = blk.worker_queues[self.worker_id][idx];
             match blk.pop_request_into(queue, &self.ram, segments, req) {
                 Some(true) => {
                     self.inflight.mark_active();
-                    *next_queue = self.advance_queue(queue);
+                    *next_cursor = (idx + 1) % count;
                     return Ok(Some(queue));
                 }
-                Some(false) => {
-                    queue = self.advance_queue(queue);
-                    if queue == *next_queue {
-                        return Ok(None);
-                    }
-                }
+                Some(false) => continue,
                 None => {
                     blk.mmio.fail();
                     (self.irq_cb)(&mut blk.mmio.interrupts);
@@ -658,6 +757,7 @@ impl BlockWorker {
                 }
             }
         }
+        Ok(None)
     }
 
     fn complete_locked(
@@ -684,15 +784,15 @@ impl BlockWorker {
             .complete_queue_batch(queue, &self.ram, old_used, failed, &self.irq_cb)
     }
 
-    fn run(mut self) {
+    fn run(self, mut backend: Box<dyn BlockBackend>) {
         let mut req = ParsedRequest {
             data: Vec::with_capacity(16),
             ..Default::default()
         };
         let mut segments = Vec::with_capacity(16);
         let mut io_reqs = Vec::with_capacity(16);
-        // Round-robin cursor across queues `{ q | q % num_workers == worker_id }`.
-        let mut next_queue = self.worker_id;
+        // Round-robin cursor across `blk.worker_queues[self.worker_id]`.
+        let mut next_cursor = 0usize;
         loop {
             if self.signal.wait_work() {
                 return;
@@ -702,7 +802,7 @@ impl BlockWorker {
                 let crate::dev::VirtioDev::Block(blk) = &mut *guard else {
                     return;
                 };
-                self.pop_next_locked(blk, &mut next_queue, &mut segments, &mut req)
+                self.pop_next_locked(blk, &mut next_cursor, &mut segments, &mut req)
                     .ok()
                     .flatten()
             };
@@ -713,7 +813,7 @@ impl BlockWorker {
                 let written = execute_request(
                     &req,
                     &self.ram,
-                    &mut *self.backend,
+                    &mut *backend,
                     self.read_only,
                     self.sectors,
                     &mut io_reqs,
@@ -731,7 +831,7 @@ impl BlockWorker {
                     return;
                 }
                 active_queue = if ok {
-                    self.pop_next_locked(blk, &mut next_queue, &mut segments, &mut req)
+                    self.pop_next_locked(blk, &mut next_cursor, &mut segments, &mut req)
                         .ok()
                         .flatten()
                 } else {
@@ -1530,5 +1630,157 @@ mod tests {
 
         let joined = std::mem::take(&mut *workers.lock().unwrap());
         drop(joined);
+    }
+
+    #[test]
+    fn clone_worker_failure_falls_back_without_failing_disk() {
+        struct FlakyCloneBackend {
+            data: Arc<Mutex<Vec<u8>>>,
+            allow_clones: Arc<AtomicUsize>,
+        }
+        impl BlockBackend for FlakyCloneBackend {
+            fn sectors(&self) -> u64 {
+                32
+            }
+            fn read_segments(&mut self, ram: &Ram, segs: &[(u64, usize, u64)]) -> Option<bool> {
+                let data = self.data.lock().unwrap();
+                for &(pa, len, off) in segs {
+                    let off = off as usize;
+                    ram.write_bytes(pa, &data[off..off + len])?;
+                }
+                Some(true)
+            }
+            fn write_segments(&mut self, ram: &Ram, segs: &[(u64, usize, u64)]) -> Option<bool> {
+                let mut data = self.data.lock().unwrap();
+                for &(pa, len, off) in segs {
+                    let off = off as usize;
+                    ram.read_bytes(pa, &mut data[off..off + len])?;
+                }
+                Some(true)
+            }
+            fn flush(&mut self) -> bool {
+                true
+            }
+            fn clone_worker(&self) -> Option<std::io::Result<Box<dyn BlockBackend>>> {
+                let left = self.allow_clones.load(Ordering::Acquire);
+                if left == 0 {
+                    return Some(Err(std::io::Error::from_raw_os_error(libc::EMFILE)));
+                }
+                self.allow_clones.fetch_sub(1, Ordering::AcqRel);
+                Some(Ok(Box::new(Self {
+                    data: Arc::clone(&self.data),
+                    allow_clones: Arc::clone(&self.allow_clones),
+                })))
+            }
+        }
+
+        // Case A: clone succeeds once (worker 0 spawns), then fails with EMFILE on workers 1..3.
+        // Case B: clone fails immediately on the very first queue (0 clones allowed).
+        for allowed in [1usize, 0usize] {
+            let ram = Arc::new(Ram::new(BASE, 1 << 20).unwrap());
+            let backend = FlakyCloneBackend {
+                data: Arc::new(Mutex::new(vec![0u8; 32 * 512])),
+                allow_clones: Arc::new(AtomicUsize::new(allowed)),
+            };
+            let mut dev = VirtioBlock::from_backend_with_queues(Box::new(backend), false, 4, 4);
+            start_queues(&mut dev, &ram, 4);
+            let slot = Arc::new(Mutex::new(crate::dev::VirtioDev::Block(dev)));
+            let workers = Arc::new(Mutex::new(Vec::new()));
+            {
+                let mut guard = slot.lock().unwrap();
+                let crate::dev::VirtioDev::Block(blk) = &mut *guard else {
+                    unreachable!()
+                };
+                blk.attach_async(
+                    Arc::downgrade(&slot),
+                    Arc::clone(&ram),
+                    Arc::new(|_| {}),
+                    Arc::downgrade(&workers),
+                );
+            }
+
+            for q in 0..4usize {
+                let pat = vec![0x40 + q as u8; 512];
+                enqueue_on_queue(&ram, q, REQUEST_OUT, q as u64, &pat);
+                slot.lock().unwrap().write(0x50, q as u64, &ram);
+            }
+            assert_eq!(
+                slot.lock().unwrap().read(0x70, 4) & STATUS_NEEDS_RESET as u64,
+                0,
+                "clone failure (allowed={allowed}) must not mark disk NEEDS_RESET"
+            );
+            for q in 0..4usize {
+                wait_used(&ram, q, 1);
+                let mut st = [0u8; 1];
+                ram.read_bytes(queue_base(q) + 0x6000, &mut st).unwrap();
+                assert_eq!(st[0], OK);
+            }
+            for q in 0..4usize {
+                enqueue_on_queue(&ram, q, REQUEST_IN, q as u64, &[0u8; 512]);
+                slot.lock().unwrap().write(0x50, q as u64, &ram);
+                wait_used(&ram, q, 2);
+                let mut back = vec![0u8; 512];
+                ram.read_bytes(queue_base(q) + 0x4000, &mut back).unwrap();
+                assert!(back.iter().all(|&b| b == 0x40 + q as u8));
+            }
+            assert_eq!(workers.lock().unwrap().len(), 1);
+
+            let joined = std::mem::take(&mut *workers.lock().unwrap());
+            drop(joined);
+        }
+    }
+
+    #[test]
+    fn thread_spawn_failure_does_not_panic_or_poison_and_completes_io() {
+        // Case A: worker 0 spawns, workers 1..3 fail spawn with EAGAIN -> queues 1..3 fall back to worker 0.
+        // Case B: even worker 0 fails spawn with EAGAIN -> prototype backend is preserved and sync-drained.
+        for allowed_spawns in [1usize, 0usize] {
+            let ram = Arc::new(Ram::new(BASE, 1 << 20).unwrap());
+            let mut dev = VirtioBlock::with_queues(disk("spawn-fail", 32), false, 4, 4).unwrap();
+            dev.fail_spawn_after = Some(Arc::new(AtomicUsize::new(allowed_spawns)));
+            start_queues(&mut dev, &ram, 4);
+            let slot = Arc::new(Mutex::new(crate::dev::VirtioDev::Block(dev)));
+            let workers = Arc::new(Mutex::new(Vec::new()));
+            {
+                let mut guard = slot.lock().unwrap();
+                let crate::dev::VirtioDev::Block(blk) = &mut *guard else {
+                    unreachable!()
+                };
+                blk.attach_async(
+                    Arc::downgrade(&slot),
+                    Arc::clone(&ram),
+                    Arc::new(|_| {}),
+                    Arc::downgrade(&workers),
+                );
+            }
+
+            for q in 0..4usize {
+                let pat = vec![0x60 + q as u8; 512];
+                enqueue_on_queue(&ram, q, REQUEST_OUT, q as u64, &pat);
+                slot.lock().unwrap().write(0x50, q as u64, &ram);
+            }
+            assert_eq!(
+                slot.lock().unwrap().read(0x70, 4) & STATUS_NEEDS_RESET as u64,
+                0
+            );
+            assert_eq!(workers.lock().unwrap().len(), allowed_spawns);
+            for q in 0..4usize {
+                wait_used(&ram, q, 1);
+                let mut st = [0u8; 1];
+                ram.read_bytes(queue_base(q) + 0x6000, &mut st).unwrap();
+                assert_eq!(st[0], OK);
+            }
+            for q in 0..4usize {
+                enqueue_on_queue(&ram, q, REQUEST_IN, q as u64, &[0u8; 512]);
+                slot.lock().unwrap().write(0x50, q as u64, &ram);
+                wait_used(&ram, q, 2);
+                let mut back = vec![0u8; 512];
+                ram.read_bytes(queue_base(q) + 0x4000, &mut back).unwrap();
+                assert!(back.iter().all(|&b| b == 0x60 + q as u8));
+            }
+
+            let joined = std::mem::take(&mut *workers.lock().unwrap());
+            drop(joined);
+        }
     }
 }
