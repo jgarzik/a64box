@@ -160,13 +160,16 @@ impl ConfigSpace {
 pub struct Msix {
     /// Message address (low, high), message data and vector control.
     table: Vec<[u32; 4]>,
-    pending: u32,
+    pending: u128,
     enabled: bool,
     masked: bool,
 }
 
 impl Msix {
     pub const CAPABILITY: u8 = 0x11;
+    /// Maximum vectors supported in one 4 KiB MSI-X BAR (`0x800 / 16 = 128`),
+    /// matching [`crate::dev::virtio::MAX_QUEUE_COUNT`] + 1 config vector.
+    pub const MAX_VECTORS: usize = 128;
     /// The guest-writable bits of the message control register.
     pub const CONTROL_WRITABLE: u16 = Self::ENABLE | Self::MASK_ALL;
     const ENABLE: u16 = 1 << 15;
@@ -176,7 +179,7 @@ impl Msix {
     pub const PENDING: u64 = 0x800;
 
     pub fn new(vectors: usize) -> Self {
-        assert!((1..=32).contains(&vectors));
+        assert!((1..=Self::MAX_VECTORS).contains(&vectors));
         Self {
             table: vec![[0, 0, 0, Self::VECTOR_MASKED]; vectors],
             pending: 0,
@@ -199,21 +202,23 @@ impl Msix {
             return;
         };
         if self.masked || control & Self::VECTOR_MASKED != 0 {
-            self.pending |= 1 << vector;
+            self.pending |= 1u128 << vector;
         } else {
-            self.pending &= !(1 << vector);
+            self.pending &= !(1u128 << vector);
             host.message((high as u64) << 32 | low as u64, data);
         }
     }
 
     /// Retries held messages after the guest unmasks something.
     fn release(&mut self, host: &dyn Host) {
-        let held = std::mem::take(&mut self.pending);
+        let mut held = std::mem::take(&mut self.pending);
         if !self.enabled {
             return;
         }
-        for vector in (0..self.table.len()).filter(|v| held >> v & 1 != 0) {
-            self.raise(vector as u16, host);
+        while held != 0 {
+            let vector = held.trailing_zeros() as u16;
+            self.raise(vector, host);
+            held &= held - 1;
         }
     }
 
@@ -224,9 +229,10 @@ impl Msix {
     }
 
     pub fn read(&self, offset: u64) -> u32 {
-        if offset >= Self::PENDING {
-            return if offset == Self::PENDING {
-                self.pending
+        if let Some(pba) = offset.checked_sub(Self::PENDING) {
+            let word = pba / 4;
+            return if pba.is_multiple_of(4) && word < 4 {
+                (self.pending >> (32 * word)) as u32
             } else {
                 0
             };
@@ -236,6 +242,9 @@ impl Msix {
     }
 
     pub fn write(&mut self, offset: u64, value: u32, host: &dyn Host) {
+        if offset >= Self::PENDING {
+            return;
+        }
         let (vector, word) = (offset as usize / 16, offset as usize / 4 % 4);
         if let Some(entry) = self.table.get_mut(vector) {
             entry[word] = value;
@@ -424,6 +433,55 @@ pub mod tests {
         msix.raise(0xffff, &host);
         msix.write(0x100, 1, &host);
         assert_eq!(host.messages.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn msix_scales_past_thirty_two_vectors_to_full_bar() {
+        let host = FakeHost::default();
+        let mut msix = Msix::new(Msix::MAX_VECTORS);
+        msix.set_control(Msix::ENABLE, &host);
+
+        let vectors = [0u16, 31, 32, 65, 127];
+        for &v in &vectors {
+            let base = v as u64 * 16;
+            msix.write(base, 0x0802_0040, &host);
+            msix.write(base + 8, 80 + v as u32, &host);
+            msix.raise(v, &host);
+        }
+        assert!(host.messages.lock().unwrap().is_empty());
+        assert_eq!(msix.read(Msix::PENDING), (1 << 0) | (1 << 31));
+        assert_eq!(msix.read(Msix::PENDING + 4), 1 << 0);
+        assert_eq!(msix.read(Msix::PENDING + 8), 1 << 1);
+        assert_eq!(msix.read(Msix::PENDING + 12), 1 << 31);
+        assert_eq!(msix.read(Msix::PENDING + 16), 0);
+
+        // Writes to the read-only PBA do nothing.
+        msix.write(Msix::PENDING, 0, &host);
+        assert_eq!(msix.read(Msix::PENDING), (1 << 0) | (1 << 31));
+
+        // Unmasking each vector delivers its held message and clears its bit.
+        for &v in &vectors {
+            msix.write(v as u64 * 16 + 12, 0, &host);
+        }
+        assert_eq!(
+            *host.messages.lock().unwrap(),
+            vec![
+                (0x0802_0040, 80),
+                (0x0802_0040, 111),
+                (0x0802_0040, 112),
+                (0x0802_0040, 145),
+                (0x0802_0040, 207),
+            ]
+        );
+        for word in 0..4 {
+            assert_eq!(msix.read(Msix::PENDING + 4 * word), 0);
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn msix_rejects_vectors_past_bar_capacity() {
+        Msix::new(Msix::MAX_VECTORS + 1);
     }
 
     #[test]
