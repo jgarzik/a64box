@@ -616,24 +616,32 @@ impl VirtioBlock {
         let mut io_reqs = Vec::with_capacity(16);
         let old_used = self.mmio.queues[queue].used_index;
         let event_idx = self.mmio.event_idx_enabled();
-        loop {
-            while self.pop_request_into(queue, ram, &mut segments, &mut req)? {
-                let written = execute_request(
-                    &req,
-                    ram,
-                    backend,
-                    self.read_only,
-                    self.sectors,
-                    &mut io_reqs,
-                )?;
-                self.mmio.queues[queue].push_used(ram, req.head, written)?;
-            }
-            if !self.mmio.queues[queue]
-                .arm_avail_event(ram, event_idx)
-                .ok()?
-            {
+        let limit = self.mmio.queues[queue].size as usize;
+        let mut count = 0usize;
+        while count < limit {
+            if !self.pop_request_into(queue, ram, &mut segments, &mut req)? {
+                if self.mmio.queues[queue]
+                    .arm_avail_event(ram, event_idx)
+                    .ok()?
+                {
+                    continue;
+                }
                 break;
             }
+            let written = execute_request(
+                &req,
+                ram,
+                backend,
+                self.read_only,
+                self.sectors,
+                &mut io_reqs,
+            )?;
+            self.mmio.queues[queue].push_used(ram, req.head, written)?;
+            count += 1;
+        }
+        if count == limit && event_idx {
+            let next = self.mmio.queues[queue].next;
+            self.mmio.queues[queue].set_avail_event(ram, next)?;
         }
         if self.mmio.queues[queue].should_notify_guest(ram, old_used, event_idx)? {
             self.mmio.interrupts.raise_queue(queue);

@@ -413,7 +413,7 @@ impl VirtioNet {
         }
         let event_idx = self.mmio.event_idx_enabled();
         if self.rx_avail_count(ram) == 0 && self.mmio.queues[RX].ready && self.mmio.driver_ok() {
-            let _ = self.mmio.queues[RX].arm_avail_event(ram, event_idx);
+            self.mmio.queues[RX].arm_avail_event(ram, event_idx).ok()?;
         }
         if self.mmio.queues[RX].should_notify_guest(ram, old_used, event_idx)? {
             self.mmio.interrupts.raise_queue(RX);
@@ -496,16 +496,15 @@ impl NetWorker {
         net.mmio
             .complete_queue_batch(TX, &self.ram, old_tx_used, tx_failed, &self.irq_cb);
         let mut rx_budget = net.rx_avail_count(&self.ram).min(64);
-        if rx_budget == 0
-            && event_idx
-            && net.mmio.queues[RX].ready
-            && net.mmio.driver_ok()
-            && matches!(
-                net.mmio.queues[RX].arm_avail_event(&self.ram, true),
-                Ok(true)
-            )
-        {
-            rx_budget = net.rx_avail_count(&self.ram).min(64);
+        if rx_budget == 0 && event_idx && net.mmio.queues[RX].ready && net.mmio.driver_ok() {
+            match net.mmio.queues[RX].arm_avail_event(&self.ram, true) {
+                Ok(true) => rx_budget = net.rx_avail_count(&self.ram).min(64),
+                Ok(false) => (),
+                Err(()) => {
+                    net.mmio.fail();
+                    (self.irq_cb)(&mut net.mmio.interrupts);
+                }
+            }
         }
         Some((
             rx_budget,
@@ -549,21 +548,34 @@ impl NetWorker {
         }
         let mut rx_had_space = !undersized && net.rx_avail_count(&self.ram) > 0;
         let event_idx = net.mmio.event_idx_enabled();
-        if !rx_had_space && event_idx && net.mmio.queues[RX].ready && net.mmio.driver_ok() {
+        if !rx_failed
+            && !rx_had_space
+            && event_idx
+            && net.mmio.queues[RX].ready
+            && net.mmio.driver_ok()
+        {
             if undersized {
                 // Arm at current `avail.idx` so the guest's next posted RX buffer wakes us.
-                if let Some(avail_idx) = net.mmio.queues[RX]
+                let armed = net.mmio.queues[RX]
                     .available
                     .checked_add(2)
                     .and_then(|pa| crate::dev::virtio::u16_at(&self.ram, pa))
-                {
-                    let _ = net.mmio.queues[RX].set_avail_event(&self.ram, avail_idx);
+                    .and_then(|avail_idx| {
+                        net.mmio.queues[RX].set_avail_event(&self.ram, avail_idx)
+                    });
+                if armed.is_none() {
+                    net.mmio.fail();
+                    rx_failed = true;
                 }
-            } else if matches!(
-                net.mmio.queues[RX].arm_avail_event(&self.ram, true),
-                Ok(true)
-            ) {
-                rx_had_space = true;
+            } else {
+                match net.mmio.queues[RX].arm_avail_event(&self.ram, true) {
+                    Ok(true) => rx_had_space = true,
+                    Ok(false) => (),
+                    Err(()) => {
+                        net.mmio.fail();
+                        rx_failed = true;
+                    }
+                }
             }
         }
         net.mmio

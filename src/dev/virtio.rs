@@ -405,12 +405,12 @@ impl VirtioMmio {
 
     #[inline]
     pub fn indirect_desc_enabled(&self) -> bool {
-        self.driver_features & FEATURE_RING_INDIRECT_DESC != 0
+        self.ring_features.indirect_desc && self.driver_features & FEATURE_RING_INDIRECT_DESC != 0
     }
 
     #[inline]
     pub fn event_idx_enabled(&self) -> bool {
-        self.driver_features & FEATURE_RING_EVENT_IDX != 0
+        self.ring_features.event_idx && self.driver_features & FEATURE_RING_EVENT_IDX != 0
     }
 
     pub fn collect_chain(
@@ -997,5 +997,21 @@ mod tests {
         };
         assert_eq!(oob.should_notify_guest(&ram, 0, true), None);
         assert_eq!(oob.arm_avail_event(&ram, true), Err(()));
+
+        // Disabled RingFeatures stay off even if a guest writes those bits to DRIVER_FEATURES.
+        let mut mmio = VirtioMmio::new(2, QUEUE_MAX, 1);
+        mmio.ring_features = super::RingFeatures {
+            indirect_desc: false,
+            event_idx: false,
+        };
+        let offered = super::FEATURE_VERSION_1 | mmio.ring_feature_bits();
+        mmio.write(register::DRIVER_FEATURES_SELECT, 0, offered);
+        mmio.write(
+            register::DRIVER_FEATURES,
+            super::FEATURE_RING_INDIRECT_DESC | super::FEATURE_RING_EVENT_IDX,
+            offered,
+        );
+        assert!(!mmio.indirect_desc_enabled());
+        assert!(!mmio.event_idx_enabled());
     }
 }
