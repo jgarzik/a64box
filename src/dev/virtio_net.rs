@@ -33,6 +33,7 @@ const FEATURE_HOST_TSO4: u64 = 1 << 11;
 const FEATURE_STATUS: u64 = 1 << 16;
 const FEATURE_CTRL_VQ: u64 = 1 << 17;
 const FEATURE_CTRL_RX: u64 = 1 << 18;
+const FEATURE_CTRL_RX_EXTRA: u64 = 1 << 20;
 const FEATURE_MQ: u64 = 1 << 22;
 const FEATURE_CTRL_MAC_ADDR: u64 = 1 << 23;
 const FEATURE_VQ_NOTF_COAL: u64 = 1 << 52;
@@ -226,11 +227,11 @@ struct QueueCoal {
 }
 
 impl QueueCoal {
-    fn set_params(&mut self, max_usecs: u32, max_packets: u32, now: Instant) {
-        self.max_usecs = max_usecs;
+    fn set_params(&mut self, max_packets: u32, max_usecs: u32, now: Instant) {
         self.max_packets = max_packets;
+        self.max_usecs = max_usecs;
         if self.pending_start.is_some() {
-            self.deadline = if max_usecs > 0 {
+            self.deadline = if max_packets > 0 && max_usecs > 0 {
                 Some(now + Duration::from_micros(max_usecs as u64))
             } else {
                 None
@@ -255,7 +256,7 @@ impl QueueCoal {
         }
         self.pending_start.get_or_insert(old_used);
         self.pending_packets = self.pending_packets.saturating_add(delta as u32);
-        if self.max_usecs > 0 && self.deadline.is_none() {
+        if self.max_packets > 0 && self.max_usecs > 0 && self.deadline.is_none() {
             self.deadline = Some(now + Duration::from_micros(self.max_usecs as u64));
         }
     }
@@ -264,13 +265,13 @@ impl QueueCoal {
         let Some(start) = self.pending_start else {
             return false;
         };
-        if self.max_packets == 0 && self.max_usecs == 0 {
+        if self.max_packets == 0 || self.max_usecs == 0 {
             return true;
         }
         if new_used.wrapping_sub(start) >= MAX_COAL_SPAN {
             return true;
         }
-        if self.max_packets > 0 && self.pending_packets >= self.max_packets {
+        if self.pending_packets >= self.max_packets {
             return true;
         }
         self.deadline.is_some_and(|d| now >= d)
@@ -442,6 +443,8 @@ pub struct VirtioNet {
     worker_signals: Vec<Option<Arc<WorkerSignal>>>,
     worker_pairs: Vec<Vec<usize>>,
     pair_worker: Vec<Option<usize>>,
+    /// Bitmask of worker IDs (`1 << worker_id`) blocked waiting on RX buffers for `pair`.
+    rx_blocked_workers: Vec<u64>,
     async_ctx: Option<Box<NetAsyncContext>>,
     logged_fallback: bool,
     segments: Vec<(u64, usize, bool)>,
@@ -497,6 +500,7 @@ impl VirtioNet {
             worker_signals: vec![None; num_workers],
             worker_pairs: vec![Vec::new(); num_workers],
             pair_worker: vec![None; max_pairs],
+            rx_blocked_workers: vec![0; max_pairs],
             async_ctx: None,
             logged_fallback: false,
             segments: Vec::with_capacity(24),
@@ -522,6 +526,7 @@ impl VirtioNet {
         if self.has_ctrl_vq {
             f |= FEATURE_CTRL_VQ
                 | FEATURE_CTRL_RX
+                | FEATURE_CTRL_RX_EXTRA
                 | FEATURE_CTRL_MAC_ADDR
                 | FEATURE_MQ
                 | FEATURE_NOTF_COAL
@@ -536,12 +541,16 @@ impl VirtioNet {
     fn feature_deps_ok(&self) -> bool {
         let df = self.mmio.driver_features;
         let cvq_deps = FEATURE_CTRL_RX
+            | FEATURE_CTRL_RX_EXTRA
             | FEATURE_MQ
             | FEATURE_CTRL_MAC_ADDR
             | FEATURE_CTRL_GUEST_OFFLOADS
             | FEATURE_NOTF_COAL
             | FEATURE_VQ_NOTF_COAL;
         if df & cvq_deps != 0 && df & FEATURE_CTRL_VQ == 0 {
+            return false;
+        }
+        if df & FEATURE_CTRL_RX_EXTRA != 0 && df & FEATURE_CTRL_RX == 0 {
             return false;
         }
         if df & FEATURE_GUEST_TSO4 != 0 && df & FEATURE_GUEST_CSUM == 0 {
@@ -626,6 +635,7 @@ impl VirtioNet {
         for coal in &mut self.coal {
             coal.reset();
         }
+        self.rx_blocked_workers.fill(0);
         self.reset_gen = self.reset_gen.wrapping_add(1);
     }
 
@@ -863,8 +873,18 @@ impl VirtioNet {
             }
             return;
         }
-        if qidx < 2 * self.max_pairs {
+        if qidx < self.data_queue_limit() {
             let pair = qidx / 2;
+            if qidx.is_multiple_of(2) {
+                let mut waiters = std::mem::take(&mut self.rx_blocked_workers[pair]);
+                while waiters != 0 {
+                    let wid = waiters.trailing_zeros() as usize;
+                    waiters &= waiters - 1;
+                    if let Some(sig) = self.worker_signals.get(wid).and_then(Option::as_ref) {
+                        sig.notify_work();
+                    }
+                }
+            }
             if let Some(worker_id) = self.pair_worker[pair]
                 && let Some(sig) = &self.worker_signals[worker_id]
             {
@@ -1125,13 +1145,14 @@ impl VirtioNet {
             return CTRL_ERR;
         }
         let on = data[0] != 0;
+        let has_extra = self.mmio.driver_features & FEATURE_CTRL_RX_EXTRA != 0;
         match cmd {
             CTRL_RX_PROMISC => self.rx_filter.promisc = on,
             CTRL_RX_ALLMULTI => self.rx_filter.allmulti = on,
-            CTRL_RX_ALLUNI => self.rx_filter.alluni = on,
-            CTRL_RX_NOMULTI => self.rx_filter.nomulti = on,
-            CTRL_RX_NOUNI => self.rx_filter.nouni = on,
-            CTRL_RX_NOBCAST => self.rx_filter.nobcast = on,
+            CTRL_RX_ALLUNI if has_extra => self.rx_filter.alluni = on,
+            CTRL_RX_NOMULTI if has_extra => self.rx_filter.nomulti = on,
+            CTRL_RX_NOUNI if has_extra => self.rx_filter.nouni = on,
+            CTRL_RX_NOBCAST if has_extra => self.rx_filter.nobcast = on,
             _ => return CTRL_ERR,
         }
         CTRL_OK
@@ -1167,6 +1188,7 @@ impl VirtioNet {
                     return CTRL_ERR;
                 }
                 self.mac = mac;
+                self.mmio.bump_config_generation();
                 CTRL_OK
             }
             _ => CTRL_ERR,
@@ -1196,12 +1218,8 @@ impl VirtioNet {
             return CTRL_ERR;
         }
         let mask = u64::from_le_bytes(data.try_into().unwrap());
-        let supported = if self.supports_offload {
-            FEATURE_GUEST_CSUM | FEATURE_GUEST_TSO4
-        } else {
-            0
-        };
-        if mask & !supported != 0 {
+        let negotiated = self.mmio.driver_features & (FEATURE_GUEST_CSUM | FEATURE_GUEST_TSO4);
+        if mask & !negotiated != 0 {
             return CTRL_ERR;
         }
         let guest_csum = mask & FEATURE_GUEST_CSUM != 0;
@@ -1219,11 +1237,11 @@ impl VirtioNet {
                 if self.mmio.driver_features & FEATURE_NOTF_COAL == 0 || data.len() != 8 {
                     return CTRL_ERR;
                 }
-                let max_usecs = u32::from_le_bytes(data[0..4].try_into().unwrap());
-                let max_packets = u32::from_le_bytes(data[4..8].try_into().unwrap());
+                let max_packets = u32::from_le_bytes(data[0..4].try_into().unwrap());
+                let max_usecs = u32::from_le_bytes(data[4..8].try_into().unwrap());
                 let pairs = self.data_queue_limit() / 2;
                 for pair in 0..pairs {
-                    self.coal[tx_queue(pair)].set_params(max_usecs, max_packets, now);
+                    self.coal[tx_queue(pair)].set_params(max_packets, max_usecs, now);
                 }
                 CTRL_OK
             }
@@ -1231,11 +1249,11 @@ impl VirtioNet {
                 if self.mmio.driver_features & FEATURE_NOTF_COAL == 0 || data.len() != 8 {
                     return CTRL_ERR;
                 }
-                let max_usecs = u32::from_le_bytes(data[0..4].try_into().unwrap());
-                let max_packets = u32::from_le_bytes(data[4..8].try_into().unwrap());
+                let max_packets = u32::from_le_bytes(data[0..4].try_into().unwrap());
+                let max_usecs = u32::from_le_bytes(data[4..8].try_into().unwrap());
                 let pairs = self.data_queue_limit() / 2;
                 for pair in 0..pairs {
-                    self.coal[rx_queue(pair)].set_params(max_usecs, max_packets, now);
+                    self.coal[rx_queue(pair)].set_params(max_packets, max_usecs, now);
                 }
                 CTRL_OK
             }
@@ -1244,12 +1262,12 @@ impl VirtioNet {
                     return CTRL_ERR;
                 }
                 let vqn = u16::from_le_bytes([data[0], data[1]]) as usize;
-                let max_usecs = u32::from_le_bytes(data[4..8].try_into().unwrap());
-                let max_packets = u32::from_le_bytes(data[8..12].try_into().unwrap());
+                let max_packets = u32::from_le_bytes(data[4..8].try_into().unwrap());
+                let max_usecs = u32::from_le_bytes(data[8..12].try_into().unwrap());
                 if vqn >= self.data_queue_limit() {
                     return CTRL_ERR;
                 }
-                self.coal[vqn].set_params(max_usecs, max_packets, now);
+                self.coal[vqn].set_params(max_packets, max_usecs, now);
                 CTRL_OK
             }
             _ => CTRL_ERR,
@@ -1274,8 +1292,8 @@ impl VirtioNet {
             return CTRL_ERR;
         }
         let coal = self.coal[vqn];
-        out[0..4].copy_from_slice(&coal.max_usecs.to_le_bytes());
-        out[4..8].copy_from_slice(&coal.max_packets.to_le_bytes());
+        out[0..4].copy_from_slice(&coal.max_packets.to_le_bytes());
+        out[4..8].copy_from_slice(&coal.max_usecs.to_le_bytes());
         CTRL_OK
     }
 
@@ -1583,18 +1601,22 @@ impl NetWorker {
             return None;
         };
         if self.worker_id == 0 {
-            match net.process_ctrl_vq(&self.ram, now) {
+            let raise_irq = match net.process_ctrl_vq(&self.ram, now) {
                 Some(true) => {
                     // Wake sibling workers so updated active_pairs, MAC,
                     // offloads, or coalescing parameters apply immediately.
                     for sig in net.worker_signals.iter().skip(1).flatten() {
                         sig.notify_work();
                     }
+                    true
                 }
-                Some(false) => (),
-                None => net.mmio.fail(),
-            }
-            if net.mmio.interrupts.line() {
+                Some(false) => false,
+                None => {
+                    net.mmio.fail();
+                    true
+                }
+            };
+            if raise_irq && net.mmio.interrupts.line() {
                 (self.irq_cb)(&mut net.mmio.interrupts);
             }
         }
@@ -1758,8 +1780,10 @@ impl NetWorker {
             let qidx = rx_queue(pair);
             let mut failed = rx_failed[pair];
             let mut has_space = !undersized[pair] && net.rx_avail_count(&self.ram, qidx) > 0;
-            if owned
-                && !failed
+            if blocked[pair] {
+                net.rx_blocked_workers[pair] |= 1u64 << self.worker_id;
+            }
+            if !failed
                 && !has_space
                 && event_idx
                 && net.mmio.queues[qidx].ready
@@ -1848,7 +1872,13 @@ impl NetWorker {
                     return;
                 };
                 delivered = res.delivered;
-                rx_had_space = res.rx_had_space;
+                let all_requeued =
+                    !res.stale_reset && delivered == 0 && !res.undelivered.is_empty();
+                rx_had_space = if all_requeued {
+                    false
+                } else {
+                    res.rx_had_space
+                };
                 coal_wait = res.coal_wait;
                 if !res.stale_reset && !res.undelivered.is_empty() {
                     self.backend.requeue_rx(res.undelivered.into_iter());
@@ -1859,7 +1889,7 @@ impl NetWorker {
             busy = delivered >= MAX_RX_BATCH
                 || !tx_ranges.is_empty()
                 || self.backend.has_inbox_work()
-                || (rx_had_space && self.backend.has_queued_rx());
+                || (delivered > 0 && rx_had_space && self.backend.has_queued_rx());
         }
     }
 }
@@ -2214,6 +2244,7 @@ mod tests {
             | FEATURE_STATUS
             | FEATURE_CTRL_VQ
             | FEATURE_CTRL_RX
+            | FEATURE_CTRL_RX_EXTRA
             | FEATURE_MQ
             | FEATURE_CTRL_MAC_ADDR
             | FEATURE_CTRL_GUEST_OFFLOADS
@@ -2350,10 +2381,11 @@ mod tests {
         assert_eq!(r, vec![CTRL_OK]);
         assert_eq!(dev.negotiated_offloads(), (true, false));
 
-        // 5. NOTF_COAL_RX_SET, VQ_SET, VQ_GET (and reject CVQ index 8).
+        // 5. NOTF_COAL_RX_SET, VQ_SET, VQ_GET (VirtIO 1.3: max_packets first, max_usecs second)
+        //    and reject CVQ index 8.
         let mut coal_rx = [0u8; 8];
-        coal_rx[0..4].copy_from_slice(&50u32.to_le_bytes());
-        coal_rx[4..8].copy_from_slice(&4u32.to_le_bytes());
+        coal_rx[0..4].copy_from_slice(&4u32.to_le_bytes());
+        coal_rx[4..8].copy_from_slice(&50u32.to_le_bytes());
         let (_, r) = ctrl.send(
             &mut dev,
             &ram,
@@ -2363,11 +2395,13 @@ mod tests {
             1,
         );
         assert_eq!(r, vec![CTRL_OK]);
+        assert_eq!(dev.coal[0].max_packets, 4);
+        assert_eq!(dev.coal[0].max_usecs, 50);
 
         let mut coal_vq = [0u8; 12];
         coal_vq[0..2].copy_from_slice(&2u16.to_le_bytes());
-        coal_vq[4..8].copy_from_slice(&125u32.to_le_bytes());
-        coal_vq[8..12].copy_from_slice(&8u32.to_le_bytes());
+        coal_vq[4..8].copy_from_slice(&8u32.to_le_bytes());
+        coal_vq[8..12].copy_from_slice(&125u32.to_le_bytes());
         let (_, r) = ctrl.send(
             &mut dev,
             &ram,
@@ -2377,6 +2411,8 @@ mod tests {
             1,
         );
         assert_eq!(r, vec![CTRL_OK]);
+        assert_eq!(dev.coal[2].max_packets, 8);
+        assert_eq!(dev.coal[2].max_usecs, 125);
 
         let mut vq_get = [0u8; 4];
         vq_get[0..2].copy_from_slice(&2u16.to_le_bytes());
@@ -2389,8 +2425,8 @@ mod tests {
             9,
         );
         assert_eq!(r[8], CTRL_OK);
-        assert_eq!(u32::from_le_bytes(r[0..4].try_into().unwrap()), 125);
-        assert_eq!(u32::from_le_bytes(r[4..8].try_into().unwrap()), 8);
+        assert_eq!(u32::from_le_bytes(r[0..4].try_into().unwrap()), 8);
+        assert_eq!(u32::from_le_bytes(r[4..8].try_into().unwrap()), 125);
 
         // Reject CVQ index (8) on VQ_GET.
         vq_get[0..2].copy_from_slice(&8u16.to_le_bytes());
@@ -2433,7 +2469,7 @@ mod tests {
     fn queue_coalescing_batches_by_packet_count_and_timer() {
         let mut coal = QueueCoal::default();
         let t0 = Instant::now();
-        coal.set_params(100, 3, t0);
+        coal.set_params(3, 100, t0);
 
         coal.record_used(0, 1, t0);
         assert!(!coal.should_flush(1, t0));
@@ -2798,5 +2834,112 @@ mod tests {
         // Clean shutdown of all 4 workers.
         let drained = std::mem::take(&mut *workers.lock().unwrap());
         drop(drained);
+    }
+
+    #[test]
+    fn queue_coal_flushes_immediately_when_either_param_is_zero() {
+        let now = Instant::now();
+        let mut coal = QueueCoal::default();
+        // max_usecs == 0 with max_packets > 0 disables coalescing (VirtIO 1.3 §5.1.6.7).
+        coal.set_params(16, 0, now);
+        coal.record_used(0, 1, now);
+        assert!(coal.should_flush(1, now));
+        assert_eq!(coal.time_until_deadline(now), None);
+
+        // max_packets == 0 with max_usecs > 0 also disables coalescing.
+        coal.reset();
+        coal.set_params(0, 500, now);
+        coal.record_used(0, 1, now);
+        assert!(coal.should_flush(1, now));
+        assert_eq!(coal.time_until_deadline(now), None);
+
+        // Non-zero pair coalesces until packet count or deadline.
+        coal.reset();
+        coal.set_params(4, 500, now);
+        coal.record_used(0, 1, now);
+        assert!(!coal.should_flush(1, now));
+        assert!(coal.time_until_deadline(now).is_some());
+        assert!(coal.should_flush(1, now + Duration::from_micros(500)));
+    }
+
+    #[test]
+    fn cvq_enforces_ctrl_rx_extra_negotiated_offloads_and_config_generation() {
+        let ram = Ram::new(BASE, 1024 * 1024).unwrap();
+        let backend = NetBackend::User(Box::new(UserNet::new(MAC, &[]).unwrap()));
+        let mut dev = VirtioNet::with_queues(MAC, backend, 2, 1, true);
+
+        // CTRL_RX_EXTRA without CTRL_RX must be rejected at FEATURES_OK.
+        negotiate_features(
+            &mut dev,
+            &ram,
+            FEATURE_VERSION_1 | FEATURE_CTRL_VQ | FEATURE_CTRL_RX_EXTRA,
+        );
+        assert_eq!(dev.read(0x70, 4) as u32 & STATUS_FEATURES_OK, 0);
+
+        // Reset and negotiate CTRL_RX (without CTRL_RX_EXTRA) + CTRL_GUEST_OFFLOADS
+        // + GUEST_CSUM (without GUEST_TSO4) + CTRL_MAC_ADDR.
+        dev.write(0x70, 0, &ram);
+        let f = FEATURE_VERSION_1
+            | FEATURE_CTRL_VQ
+            | FEATURE_CTRL_RX
+            | FEATURE_CTRL_MAC_ADDR
+            | FEATURE_CTRL_GUEST_OFFLOADS
+            | FEATURE_GUEST_CSUM;
+        negotiate_features(&mut dev, &ram, f);
+        assert_ne!(dev.read(0x70, 4) as u32 & STATUS_FEATURES_OK, 0);
+
+        // Without MQ, controlq is index 2.
+        let mut ctrl = CtrlRing {
+            cvq: 2,
+            desc: BASE + 0x1_0000,
+            avail: BASE + 0x1_1000,
+            used: BASE + 0x1_2000,
+            slot: 0,
+        };
+        setup_queue(&mut dev, &ram, ctrl.cvq, ctrl.desc, ctrl.avail, ctrl.used);
+        dev.write(0x70, 1 | 2 | 8 | 4, &ram);
+
+        // Basic CTRL_RX works, extra CTRL_RX_EXTRA commands are rejected.
+        let (_, r) = ctrl.send(&mut dev, &ram, CTRL_CLASS_RX, CTRL_RX_PROMISC, &[1], 1);
+        assert_eq!(r, vec![CTRL_OK]);
+        let (_, r) = ctrl.send(&mut dev, &ram, CTRL_CLASS_RX, CTRL_RX_NOBCAST, &[1], 1);
+        assert_eq!(r, vec![CTRL_ERR]);
+
+        // Unnegotiated GUEST_TSO4 must be rejected via CTRL_GUEST_OFFLOADS_SET.
+        let (_, r) = ctrl.send(
+            &mut dev,
+            &ram,
+            CTRL_CLASS_GUEST_OFFLOADS,
+            CTRL_GUEST_OFFLOADS_SET,
+            &(FEATURE_GUEST_CSUM | FEATURE_GUEST_TSO4).to_le_bytes(),
+            1,
+        );
+        assert_eq!(r, vec![CTRL_ERR]);
+        let (_, r) = ctrl.send(
+            &mut dev,
+            &ram,
+            CTRL_CLASS_GUEST_OFFLOADS,
+            CTRL_GUEST_OFFLOADS_SET,
+            &FEATURE_GUEST_CSUM.to_le_bytes(),
+            1,
+        );
+        assert_eq!(r, vec![CTRL_OK]);
+
+        // CTRL_MAC_ADDR_SET increments CONFIG_GENERATION and reset zeroes it.
+        assert_eq!(dev.read(register::CONFIG_GENERATION, 4), 0);
+        let new_mac = [0x52, 0x54, 0x00, 0x11, 0x22, 0x33];
+        let (_, r) = ctrl.send(
+            &mut dev,
+            &ram,
+            CTRL_CLASS_MAC,
+            CTRL_MAC_ADDR_SET,
+            &new_mac,
+            1,
+        );
+        assert_eq!(r, vec![CTRL_OK]);
+        assert_eq!(dev.read(register::CONFIG_GENERATION, 4), 1);
+
+        dev.write(0x70, 0, &ram);
+        assert_eq!(dev.read(register::CONFIG_GENERATION, 4), 0);
     }
 }

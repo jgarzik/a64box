@@ -177,6 +177,12 @@ impl UserNetCluster {
         self.total_tcp_conns.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    pub fn router_counts(&self) -> (usize, usize) {
+        let router = self.router.lock().unwrap();
+        (router.tcp_owners.len(), router.udp_owners.len())
+    }
+
     pub fn try_acquire_tcp_conn(&self) -> bool {
         let mut cur = self.total_tcp_conns.load(Ordering::Relaxed);
         loop {

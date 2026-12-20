@@ -288,17 +288,18 @@ fn virtio_net_pci_multiqueue_cvq_msix_and_cross_queue_arp() {
     a.strb_w(1, 11, 0);
     emit_cvq(&mut a, 1, cmd1_out, 8, cmd1_in, 1);
 
-    // CVQ cmd 2: NOTF_COAL_VQ_SET(vqn=2, usecs=77, packets=5)
+    // CVQ cmd 2: NOTF_COAL_VQ_SET(vqn=2, max_packets=5, max_usecs=77)
     let cmd2_out = 0x4200_0400u64;
     let cmd2_in = 0x4200_0500u64;
     a.mov_imm64(11, cmd2_out);
-    // bytes 0..2: class=6, cmd=2; bytes 2..6: vqn=2, rsv=0; bytes 6..10: usecs=77; bytes 10..14: pkts=5
+    // bytes 0..2: class=6, cmd=2; bytes 2..6: vqn=2, rsv=0;
+    // bytes 6..10: max_packets=5; bytes 10..14: max_usecs=77 (VirtIO 1.3 §5.1.6.7)
     a.mov_imm64(1, 0x0000_0002_0206u64);
     a.str_x(1, 11, 0);
-    a.mov_imm64(1, 77);
+    a.mov_imm64(1, 5);
     a.strh_w(1, 11, 6);
     a.strh_w(31, 11, 8);
-    a.mov_imm64(1, 5);
+    a.mov_imm64(1, 77);
     a.strh_w(1, 11, 10);
     a.strh_w(31, 11, 12);
     a.mov_imm64(11, cmd2_in);
@@ -325,7 +326,7 @@ fn virtio_net_pci_multiqueue_cvq_msix_and_cross_queue_arp() {
     a.print_hex64(0);
     a.print_hex64(1);
     a.mov_imm64(11, cmd3_in);
-    a.ldr_x(0, 11, 0); // usecs (low 32) | pkts (high 32)
+    a.ldr_x(0, 11, 0); // max_packets (low 32) | max_usecs (high 32)
     a.print_hex64(0);
 
     // Post one RX buffer on RX0 (queue 0).
@@ -425,7 +426,7 @@ fn virtio_net_pci_multiqueue_cvq_msix_and_cross_queue_arp() {
     assert_eq!(lines[2], "0000000000000000"); // CTRL_OK
     assert_eq!(lines[3], "00000000de005452"); // updated MAC[0..4]
     assert_eq!(lines[4], "000000000000bead"); // updated MAC[4..6]
-    assert_eq!(lines[5], "000000050000004d"); // pkts=5 (hi32) | usecs=77 (lo32)
+    assert_eq!(lines[5], "0000004d00000005"); // max_usecs=77 (hi32) | max_packets=5 (lo32)
     assert_eq!(lines[6], "5552beadde005452"); // ARP reply dst=new_mac, src[0..2]=52:55
     let ispend = u64::from_str_radix(lines[7], 16).unwrap();
     assert_eq!(

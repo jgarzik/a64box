@@ -23,7 +23,7 @@ use crate::io_uring::IoRing;
 use cluster::{FlowKey, MAX_TCP_CONNS, MAX_TOTAL_TCP_BUF, ShardMsg, UserNetCluster};
 use packet::{
     ETH_HLEN, ETH_TYPE_ARP, ETH_TYPE_IPV4, FrameEmitter, GATEWAY_IP as GW_IP, IP_PROTO_ICMP,
-    IP_PROTO_TCP, IP_PROTO_UDP, TCP_ACK, TCP_GSO_MAX, TCP_SYN,
+    IP_PROTO_TCP, IP_PROTO_UDP, TCP_ACK, TCP_GSO_MAX, TCP_RST, TCP_SYN,
 };
 use std::collections::HashMap;
 use std::io;
@@ -414,13 +414,17 @@ impl UserNet {
                         if body.len() < 20 {
                             return None;
                         }
+                        let data_off = ((body[12] >> 4) as usize) * 4;
+                        if data_off < 20 || data_off > body.len() {
+                            return None;
+                        }
                         let sp = u16::from_be_bytes([body[0], body[1]]);
                         let dp = u16::from_be_bytes([body[2], body[3]]);
                         let key = (src, sp, dst, dp);
                         if self.tcp.contains_key(&key) {
                             return Some(TxRoute::plain(self.shard_id));
                         }
-                        let is_syn = body[13] & (TCP_SYN | TCP_ACK) == TCP_SYN;
+                        let is_syn = body[13] & (TCP_SYN | TCP_ACK | TCP_RST) == TCP_SYN;
                         match self.cluster.route_tcp(key, is_syn, active_pairs) {
                             Some((target, inserted)) => Some(TxRoute {
                                 target,
@@ -435,6 +439,10 @@ impl UserNet {
                     }
                     IP_PROTO_UDP => {
                         if body.len() < 8 {
+                            return None;
+                        }
+                        let ulen = u16::from_be_bytes([body[4], body[5]]) as usize;
+                        if ulen < 8 || ulen > body.len() {
                             return None;
                         }
                         let sp = u16::from_be_bytes([body[0], body[1]]);
@@ -1520,5 +1528,62 @@ mod tests {
         );
 
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn malformed_tcp_and_udp_frames_never_leak_flow_router_entries() {
+        let mut shard0 = UserNet::new_sharded(TEST_MAC, &[], 4).unwrap();
+        let spawner = shard0.spawner();
+        let _shard1 = spawner.spawn_shard(1, TEST_MAC);
+        let sig0 = crate::dev::virtio::WorkerSignal::new_with_eventfd();
+        let sig1 = crate::dev::virtio::WorkerSignal::new_with_eventfd();
+        spawner.register_worker(0, sig0);
+        spawner.register_worker(1, sig1);
+
+        for i in 0..300u16 {
+            let sp = 20000 + i;
+            // 1. TCP SYN|RST must not allocate a router entry.
+            let mut syn_rst = vec![0u8; 20];
+            syn_rst[0..2].copy_from_slice(&sp.to_be_bytes());
+            syn_rst[2..4].copy_from_slice(&80u16.to_be_bytes());
+            syn_rst[12] = 0x50;
+            syn_rst[13] = TCP_SYN | TCP_RST;
+            shard0.send_frame_routed(
+                &make_ipv4_frame(GUEST_IP, GATEWAY_IP, IP_PROTO_TCP, &syn_rst),
+                4,
+            );
+
+            // 2. TCP SYN with invalid data_off (< 20 or > body.len()) must not allocate.
+            let mut bad_doff = vec![0u8; 20];
+            bad_doff[0..2].copy_from_slice(&(sp + 1000).to_be_bytes());
+            bad_doff[2..4].copy_from_slice(&80u16.to_be_bytes());
+            bad_doff[12] = 0xf0; // data_off = 60 > 20
+            bad_doff[13] = TCP_SYN;
+            shard0.send_frame_routed(
+                &make_ipv4_frame(GUEST_IP, GATEWAY_IP, IP_PROTO_TCP, &bad_doff),
+                4,
+            );
+
+            // 3. UDP with invalid length (< 8 or > body.len()) must not allocate.
+            let mut bad_udp = vec![0u8; 12];
+            bad_udp[0..2].copy_from_slice(&sp.to_be_bytes());
+            bad_udp[2..4].copy_from_slice(&5353u16.to_be_bytes());
+            bad_udp[4..6].copy_from_slice(&4u16.to_be_bytes()); // ulen < 8
+            shard0.send_frame_routed(
+                &make_ipv4_frame(GUEST_IP, GATEWAY_IP, IP_PROTO_UDP, &bad_udp),
+                4,
+            );
+            bad_udp[4..6].copy_from_slice(&64u16.to_be_bytes()); // ulen > 12
+            shard0.send_frame_routed(
+                &make_ipv4_frame(GUEST_IP, GATEWAY_IP, IP_PROTO_UDP, &bad_udp),
+                4,
+            );
+        }
+
+        assert_eq!(
+            shard0.cluster.router_counts(),
+            (0, 0),
+            "malformed TCP/UDP packets leaked entries into UserNetCluster::router"
+        );
     }
 }

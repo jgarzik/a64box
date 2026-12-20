@@ -62,6 +62,7 @@ fn mmio_register(field: u64) -> Option<u64> {
         0x08 => register::DRIVER_FEATURES_SELECT,
         0x0c => register::DRIVER_FEATURES,
         DEVICE_STATUS => register::STATUS,
+        0x15 => register::CONFIG_GENERATION,
         0x16 => register::QUEUE_SELECT,
         0x18 => register::QUEUE_SIZE,
         QUEUE_ENABLE => register::QUEUE_READY,
@@ -238,7 +239,12 @@ impl VirtioPci {
     /// Mirrors decoding and interrupt controls out of configuration space.
     fn apply_config(&self, config: &ConfigSpace, host: &dyn Host) {
         for (index, bar) in self.bars.iter().enumerate() {
-            bar.store(config.bar(index).unwrap_or(UNMAPPED), Ordering::Release);
+            let addr = if index == 1 && self.msix_control.is_none() {
+                UNMAPPED
+            } else {
+                config.bar(index).unwrap_or(UNMAPPED)
+            };
+            bar.store(addr, Ordering::Release);
         }
         let mut device = self.device.lock().unwrap();
         let mut delivery = self.delivery.lock().unwrap();
@@ -325,8 +331,6 @@ impl VirtioPci {
             QUEUE_COUNT => delivery.queue_vectors.len() as u16,
             // Doorbells are in queue order.
             QUEUE_NOTIFY_OFFSET => selected as u16,
-            // This includes the configuration generation. It stays zero
-            // because no device configuration ever changes.
             _ => 0,
         };
         value as u32

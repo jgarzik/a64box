@@ -587,7 +587,7 @@ in parallel while CoW allocation and refcount-then-L2 metadata flushes
 serialize cleanly). VirtIO network devices support multiqueue
 (`VIRTIO_NET_F_MQ`, up to 63 RX/TX queue pairs plus one control virtqueue at
 index `2 * N`, totaling up to 127 queues and 128 MSI-X vectors) with
-`VIRTIO_NET_F_CTRL_VQ`, `CTRL_RX` (receive MAC/multicast/promisc filtering),
+`VIRTIO_NET_F_CTRL_VQ`, `CTRL_RX` / `CTRL_RX_EXTRA` (receive MAC/multicast/promisc filtering),
 `CTRL_MAC_ADDR`, `CTRL_GUEST_OFFLOADS`, and `NOTF_COAL`/`VQ_NOTF_COAL`
 (independent per-queue packet-count and microsecond interrupt moderation).
 Network devices default to `queues=auto` (`min(smp, 63)`) and `workers=auto`

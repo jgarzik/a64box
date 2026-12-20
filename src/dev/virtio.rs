@@ -81,6 +81,7 @@ pub mod register {
     pub const QUEUE_AVAILABLE_HIGH: u64 = 0x094;
     pub const QUEUE_USED: u64 = 0x0a0;
     pub const QUEUE_USED_HIGH: u64 = 0x0a4;
+    pub const CONFIG_GENERATION: u64 = 0x0fc;
     pub const CONFIG: u64 = 0x100;
 }
 
@@ -382,6 +383,7 @@ pub struct VirtioMmio {
     queue_select: u32,
     pub queues: Box<[Virtqueue]>,
     pub ring_features: RingFeatures,
+    config_generation: u8,
 }
 
 impl VirtioMmio {
@@ -402,7 +404,12 @@ impl VirtioMmio {
             queue_select: 0,
             queues: (0..queues).map(|_| Virtqueue::default()).collect(),
             ring_features: RingFeatures::default(),
+            config_generation: 0,
         }
+    }
+
+    pub fn bump_config_generation(&mut self) {
+        self.config_generation = self.config_generation.wrapping_add(1);
     }
 
     /// Ring-feature bits advertised by this device.
@@ -491,6 +498,7 @@ impl VirtioMmio {
         self.driver_features = 0;
         self.interrupts = Interrupts::default();
         self.queue_select = 0;
+        self.config_generation = 0;
         for queue in &mut self.queues {
             let next_generation = queue.generation.wrapping_add(1);
             *queue = Virtqueue {
@@ -522,6 +530,7 @@ impl VirtioMmio {
             register::QUEUE_READY => q.map_or(0, |q| q.ready as u32),
             register::INTERRUPT_STATUS => self.interrupts.status,
             register::STATUS => self.status,
+            register::CONFIG_GENERATION => self.config_generation as u32,
             _ => 0,
         }) as u64
     }

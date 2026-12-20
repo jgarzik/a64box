@@ -234,7 +234,7 @@ a64box, 2-run medians, alternating order):
 | `peak_rss_mib` | 1676 MiB | 2227 MiB | 0.75x RSS |
 
 Third, `tools/bench-net --check-mq` on both `virtio-net-pci` (MSI-X) and
-`virtio-net-mmio` verified `ethtool -l` reporting `max=4 cur=4`, 16 concurrent
+`virtio-net-device` verified `ethtool -l` reporting `max=4 cur=4`, 16 concurrent
 flows hitting all 4 RX and 4 TX queues (`active_rx=4 active_tx=4`), live
 `ethtool -L` resizes (`4 -> 2 -> 1 -> 4`), global and per-queue `ethtool -C`
 coalescing, dynamic `ethtool -K` offload toggles, and live MAC changes over
