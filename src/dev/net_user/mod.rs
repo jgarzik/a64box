@@ -20,7 +20,7 @@ pub use packet::{GUEST_IP, RxFrame};
 
 use crate::dev::virtio::WorkerSignal;
 use crate::io_uring::IoRing;
-use cluster::{MAX_TCP_CONNS, MAX_TOTAL_TCP_BUF, ShardMsg, UserNetCluster};
+use cluster::{FlowKey, MAX_TCP_CONNS, MAX_TOTAL_TCP_BUF, ShardMsg, UserNetCluster};
 use packet::{
     ETH_HLEN, ETH_TYPE_ARP, ETH_TYPE_IPV4, FrameEmitter, GATEWAY_IP as GW_IP, IP_PROTO_ICMP,
     IP_PROTO_TCP, IP_PROTO_UDP, TCP_ACK, TCP_GSO_MAX, TCP_SYN,
@@ -190,6 +190,26 @@ impl UserNetSpawner {
     }
 }
 
+enum RouteCleanup {
+    None,
+    Tcp(FlowKey),
+    Udp(FlowKey),
+}
+
+struct TxRoute {
+    target: usize,
+    cleanup: RouteCleanup,
+}
+
+impl TxRoute {
+    fn plain(target: usize) -> Self {
+        Self {
+            target,
+            cleanup: RouteCleanup::None,
+        }
+    }
+}
+
 /// Rootless user-mode network stack backed by `io_uring`.
 pub struct UserNet {
     ring: IoRing,
@@ -207,6 +227,7 @@ pub struct UserNet {
 }
 
 impl UserNet {
+    #[cfg(test)]
     pub fn new(guest_mac: [u8; 6], forwards: &[HostFwd]) -> io::Result<Self> {
         Self::new_sharded(guest_mac, forwards, 1)
     }
@@ -342,25 +363,30 @@ impl UserNet {
             self.send_frame_local(frame);
             return;
         }
-        let Some(target) = self.route_tx_target(frame, active_pairs) else {
+        let Some(route) = self.route_tx_target(frame, active_pairs) else {
             return;
         };
-        if target == self.shard_id {
+        if route.target == self.shard_id {
             self.send_frame_local(frame);
-        } else {
-            let _ = self
-                .cluster
-                .push_msg(target, ShardMsg::TxFrame(frame.to_vec()));
+        } else if !self
+            .cluster
+            .push_msg(route.target, ShardMsg::TxFrame(frame.to_vec()))
+        {
+            match route.cleanup {
+                RouteCleanup::Tcp(key) => self.cluster.unregister_tcp(&key, route.target),
+                RouteCleanup::Udp(key) => self.cluster.unregister_udp(&key, route.target),
+                RouteCleanup::None => (),
+            }
         }
     }
 
-    fn route_tx_target(&self, frame: &[u8], active_pairs: usize) -> Option<usize> {
+    fn route_tx_target(&self, frame: &[u8], active_pairs: usize) -> Option<TxRoute> {
         if frame.len() < ETH_HLEN {
             return None;
         }
         let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
         match ethertype {
-            ETH_TYPE_ARP => Some(0),
+            ETH_TYPE_ARP => Some(TxRoute::plain(0)),
             ETH_TYPE_IPV4 => {
                 let ip = &frame[ETH_HLEN..];
                 if ip.len() < 20 || (ip[0] >> 4) != 4 {
@@ -383,7 +409,7 @@ impl UserNet {
                 let dst = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
                 let body = &ip[ihl..total_len];
                 match proto {
-                    IP_PROTO_ICMP => Some(0),
+                    IP_PROTO_ICMP => Some(TxRoute::plain(0)),
                     IP_PROTO_TCP => {
                         if body.len() < 20 {
                             return None;
@@ -392,14 +418,20 @@ impl UserNet {
                         let dp = u16::from_be_bytes([body[2], body[3]]);
                         let key = (src, sp, dst, dp);
                         if self.tcp.contains_key(&key) {
-                            return Some(self.shard_id);
+                            return Some(TxRoute::plain(self.shard_id));
                         }
                         let is_syn = body[13] & (TCP_SYN | TCP_ACK) == TCP_SYN;
-                        Some(
-                            self.cluster
-                                .route_tcp(key, is_syn, active_pairs)
-                                .unwrap_or(self.shard_id),
-                        )
+                        match self.cluster.route_tcp(key, is_syn, active_pairs) {
+                            Some((target, inserted)) => Some(TxRoute {
+                                target,
+                                cleanup: if inserted {
+                                    RouteCleanup::Tcp(key)
+                                } else {
+                                    RouteCleanup::None
+                                },
+                            }),
+                            None => Some(TxRoute::plain(self.shard_id)),
+                        }
                     }
                     IP_PROTO_UDP => {
                         if body.len() < 8 {
@@ -410,13 +442,23 @@ impl UserNet {
                         if (sp == 68 && dp == 67)
                             || (dst == GW_IP && self.cluster.is_udp_fwd_reply(sp, dp))
                         {
-                            return Some(0);
+                            return Some(TxRoute::plain(0));
                         }
                         let key = (src, sp, dst, dp);
                         if self.udp.contains_key(&key) {
-                            return Some(self.shard_id);
+                            return Some(TxRoute::plain(self.shard_id));
                         }
-                        Some(self.cluster.route_udp(key, active_pairs))
+                        match self.cluster.route_udp(key, active_pairs) {
+                            Some((target, inserted)) => Some(TxRoute {
+                                target,
+                                cleanup: if inserted {
+                                    RouteCleanup::Udp(key)
+                                } else {
+                                    RouteCleanup::None
+                                },
+                            }),
+                            None => Some(TxRoute::plain(self.shard_id)),
+                        }
                     }
                     _ => None,
                 }

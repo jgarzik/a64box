@@ -264,18 +264,18 @@ impl UserNetCluster {
     }
 
     /// Looks up the owning shard for an existing TCP flow, or assigns a shard
-    /// when `assign_if_missing` is true (SYN).
+    /// when `assign_if_missing` is true (SYN). Returns `(target_shard, inserted_new)`.
     pub fn route_tcp(
         &self,
         key: FlowKey,
         assign_if_missing: bool,
         active_pairs: usize,
-    ) -> Option<usize> {
+    ) -> Option<(usize, bool)> {
         let mut router = self.router.lock().unwrap();
         if let Some(&owner) = router.tcp_owners.get(&key) {
-            return Some(owner);
+            return Some((owner, false));
         }
-        if !assign_if_missing {
+        if !assign_if_missing || router.tcp_owners.len() >= MAX_TCP_CONNS * 2 {
             return None;
         }
         let target = pick_shard(
@@ -285,7 +285,7 @@ impl UserNetCluster {
             &router.running_workers,
         );
         router.tcp_owners.insert(key, target);
-        Some(target)
+        Some((target, true))
     }
 
     /// Allocates an unused ephemeral remote port for an accepted `hostfwd=tcp`
@@ -323,11 +323,15 @@ impl UserNetCluster {
         }
     }
 
-    /// Looks up or assigns the owning shard for a UDP flow.
-    pub fn route_udp(&self, key: FlowKey, active_pairs: usize) -> usize {
+    /// Looks up or assigns the owning shard for a UDP flow. Returns
+    /// `(target_shard, inserted_new)`.
+    pub fn route_udp(&self, key: FlowKey, active_pairs: usize) -> Option<(usize, bool)> {
         let mut router = self.router.lock().unwrap();
         if let Some(&owner) = router.udp_owners.get(&key) {
-            return owner;
+            return Some((owner, false));
+        }
+        if router.udp_owners.len() >= MAX_UDP_FLOWS * 2 {
+            return None;
         }
         let target = pick_shard(
             ipv4_flow_hash(17, key.0, key.1, key.2, key.3),
@@ -336,7 +340,7 @@ impl UserNetCluster {
             &router.running_workers,
         );
         router.udp_owners.insert(key, target);
-        target
+        Some((target, true))
     }
 
     pub fn unregister_udp(&self, key: &FlowKey, owner: usize) {

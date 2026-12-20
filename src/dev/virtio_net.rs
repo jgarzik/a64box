@@ -978,7 +978,8 @@ impl VirtioNet {
         now: Instant,
         irq_cb: &InterruptSink,
     ) {
-        for pair in 0..self.max_pairs {
+        let pairs = self.data_queue_limit() / 2;
+        for pair in 0..pairs {
             if !self.worker_owns_pair(worker_id, pair) {
                 continue;
             }
@@ -1000,7 +1001,8 @@ impl VirtioNet {
 
     fn next_coal_wait(&self, worker_id: usize, now: Instant) -> Option<Duration> {
         let mut best: Option<Duration> = None;
-        for pair in 0..self.max_pairs {
+        let pairs = self.data_queue_limit() / 2;
+        for pair in 0..pairs {
             if !self.worker_owns_pair(worker_id, pair) {
                 continue;
             }
@@ -1213,7 +1215,8 @@ impl VirtioNet {
                 }
                 let max_usecs = u32::from_le_bytes(data[0..4].try_into().unwrap());
                 let max_packets = u32::from_le_bytes(data[4..8].try_into().unwrap());
-                for pair in 0..self.max_pairs {
+                let pairs = self.data_queue_limit() / 2;
+                for pair in 0..pairs {
                     self.coal[tx_queue(pair)].set_params(max_usecs, max_packets, now);
                 }
                 CTRL_OK
@@ -1224,7 +1227,8 @@ impl VirtioNet {
                 }
                 let max_usecs = u32::from_le_bytes(data[0..4].try_into().unwrap());
                 let max_packets = u32::from_le_bytes(data[4..8].try_into().unwrap());
-                for pair in 0..self.max_pairs {
+                let pairs = self.data_queue_limit() / 2;
+                for pair in 0..pairs {
                     self.coal[rx_queue(pair)].set_params(max_usecs, max_packets, now);
                 }
                 CTRL_OK
