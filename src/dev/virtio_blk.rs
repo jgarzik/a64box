@@ -615,18 +615,27 @@ impl VirtioBlock {
         let mut segments = Vec::with_capacity(16);
         let mut io_reqs = Vec::with_capacity(16);
         let old_used = self.mmio.queues[queue].used_index;
-        while self.pop_request_into(queue, ram, &mut segments, &mut req)? {
-            let written = execute_request(
-                &req,
-                ram,
-                backend,
-                self.read_only,
-                self.sectors,
-                &mut io_reqs,
-            )?;
-            self.mmio.queues[queue].push_used(ram, req.head, written)?;
+        let event_idx = self.mmio.event_idx_enabled();
+        loop {
+            while self.pop_request_into(queue, ram, &mut segments, &mut req)? {
+                let written = execute_request(
+                    &req,
+                    ram,
+                    backend,
+                    self.read_only,
+                    self.sectors,
+                    &mut io_reqs,
+                )?;
+                self.mmio.queues[queue].push_used(ram, req.head, written)?;
+            }
+            if !self.mmio.queues[queue]
+                .arm_avail_event(ram, event_idx)
+                .ok()?
+            {
+                break;
+            }
         }
-        if self.mmio.queues[queue].should_notify_guest(ram, old_used)? {
+        if self.mmio.queues[queue].should_notify_guest(ram, old_used, event_idx)? {
             self.mmio.interrupts.raise_queue(queue);
         }
         Some(())
@@ -811,6 +820,38 @@ impl BlockWorker {
                     blk.mmio.fail();
                     (self.irq_cb)(&mut blk.mmio.interrupts);
                     return Err(());
+                }
+            }
+        }
+        // Caught up across all assigned queues: arm `used.avail_event` before
+        // going to sleep and re-check so a racing guest kick is never lost.
+        if blk.mmio.event_idx_enabled() && blk.mmio.driver_ok() {
+            for step in 0..count {
+                let idx = (start + step) % count;
+                let queue = blk.worker_queues[self.worker_id][idx];
+                if !blk.mmio.queues[queue].ready {
+                    continue;
+                }
+                match blk.mmio.queues[queue].arm_avail_event(&self.ram, true) {
+                    Ok(true) => match blk.pop_request_into(queue, &self.ram, segments, req) {
+                        Some(true) => {
+                            self.inflight.mark_active();
+                            *next_cursor = (idx + 1) % count;
+                            return Ok(Some(queue));
+                        }
+                        Some(false) => continue,
+                        None => {
+                            blk.mmio.fail();
+                            (self.irq_cb)(&mut blk.mmio.interrupts);
+                            return Err(());
+                        }
+                    },
+                    Ok(false) => continue,
+                    Err(()) => {
+                        blk.mmio.fail();
+                        (self.irq_cb)(&mut blk.mmio.interrupts);
+                        return Err(());
+                    }
                 }
             }
         }
@@ -2024,5 +2065,95 @@ mod tests {
         let mut got = [0u8; 512];
         ram.read_bytes(DATA, &mut got).unwrap();
         assert!(got.iter().all(|&b| b == 0xcd));
+    }
+
+    #[test]
+    fn event_idx_suppresses_irqs_and_arms_avail_event_on_async_worker() {
+        use crate::dev::virtio::FEATURE_RING_EVENT_IDX;
+
+        let ram = Arc::new(Ram::new(BASE, 1 << 16).unwrap());
+        let mut device = VirtioBlock::new(disk("evidx", 8), false).unwrap();
+        device.write(0x70, 1 | 2, &ram);
+        device.write(0x14, 0, &ram);
+        assert_ne!(device.read(0x10, 4) & FEATURE_RING_EVENT_IDX, 0);
+        device.write(0x24, 0, &ram);
+        device.write(0x20, FEATURE_RING_EVENT_IDX, &ram);
+        device.write(0x24, 1, &ram);
+        device.write(0x20, 1, &ram);
+        device.write(0x70, 1 | 2 | 8, &ram);
+        device.write(0x38, 8, &ram);
+        for (offset, address) in [(0x80, DESC), (0x90, AVAIL), (0xa0, USED)] {
+            device.write(offset, address, &ram);
+            device.write(offset + 4, 0, &ram);
+        }
+        device.write(0x44, 1, &ram);
+        device.write(0x70, 15, &ram);
+
+        let slot = Arc::new(Mutex::new(crate::dev::VirtioDev::Block(device)));
+        let workers = Arc::new(Mutex::new(Vec::new()));
+        let irq_count = Arc::new(AtomicUsize::new(0));
+        let irq_cb = Arc::clone(&irq_count);
+        {
+            let mut guard = slot.lock().unwrap();
+            let crate::dev::VirtioDev::Block(blk) = &mut *guard else {
+                unreachable!()
+            };
+            blk.attach_async(
+                Arc::downgrade(&slot),
+                Arc::clone(&ram),
+                Arc::new(move |interrupts: &mut Interrupts| {
+                    if interrupts.take_causes() & 1 != 0 {
+                        irq_cb.fetch_add(1, Ordering::AcqRel);
+                    }
+                }),
+                Arc::downgrade(&workers),
+            );
+        }
+
+        let used_event_pa = AVAIL + 4 + 2 * 8;
+        let avail_event_pa = USED + 4 + 8 * 8;
+        // Request an interrupt only when used_index crosses 1 (i.e. on the 2nd completion).
+        ram.write_bytes(used_event_pa, &1u16.to_le_bytes()).unwrap();
+
+        let mut hdr = [0u8; 16];
+        hdr[..4].copy_from_slice(&REQUEST_IN.to_le_bytes());
+        ram.write_bytes(HEADER, &hdr).unwrap();
+        descriptor(&ram, 0, HEADER, 16, DESC_NEXT, 1);
+        descriptor(&ram, 1, DATA, 512, DESC_NEXT | DESC_WRITE, 2);
+        descriptor(&ram, 2, STATUS, 1, DESC_WRITE, 0);
+
+        // First request completes silently (used_index 0 -> 1 does not cross used_event=1),
+        // and worker arms `used.avail_event = 1` before sleeping.
+        ram.write_bytes(AVAIL + 4, &0u16.to_le_bytes()).unwrap();
+        ram.write_bytes(AVAIL + 2, &1u16.to_le_bytes()).unwrap();
+        slot.lock().unwrap().write(0x50, 0, &ram);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while u16_at(&ram, avail_event_pa) != Some(1) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "avail_event not armed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(u16_at(&ram, USED + 2), Some(1));
+        assert_eq!(irq_count.load(Ordering::Acquire), 0);
+
+        // Second request crosses used_event=1 -> fires exactly 1 IRQ and arms avail_event=2.
+        ram.write_bytes(AVAIL + 6, &0u16.to_le_bytes()).unwrap();
+        ram.write_bytes(AVAIL + 2, &2u16.to_le_bytes()).unwrap();
+        slot.lock().unwrap().write(0x50, 0, &ram);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while u16_at(&ram, avail_event_pa) != Some(2) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "avail_event=2 not armed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(u16_at(&ram, USED + 2), Some(2));
+        assert_eq!(irq_count.load(Ordering::Acquire), 1);
+
+        let joined = std::mem::take(&mut *workers.lock().unwrap());
+        drop(joined);
     }
 }

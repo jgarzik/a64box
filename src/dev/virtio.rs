@@ -17,18 +17,21 @@ pub const MAGIC: u32 = 0x7472_6976;
 pub const VENDOR: u32 = 0x554d_4551;
 pub const QUEUE_MAX: u32 = 256;
 pub const FEATURE_RING_INDIRECT_DESC: u64 = 1 << 28;
+pub const FEATURE_RING_EVENT_IDX: u64 = 1 << 29;
 pub const FEATURE_VERSION_1: u64 = 1 << 32;
 
 /// Transport-level VirtIO ring features shared by every device model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RingFeatures {
     pub indirect_desc: bool,
+    pub event_idx: bool,
 }
 
 impl Default for RingFeatures {
     fn default() -> Self {
         Self {
             indirect_desc: true,
+            event_idx: true,
         }
     }
 }
@@ -36,12 +39,21 @@ impl Default for RingFeatures {
 impl RingFeatures {
     #[inline]
     pub fn feature_bits(self) -> u64 {
+        let mut bits = 0;
         if self.indirect_desc {
-            FEATURE_RING_INDIRECT_DESC
-        } else {
-            0
+            bits |= FEATURE_RING_INDIRECT_DESC;
         }
+        if self.event_idx {
+            bits |= FEATURE_RING_EVENT_IDX;
+        }
+        bits
     }
+}
+
+/// VirtIO 1.2 §2.7.7.2 / §2.7.9 event-index threshold check with `u16` wrap.
+#[inline]
+pub fn vring_need_event(event_idx: u16, new_idx: u16, old_idx: u16) -> bool {
+    new_idx.wrapping_sub(event_idx.wrapping_add(1)) < new_idx.wrapping_sub(old_idx)
 }
 
 /// VirtIO-MMIO register offsets. The PCI transport translates to them.
@@ -240,9 +252,9 @@ impl Virtqueue {
 
     /// Returns `Some(true)` if the guest requests a used-buffer interrupt for
     /// entries published from `old_used` to `self.used_index`, `Some(false)`
-    /// when suppressed via `VRING_AVAIL_F_NO_INTERRUPT`, or `None` on an
-    /// invalid guest ring address.
-    pub fn should_notify_guest(&self, ram: &Ram, old_used: u16) -> Option<bool> {
+    /// when suppressed via `avail.used_event` (`VIRTIO_F_RING_EVENT_IDX`) or
+    /// `VRING_AVAIL_F_NO_INTERRUPT`, or `None` on an invalid guest ring address.
+    pub fn should_notify_guest(&self, ram: &Ram, old_used: u16, event_idx: bool) -> Option<bool> {
         if !self.ready || self.size == 0 {
             return None;
         }
@@ -250,10 +262,43 @@ impl Virtqueue {
             return Some(false);
         }
         // VirtIO 1.2 §2.7.7.2: full barrier between publishing `used.idx` and
-        // reading `avail.flags` so neither side misses the other's update.
+        // reading `avail.flags` / `avail.used_event` so neither side misses the
+        // other's update.
         std::sync::atomic::fence(Ordering::SeqCst);
-        let flags = u16_at(ram, self.available)?;
-        Some(flags & AVAIL_NO_INTERRUPT == 0)
+        if event_idx {
+            let used_event_pa = self.available.checked_add(4 + 2 * self.size as u64)?;
+            let used_event = u16_at(ram, used_event_pa)?;
+            Some(vring_need_event(used_event, self.used_index, old_used))
+        } else {
+            let flags = u16_at(ram, self.available)?;
+            Some(flags & AVAIL_NO_INTERRUPT == 0)
+        }
+    }
+
+    /// Writes `used.avail_event = target` and executes a full barrier so a
+    /// subsequent `avail.idx` check pairs with the guest's kick decision
+    /// (VirtIO 1.2 §2.7.13.1).
+    pub fn set_avail_event(&self, ram: &Ram, target: u16) -> Option<()> {
+        if !self.ready || self.size == 0 {
+            return None;
+        }
+        let avail_event_pa = self.used.checked_add(4 + 8 * self.size as u64)?;
+        ram.write_bytes(avail_event_pa, &target.to_le_bytes())?;
+        std::sync::atomic::fence(Ordering::SeqCst);
+        Some(())
+    }
+
+    /// Arms `used.avail_event = self.next` when `EVENT_IDX` is negotiated and
+    /// re-checks `avail.idx` after a `SeqCst` barrier. Returns `Ok(true)` if
+    /// the guest published a descriptor during the arming window (caller must
+    /// keep draining instead of sleeping), `Ok(false)` when caught up, or
+    /// `Err(())` on an invalid guest ring address.
+    pub fn arm_avail_event(&self, ram: &Ram, event_idx: bool) -> Result<bool, ()> {
+        if !event_idx || !self.ready || self.size == 0 {
+            return Ok(false);
+        }
+        self.set_avail_event(ram, self.next).ok_or(())?;
+        Ok(self.peek_avail(ram)?.is_some())
     }
 }
 
@@ -363,6 +408,11 @@ impl VirtioMmio {
         self.driver_features & FEATURE_RING_INDIRECT_DESC != 0
     }
 
+    #[inline]
+    pub fn event_idx_enabled(&self) -> bool {
+        self.driver_features & FEATURE_RING_EVENT_IDX != 0
+    }
+
     pub fn collect_chain(
         &self,
         queue: usize,
@@ -411,7 +461,8 @@ impl VirtioMmio {
         if self.queues[queue].used_index == old_used {
             return true;
         }
-        match self.queues[queue].should_notify_guest(ram, old_used) {
+        let event_idx = self.event_idx_enabled();
+        match self.queues[queue].should_notify_guest(ram, old_used, event_idx) {
             Some(true) => {
                 self.interrupts.raise_queue(queue);
                 irq_cb(&mut self.interrupts);
@@ -879,5 +930,72 @@ mod tests {
         // Reject indirect table pointing outside guest RAM.
         write_desc(DESC, 0, 0x1000, 16, DESC_INDIRECT, 0);
         assert!(vq.collect_chain(&ram, 0, true, &mut segs).is_none());
+    }
+
+    #[test]
+    fn event_idx_wrap_used_event_and_avail_event_rules() {
+        use super::{Virtqueue, u16_at, vring_need_event};
+        use crate::ram::Ram;
+
+        // `vring_need_event` exact boundaries and u16 wrap-around.
+        assert!(vring_need_event(0, 1, 0));
+        assert!(!vring_need_event(1, 1, 0));
+        assert!(!vring_need_event(0, 0, 0));
+        assert!(vring_need_event(3, 5, 2));
+        assert!(!vring_need_event(5, 5, 2));
+        assert!(vring_need_event(u16::MAX, 1, u16::MAX));
+        assert!(vring_need_event(0, 1, u16::MAX));
+        assert!(!vring_need_event(1, 1, u16::MAX));
+
+        const BASE: u64 = 0x4000_0000;
+        const AVAIL: u64 = BASE + 0x1000;
+        const USED: u64 = BASE + 0x2000;
+        let ram = Ram::new(BASE, 1 << 16).unwrap();
+
+        let mut vq = Virtqueue {
+            size: 8,
+            ready: true,
+            available: AVAIL,
+            used: USED,
+            next: 3,
+            used_index: 1,
+            ..Virtqueue::default()
+        };
+        let used_event_pa = AVAIL + 4 + 2 * 8;
+        let avail_event_pa = USED + 4 + 8 * 8;
+
+        // With EVENT_IDX on, AVAIL_NO_INTERRUPT is ignored and used_event governs.
+        ram.write_bytes(AVAIL, &1u16.to_le_bytes()).unwrap(); // AVAIL_NO_INTERRUPT
+        ram.write_bytes(used_event_pa, &0u16.to_le_bytes()).unwrap();
+        assert_eq!(vq.should_notify_guest(&ram, 0, false), Some(false));
+        assert_eq!(vq.should_notify_guest(&ram, 0, true), Some(true));
+
+        // Moving used_event ahead suppresses notification until used_index crosses it.
+        ram.write_bytes(used_event_pa, &2u16.to_le_bytes()).unwrap();
+        assert_eq!(vq.should_notify_guest(&ram, 0, true), Some(false));
+        vq.used_index = 3;
+        assert_eq!(vq.should_notify_guest(&ram, 1, true), Some(true));
+
+        // `arm_avail_event` writes `used.avail_event = next` and detects raced descriptors.
+        ram.write_bytes(AVAIL + 2, &3u16.to_le_bytes()).unwrap(); // caught up
+        assert_eq!(vq.arm_avail_event(&ram, true), Ok(false));
+        assert_eq!(u16_at(&ram, avail_event_pa), Some(3));
+
+        // Guest published a new entry before arming -> returns Ok(true) so caller keeps draining.
+        ram.write_bytes(AVAIL + 2, &4u16.to_le_bytes()).unwrap();
+        assert_eq!(vq.arm_avail_event(&ram, true), Ok(true));
+        assert_eq!(u16_at(&ram, avail_event_pa), Some(3));
+
+        // Out-of-bounds used_event / avail_event returns None / Err instead of panicking.
+        let oob = Virtqueue {
+            size: 8,
+            ready: true,
+            available: BASE + (1 << 16) - 4,
+            used: BASE + (1 << 16) - 4,
+            used_index: 1,
+            ..Virtqueue::default()
+        };
+        assert_eq!(oob.should_notify_guest(&ram, 0, true), None);
+        assert_eq!(oob.arm_avail_event(&ram, true), Err(()));
     }
 }

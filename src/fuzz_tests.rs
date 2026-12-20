@@ -237,13 +237,19 @@ fn fuzz_virtio_mmio_rings() {
                 .unwrap();
         }
 
-        // Program queue addresses, negotiate VERSION_1 + optional indirect descriptors,
-        // and fire random MMIO writes + notify.
+        // Program queue addresses, negotiate VERSION_1 + optional ring features
+        // (INDIRECT_DESC | EVENT_IDX), and fire random MMIO writes + notify.
         for dev in &mut devs {
             dev.write(0x70, 0, &ram); // reset
             dev.write(0x70, 1 | 2, &ram); // ACK | DRIVER
             dev.write(0x24, 0, &ram);
-            let low_feat = if rng.range(2) == 0 { 1u64 << 28 } else { 0 };
+            let mut low_feat = 0u64;
+            if rng.range(2) == 0 {
+                low_feat |= 1u64 << 28; // FEATURE_RING_INDIRECT_DESC
+            }
+            if rng.range(2) == 0 {
+                low_feat |= 1u64 << 29; // FEATURE_RING_EVENT_IDX
+            }
             dev.write(0x20, low_feat, &ram);
             dev.write(0x24, 1, &ram);
             dev.write(0x20, 1, &ram); // FEATURE_VERSION_1

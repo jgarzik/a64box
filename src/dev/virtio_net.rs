@@ -311,18 +311,22 @@ impl VirtioNet {
     fn drain_tx(&mut self, ram: &Ram, backend: &mut NetBackend) -> Option<()> {
         let mut buf = Vec::with_capacity(2048);
         let old_used = self.mmio.queues[TX].used_index;
+        let event_idx = self.mmio.event_idx_enabled();
         let limit = (self.mmio.queues[TX].size as usize).min(MAX_TX_BATCH);
         let mut count = 0usize;
         while count < limit {
             buf.clear();
             let Some((head, range)) = self.pop_tx_frame_into(ram, &mut buf)? else {
+                if self.mmio.queues[TX].arm_avail_event(ram, event_idx).ok()? {
+                    continue;
+                }
                 break;
             };
             backend.send_frame(&buf[range]);
             self.mmio.queues[TX].push_used(ram, head, 0)?;
             count += 1;
         }
-        if self.mmio.queues[TX].should_notify_guest(ram, old_used)? {
+        if self.mmio.queues[TX].should_notify_guest(ram, old_used, event_idx)? {
             self.mmio.interrupts.raise_queue(TX);
         }
         Some(())
@@ -407,7 +411,11 @@ impl VirtioNet {
         if delivered < batch.len() {
             backend.requeue_rx(batch.drain(delivered..));
         }
-        if self.mmio.queues[RX].should_notify_guest(ram, old_used)? {
+        let event_idx = self.mmio.event_idx_enabled();
+        if self.rx_avail_count(ram) == 0 && self.mmio.queues[RX].ready && self.mmio.driver_ok() {
+            let _ = self.mmio.queues[RX].arm_avail_event(ram, event_idx);
+        }
+        if self.mmio.queues[RX].should_notify_guest(ram, old_used, event_idx)? {
             self.mmio.interrupts.raise_queue(RX);
         }
         Some(())
@@ -457,6 +465,7 @@ impl NetWorker {
             return None;
         };
         let old_tx_used = net.mmio.queues[TX].used_index;
+        let event_idx = net.mmio.event_idx_enabled();
         let mut tx_failed = false;
         while tx_ranges.len() < MAX_TX_BATCH {
             match net.pop_tx_frame_into(&self.ram, tx_slab) {
@@ -468,7 +477,15 @@ impl NetWorker {
                         break;
                     }
                 }
-                Some(None) => break,
+                Some(None) => match net.mmio.queues[TX].arm_avail_event(&self.ram, event_idx) {
+                    Ok(true) => continue,
+                    Ok(false) => break,
+                    Err(()) => {
+                        net.mmio.fail();
+                        tx_failed = true;
+                        break;
+                    }
+                },
                 None => {
                     net.mmio.fail();
                     tx_failed = true;
@@ -478,8 +495,20 @@ impl NetWorker {
         }
         net.mmio
             .complete_queue_batch(TX, &self.ram, old_tx_used, tx_failed, &self.irq_cb);
+        let mut rx_budget = net.rx_avail_count(&self.ram).min(64);
+        if rx_budget == 0
+            && event_idx
+            && net.mmio.queues[RX].ready
+            && net.mmio.driver_ok()
+            && matches!(
+                net.mmio.queues[RX].arm_avail_event(&self.ram, true),
+                Ok(true)
+            )
+        {
+            rx_budget = net.rx_avail_count(&self.ram).min(64);
+        }
         Some((
-            net.rx_avail_count(&self.ram).min(64),
+            rx_budget,
             net.negotiated_offloads(),
             net.mmio.queues[RX].generation,
         ))
@@ -518,7 +547,25 @@ impl NetWorker {
                 }
             }
         }
-        let rx_had_space = !undersized && net.rx_avail_count(&self.ram) > 0;
+        let mut rx_had_space = !undersized && net.rx_avail_count(&self.ram) > 0;
+        let event_idx = net.mmio.event_idx_enabled();
+        if !rx_had_space && event_idx && net.mmio.queues[RX].ready && net.mmio.driver_ok() {
+            if undersized {
+                // Arm at current `avail.idx` so the guest's next posted RX buffer wakes us.
+                if let Some(avail_idx) = net.mmio.queues[RX]
+                    .available
+                    .checked_add(2)
+                    .and_then(|pa| crate::dev::virtio::u16_at(&self.ram, pa))
+                {
+                    let _ = net.mmio.queues[RX].set_avail_event(&self.ram, avail_idx);
+                }
+            } else if matches!(
+                net.mmio.queues[RX].arm_avail_event(&self.ram, true),
+                Ok(true)
+            ) {
+                rx_had_space = true;
+            }
+        }
         net.mmio
             .complete_queue_batch(RX, &self.ram, old_rx_used, rx_failed, &self.irq_cb);
         Some((delivered, rx_had_space, false))
@@ -691,5 +738,91 @@ mod tests {
             .unwrap();
         dev.write(0x50, 1, &ram);
         assert_ne!(dev.read(0x70, 4) & 0x40, 0, "expected STATUS_NEEDS_RESET");
+    }
+
+    #[test]
+    fn event_idx_and_indirect_desc_work_on_net_arp_round_trip() {
+        use crate::dev::virtio::{
+            DESC_INDIRECT, FEATURE_RING_EVENT_IDX, FEATURE_RING_INDIRECT_DESC,
+        };
+
+        let ram = Ram::new(BASE, 1 << 16).unwrap();
+        let backend = NetBackend::User(Box::new(UserNet::new(MAC, &[]).unwrap()));
+        let mut dev = VirtioNet::new(MAC, backend);
+        dev.write(0x70, 1 | 2, &ram);
+        dev.write(0x14, 0, &ram);
+        let f0 = dev.read(0x10, 4);
+        assert_ne!(f0 & FEATURE_RING_INDIRECT_DESC, 0);
+        assert_ne!(f0 & FEATURE_RING_EVENT_IDX, 0);
+        dev.write(0x24, 0, &ram);
+        dev.write(
+            0x20,
+            FEATURE_RING_INDIRECT_DESC | FEATURE_RING_EVENT_IDX,
+            &ram,
+        );
+        dev.write(0x24, 1, &ram);
+        dev.write(0x20, 1, &ram);
+        dev.write(0x70, 1 | 2 | 8, &ram);
+        setup_queue(&mut dev, &ram, 0, RX_DESC, RX_AVAIL, RX_USED);
+        setup_queue(&mut dev, &ram, 1, TX_DESC, TX_AVAIL, TX_USED);
+        dev.write(0x70, 15, &ram);
+
+        // Set TX used_event=1 (suppress TX IRQ on first frame) and RX used_event=0 (deliver RX IRQ).
+        ram.write_bytes(TX_AVAIL + 4 + 2 * 8, &1u16.to_le_bytes())
+            .unwrap();
+        ram.write_bytes(RX_AVAIL + 4 + 2 * 8, &0u16.to_le_bytes())
+            .unwrap();
+
+        // Post RX buffer via a 1-entry indirect descriptor table.
+        const RX_INDIR: u64 = BASE + 0xb000;
+        let mut rx_ind = [0u8; 16];
+        rx_ind[..8].copy_from_slice(&RX_BUF.to_le_bytes());
+        rx_ind[8..12].copy_from_slice(&2048u32.to_le_bytes());
+        rx_ind[12..14].copy_from_slice(&DESC_WRITE.to_le_bytes());
+        ram.write_bytes(RX_INDIR, &rx_ind).unwrap();
+        let mut rx_d = [0u8; 16];
+        rx_d[..8].copy_from_slice(&RX_INDIR.to_le_bytes());
+        rx_d[8..12].copy_from_slice(&16u32.to_le_bytes());
+        rx_d[12..14].copy_from_slice(&DESC_INDIRECT.to_le_bytes());
+        ram.write_bytes(RX_DESC, &rx_d).unwrap();
+        ram.write_bytes(RX_AVAIL + 2, &1u16.to_le_bytes()).unwrap();
+
+        // Send ARP request via TX indirect descriptor table.
+        const TX_INDIR: u64 = BASE + 0xc000;
+        let mut arp = [0u8; 42];
+        arp[0..6].copy_from_slice(&[0xff; 6]);
+        arp[6..12].copy_from_slice(&MAC);
+        arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        arp[14..16].copy_from_slice(&1u16.to_be_bytes());
+        arp[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+        arp[18] = 6;
+        arp[19] = 4;
+        arp[20..22].copy_from_slice(&1u16.to_be_bytes());
+        arp[22..28].copy_from_slice(&MAC);
+        arp[28..32].copy_from_slice(&GUEST_IP.octets());
+        arp[38..42].copy_from_slice(&GATEWAY_IP.octets());
+        let mut tx_pkt = vec![0u8; NET_HDR_LEN + arp.len()];
+        tx_pkt[NET_HDR_LEN..].copy_from_slice(&arp);
+        ram.write_bytes(TX_BUF, &tx_pkt).unwrap();
+
+        let mut tx_ind = [0u8; 16];
+        tx_ind[..8].copy_from_slice(&TX_BUF.to_le_bytes());
+        tx_ind[8..12].copy_from_slice(&(tx_pkt.len() as u32).to_le_bytes());
+        ram.write_bytes(TX_INDIR, &tx_ind).unwrap();
+        let mut tx_d = [0u8; 16];
+        tx_d[..8].copy_from_slice(&TX_INDIR.to_le_bytes());
+        tx_d[8..12].copy_from_slice(&16u32.to_le_bytes());
+        tx_d[12..14].copy_from_slice(&DESC_INDIRECT.to_le_bytes());
+        ram.write_bytes(TX_DESC, &tx_d).unwrap();
+        ram.write_bytes(TX_AVAIL + 2, &1u16.to_le_bytes()).unwrap();
+
+        dev.write(0x50, 1, &ram);
+        assert_eq!(u16_at(&ram, TX_USED + 2), Some(1));
+        assert_eq!(u16_at(&ram, RX_USED + 2), Some(1));
+        // Both TX (drained) and RX (now empty) armed `used.avail_event = 1`.
+        assert_eq!(u16_at(&ram, TX_USED + 4 + 8 * 8), Some(1));
+        assert_eq!(u16_at(&ram, RX_USED + 4 + 8 * 8), Some(1));
+        // Only RX cause (bit 0) fired; TX cause (bit 1) was suppressed by used_event=1.
+        assert_eq!(dev.mmio.interrupts.take_causes(), 1u128 << RX);
     }
 }

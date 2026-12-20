@@ -60,10 +60,14 @@ impl VirtioRng {
     fn drain(&mut self, ram: &Ram) -> Option<()> {
         let mut buf = [0u8; CHUNK_LEN];
         let old_used = self.mmio.queues[0].used_index;
+        let event_idx = self.mmio.event_idx_enabled();
         let limit = self.mmio.queues[0].size as usize;
         let mut count = 0usize;
         while count < limit {
             let Some(head) = self.mmio.queues[0].pop_avail(ram).ok()? else {
+                if self.mmio.queues[0].arm_avail_event(ram, event_idx).ok()? {
+                    continue;
+                }
                 break;
             };
             self.mmio.collect_chain(0, ram, head, &mut self.segments)?;
@@ -88,7 +92,11 @@ impl VirtioRng {
             self.mmio.queues[0].push_used(ram, head, total)?;
             count += 1;
         }
-        if self.mmio.queues[0].should_notify_guest(ram, old_used)? {
+        if count == limit && event_idx {
+            let next = self.mmio.queues[0].next;
+            self.mmio.queues[0].set_avail_event(ram, next)?;
+        }
+        if self.mmio.queues[0].should_notify_guest(ram, old_used, event_idx)? {
             self.mmio.interrupts.raise_queue(0);
         }
         Some(())
@@ -190,5 +198,69 @@ mod tests {
             .unwrap();
         dev.write(0x50, 0, &ram);
         assert_ne!(dev.read(0x70, 4) & STATUS_NEEDS_RESET as u64, 0);
+    }
+
+    #[test]
+    fn event_idx_and_indirect_desc_work_on_rng() {
+        use crate::dev::virtio::{
+            DESC_INDIRECT, FEATURE_RING_EVENT_IDX, FEATURE_RING_INDIRECT_DESC,
+        };
+
+        let ram = Ram::new(BASE, 1 << 16).unwrap();
+        let mut dev = VirtioRng::default();
+        dev.write(0x70, 1 | 2, &ram);
+        dev.write(0x14, 0, &ram);
+        let f0 = dev.read(0x10, 4);
+        assert_ne!(f0 & FEATURE_RING_INDIRECT_DESC, 0);
+        assert_ne!(f0 & FEATURE_RING_EVENT_IDX, 0);
+        dev.write(0x24, 0, &ram);
+        dev.write(
+            0x20,
+            FEATURE_RING_INDIRECT_DESC | FEATURE_RING_EVENT_IDX,
+            &ram,
+        );
+        dev.write(0x24, 1, &ram);
+        dev.write(0x20, 1, &ram);
+        dev.write(0x70, 1 | 2 | 8, &ram);
+        dev.write(0x38, 8, &ram);
+        for (off, addr) in [(0x80, DESC), (0x90, AVAIL), (0xa0, USED)] {
+            dev.write(off, addr, &ram);
+            dev.write(off + 4, 0, &ram);
+        }
+        dev.write(0x44, 1, &ram);
+        dev.write(0x70, 15, &ram);
+
+        const INDIR: u64 = BASE + 0x5000;
+        let used_event_pa = AVAIL + 4 + 2 * 8;
+        let avail_event_pa = USED + 4 + 8 * 8;
+        // Suppress first completion IRQ by setting used_event = 1.
+        ram.write_bytes(used_event_pa, &1u16.to_le_bytes()).unwrap();
+
+        let mut ind = [0u8; 16];
+        ind[..8].copy_from_slice(&DATA.to_le_bytes());
+        ind[8..12].copy_from_slice(&32u32.to_le_bytes());
+        ind[12..14].copy_from_slice(&DESC_WRITE.to_le_bytes());
+        ram.write_bytes(INDIR, &ind).unwrap();
+
+        let mut main_d = [0u8; 16];
+        main_d[..8].copy_from_slice(&INDIR.to_le_bytes());
+        main_d[8..12].copy_from_slice(&16u32.to_le_bytes());
+        main_d[12..14].copy_from_slice(&DESC_INDIRECT.to_le_bytes());
+        ram.write_bytes(DESC, &main_d).unwrap();
+
+        ram.write_bytes(AVAIL + 4, &0u16.to_le_bytes()).unwrap();
+        ram.write_bytes(AVAIL + 2, &1u16.to_le_bytes()).unwrap();
+        dev.write(0x50, 0, &ram);
+        assert_eq!(u16_at(&ram, USED + 2), Some(1));
+        assert_eq!(u16_at(&ram, avail_event_pa), Some(1));
+        assert!(!dev.interrupt());
+
+        // Second request crosses used_event = 1 and raises the interrupt.
+        ram.write_bytes(AVAIL + 6, &0u16.to_le_bytes()).unwrap();
+        ram.write_bytes(AVAIL + 2, &2u16.to_le_bytes()).unwrap();
+        dev.write(0x50, 0, &ram);
+        assert_eq!(u16_at(&ram, USED + 2), Some(2));
+        assert_eq!(u16_at(&ram, avail_event_pa), Some(2));
+        assert!(dev.interrupt());
     }
 }
