@@ -12,7 +12,7 @@ a64box -kernel Image [-initrd initrd] [-append CMDLINE] | -bios FILE
        [-drive file=FILE[,format=raw|qcow2][,if=virtio|none][,id=ID][,readonly=on]]
        [-netdev user,id=ID[,hostfwd=tcp|udp:[ADDR]:HPORT-[GADDR]:GPORT]
         | tap,id=ID,ifname=IF|fd=N]
-       [-device virtio-blk-pci|virtio-blk-device,drive=ID
+       [-device virtio-blk-pci|virtio-blk-device,drive=ID[,num-queues=N|auto][,workers=M|auto]
         | virtio-net-pci|virtio-net-device,netdev=ID[,mac=...]
         | virtio-rng-pci|virtio-rng-device]
        [-M|-machine virt[,gic-version=2|3|max][,accel=tcg|kvm][,dumpdtb=FILE]]
@@ -95,7 +95,7 @@ Each VirtIO device comes in two models that differ only in how they attach:
 
 | PCI model | MMIO model | Options |
 |---|---|---|
-| `virtio-blk-pci` | `virtio-blk-device` | `drive=ID` |
+| `virtio-blk-pci` | `virtio-blk-device` | `drive=ID`, `num-queues=N\|auto`, `workers=M\|auto` |
 | `virtio-net-pci` | `virtio-net-device` | `netdev=ID`, `mac=ADDRESS` |
 | `virtio-rng-pci` | `virtio-rng-device` | |
 
@@ -120,9 +120,12 @@ accepts:
 | `media=cdrom` | Same as `readonly=on`. |
 | `if=pflash` | Firmware code or variables. See [UEFI firmware](#uefi-firmware). |
 
-The guest sees drives as `/dev/vda`, `/dev/vdb`, etc. Block I/O runs on an
-off-CPU worker thread backed by Linux `io_uring` (with automatic POSIX
-`pread`/`pwrite` fallback when `io_uring` is blocked by seccomp).
+The guest sees drives as `/dev/vda`, `/dev/vdb`, etc. Block devices default to
+`num-queues=auto` (matching `-smp`, up to 127 queues with `VIRTIO_BLK_F_MQ`)
+and `workers=auto` (one backend thread per active queue, or capped with
+`workers=M` via round-robin `queue % M`). Workers spawn lazily on first queue
+use and run on Linux `io_uring` (with automatic POSIX `pread`/`pwrite`
+fallback when `io_uring` is blocked by seccomp).
 
 ## Networking
 

@@ -2,7 +2,7 @@
 
 use crate::board::{MAX_VIRTIO, Topology};
 use crate::cpu::Profile;
-use crate::dev::{gic, net_user::HostFwd, pci};
+use crate::dev::{gic, net_user::HostFwd, pci, virtio::MAX_QUEUE_COUNT};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -11,7 +11,8 @@ pub const USAGE: &str = "a64box -kernel Image [-initrd FILE] [-append CMDLINE] |
 [-drive if=pflash,file=FILE,format=raw[,unit=0|1][,readonly=on]] [-m MiB|N[M|G]] \
 [-drive file=FILE,format=raw|qcow2,if=virtio|none[,id=ID][,readonly=on]] \
 [-netdev user,id=ID[,hostfwd=tcp|udp::H-:G] | tap,id=ID,ifname=NAME|fd=N] \
-[-device virtio-blk-pci|virtio-blk-device,drive=ID | virtio-net-pci|virtio-net-device,netdev=ID[,mac=..] \
+[-device virtio-blk-pci|virtio-blk-device,drive=ID[,num-queues=N|auto][,workers=M|auto] \
+| virtio-net-pci|virtio-net-device,netdev=ID[,mac=..] \
 | virtio-rng-pci|virtio-rng-device [,addr=SLOT]] \
 [-M|-machine virt[,gic-version=2|3|max][,accel=tcg|kvm][,dumpdtb=FILE]] [-accel tcg[,thread=multi]|kvm] [-enable-kvm] \
 [-s | -gdb tcp:[HOST]:PORT] [-S] [-cpu cortex-a57|neoverse-n1] [-smp 1..=64] [-nographic] [-nodefaults] [-display none] \
@@ -263,6 +264,10 @@ pub struct Drive {
     /// `if=none`: attached by a `-device` naming this identifier.
     pub detached: Option<String>,
     pub transport: Transport,
+    /// Resolved virtqueue count (`1..=MAX_QUEUE_COUNT`), defaulting to `smp` (`auto`).
+    pub queues: usize,
+    /// Resolved backend worker count (`1..=queues`), defaulting to `queues` (`auto`).
+    pub workers: usize,
 }
 
 /// Which flash bank an `if=pflash` drive fills.
@@ -309,6 +314,8 @@ fn parse_drive(text: &str) -> Result<(Drive, Option<Bank>), String> {
         read_only,
         detached: detached.then_some(id),
         transport: Transport::Mmio,
+        queues: 1,
+        workers: 1,
     };
     Ok((drive, pflash.then_some(unit)))
 }
@@ -422,12 +429,26 @@ enum Bus {
 enum FrontEnd {
     Block {
         drive: String,
+        num_queues: Option<usize>,
+        workers: Option<usize>,
     },
     Net {
         netdev: String,
         mac: Option<[u8; 6]>,
     },
     Rng,
+}
+
+fn parse_auto_count(option: &str, value: &str, max: usize) -> Result<Option<usize>, String> {
+    if value == "auto" {
+        return Ok(None);
+    }
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| (1..=max).contains(&n))
+        .map(Some)
+        .ok_or_else(|| format!("invalid {option}={value:?}, expected auto or 1..={max}"))
 }
 
 fn parse_device(text: &str) -> Result<Device, String> {
@@ -438,13 +459,20 @@ fn parse_device(text: &str) -> Result<Device, String> {
     } else {
         (model.strip_suffix("-pci").unwrap_or(model), Bus::Pci(None))
     };
-    let (mut drive, mut netdev, mut mac) = (None, None, None);
+    let (mut drive, mut num_queues, mut workers, mut netdev, mut mac) =
+        (None, None, None, None, None);
     for (key, value) in properties(list) {
         match (kind, key) {
             (_, "id") if !value.is_empty() => (),
             (_, "addr") if bus != Bus::Mmio => bus = Bus::Pci(Some(parse_slot(value)?)),
             (_, "bus") if bus != Bus::Mmio && value == "pcie.0" => (),
             ("virtio-blk", "drive") => drive = Some(value.to_owned()),
+            ("virtio-blk", "num-queues") => {
+                num_queues = parse_auto_count("num-queues", value, MAX_QUEUE_COUNT)?;
+            }
+            ("virtio-blk", "workers") => {
+                workers = parse_auto_count("workers", value, MAX_QUEUE_COUNT)?;
+            }
             ("virtio-net", "netdev") => netdev = Some(value.to_owned()),
             ("virtio-net", "mac") => mac = Some(parse_mac(value)?),
             _ => return Err(format!("unsupported option {key:?} in -device {text:?}")),
@@ -454,6 +482,8 @@ fn parse_device(text: &str) -> Result<Device, String> {
     let front_end = match kind {
         "virtio-blk" => FrontEnd::Block {
             drive: drive.ok_or_else(|| missing("drive"))?,
+            num_queues,
+            workers,
         },
         "virtio-net" => FrontEnd::Net {
             netdev: netdev.ok_or_else(|| missing("netdev"))?,
@@ -672,7 +702,7 @@ impl Options {
         let (mut drive_users, mut netdev_users) = (Vec::new(), Vec::new());
         for device in &self.devices {
             match &device.front_end {
-                FrontEnd::Block { drive } => drive_users.push(drive.as_str()),
+                FrontEnd::Block { drive, .. } => drive_users.push(drive.as_str()),
                 FrontEnd::Net { netdev, .. } => netdev_users.push(netdev.as_str()),
                 FrontEnd::Rng => (),
             }
@@ -750,14 +780,32 @@ impl Options {
             });
         }
         let boot = boot.ok_or_else(|| USAGE.to_owned())?;
+        let default_queues = smp.min(MAX_QUEUE_COUNT);
+        for drive in &mut self.drives {
+            drive.queues = default_queues;
+            drive.workers = default_queues;
+        }
         let mut net_devices = Vec::new();
         let mut rngs = Vec::new();
         for (device, transport) in self.devices.into_iter().zip(transports) {
             match device.front_end {
-                FrontEnd::Block { drive } => {
+                FrontEnd::Block {
+                    drive,
+                    num_queues,
+                    workers,
+                } => {
+                    let queues = num_queues.unwrap_or(default_queues);
+                    let workers = workers.unwrap_or(queues);
+                    if workers > queues {
+                        return Err(format!("workers={workers} exceeds num-queues={queues}"));
+                    }
                     let mut drives = self.drives.iter_mut();
-                    let drive = drives.find(|d| d.detached.as_ref() == Some(&drive));
-                    drive.expect("checked drive id").transport = transport;
+                    let drive = drives
+                        .find(|d| d.detached.as_ref() == Some(&drive))
+                        .expect("checked drive id");
+                    drive.transport = transport;
+                    drive.queues = queues;
+                    drive.workers = workers;
                 }
                 FrontEnd::Net { netdev, mac } => net_devices.push(NetDeviceSpec {
                     netdev,
@@ -1035,6 +1083,8 @@ mod tests {
                 read_only: false,
                 detached: None,
                 transport: Transport::Mmio,
+                queues: 1,
+                workers: 1,
             })
         );
         assert_eq!(
@@ -1045,6 +1095,8 @@ mod tests {
                 read_only: false,
                 detached: None,
                 transport: Transport::Mmio,
+                queues: 1,
+                workers: 1,
             })
         );
         assert!(drive("file=a.iso,media=cdrom").unwrap().read_only);
@@ -1220,5 +1272,63 @@ mod tests {
         assert!(args(&["-kernel", "Image", "-netdev", "tap,id=n0,fd=-1"]).is_err());
         let (d, _) = parse_drive("file=a.img,if=none,id=d0,if=virtio").unwrap();
         assert_eq!(d.detached, None);
+    }
+
+    #[test]
+    fn virtio_blk_multiqueue_and_worker_options() {
+        // Default num-queues=auto follows `-smp`.
+        let auto = run_config(&[
+            "-kernel",
+            "Image",
+            "-smp",
+            "4",
+            "-drive",
+            "file=a.raw,format=raw,if=virtio",
+            "-drive",
+            "file=b.qcow2,format=qcow2,if=none,id=d1",
+            "-device",
+            "virtio-blk-pci,drive=d1",
+        ]);
+        assert_eq!((auto.drives[0].queues, auto.drives[0].workers), (4, 4));
+        assert_eq!((auto.drives[1].queues, auto.drives[1].workers), (4, 4));
+
+        // Explicit overrides decouple queues, workers, and vCPUs.
+        let custom = run_config(&[
+            "-kernel",
+            "Image",
+            "-smp",
+            "2",
+            "-drive",
+            "file=a.raw,if=none,id=d0",
+            "-device",
+            "virtio-blk-pci,drive=d0,num-queues=8,workers=2",
+            "-drive",
+            "file=b.raw,if=none,id=d1",
+            "-device",
+            "virtio-blk-device,drive=d1,num-queues=auto,workers=1",
+        ]);
+        assert_eq!((custom.drives[0].queues, custom.drives[0].workers), (8, 2));
+        assert_eq!((custom.drives[1].queues, custom.drives[1].workers), (2, 1));
+
+        // Reject invalid queue/worker counts and workers > num-queues.
+        for bad in [
+            "virtio-blk-pci,drive=d0,num-queues=0",
+            "virtio-blk-pci,drive=d0,num-queues=128",
+            "virtio-blk-pci,drive=d0,num-queues=abc",
+            "virtio-blk-pci,drive=d0,workers=0",
+            "virtio-blk-pci,drive=d0,workers=128",
+            "virtio-blk-pci,drive=d0,num-queues=2,workers=4",
+            "virtio-blk-device,drive=d0,workers=3", // default smp=1 => queues=1 < workers=3
+        ] {
+            let res = args(&[
+                "-kernel",
+                "Image",
+                "-drive",
+                "file=a.raw,if=none,id=d0",
+                "-device",
+                bad,
+            ]);
+            assert!(res.is_err(), "expected error for {bad:?}");
+        }
     }
 }

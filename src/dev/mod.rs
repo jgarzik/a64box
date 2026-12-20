@@ -59,9 +59,9 @@ impl VirtioDev {
 
     pub fn queue_count(&self) -> usize {
         match self {
-            Self::Block(dev) => dev.mmio.queues.len(),
-            Self::Net(dev) => dev.mmio.queues.len(),
-            Self::Rng(dev) => dev.mmio.queues.len(),
+            Self::Block(dev) => dev.mmio.queue_count(),
+            Self::Net(dev) => dev.mmio.queue_count(),
+            Self::Rng(dev) => dev.mmio.queue_count(),
         }
     }
 

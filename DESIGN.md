@@ -573,15 +573,23 @@ GICv2m frame under both GIC versions. Linux uses the frame under a GICv3
 without LPIs, which spares a64box an ITS and its in-memory tables. The bus
 master bit is stored but does not gate DMA.
 
-Block and network devices run off-CPU background worker threads (`a64box-blk`
+Block and network devices run off-CPU background worker threads (`a64box-blk-N`
 and `a64box-net`) driven by a pure-Rust Linux `io_uring` ring (`src/io_uring.rs`,
 with automatic POSIX fallback only when `io_uring_setup` is denied by seccomp).
-Boot image loading (`src/loader.rs`), host console stdin (`src/console.rs`),
-raw and QCOW2 v2/v3 storage (batched `READV`/`WRITEV`, `FALLOCATE`, and
-strict refcount-then-L2 metadata writeback), and user/TAP networking
-(`RECV`/`SEND`/`RECVMSG`/`SENDMSG`/`ACCEPT`/`POLL_ADD` + `eventfd` wakeup,
-RFC-7323 TCP Window Scale, and `CSUM`/`TSO4` offloads on `user`) all run
-through `io_uring`. VirtIO split rings honor `VRING_AVAIL_F_NO_INTERRUPT`
+VirtIO block devices support multiqueue (`VIRTIO_BLK_F_MQ`, up to 127 queues
+with matching 128-vector PCI MSI-X tables), defaulting to `num-queues=auto`
+(`= smp`) with optional `workers=M` queue-to-worker fan-in (`q % M`). Block
+workers spawn lazily on first queue notify so unused queues cost no host
+threads, descriptors or `io_uring` rings; each worker owns an independent
+`io_uring` ring and cloned file handle for lock-free raw I/O or shared-metadata
+QCOW2 I/O (where allocated `COPIED` reads and in-place writes execute unlocked
+in parallel while CoW allocation and refcount-then-L2 metadata flushes
+serialize cleanly). Boot image loading (`src/loader.rs`), host console stdin
+(`src/console.rs`), raw and QCOW2 v2/v3 storage (batched `READV`/`WRITEV`,
+`FALLOCATE`, and strict refcount-then-L2 metadata writeback), and user/TAP
+networking (`RECV`/`SEND`/`RECVMSG`/`SENDMSG`/`ACCEPT`/`POLL_ADD` + `eventfd`
+wakeup, RFC-7323 TCP Window Scale, and `CSUM`/`TSO4` offloads on `user`) all
+run through `io_uring`. VirtIO split rings honor `VRING_AVAIL_F_NO_INTERRUPT`
 (with `Release`/`SeqCst` barriers per VirtIO 1.2 §2.7.7.2) and batch
 used-ring notifications per drain pass. Every address the guest puts in a
 virtqueue ring is bounds-checked against RAM before use; a ring the device

@@ -15,14 +15,14 @@ const CHUNK_LEN: usize = 4096;
 const MAX_RNG_REQUEST: usize = 65536;
 
 pub struct VirtioRng {
-    pub(super) mmio: VirtioMmio<1>,
+    pub(super) mmio: VirtioMmio,
     segments: Vec<(u64, usize, bool)>,
 }
 
 impl Default for VirtioRng {
     fn default() -> Self {
         Self {
-            mmio: VirtioMmio::new(DEVICE_RNG, RNG_QUEUE_MAX),
+            mmio: VirtioMmio::new(DEVICE_RNG, RNG_QUEUE_MAX, 1),
             segments: Vec::with_capacity(8),
         }
     }

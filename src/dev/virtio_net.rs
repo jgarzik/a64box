@@ -1,6 +1,6 @@
 //! VirtIO network device (`virtio-net-device`, VirtIO device ID 1).
 //!
-//! Uses two split virtqueues behind [`VirtioMmio<2>`]:
+//! Uses two split virtqueues:
 //! - Queue 0 (RX): guest provides writable buffers; device writes 12-byte
 //!   `virtio_net_hdr` (`num_buffers = 1`) followed by the Ethernet frame.
 //! - Queue 1 (TX): guest provides readable buffers with 12-byte header +
@@ -123,7 +123,7 @@ impl NetBackend {
 }
 
 pub struct VirtioNet {
-    pub(super) mmio: VirtioMmio<2>,
+    pub(super) mmio: VirtioMmio,
     mac: [u8; 6],
     supports_offload: bool,
     /// Owned here in synchronous test mode, or moved to the worker thread.
@@ -145,7 +145,7 @@ impl VirtioNet {
     pub fn new(mac: [u8; 6], backend: NetBackend) -> Self {
         let supports_offload = backend.supports_offload();
         Self {
-            mmio: VirtioMmio::new(DEVICE_NET, QUEUE_MAX),
+            mmio: VirtioMmio::new(DEVICE_NET, QUEUE_MAX, 2),
             mac,
             supports_offload,
             backend: Some(backend),
@@ -480,7 +480,7 @@ impl NetWorker {
         Some((
             net.rx_avail_count(&self.ram).min(64),
             net.negotiated_offloads(),
-            net.mmio.generation,
+            net.mmio.queues[RX].generation,
         ))
     }
 
@@ -495,7 +495,7 @@ impl NetWorker {
         let crate::dev::VirtioDev::Net(net) = &mut *guard else {
             return None;
         };
-        if net.mmio.generation != generation {
+        if net.mmio.queues[RX].generation != generation {
             return Some((0, false, true));
         }
         let old_rx_used = net.mmio.queues[RX].used_index;

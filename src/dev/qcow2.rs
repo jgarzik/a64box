@@ -7,6 +7,7 @@
 //! extended L2, writable snapshots) are rejected with an explicit error.
 
 use crate::dev::virtio::{BlockBackend, RawDisk, SECTOR};
+use crate::dev::virtio_blk::FlushState;
 use crate::io_uring::{IoRing, IoSegment};
 use crate::ram::Ram;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -15,6 +16,7 @@ use std::io::{self, Error, ErrorKind};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 const QCOW_MAGIC: u32 = 0x5146_49fb;
 const QCOW_OFLAG_COPIED: u64 = 1 << 63;
@@ -29,7 +31,7 @@ const RB_CACHE_MAX: usize = 64;
 
 enum BackingDisk {
     Raw(RawDisk),
-    Qcow2(Box<Qcow2Disk>),
+    Qcow2(Box<Qcow2Core>),
 }
 
 impl BackingDisk {
@@ -83,8 +85,15 @@ struct ParsedHeader {
     autoclear: u64,
 }
 
-/// Pure-Rust QCOW2 v2/v3 image backend.
-pub struct Qcow2Disk {
+enum WritePlan {
+    InPlace,
+    NeedsAlloc,
+    IoError,
+    BadGuestAddr,
+}
+
+/// Shared QCOW2 v2/v3 metadata, caches, and allocation state.
+struct Qcow2Core {
     file: File,
     ring: IoRing,
     read_only: bool,
@@ -129,11 +138,52 @@ pub struct Qcow2Disk {
     pending_offsets: HashMap<u64, u64>,
 }
 
-impl Drop for Qcow2Disk {
+impl Drop for Qcow2Core {
     fn drop(&mut self) {
         if !self.read_only {
             let _ = self.flush_metadata();
         }
+    }
+}
+
+/// Pure-Rust QCOW2 v2/v3 image backend with concurrent per-worker handles.
+///
+/// Metadata lookups, CoW cluster allocation, and dirty-table writeback are
+/// synchronized via `core`, while each cloned worker handle owns an
+/// independent file descriptor and `io_uring` ring so reads and in-place
+/// writes on already-allocated `COPIED` clusters run unlocked in parallel.
+pub struct Qcow2Disk {
+    core: Arc<Mutex<Qcow2Core>>,
+    file: File,
+    ring: IoRing,
+    flush_state: Arc<FlushState>,
+    virtual_size: u64,
+    read_only: bool,
+    #[cfg(test)]
+    fail_fdatasync_once: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Qcow2Disk {
+    pub fn open(path: &Path, read_only: bool) -> io::Result<Self> {
+        let mut visited = HashSet::new();
+        let core = Qcow2Core::open_depth(path, read_only, 0, &mut visited)?;
+        let file = core.file.try_clone()?;
+        let virtual_size = core.virtual_size;
+        Ok(Self {
+            core: Arc::new(Mutex::new(core)),
+            file,
+            ring: IoRing::new(64),
+            flush_state: FlushState::new(),
+            virtual_size,
+            read_only,
+            #[cfg(test)]
+            fail_fdatasync_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_exact_bytes(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.core.lock().unwrap().read_exact_bytes(offset, buf)
     }
 }
 
@@ -336,12 +386,7 @@ fn read_be_u64_table(
         .collect())
 }
 
-impl Qcow2Disk {
-    pub fn open(path: &Path, read_only: bool) -> io::Result<Self> {
-        let mut visited = HashSet::new();
-        Self::open_depth(path, read_only, 0, &mut visited)
-    }
-
+impl Qcow2Core {
     fn open_depth(
         path: &Path,
         read_only: bool,
@@ -896,8 +941,16 @@ impl Qcow2Disk {
         }
     }
 
-    fn read_segments_direct(&mut self, ram: &Ram, segs: &[(u64, usize, u64)]) -> Option<bool> {
-        let mut io_segs: Vec<IoSegment> = Vec::with_capacity(segs.len());
+    /// Resolves read segments under the metadata lock, copying zero/compressed/
+    /// backing portions directly into `ram` and collecting allocated standard-
+    /// cluster extents into `io_segs` for unlocked `io_uring` execution.
+    fn plan_read_segments(
+        &mut self,
+        ram: &Ram,
+        segs: &[(u64, usize, u64)],
+        io_segs: &mut Vec<IoSegment>,
+    ) -> Option<bool> {
+        io_segs.clear();
         let mut scratch = std::mem::take(&mut self.scratch_buf);
         let result = (|| {
             for &(pa, len, file_offset) in segs {
@@ -954,21 +1007,68 @@ impl Qcow2Disk {
                     done += take;
                 }
             }
-            let ok = if io_segs.is_empty() {
-                true
-            } else {
-                // SAFETY: Every pointer came from `ram.host_range(pa, len)` and `ram` outlives this call.
-                unsafe { self.ring.rw_batch(self.file.as_raw_fd(), &io_segs, false) }.is_ok()
-            };
-            for &(pa, len, _) in segs {
-                if len > 0 {
-                    ram.invalidate_code_range(pa, len);
-                }
-            }
-            Some(ok)
+            Some(true)
         })();
         self.scratch_buf = scratch;
         result
+    }
+
+    /// Probes whether every write segment targets an already-allocated `COPIED`
+    /// cluster (whose host offset is permanent in a64box). On `WritePlan::InPlace`,
+    /// `io_segs` is populated for unlocked parallel `io_uring` submission.
+    fn plan_inplace_write_segments(
+        &mut self,
+        ram: &Ram,
+        segs: &[(u64, usize, u64)],
+        io_segs: &mut Vec<IoSegment>,
+    ) -> WritePlan {
+        if self.read_only {
+            return WritePlan::IoError;
+        }
+        for &(pa, len, file_offset) in segs {
+            if ram.host_range(pa, len).is_none() {
+                return WritePlan::BadGuestAddr;
+            }
+            if file_offset
+                .checked_add(len as u64)
+                .is_none_or(|end| end > self.virtual_size)
+            {
+                return WritePlan::IoError;
+            }
+        }
+        io_segs.clear();
+        for &(pa, len, file_offset) in segs {
+            let mut done = 0usize;
+            while done < len {
+                let Some(off) = file_offset.checked_add(done as u64) else {
+                    return WritePlan::BadGuestAddr;
+                };
+                let gc = off >> self.cluster_bits;
+                let in_c = (off as usize) & (self.cluster_size - 1);
+                let take = (len - done).min(self.cluster_size - in_c);
+                let Ok(cur_l2) = self.l2_entry(gc) else {
+                    return WritePlan::IoError;
+                };
+                if !is_writable_in_place(self.version, cur_l2) {
+                    io_segs.clear();
+                    return WritePlan::NeedsAlloc;
+                }
+                let host_offset = cur_l2 & L2_OFFSET_MASK;
+                if self.validate_cluster_offset(host_offset).is_err() {
+                    return WritePlan::IoError;
+                }
+                let Some(ptr) = ram.host_range(pa + done as u64, take) else {
+                    return WritePlan::BadGuestAddr;
+                };
+                io_segs.push(IoSegment {
+                    ptr,
+                    len: take,
+                    file_offset: host_offset + in_c as u64,
+                });
+                done += take;
+            }
+        }
+        WritePlan::InPlace
     }
 
     fn populate_full_clusters(&mut self, segs: &[(u64, usize, u64)]) -> Option<()> {
@@ -1152,15 +1252,80 @@ impl BlockBackend for Qcow2Disk {
     }
 
     fn read_segments(&mut self, ram: &Ram, segs: &[(u64, usize, u64)]) -> Option<bool> {
-        self.read_segments_direct(ram, segs)
+        let mut io_segs: Vec<IoSegment> = Vec::with_capacity(segs.len());
+        let planned = self
+            .core
+            .lock()
+            .unwrap()
+            .plan_read_segments(ram, segs, &mut io_segs)?;
+        if !planned {
+            return Some(false);
+        }
+        let ok = if io_segs.is_empty() {
+            true
+        } else {
+            // SAFETY: Every pointer came from `ram.host_range(pa, len)` and `ram` outlives this call.
+            unsafe { self.ring.rw_batch(self.file.as_raw_fd(), &io_segs, false) }.is_ok()
+        };
+        for &(pa, len, _) in segs {
+            if len > 0 {
+                ram.invalidate_code_range(pa, len);
+            }
+        }
+        Some(ok)
     }
 
     fn write_segments(&mut self, ram: &Ram, segs: &[(u64, usize, u64)]) -> Option<bool> {
-        self.write_segments_direct(ram, segs)
+        if self.read_only {
+            return Some(false);
+        }
+        let mut io_segs: Vec<IoSegment> = Vec::with_capacity(segs.len());
+        {
+            let mut core = self.core.lock().unwrap();
+            match core.plan_inplace_write_segments(ram, segs, &mut io_segs) {
+                WritePlan::InPlace => {}
+                WritePlan::NeedsAlloc => return core.write_segments_direct(ram, segs),
+                WritePlan::IoError => return Some(false),
+                WritePlan::BadGuestAddr => return None,
+            }
+        }
+        if io_segs.is_empty() {
+            return Some(true);
+        }
+        // SAFETY: Every pointer came from `ram.host_range` and `ram` outlives this call.
+        let ok = unsafe { self.ring.rw_batch(self.file.as_raw_fd(), &io_segs, true) }.is_ok();
+        Some(ok)
     }
 
     fn flush(&mut self) -> bool {
-        self.flush_metadata().is_ok() && self.ring.fdatasync(self.file.as_raw_fd()).is_ok()
+        let core = &self.core;
+        let fd = self.file.as_raw_fd();
+        let ring = &mut self.ring;
+        #[cfg(test)]
+        let inject = &self.fail_fdatasync_once;
+        self.flush_state.sync(|| {
+            let meta_ok = core.lock().unwrap().flush_metadata().is_ok();
+            #[cfg(test)]
+            if inject.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                return false;
+            }
+            meta_ok && ring.fdatasync(fd).is_ok()
+        })
+    }
+
+    fn clone_worker(&self) -> Option<io::Result<Box<dyn BlockBackend>>> {
+        Some(self.file.try_clone().map(|file| {
+            Box::new(Self {
+                core: Arc::clone(&self.core),
+                file,
+                ring: IoRing::new(64),
+                flush_state: Arc::clone(&self.flush_state),
+                virtual_size: self.virtual_size,
+                read_only: self.read_only,
+                #[cfg(test)]
+                fail_fdatasync_once: Arc::clone(&self.fail_fdatasync_once),
+            }) as Box<dyn BlockBackend>
+        }))
     }
 }
 
@@ -1332,7 +1497,7 @@ fn open_backing(
     visited: &mut HashSet<(u64, u64)>,
 ) -> io::Result<BackingDisk> {
     match format {
-        Some("qcow2") => Ok(BackingDisk::Qcow2(Box::new(Qcow2Disk::open_depth(
+        Some("qcow2") => Ok(BackingDisk::Qcow2(Box::new(Qcow2Core::open_depth(
             path, true, depth, visited,
         )?))),
         Some("raw") => {
@@ -1794,6 +1959,189 @@ mod tests {
         assert!(conv.success());
         assert_eq!(std::fs::read(&flat).unwrap(), expected);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_workers_cow_inplace_and_flush_pass_qemu_img_check() {
+        let dir =
+            std::env::temp_dir().join(format!("a64box-qcow2-concurrent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let base_raw = dir.join("base.raw");
+        let overlay = dir.join("overlay.qcow2");
+        let total_size = 16 * 65536usize;
+        let base_data: Vec<u8> = (0..total_size).map(|i| (i * 31) as u8).collect();
+        std::fs::write(&base_raw, &base_data).unwrap();
+        assert!(
+            std::process::Command::new("qemu-img")
+                .args([
+                    "create",
+                    "-f",
+                    "qcow2",
+                    "-b",
+                    "base.raw",
+                    "-F",
+                    "raw",
+                    overlay.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let ram = Arc::new(Ram::new(0x4000_0000, 4 << 20).unwrap());
+        let primary = Qcow2Disk::open(&overlay, false).unwrap();
+        let workers: Vec<Box<dyn BlockBackend>> = (0..4)
+            .map(|_| primary.clone_worker().unwrap().unwrap())
+            .collect();
+
+        // Phase 1: 4 threads concurrently allocate distinct clusters AND race
+        // on distinct 4 KiB slices of a shared CoW cluster (cluster 0).
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut expected = base_data;
+        for w in 0..4usize {
+            let shared_off = w * 4096;
+            expected[shared_off..shared_off + 4096].fill(0x10 + w as u8);
+            for k in 0..3usize {
+                let cluster = 1 + w * 3 + k;
+                let off = cluster * 65536;
+                let byte = (0x40 + cluster) as u8;
+                expected[off..off + 65536].fill(byte);
+            }
+        }
+
+        let handles: Vec<_> = workers
+            .into_iter()
+            .enumerate()
+            .map(|(w, mut backend)| {
+                let ram = Arc::clone(&ram);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let base_pa = 0x4000_0000 + (w as u64) * 0x8_0000;
+                    // Write shared cluster 0 slice (races CoW allocation across all 4 workers).
+                    let slice = vec![0x10 + w as u8; 4096];
+                    ram.write_bytes(base_pa, &slice).unwrap();
+                    barrier.wait();
+                    assert_eq!(
+                        backend.write_segments(&ram, &[(base_pa, 4096, (w * 4096) as u64)]),
+                        Some(true)
+                    );
+
+                    // Allocate 3 dedicated full clusters per worker, then overwrite
+                    // them in-place (exercising the unlocked parallel fast path)
+                    // and read them back concurrently.
+                    for k in 0..3usize {
+                        let cluster = 1 + w * 3 + k;
+                        let off = (cluster * 65536) as u64;
+                        let initial = vec![0x99u8; 65536];
+                        ram.write_bytes(base_pa + 0x10000, &initial).unwrap();
+                        assert_eq!(
+                            backend.write_segments(&ram, &[(base_pa + 0x10000, 65536, off)]),
+                            Some(true)
+                        );
+                        let final_pat = vec![(0x40 + cluster) as u8; 65536];
+                        ram.write_bytes(base_pa + 0x20000, &final_pat).unwrap();
+                        assert_eq!(
+                            backend.write_segments(&ram, &[(base_pa + 0x20000, 65536, off)]),
+                            Some(true)
+                        );
+                        assert_eq!(
+                            backend.read_segments(&ram, &[(base_pa + 0x30000, 65536, off)]),
+                            Some(true)
+                        );
+                        let mut back = vec![0u8; 65536];
+                        ram.read_bytes(base_pa + 0x30000, &mut back).unwrap();
+                        assert_eq!(back, final_pat);
+                    }
+                    backend
+                })
+            })
+            .collect();
+
+        let mut returned: Vec<Box<dyn BlockBackend>> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        // Flush through a different worker handle than the ones that wrote most clusters.
+        assert!(returned[0].flush());
+        drop(returned);
+        drop(primary);
+
+        let chk = std::process::Command::new("qemu-img")
+            .args(["check", overlay.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            chk.status.success(),
+            "qemu-img check failed: {}",
+            String::from_utf8_lossy(&chk.stdout)
+        );
+
+        let flat = dir.join("flat.raw");
+        assert!(
+            std::process::Command::new("qemu-img")
+                .args([
+                    "convert",
+                    "-f",
+                    "qcow2",
+                    "-O",
+                    "raw",
+                    overlay.to_str().unwrap(),
+                    flat.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(std::fs::read(&flat).unwrap(), expected);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qcow2_flush_error_is_sticky_across_concurrent_and_later_flushes() {
+        let dir =
+            std::env::temp_dir().join(format!("a64box-qcow2-flush-sticky-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("disk.qcow2");
+        assert!(
+            std::process::Command::new("qemu-img")
+                .args(["create", "-f", "qcow2", img.to_str().unwrap(), "1M"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let mut h0 = Qcow2Disk::open(&img, false).unwrap();
+        h0.fail_fdatasync_once
+            .store(true, std::sync::atomic::Ordering::Release);
+        let mut h1 = h0.clone_worker().unwrap().unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            let ok = h1.flush();
+            (ok, h1)
+        });
+
+        barrier.wait();
+        let ok0 = h0.flush();
+        let (ok1, mut h1) = t1.join().unwrap();
+
+        assert!(!ok0, "first qcow2 handle flush must fail");
+        assert!(
+            !ok1,
+            "concurrent qcow2 handle flush must also fail after write-back error"
+        );
+        assert!(
+            !h0.flush() && !h1.flush(),
+            "subsequent qcow2 flushes must stay failed"
+        );
+
+        drop(h1);
+        drop(h0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

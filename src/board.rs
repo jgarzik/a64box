@@ -12,6 +12,8 @@
 use crate::cpu::Stop;
 use crate::cpu::jit::JitCache;
 use crate::debug::Debugger;
+#[cfg(test)]
+use crate::dev::virtio::VirtioBlock;
 use crate::dev::{
     VirtioDev,
     gic::{self, CpuMask, Gic, v2m},
@@ -19,7 +21,7 @@ use crate::dev::{
     pflash::{self, Pflash},
     pl011::Pl011,
     pl031::Pl031,
-    virtio::{DeviceWorker, InterruptSink, VirtioBlock},
+    virtio::{DeviceWorker, InterruptSink},
     virtio_net::VirtioNet,
 };
 use crate::ram::Ram;
@@ -308,7 +310,7 @@ pub struct Board {
     /// Whether [`ROM_BASE`] and [`FLASH_BASE`] decode.
     has_flash: bool,
     flash: Mutex<Option<Pflash>>,
-    device_workers: Mutex<Vec<DeviceWorker>>,
+    device_workers: Arc<Mutex<Vec<DeviceWorker>>>,
     /// Lock-free hints avoiding device mutexes on every `poll()` tick.
     uart_dirty: AtomicBool,
     console_rx_pending: AtomicBool,
@@ -370,7 +372,7 @@ impl Board {
             pci: PciBus::new(devices.pci),
             has_flash: devices.flash.is_some(),
             flash: Mutex::new(devices.flash),
-            device_workers: Mutex::new(Vec::new()),
+            device_workers: Arc::new(Mutex::new(Vec::new())),
             uart_dirty: AtomicBool::new(false),
             console_rx_pending: AtomicBool::new(false),
             rtc_armed: AtomicBool::new(false),
@@ -411,15 +413,35 @@ impl Board {
         }
     }
 
+    /// Stops and joins all background device worker threads while the caller
+    /// still holds a strong `Arc<Board>`, preventing a worker inside an
+    /// interrupt sink from dropping the last `Arc<Board>` on its own thread.
+    pub fn stop_io_workers(&self) {
+        // Drain worker handles under the lock and drop them outside it so
+        // joining workers can never deadlock against `device_workers`.
+        let workers = std::mem::take(&mut *self.device_workers.lock().unwrap());
+        drop(workers);
+    }
+
     fn start_worker(&self, device: &Arc<Mutex<VirtioDev>>, sink: InterruptSink) {
-        let (ram, shared) = (Arc::clone(&self.ram), Arc::clone(device));
-        let start = match &*device.lock().unwrap() {
-            VirtioDev::Block(_) => VirtioBlock::start_worker,
-            VirtioDev::Net(_) => VirtioNet::start_worker,
-            VirtioDev::Rng(_) => return,
-        };
-        let worker = start(shared, ram, sink);
-        self.device_workers.lock().unwrap().extend(worker);
+        let mut guard = device.lock().unwrap();
+        match &mut *guard {
+            VirtioDev::Block(blk) => {
+                blk.attach_async(
+                    Arc::downgrade(device),
+                    Arc::clone(&self.ram),
+                    sink,
+                    Arc::downgrade(&self.device_workers),
+                );
+            }
+            VirtioDev::Net(_) => {
+                drop(guard);
+                let worker =
+                    VirtioNet::start_worker(Arc::clone(device), Arc::clone(&self.ram), sink);
+                self.device_workers.lock().unwrap().extend(worker);
+            }
+            VirtioDev::Rng(_) => (),
+        }
     }
 
     /// Attaches an optional host console input channel (e.g. `None` if piped stdin
@@ -1087,6 +1109,12 @@ impl Board {
     }
 }
 
+impl Drop for Board {
+    fn drop(&mut self) {
+        self.stop_io_workers();
+    }
+}
+
 impl pci::Host for Board {
     /// A message is a memory write. The GICv2m frame turns it into an
     /// interrupt, and anywhere else it is ordinary DMA.
@@ -1449,5 +1477,140 @@ mod tests {
         board.ack_tlbi(2, ep);
         assert!(board.all_vcpus_acked_for(0, ep, Some(7)));
         assert!(board.all_vcpus_acked_for(0, ep, None));
+    }
+
+    #[test]
+    fn stop_io_workers_waits_for_worker_in_irq_sink_and_flushes_qcow2() {
+        use crate::dev::qcow2::Qcow2Disk;
+        use crate::dev::virtio::{DESC_NEXT, DESC_WRITE};
+        use std::sync::Barrier;
+
+        let dir = std::env::temp_dir().join(format!("a64box-board-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("disk.qcow2");
+        assert!(
+            std::process::Command::new("qemu-img")
+                .args(["create", "-f", "qcow2", img.to_str().unwrap(), "1M"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let ram = Arc::new(Ram::new(RAM_BASE, 1 << 20).unwrap());
+        let qcow = Qcow2Disk::open(&img, false).unwrap();
+        let blk = VirtioBlock::from_backend_with_queues(Box::new(qcow), false, 1, 1);
+        let board = Arc::new(Board::new(Arc::clone(&ram), 1, Some(blk)));
+
+        // Register a block worker whose interrupt sink holds an upgraded Arc<Board>
+        // across a barrier, simulating teardown racing with IRQ delivery.
+        let in_sink = Arc::new(Barrier::new(2));
+        let release_sink = Arc::new(Barrier::new(2));
+        {
+            let weak_board = Arc::downgrade(&board);
+            let in_sink_cb = Arc::clone(&in_sink);
+            let release_cb = Arc::clone(&release_sink);
+            board.start_worker(
+                &board.virtio[0],
+                Arc::new(move |interrupts| {
+                    if let Some(held_board) = weak_board.upgrade() {
+                        in_sink_cb.wait();
+                        release_cb.wait();
+                        held_board.set_shared_irq(VIRTIO_SPI, interrupts.line());
+                    }
+                }),
+            );
+        }
+
+        // Bring up queue 0 and submit one un-flushed write (leaves dirty QCOW2 metadata).
+        const DESC: u64 = RAM_BASE + 0x1000;
+        const AVAIL: u64 = RAM_BASE + 0x2000;
+        const USED: u64 = RAM_BASE + 0x3000;
+        const HDR: u64 = RAM_BASE + 0x4000;
+        const DATA: u64 = RAM_BASE + 0x5000;
+        const STAT: u64 = RAM_BASE + 0x6000;
+        let write_mmio = |off: u64, val: u64| {
+            board.write(0, VIRTIO_BASE + off, 4, val).unwrap();
+        };
+        write_mmio(0x70, 1 | 2);
+        write_mmio(0x24, 1);
+        write_mmio(0x20, 1);
+        write_mmio(0x70, 1 | 2 | 8);
+        write_mmio(0x38, 8);
+        for (off, addr) in [(0x80, DESC), (0x90, AVAIL), (0xa0, USED)] {
+            write_mmio(off, addr & 0xffff_ffff);
+            write_mmio(off + 4, addr >> 32);
+        }
+        write_mmio(0x44, 1);
+        write_mmio(0x70, 15);
+
+        let mut hdr = [0u8; 16];
+        hdr[..4].copy_from_slice(&1u32.to_le_bytes()); // REQUEST_OUT
+        ram.write_bytes(HDR, &hdr).unwrap();
+        let pat = [0x5au8; 512];
+        ram.write_bytes(DATA, &pat).unwrap();
+        ram.write_bytes(STAT, &[0xff]).unwrap();
+        let write_desc = |idx: u64, addr: u64, len: u32, flags: u16, next: u16| {
+            let mut e = [0u8; 16];
+            e[..8].copy_from_slice(&addr.to_le_bytes());
+            e[8..12].copy_from_slice(&len.to_le_bytes());
+            e[12..14].copy_from_slice(&flags.to_le_bytes());
+            e[14..].copy_from_slice(&next.to_le_bytes());
+            ram.write_bytes(DESC + 16 * idx, &e).unwrap();
+        };
+        write_desc(0, HDR, 16, DESC_NEXT, 1);
+        write_desc(1, DATA, 512, DESC_NEXT, 2);
+        write_desc(2, STAT, 1, DESC_WRITE, 0);
+        ram.write_bytes(AVAIL + 4, &0u16.to_le_bytes()).unwrap();
+        ram.write_bytes(AVAIL + 2, &1u16.to_le_bytes()).unwrap();
+        write_mmio(0x50, 0);
+
+        // Wait until the worker is paused inside `irq_cb` holding `Arc<Board>`.
+        in_sink.wait();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_flag = Arc::clone(&done);
+        let teardown = std::thread::spawn(move || {
+            board.stop_io_workers();
+            drop(board);
+            done_flag.store(true, Ordering::Release);
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            !done.load(Ordering::Acquire),
+            "teardown returned before worker exited irq_cb"
+        );
+        release_sink.wait();
+        teardown.join().unwrap();
+
+        let chk = std::process::Command::new("qemu-img")
+            .args(["check", img.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            chk.status.success(),
+            "qemu-img check failed: {}",
+            String::from_utf8_lossy(&chk.stdout)
+        );
+        let flat = dir.join("flat.raw");
+        assert!(
+            std::process::Command::new("qemu-img")
+                .args([
+                    "convert",
+                    "-f",
+                    "qcow2",
+                    "-O",
+                    "raw",
+                    img.to_str().unwrap(),
+                    flat.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(&std::fs::read(&flat).unwrap()[..512], &pat);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

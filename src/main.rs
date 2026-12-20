@@ -61,12 +61,22 @@ fn open_drive(drive: &Drive) -> Result<VirtioBlock, Box<dyn Error>> {
                 .write(!drive.read_only)
                 .open(&drive.path)
                 .map_err(|e| format!("{}: {e}", drive.path.display()))?;
-            Ok(VirtioBlock::new(file, drive.read_only)?)
+            Ok(VirtioBlock::with_queues(
+                file,
+                drive.read_only,
+                drive.queues,
+                drive.workers,
+            )?)
         }
         DriveFormat::Qcow2 => {
             let disk = dev::qcow2::Qcow2Disk::open(&drive.path, drive.read_only)
                 .map_err(|e| format!("{}: {e}", drive.path.display()))?;
-            Ok(VirtioBlock::from_backend(Box::new(disk), drive.read_only))
+            Ok(VirtioBlock::from_backend_with_queues(
+                Box::new(disk),
+                drive.read_only,
+                drive.queues,
+                drive.workers,
+            ))
         }
     }
 }
@@ -189,6 +199,10 @@ fn run_machines(config: &Config, server: Option<&gdb::Server>) -> Result<(), Box
                 (ROM_BASE, 0)
             }
         };
+        let stats = stats_file
+            .as_ref()
+            .map(|f| f.try_clone().map(|c| cpu::Stats::new(Box::new(c))))
+            .transpose()?;
         let board = Arc::new(Board::with_devices(
             Arc::clone(&ram),
             config.gic,
@@ -198,10 +212,6 @@ fn run_machines(config: &Config, server: Option<&gdb::Server>) -> Result<(), Box
         board.start_io_workers();
         *wake_board.lock().unwrap() = Arc::downgrade(&board);
         board.attach_console(console_input.take(), Arc::clone(&quit_flag));
-        let stats = stats_file
-            .as_ref()
-            .map(|f| f.try_clone().map(|c| cpu::Stats::new(Box::new(c))))
-            .transpose()?;
         if let Some(gdb::Server { debugger, .. }) = server {
             board.attach_debugger(Arc::clone(debugger));
             debugger.attach(Arc::clone(&board));
@@ -218,8 +228,11 @@ fn run_machines(config: &Config, server: Option<&gdb::Server>) -> Result<(), Box
             flash.reset();
         }
         *wake_board.lock().unwrap() = Weak::new();
-        // Drop `board` (joining I/O workers, flushing QCOW2, closing hostfwd sockets)
-        // before deciding whether to reboot.
+        // Join all I/O workers while main still holds its `Arc<Board>` so no
+        // worker inside an interrupt sink can drop the last `Arc<Board>` on
+        // its own thread, then drop `board` (flushing QCOW2 metadata and
+        // closing hostfwd sockets) before deciding whether to reboot.
+        board.stop_io_workers();
         drop(board);
         match stop {
             Stop::Accelerator(e) => return Err(format!("KVM execution failed: {e}").into()),
