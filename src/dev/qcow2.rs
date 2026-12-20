@@ -7,6 +7,7 @@
 //! extended L2, writable snapshots) are rejected with an explicit error.
 
 use crate::dev::virtio::{BlockBackend, RawDisk, SECTOR};
+use crate::dev::virtio_blk::FlushState;
 use crate::io_uring::{IoRing, IoSegment};
 use crate::ram::Ram;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -155,8 +156,11 @@ pub struct Qcow2Disk {
     core: Arc<Mutex<Qcow2Core>>,
     file: File,
     ring: IoRing,
+    flush_state: Arc<FlushState>,
     virtual_size: u64,
     read_only: bool,
+    #[cfg(test)]
+    fail_fdatasync_once: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Qcow2Disk {
@@ -169,8 +173,11 @@ impl Qcow2Disk {
             core: Arc::new(Mutex::new(core)),
             file,
             ring: IoRing::new(64),
+            flush_state: FlushState::new(),
             virtual_size,
             read_only,
+            #[cfg(test)]
+            fail_fdatasync_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -1291,8 +1298,19 @@ impl BlockBackend for Qcow2Disk {
     }
 
     fn flush(&mut self) -> bool {
-        let meta_ok = self.core.lock().unwrap().flush_metadata().is_ok();
-        meta_ok && self.ring.fdatasync(self.file.as_raw_fd()).is_ok()
+        let core = &self.core;
+        let fd = self.file.as_raw_fd();
+        let ring = &mut self.ring;
+        #[cfg(test)]
+        let inject = &self.fail_fdatasync_once;
+        self.flush_state.sync(|| {
+            let meta_ok = core.lock().unwrap().flush_metadata().is_ok();
+            #[cfg(test)]
+            if inject.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                return false;
+            }
+            meta_ok && ring.fdatasync(fd).is_ok()
+        })
     }
 
     fn clone_worker(&self) -> Option<io::Result<Box<dyn BlockBackend>>> {
@@ -1301,8 +1319,11 @@ impl BlockBackend for Qcow2Disk {
                 core: Arc::clone(&self.core),
                 file,
                 ring: IoRing::new(64),
+                flush_state: Arc::clone(&self.flush_state),
                 virtual_size: self.virtual_size,
                 read_only: self.read_only,
+                #[cfg(test)]
+                fail_fdatasync_once: Arc::clone(&self.fail_fdatasync_once),
             }) as Box<dyn BlockBackend>
         }))
     }
@@ -2074,6 +2095,53 @@ mod tests {
         );
         assert_eq!(std::fs::read(&flat).unwrap(), expected);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qcow2_flush_error_is_sticky_across_concurrent_and_later_flushes() {
+        let dir =
+            std::env::temp_dir().join(format!("a64box-qcow2-flush-sticky-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("disk.qcow2");
+        assert!(
+            std::process::Command::new("qemu-img")
+                .args(["create", "-f", "qcow2", img.to_str().unwrap(), "1M"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let mut h0 = Qcow2Disk::open(&img, false).unwrap();
+        h0.fail_fdatasync_once
+            .store(true, std::sync::atomic::Ordering::Release);
+        let mut h1 = h0.clone_worker().unwrap().unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            let ok = h1.flush();
+            (ok, h1)
+        });
+
+        barrier.wait();
+        let ok0 = h0.flush();
+        let (ok1, mut h1) = t1.join().unwrap();
+
+        assert!(!ok0, "first qcow2 handle flush must fail");
+        assert!(
+            !ok1,
+            "concurrent qcow2 handle flush must also fail after write-back error"
+        );
+        assert!(
+            !h0.flush() && !h1.flush(),
+            "subsequent qcow2 flushes must stay failed"
+        );
+
+        drop(h1);
+        drop(h0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

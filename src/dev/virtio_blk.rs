@@ -55,11 +55,50 @@ pub trait BlockBackend: Send {
     }
 }
 
+/// Shared per-image flush coordinator.
+///
+/// Linux reports a page-cache write-back error once per open file description,
+/// which `dup`'d worker descriptors share. Serializing `fdatasync` per image
+/// and latching any error ensures neither a concurrent flush nor a later flush
+/// can falsely report durability after a write-back failure.
+pub(crate) struct FlushState {
+    gate: Mutex<()>,
+    failed: AtomicBool,
+}
+
+impl FlushState {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            gate: Mutex::new(()),
+            failed: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn sync(&self, do_sync: impl FnOnce() -> bool) -> bool {
+        if self.failed.load(Ordering::Acquire) {
+            return false;
+        }
+        let _guard = self.gate.lock().unwrap();
+        if self.failed.load(Ordering::Acquire) {
+            return false;
+        }
+        if do_sync() {
+            true
+        } else {
+            self.failed.store(true, Ordering::Release);
+            false
+        }
+    }
+}
+
 /// Raw file block backend using Linux `io_uring` batched scatter-gather I/O.
 pub struct RawDisk {
     file: File,
     sectors: u64,
     ring: IoRing,
+    flush_state: Arc<FlushState>,
+    #[cfg(test)]
+    fail_fdatasync_once: Arc<AtomicBool>,
 }
 
 impl RawDisk {
@@ -69,6 +108,9 @@ impl RawDisk {
             file,
             sectors,
             ring: IoRing::new(64),
+            flush_state: FlushState::new(),
+            #[cfg(test)]
+            fail_fdatasync_once: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -140,16 +182,30 @@ impl BlockBackend for RawDisk {
     }
 
     fn flush(&mut self) -> bool {
-        self.ring.fdatasync(self.file.as_raw_fd()).is_ok()
+        let fd = self.file.as_raw_fd();
+        let ring = &mut self.ring;
+        #[cfg(test)]
+        let inject = &self.fail_fdatasync_once;
+        self.flush_state.sync(|| {
+            #[cfg(test)]
+            if inject.swap(false, Ordering::AcqRel) {
+                return false;
+            }
+            ring.fdatasync(fd).is_ok()
+        })
     }
 
     fn clone_worker(&self) -> Option<std::io::Result<Box<dyn BlockBackend>>> {
-        Some(
-            self.file
-                .try_clone()
-                .and_then(RawDisk::new)
-                .map(|disk| Box::new(disk) as Box<dyn BlockBackend>),
-        )
+        Some(self.file.try_clone().map(|file| {
+            Box::new(Self {
+                file,
+                sectors: self.sectors,
+                ring: IoRing::new(64),
+                flush_state: Arc::clone(&self.flush_state),
+                #[cfg(test)]
+                fail_fdatasync_once: Arc::clone(&self.fail_fdatasync_once),
+            }) as Box<dyn BlockBackend>
+        }))
     }
 }
 
@@ -1782,5 +1838,34 @@ mod tests {
             let joined = std::mem::take(&mut *workers.lock().unwrap());
             drop(joined);
         }
+    }
+
+    #[test]
+    fn raw_disk_flush_error_is_sticky_across_concurrent_and_later_flushes() {
+        let mut h0 = RawDisk::new(disk("flush-sticky", 8)).unwrap();
+        h0.fail_fdatasync_once.store(true, Ordering::Release);
+        let mut h1 = h0.clone_worker().unwrap().unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            let ok = h1.flush();
+            (ok, h1)
+        });
+
+        barrier.wait();
+        let ok0 = h0.flush();
+        let (ok1, mut h1) = t1.join().unwrap();
+
+        assert!(!ok0, "first handle flush must report the write-back error");
+        assert!(
+            !ok1,
+            "concurrent handle flush must not succeed after the other handle consumed the error"
+        );
+        assert!(
+            !h0.flush() && !h1.flush(),
+            "later flushes on either handle must stay failed once page cache is inconsistent"
+        );
     }
 }
