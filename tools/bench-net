@@ -178,6 +178,110 @@ def stage_bidi_churn(echo_port: int) -> float:
     return round(time.monotonic() - t0, 3)
 
 
+def stage_mq_cvq_durability(
+    ssh_port: int, key: Path, expected_queues: int, smp: int, host_http_port: int
+) -> float:
+    """Exercise VIRTIO_NET_F_MQ and full CVQ commands inside the Linux guest."""
+    t0 = time.monotonic()
+    want_cur = min(expected_queues, smp)
+    res = ec.ssh_run(
+        ssh_port,
+        key,
+        rf"""
+set -euo pipefail
+NIC=$(ip -o -4 route show to default | awk '{{print $5; exit}}')
+[ -n "$NIC" ]
+command -v ethtool >/dev/null
+
+# 1. Verify initial MQ channel counts and multi-queue RX/TX distribution.
+MAX_C=$(ethtool -l "$NIC" | awk '/Pre-set maximums:/{{p=1;next}} /Current hardware/{{p=0}} p && /Combined:/{{print $2; exit}}')
+CUR_C=$(ethtool -l "$NIC" | awk '/Current hardware/{{p=1;next}} p && /Combined:/{{print $2; exit}}')
+echo "MQ_CHANNELS max=$MAX_C cur=$CUR_C"
+[ "$MAX_C" -eq "{expected_queues}" ]
+[ "$CUR_C" -eq "{want_cur}" ]
+
+# Verify multi-queue packet/kick/IRQ spread from prior stages when >1 queue active.
+if [ "{want_cur}" -gt 1 ]; then
+  STATS=$(ethtool -S "$NIC")
+  ACTIVE_TX=$(echo "$STATS" | awk '/tx(_queue_)?[0-9]+_(packets|kicks):/ && $2 > 0 {{c++}} END {{print c+0}}')
+  ACTIVE_RX=$(awk '
+    /virtio[0-9]+-input\.[0-9]+/ {{
+      sum = 0
+      for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+$/) sum += $i
+      if (sum > 0) c++
+    }}
+    END {{print c+0}}
+  ' /proc/interrupts)
+  if [ "$ACTIVE_RX" -eq 0 ]; then
+    ACTIVE_RX=$(echo "$STATS" | awk '/rx(_queue_)?[0-9]+_(packets|kicks):/ && $2 > 0 {{c++}} END {{print c+0}}')
+  fi
+  echo "MQ_SPREAD active_rx=$ACTIVE_RX active_tx=$ACTIVE_TX"
+  if [ "$ACTIVE_RX" -lt 2 ] || [ "$ACTIVE_TX" -lt 2 ]; then
+    echo "$STATS" | head -n 60
+    grep virtio /proc/interrupts || true
+    exit 1
+  fi
+fi
+
+# 2. Dynamic VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET resize cycle under traffic.
+if [ "{expected_queues}" -ge 2 ]; then
+  for n in 2 1 {want_cur}; do
+    echo "MQ_STEP resize_$n"
+    sudo ethtool -L "$NIC" combined "$n"
+    GOT_C=$(ethtool -l "$NIC" | awk '/Current hardware/{{p=1;next}} p && /Combined:/{{print $2; exit}}')
+    [ "$GOT_C" -eq "$n" ]
+    [ "$(curl -fsS http://10.0.2.2:{host_http_port}/ok)" = "OK" ]
+  done
+fi
+
+# 3. Independent interrupt moderation (VIRTIO_NET_F_NOTF_COAL / VQ_NOTF_COAL).
+echo "MQ_STEP coal_set"
+ORIG_TX_FRAMES=$(ethtool -c "$NIC" | awk '/^tx-frames:/{{print $2; exit}}')
+[ -z "$ORIG_TX_FRAMES" ] && ORIG_TX_FRAMES=1
+sudo ethtool -C "$NIC" rx-usecs 50 rx-frames 4 tx-usecs 50 tx-frames 4
+COAL=$(ethtool -c "$NIC")
+echo "$COAL" | grep -qE '^rx-usecs:\s+50$'
+echo "$COAL" | grep -qE '^rx-frames:\s+4$'
+echo "$COAL" | grep -qE '^tx-usecs:\s+50$'
+echo "$COAL" | grep -qE '^tx-frames:\s+4$'
+[ "$(curl -fsS http://10.0.2.2:{host_http_port}/ok)" = "OK" ]
+echo "MQ_STEP coal_per_queue"
+sudo ethtool --per-queue "$NIC" queue_mask 0x1 --coalesce rx-usecs 25 rx-frames 2
+PQ=$(ethtool --per-queue "$NIC" queue_mask 0x1 --show-coalesce)
+echo "$PQ" | grep -qE 'rx-usecs:\s+25'
+echo "$PQ" | grep -qE 'rx-frames:\s+2'
+echo "MQ_STEP coal_restore"
+sudo ethtool -C "$NIC" rx-usecs 0 rx-frames 0 tx-usecs 0 tx-frames "$ORIG_TX_FRAMES"
+
+# 4. Dynamic VIRTIO_NET_F_CTRL_GUEST_OFFLOADS toggle.
+echo "MQ_STEP offloads"
+sudo ethtool -K "$NIC" rx-checksumming off tso off
+[ "$(curl -fsS http://10.0.2.2:{host_http_port}/ok)" = "OK" ]
+sudo ethtool -K "$NIC" rx-checksumming on tso on
+[ "$(curl -fsS http://10.0.2.2:{host_http_port}/ok)" = "OK" ]
+
+# 5. VIRTIO_NET_F_CTRL_MAC_ADDR update and restore.
+echo "MQ_STEP mac_addr"
+ORIG_MAC=$(cat "/sys/class/net/$NIC/address")
+TEST_MAC="52:54:00:aa:bb:cc"
+[ "$ORIG_MAC" = "$TEST_MAC" ] && TEST_MAC="52:54:00:aa:bb:cd"
+sudo ip link set dev "$NIC" address "$TEST_MAC"
+[ "$(cat "/sys/class/net/$NIC/address")" = "$TEST_MAC" ]
+sudo ip link set dev "$NIC" address "$ORIG_MAC"
+[ "$(cat "/sys/class/net/$NIC/address")" = "$ORIG_MAC" ]
+[ "$(curl -fsS http://10.0.2.2:{host_http_port}/ok)" = "OK" ]
+echo "MQ_CVQ_OK"
+""",
+        timeout=120,
+    )
+    if res.returncode != 0 or "MQ_CVQ_OK" not in res.stdout:
+        raise RuntimeError(f"MQ/CVQ durability failed:\n{res.stdout}\n{res.stderr}")
+    for ln in res.stdout.splitlines():
+        if ln.startswith("MQ_"):
+            print(f"    {ln}", file=sys.stderr)
+    return round(time.monotonic() - t0, 3)
+
+
 def run_one(engine: str, round_idx: int, args, host_http_port: int, host_udp_port: int) -> dict:
     guest_dir: Path = args.guest_dir
     base = guest_dir / "base.qcow2"
@@ -202,6 +306,17 @@ def run_one(engine: str, round_idx: int, args, host_http_port: int, host_udp_por
         args.stats_dir.mkdir(parents=True, exist_ok=True)
         env["A64BOX_STATS"] = str(args.stats_dir / f"{tag}.stats")
 
+    net_dev = "virtio-net-pci" if args.net_transport == "pci" else "virtio-net-device"
+    net_opts_list: list[str] = []
+    if engine == "a64box":
+        if args.no_mq:
+            net_opts_list.append("mq=off")
+        else:
+            if args.net_queues is not None:
+                net_opts_list.append(f"queues={args.net_queues}")
+            if args.net_workers is not None:
+                net_opts_list.append(f"workers={args.net_workers}")
+
     cmd = ec.build_ubuntu_vm_cmd(
         engine, args.a64box, args.qemu, guest_dir, os_ov, root_uuid,
         args.cpu, args.smp, args.mem, ssh_port,
@@ -211,6 +326,8 @@ def run_one(engine: str, round_idx: int, args, host_http_port: int, host_udp_por
             f"hostfwd=tcp:127.0.0.1:{echo_fwd}-:9000",
         ],
         kvm=args.kvm,
+        net_device=net_dev,
+        net_device_opts=",".join(net_opts_list),
     )
 
     timings: dict[str, float] = {}
@@ -359,6 +476,20 @@ PY
             timings["net_udp_burst"] = round(time.monotonic() - t0, 3)
             print(f"  {'net_udp_burst':<22} ok ({timings['net_udp_burst']:.2f}s)", file=sys.stderr)
 
+            if args.check_mq and engine == "a64box" and not args.no_mq:
+                expected_q = (
+                    min(args.smp, 63)
+                    if args.net_queues is None or args.net_queues == "auto"
+                    else int(args.net_queues)
+                )
+                timings["net_mq_cvq"] = stage_mq_cvq_durability(
+                    ssh_port, key, expected_q, args.smp, host_http_port
+                )
+                print(
+                    f"  {'net_mq_cvq':<22} ok ({timings['net_mq_cvq']:.2f}s)",
+                    file=sys.stderr,
+                )
+
             ec.check_guest_health(ssh_port, key, args.smp)
             _, peak_mib = ec.poweroff_and_check(vm, ssh_port, key, [os_ov])
 
@@ -390,6 +521,15 @@ def main() -> int:
     parser.add_argument("--only", choices=["a64box", "qemu"])
     parser.add_argument("--kvm", action="store_true")
     parser.add_argument("--small-cache", action="store_true")
+    parser.add_argument("--net-transport", default="mmio", choices=["mmio", "pci"])
+    parser.add_argument("--net-queues", default=None, help="a64box virtio-net queues=N|auto")
+    parser.add_argument("--net-workers", default=None, help="a64box virtio-net workers=M|auto")
+    parser.add_argument("--no-mq", action="store_true", help="pass mq=off to a64box virtio-net")
+    parser.add_argument(
+        "--check-mq",
+        action="store_true",
+        help="run Linux ethtool MQ/CVQ/coalescing/offload/MAC durability checks on a64box",
+    )
     parser.add_argument("--stats-dir", type=Path)
     parser.add_argument("--json-out", type=Path)
     args = parser.parse_args()
@@ -411,6 +551,8 @@ def main() -> int:
             "net_outbound_nat",
             "net_udp_burst",
         ]
+        if args.check_mq and "a64box" in engines and not args.no_mq:
+            stages.append("net_mq_cvq")
         return ec.summarize_ab("bench-net", samples, stages, args.json_out)
     finally:
         http_srv.shutdown()

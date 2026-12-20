@@ -195,6 +195,79 @@ dropping the first 500. A re-run on this host (python 3.12.3, kernel
 nanoseconds against the run above, and the usual preemption outlier at the
 max.
 
+## E7. Multiqueue virtio-net matches 1Q latency and beats QEMU 8.2.2 by 2.3x-5.3x
+
+**Hypothesis.** Auto-scaling `virtio-net` to `queues=min(smp, 63)` with
+flow-sharded `UserNet` workers (`workers=queues`) distributes Linux RX/TX
+queues across vCPUs, passes live `ethtool` CVQ reconfiguration without
+regressions relative to single-queue (`mq=off`), and stays faster than QEMU
+8.2.2 on every `tools/bench-net` stage.
+
+**Measurement.** Ubuntu 26.04 LTS arm64 (`neoverse-n1`, 4 vCPUs, 2 GiB RAM),
+sequential runs with no `nice` on one host. First, PCI transport (`virtio-net-pci`)
+comparing `mq=off` (1Q), `queues=4,workers=1` (MQ4-W1), and the auto-scaled
+default `queues=4,workers=4` (MQ4-W4), 2-run medians:
+
+| Stage | PCI 1Q | PCI MQ4-W1 | PCI MQ4-W4 |
+|---|---:|---:|---:|
+| `boot_to_ssh` | 17.82s | 16.34s | 16.48s |
+| `net_hostfwd_http` | 0.18s | 0.19s | 0.17s |
+| `net_hostfwd_tls` | 0.08s | 0.08s | 0.07s |
+| `net_bidi_churn` | 0.15s | 0.16s | 0.15s |
+| `net_outbound_nat` (32 MiB) | 2.20s | 2.29s | 2.23s |
+| `net_udp_burst` (400 pkt) | 0.81s | 0.85s | 0.86s |
+| `total_s` | 30.05s | 28.89s | 29.29s |
+| `peak_rss_mib` | 1618 MiB | 1677 MiB | 1665 MiB |
+
+Second, matched MMIO A/B against QEMU 8.2.2 (default auto-scaled MQ4-W4 on
+a64box, 2-run medians, alternating order):
+
+| Stage | a64box | QEMU 8.2.2 | Speedup |
+|---|---:|---:|---:|
+| `boot_to_ssh` | 16.68s | 59.75s | 3.58x |
+| `net_hostfwd_http` | 0.18s | 0.85s | 4.71x |
+| `net_hostfwd_tls` | 0.08s | 0.18s | 2.31x |
+| `net_bidi_churn` | 0.15s | 0.71s | 4.76x |
+| `net_outbound_nat` (32 MiB) | 2.61s | 11.19s | 4.28x |
+| `net_udp_burst` (400 pkt) | 0.99s | 5.23s | 5.30x |
+| `total_s` | 30.65s | 117.16s | 3.82x |
+| `peak_rss_mib` | 1676 MiB | 2227 MiB | 0.75x RSS |
+
+Third, `tools/bench-net --check-mq` on both `virtio-net-pci` (MSI-X) and
+`virtio-net-mmio` verified `ethtool -l` reporting `max=4 cur=4`, 16 concurrent
+flows hitting all 4 RX and 4 TX queues (`active_rx=4 active_tx=4`), live
+`ethtool -L` resizes (`4 -> 2 -> 1 -> 4`), global and per-queue `ethtool -C`
+coalescing, dynamic `ethtool -K` offload toggles, and live MAC changes over
+the control virtqueue.
+
+**Verdict.** Confirmed, with one key bug surfaced and fixed by the measurement.
+Initial MQ4-W4 runs stalled on ~50% of 32 MiB outbound NAT transfers (20-58s)
+while 1Q and MQ4-W1 did not. Guest `ss -tinp` showed out-of-order segments
+(`rcv_ooopack`) with zero host retransmits or RX drops: Linux transmitted
+consecutive ACKs for a single TCP flow across different TX queues, and an
+older ACK arriving via the cross-shard inbox overwrote `guest_window` with a
+larger earlier window, causing the user-mode TCP stack to send past Linux's
+receive window. Enforcing RFC 9293 section 3.10.7.4 window-update ordering
+(updating `guest_window` only when `ack` advances or taking `max` on equal
+`ack`) and draining cross-shard inbox frames before local TX batches eliminated
+the stall across all 10 post-fix MQ4-W4 runs (2.23-2.66s on every 32 MiB
+transfer).
+
+On single-stream and light-concurrency workloads, MQ4-W4 stays within noise of
+1Q while enabling 4-queue parallelism and full CVQ control.
+
+**Caveats.** `bench-net` exercises short bursts and one 32 MiB download rather
+than sustained multi-stream saturation across many connections, so it proves
+MQ correctness and non-regression rather than peak aggregate scaling across
+dozens of concurrent flows. `UserNet` only; single-fd TAP remains on one
+worker until `IFF_MULTI_QUEUE`. Two runs per configuration on one host.
+
+**Reproducibility.** Run `tools/bench-net --only a64box --runs 1
+--net-transport pci --check-mq` (and `mmio`), the three `--runs 2
+--net-transport pci` variants (`--no-mq`, `--net-queues 4 --net-workers 1`,
+`--net-queues 4 --net-workers 4`), and `tools/bench-net --runs 2
+--net-transport mmio` for the QEMU A/B comparison.
+
 ## Theory queue
 
 Each theory below gets a baseline, a measurement and a verdict before it
