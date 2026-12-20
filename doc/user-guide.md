@@ -13,7 +13,7 @@ a64box -kernel Image [-initrd initrd] [-append CMDLINE] | -bios FILE
        [-netdev user,id=ID[,hostfwd=tcp|udp:[ADDR]:HPORT-[GADDR]:GPORT]
         | tap,id=ID,ifname=IF|fd=N]
        [-device virtio-blk-pci|virtio-blk-device,drive=ID[,num-queues=N|auto][,workers=M|auto]
-        | virtio-net-pci|virtio-net-device,netdev=ID[,mac=...]
+        | virtio-net-pci|virtio-net-device,netdev=ID[,mac=...][,queues=N|auto][,workers=M|auto][,mq=on|off][,vectors=N]
         | virtio-rng-pci|virtio-rng-device[,event_idx=on|off][,indirect_desc=on|off]]
        [-M|-machine virt[,gic-version=2|3|max][,accel=tcg|kvm][,dumpdtb=FILE]]
        [-cpu cortex-a57|neoverse-n1]
@@ -96,7 +96,7 @@ Each VirtIO device comes in two models that differ only in how they attach:
 | PCI model | MMIO model | Options |
 |---|---|---|
 | `virtio-blk-pci` | `virtio-blk-device` | `drive=ID`, `num-queues=N\|auto`, `workers=M\|auto` |
-| `virtio-net-pci` | `virtio-net-device` | `netdev=ID`, `mac=ADDRESS` |
+| `virtio-net-pci` | `virtio-net-device` | `netdev=ID`, `mac=ADDRESS`, `queues=N\|auto`, `workers=M\|auto`, `mq=on\|off`, `vectors=N` (PCI) |
 | `virtio-rng-pci` | `virtio-rng-device` | |
 
 As in QEMU, a name without a suffix such as `virtio-blk` means the PCI model.
@@ -141,9 +141,18 @@ a64box -kernel Image -initrd initrd \
 - `user`: rootless virtual LAN (`10.0.2.0/24`, guest DHCP `10.0.2.15`,
   gateway/host alias `10.0.2.2`, DNS proxy `10.0.2.3`), driven by `io_uring`
   with outbound non-blocking TCP/UDP NAT, RFC-7323 Window Scale, `CSUM`/`TSO4`
-  offloads, and `hostfwd=tcp|udp:[hostaddr]:hostport-[guestaddr]:guestport`.
+  offloads, flow-sharded multi-worker parallelism (`workers=M|auto`), and
+  `hostfwd=tcp|udp:[hostaddr]:hostport-[guestaddr]:guestport`.
 - `tap,id=ID,ifname=tap0` (or `fd=N`): attaches to a pre-configured Linux
   TAP interface (`IFF_TAP | IFF_NO_PI`) driven by `io_uring`.
+
+Network devices default to `queues=auto` (`min(smp, 63)` RX/TX pairs, enabling
+`VIRTIO_NET_F_MQ`, `CTRL_VQ`, `CTRL_RX`, `CTRL_MAC_ADDR`, `CTRL_GUEST_OFFLOADS`
+on `user`, and `NOTF_COAL`/`VQ_NOTF_COAL` whenever `queues > 1` or `mq=on`) and
+`workers=auto` (one flow-sharded `UserNet` worker per pair, spawned lazily on
+first queue notify, or `1` for single-fd `tap`). Pass `mq=off` for a single
+RX/TX pair without a control virtqueue, or `vectors=N` (`0..=128`) on
+`virtio-net-pci` to override MSI-X vector count (`0` disables MSI-X).
 
 ## UEFI firmware
 

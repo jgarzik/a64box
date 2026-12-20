@@ -42,15 +42,27 @@ use std::sync::{Arc, Mutex, Weak};
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 compile_error!("a64box requires x86-64 Linux");
 
-fn open_net(spec: &NetdevSpec, mac: [u8; 6]) -> Result<VirtioNet, Box<dyn Error>> {
+fn open_net(spec: &NetdevSpec, net_dev: &cli::NetDeviceSpec) -> Result<VirtioNet, Box<dyn Error>> {
     let backend = match spec {
-        NetdevSpec::User { forwards, .. } => {
-            NetBackend::User(Box::new(UserNet::new(mac, forwards)?))
-        }
+        NetdevSpec::User { forwards, .. } => NetBackend::User(Box::new(UserNet::new_sharded(
+            net_dev.mac,
+            forwards,
+            net_dev.workers,
+        )?)),
         NetdevSpec::TapIf { ifname, .. } => NetBackend::Tap(TapBackend::open_ifname(ifname)?),
         NetdevSpec::TapFd { fd, .. } => NetBackend::Tap(TapBackend::from_existing_fd(*fd)?),
     };
-    Ok(VirtioNet::new(mac, backend))
+    let mut net = VirtioNet::with_queues(
+        net_dev.mac,
+        backend,
+        net_dev.queues,
+        net_dev.workers,
+        net_dev.mq,
+    );
+    if let Some(vectors) = net_dev.vectors {
+        net.set_pci_vectors(vectors);
+    }
+    Ok(net)
 }
 
 fn open_drive(drive: &Drive) -> Result<VirtioBlock, Box<dyn Error>> {
@@ -118,7 +130,7 @@ fn open_devices(config: &Config) -> Result<Devices, Box<dyn Error>> {
         let spec = netdevs
             .find(|netdev| netdev.id() == net_dev.netdev)
             .expect("validated netdev id");
-        let mut dev = VirtioDev::Net(open_net(spec, net_dev.mac)?);
+        let mut dev = VirtioDev::Net(open_net(spec, net_dev)?);
         dev.set_ring_features(net_dev.ring_features);
         attach(net_dev.transport, dev);
     }

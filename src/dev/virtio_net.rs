@@ -439,6 +439,7 @@ pub struct VirtioNet {
     async_ctx: Option<Box<NetAsyncContext>>,
     logged_fallback: bool,
     segments: Vec<(u64, usize, bool)>,
+    pci_vectors: Option<usize>,
     reset_gen: u64,
 }
 
@@ -451,6 +452,7 @@ enum RxOutcome {
 }
 
 impl VirtioNet {
+    #[cfg(test)]
     pub fn new(mac: [u8; 6], backend: NetBackend) -> Self {
         Self::with_queues(mac, backend, 1, 1, false)
     }
@@ -492,8 +494,17 @@ impl VirtioNet {
             async_ctx: None,
             logged_fallback: false,
             segments: Vec::with_capacity(24),
+            pci_vectors: None,
             reset_gen: 0,
         }
+    }
+
+    pub fn set_pci_vectors(&mut self, vectors: usize) {
+        self.pci_vectors = Some(vectors);
+    }
+
+    pub fn pci_vectors(&self) -> Option<usize> {
+        self.pci_vectors
     }
 
     pub(super) fn features(&self) -> u64 {

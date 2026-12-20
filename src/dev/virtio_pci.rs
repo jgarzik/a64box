@@ -81,7 +81,7 @@ fn mmio_register(field: u64) -> Option<u64> {
 
 /// How interrupts leave the function.
 struct Delivery {
-    msix: Msix,
+    msix: Option<Msix>,
     config_vector: u16,
     queue_vectors: Vec<u16>,
     intx_disabled: bool,
@@ -93,7 +93,7 @@ pub struct VirtioPci {
     config: Mutex<ConfigSpace>,
     /// Offset of the configuration access window capability.
     window: usize,
-    msix_control: usize,
+    msix_control: Option<usize>,
     /// Decoded BAR addresses, kept out of `config` for lock-free matching.
     bars: [AtomicU64; 2],
     delivery: Mutex<Delivery>,
@@ -113,7 +113,11 @@ fn virtio_capability(kind: u8, offset: u64, length: u32, extra: Option<u32>) -> 
 impl VirtioPci {
     pub fn new(slot: usize, device: VirtioDev, lines: Arc<Lines>) -> Self {
         let queues = device.queue_count();
-        let msix = Msix::new(queues + 1);
+        let msix_count = device
+            .msix_vectors()
+            .unwrap_or(queues + 1)
+            .min(Msix::MAX_VECTORS);
+        let msix = (msix_count > 0).then(|| Msix::new(msix_count));
 
         let mut config = ConfigSpace::new(&Identity {
             vendor: VENDOR,
@@ -123,7 +127,9 @@ impl VirtioPci {
             subsystem: SUBSYSTEM,
         });
         config.add_memory_bar(VIRTIO_BAR, VIRTIO_BAR_SIZE);
-        config.add_memory_bar(MSIX_BAR, MSIX_BAR_SIZE);
+        if msix.is_some() {
+            config.add_memory_bar(MSIX_BAR, MSIX_BAR_SIZE);
+        }
         config.use_interrupt_pin();
 
         const PAGE: u32 = 0x1000;
@@ -143,14 +149,17 @@ impl VirtioPci {
         config.allow(window + 4, &[0xff]);
         config.allow(window + 8, &[0xff; 8]);
 
-        let control = (msix.vectors() - 1) as u16;
-        let table = MSIX_BAR as u32;
-        let pending = Msix::PENDING as u32 | MSIX_BAR as u32;
-        let mut body = control.to_le_bytes().to_vec();
-        body.extend_from_slice(&table.to_le_bytes());
-        body.extend_from_slice(&pending.to_le_bytes());
-        let msix_control = config.add_capability(Msix::CAPABILITY, &body) + 2;
-        config.allow(msix_control, &Msix::CONTROL_WRITABLE.to_le_bytes());
+        let msix_control = msix.as_ref().map(|msix| {
+            let control = (msix.vectors() - 1) as u16;
+            let table = MSIX_BAR as u32;
+            let pending = Msix::PENDING as u32 | MSIX_BAR as u32;
+            let mut body = control.to_le_bytes().to_vec();
+            body.extend_from_slice(&table.to_le_bytes());
+            body.extend_from_slice(&pending.to_le_bytes());
+            let ctrl = config.add_capability(Msix::CAPABILITY, &body) + 2;
+            config.allow(ctrl, &Msix::CONTROL_WRITABLE.to_le_bytes());
+            ctrl
+        });
 
         Self {
             slot,
@@ -190,11 +199,11 @@ impl VirtioPci {
         interrupts: &mut Interrupts,
         host: &dyn Host,
     ) {
-        if !delivery.msix.enabled() {
+        let Some(msix) = delivery.msix.as_mut().filter(|m| m.enabled()) else {
             let level = interrupts.line() && !delivery.intx_disabled;
             self.lines.set(self.slot, level, host);
             return;
-        }
+        };
         let mut causes = interrupts.take_causes();
         while causes != 0 {
             let cause = causes.trailing_zeros();
@@ -203,7 +212,7 @@ impl VirtioPci {
             } else {
                 delivery.queue_vectors[cause as usize]
             };
-            delivery.msix.raise(vector, host);
+            msix.raise(vector, host);
             causes &= causes - 1;
         }
     }
@@ -233,11 +242,13 @@ impl VirtioPci {
         }
         let mut device = self.device.lock().unwrap();
         let mut delivery = self.delivery.lock().unwrap();
-        let was_msix = delivery.msix.enabled();
+        let was_msix = delivery.msix.as_ref().is_some_and(Msix::enabled);
         delivery.intx_disabled = config.intx_disabled();
-        let control = config.read(self.msix_control, 2) as u16;
-        delivery.msix.set_control(control, host);
-        if !was_msix && delivery.msix.enabled() {
+        if let (Some(ctrl_off), Some(msix)) = (self.msix_control, delivery.msix.as_mut()) {
+            let control = config.read(ctrl_off, 2) as u16;
+            msix.set_control(control, host);
+        }
+        if !was_msix && delivery.msix.as_ref().is_some_and(Msix::enabled) {
             // Deassert INTx once on MSI-X transition instead of locking `Lines` per IRQ.
             self.lines.set(self.slot, false, host);
         }
@@ -264,7 +275,8 @@ impl VirtioPci {
             return Some(self.read_virtio(offset, size, host));
         }
         let offset = self.bar_offset(MSIX_BAR, MSIX_BAR_SIZE, pa)?;
-        let word = self.delivery.lock().unwrap().msix.read(offset & !3);
+        let delivery = self.delivery.lock().unwrap();
+        let word = delivery.msix.as_ref()?.read(offset & !3);
         Some(word >> (8 * (offset & 3)))
     }
 
@@ -275,7 +287,7 @@ impl VirtioPci {
         } else {
             let offset = self.bar_offset(MSIX_BAR, MSIX_BAR_SIZE, pa)?;
             let mut delivery = self.delivery.lock().unwrap();
-            delivery.msix.write(offset, value, host);
+            delivery.msix.as_mut()?.write(offset, value, host);
         }
         Some(())
     }
@@ -358,7 +370,10 @@ impl VirtioPci {
         let selected = device.read_back(register::QUEUE_SELECT) as usize;
         let mut delivery = self.delivery.lock().unwrap();
         // A vector that the table lacks reads back as "no vector".
-        let available = (value as usize) < delivery.msix.vectors();
+        let available = delivery
+            .msix
+            .as_ref()
+            .is_some_and(|msix| (value as usize) < msix.vectors());
         let vector = if available { value as u16 } else { NO_VECTOR };
         match field {
             CONFIG_VECTOR => delivery.config_vector = vector,
@@ -495,7 +510,7 @@ mod tests {
         }
         let expected = [(9, 1), (9, 2), (9, 3), (9, 4), (9, 5), (0x11, 0)];
         assert_eq!(kinds, expected);
-        assert_eq!(driver.config(driver.function.msix_control, 2), 1);
+        assert_eq!(driver.config(driver.function.msix_control.unwrap(), 2), 1);
     }
 
     #[test]
@@ -541,7 +556,7 @@ mod tests {
     #[test]
     fn each_queue_sends_its_own_message() {
         let mut driver = Driver::new();
-        let control = driver.function.msix_control;
+        let control = driver.function.msix_control.unwrap();
         driver.configure(control, 2, ENABLE_MSIX);
         for (word, value) in [(4, 0x0802_0040), (5, 0), (6, 81), (7, 0)] {
             driver.set(BAR1 + 4 * word, value);
@@ -578,5 +593,46 @@ mod tests {
         driver.configure(window + 8, 4, 0xffff_fff0);
         driver.configure(window + 16, 4, 1);
         assert_eq!(driver.config(window + 16, 4), 0);
+    }
+
+    #[test]
+    fn custom_msix_vectors_sizes_or_disables_msix() {
+        use crate::dev::net_user::UserNet;
+        use crate::dev::virtio_net::{NetBackend, VirtioNet};
+
+        let mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+        let mut net0 = VirtioNet::with_queues(
+            mac,
+            NetBackend::User(Box::new(UserNet::new(mac, &[]).unwrap())),
+            4,
+            1,
+            true,
+        );
+        net0.set_pci_vectors(0);
+        let pci0 = VirtioPci::new(1, VirtioDev::Net(net0), Arc::default());
+        assert!(pci0.msix_control.is_none());
+        assert!(pci0.delivery.lock().unwrap().msix.is_none());
+
+        let mut net10 = VirtioNet::with_queues(
+            mac,
+            NetBackend::User(Box::new(UserNet::new(mac, &[]).unwrap())),
+            4,
+            1,
+            true,
+        );
+        net10.set_pci_vectors(10);
+        let pci10 = VirtioPci::new(2, VirtioDev::Net(net10), Arc::default());
+        assert!(pci10.msix_control.is_some());
+        assert_eq!(
+            pci10
+                .delivery
+                .lock()
+                .unwrap()
+                .msix
+                .as_ref()
+                .unwrap()
+                .vectors(),
+            10
+        );
     }
 }

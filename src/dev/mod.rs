@@ -65,6 +65,13 @@ impl VirtioDev {
         }
     }
 
+    pub fn msix_vectors(&self) -> Option<usize> {
+        match self {
+            Self::Net(dev) => dev.pci_vectors(),
+            Self::Block(_) | Self::Rng(_) => None,
+        }
+    }
+
     pub fn set_ring_features(&mut self, features: RingFeatures) {
         match self {
             Self::Block(dev) => dev.mmio.ring_features = features,

@@ -574,7 +574,7 @@ without LPIs, which spares a64box an ITS and its in-memory tables. The bus
 master bit is stored but does not gate DMA.
 
 Block and network devices run off-CPU background worker threads (`a64box-blk-N`
-and `a64box-net`) driven by a pure-Rust Linux `io_uring` ring (`src/io_uring.rs`,
+and `a64box-net-N`) driven by a pure-Rust Linux `io_uring` ring (`src/io_uring.rs`,
 with automatic POSIX fallback only when `io_uring_setup` is denied by seccomp).
 VirtIO block devices support multiqueue (`VIRTIO_BLK_F_MQ`, up to 127 queues
 with matching 128-vector PCI MSI-X tables), defaulting to `num-queues=auto`
@@ -584,20 +584,34 @@ threads, descriptors or `io_uring` rings; each worker owns an independent
 `io_uring` ring and cloned file handle for lock-free raw I/O or shared-metadata
 QCOW2 I/O (where allocated `COPIED` reads and in-place writes execute unlocked
 in parallel while CoW allocation and refcount-then-L2 metadata flushes
-serialize cleanly). Boot image loading (`src/loader.rs`), host console stdin
-(`src/console.rs`), raw and QCOW2 v2/v3 storage (batched `READV`/`WRITEV`,
-`FALLOCATE`, and strict refcount-then-L2 metadata writeback), and user/TAP
-networking (`RECV`/`SEND`/`RECVMSG`/`SENDMSG`/`ACCEPT`/`POLL_ADD` + `eventfd`
-wakeup, RFC-7323 TCP Window Scale, and `CSUM`/`TSO4` offloads on `user`) all
-run through `io_uring`. VirtIO split rings support `VIRTIO_F_RING_INDIRECT_DESC`
-(including direct-then-indirect chains per VirtIO 1.2 §2.7.5.3.2, capped at
-1024 total descriptors per chain) and `VIRTIO_F_RING_EVENT_IDX` (both
-`avail.used_event` interrupt suppression and race-free `used.avail_event`
-arming with `SeqCst` barriers per VirtIO 1.2 §2.7.7.2 / §2.7.13.1), alongside
-`VRING_AVAIL_F_NO_INTERRUPT` fallback, and batch used-ring notifications per
-drain pass. Every address the guest puts in a virtqueue ring is bounds-checked
-against RAM before use; a ring the device cannot follow marks the device as
-needing reset and touches nothing else.
+serialize cleanly). VirtIO network devices support multiqueue
+(`VIRTIO_NET_F_MQ`, up to 63 RX/TX queue pairs plus one control virtqueue at
+index `2 * N`, totaling up to 127 queues and 128 MSI-X vectors) with
+`VIRTIO_NET_F_CTRL_VQ`, `CTRL_RX` (receive MAC/multicast/promisc filtering),
+`CTRL_MAC_ADDR`, `CTRL_GUEST_OFFLOADS`, and `NOTF_COAL`/`VQ_NOTF_COAL`
+(independent per-queue packet-count and microsecond interrupt moderation).
+Network devices default to `queues=auto` (`min(smp, 63)`) and `workers=auto`
+(`= queues` on `user`, `1` on single-fd `tap`). On `user`, worker 0 starts
+eagerly to own `hostfwd` listeners and process the control virtqueue
+asynchronously, while workers `1..M` spawn lazily on first queue notify; each
+shard owns an independent `io_uring` ring and TCP/UDP flow tables sharing
+cluster-wide atomic limits (`MAX_TCP_CONNS = 128`, `MAX_TOTAL_TCP_BUF = 32 MiB`,
+`MAX_UDP_FLOWS = 64`), symmetric 4-tuple flow hashing pins RX/TX traffic to a
+single pair and shard, and bounded per-shard inboxes forward cross-queue TX
+frames and accepted `hostfwd` streams. Boot image loading (`src/loader.rs`),
+host console stdin (`src/console.rs`), raw and QCOW2 v2/v3 storage (batched
+`READV`/`WRITEV`, `FALLOCATE`, and strict refcount-then-L2 metadata writeback),
+and user/TAP networking (`RECV`/`SEND`/`RECVMSG`/`SENDMSG`/`ACCEPT`/`POLL_ADD`
++ `eventfd` wakeup, RFC-7323 TCP Window Scale, and `CSUM`/`TSO4` offloads on
+`user`) all run through `io_uring`. VirtIO split rings support
+`VIRTIO_F_RING_INDIRECT_DESC` (including direct-then-indirect chains per
+VirtIO 1.2 §2.7.5.3.2, capped at 1024 total descriptors per chain) and
+`VIRTIO_F_RING_EVENT_IDX` (both `avail.used_event` interrupt suppression and
+race-free `used.avail_event` arming with `SeqCst` barriers per VirtIO 1.2
+§2.7.7.2 / §2.7.13.1), alongside `VRING_AVAIL_F_NO_INTERRUPT` fallback, and
+batch used-ring notifications per drain pass. Every address the guest puts in a
+virtqueue ring is bounds-checked against RAM before use; a ring the device
+cannot follow marks the device as needing reset and touches nothing else.
 
 Timers derive from the host monotonic clock rather than an instruction
 count, so guest time tracks wall time. The CPU loop polls for interrupts at
