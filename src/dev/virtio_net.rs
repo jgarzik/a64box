@@ -317,7 +317,9 @@ impl VirtioNet {
         while count < limit {
             buf.clear();
             let Some((head, range)) = self.pop_tx_frame_into(ram, &mut buf)? else {
-                if self.mmio.queues[TX].arm_avail_event(ram, event_idx).ok()? {
+                if self.mmio.driver_ok()
+                    && self.mmio.queues[TX].arm_avail_event(ram, event_idx).ok()?
+                {
                     continue;
                 }
                 break;
@@ -477,15 +479,20 @@ impl NetWorker {
                         break;
                     }
                 }
-                Some(None) => match net.mmio.queues[TX].arm_avail_event(&self.ram, event_idx) {
-                    Ok(true) => continue,
-                    Ok(false) => break,
-                    Err(()) => {
-                        net.mmio.fail();
-                        tx_failed = true;
+                Some(None) => {
+                    if !net.mmio.driver_ok() {
                         break;
                     }
-                },
+                    match net.mmio.queues[TX].arm_avail_event(&self.ram, event_idx) {
+                        Ok(true) => continue,
+                        Ok(false) => break,
+                        Err(()) => {
+                            net.mmio.fail();
+                            tx_failed = true;
+                            break;
+                        }
+                    }
+                }
                 None => {
                     net.mmio.fail();
                     tx_failed = true;
@@ -836,5 +843,70 @@ mod tests {
         assert_eq!(u16_at(&ram, RX_USED + 4 + 8 * 8), Some(1));
         // Only RX cause (bit 0) fired; TX cause (bit 1) was suppressed by used_event=1.
         assert_eq!(dev.mmio.interrupts.take_causes(), 1u128 << RX);
+    }
+
+    #[test]
+    fn net_worker_does_not_spin_when_failed_with_pending_tx() {
+        use crate::dev::virtio::{FEATURE_RING_EVENT_IDX, STATUS_NEEDS_RESET};
+
+        let ram = Arc::new(Ram::new(BASE, 1 << 16).unwrap());
+        let backend = NetBackend::User(Box::new(UserNet::new(MAC, &[]).unwrap()));
+        let mut dev = VirtioNet::new(MAC, backend);
+        dev.write(0x70, 1 | 2, &ram);
+        dev.write(0x24, 0, &ram);
+        dev.write(0x20, FEATURE_RING_EVENT_IDX, &ram);
+        dev.write(0x24, 1, &ram);
+        dev.write(0x20, 1, &ram);
+        dev.write(0x70, 1 | 2 | 8, &ram);
+        setup_queue(&mut dev, &ram, 0, RX_DESC, RX_AVAIL, RX_USED);
+        setup_queue(&mut dev, &ram, 1, TX_DESC, TX_AVAIL, TX_USED);
+        dev.write(0x70, 15, &ram);
+
+        // Queue three TX entries: valid (0), malformed writable (1 -> fails device), valid (2 -> remains pending).
+        let frame = vec![0u8; NET_HDR_LEN + 60];
+        ram.write_bytes(TX_BUF, &frame).unwrap();
+        let write_tx_desc = |idx: u64, flags: u16| {
+            let mut d = [0u8; 16];
+            d[..8].copy_from_slice(&TX_BUF.to_le_bytes());
+            d[8..12].copy_from_slice(&(frame.len() as u32).to_le_bytes());
+            d[12..14].copy_from_slice(&flags.to_le_bytes());
+            ram.write_bytes(TX_DESC + idx * 16, &d).unwrap();
+        };
+        write_tx_desc(0, 0);
+        write_tx_desc(1, DESC_WRITE); // invalid for TX -> triggers `fail()`
+        write_tx_desc(2, 0);
+        for i in 0..3u16 {
+            ram.write_bytes(TX_AVAIL + 4 + 2 * i as u64, &i.to_le_bytes())
+                .unwrap();
+        }
+        ram.write_bytes(TX_AVAIL + 2, &3u16.to_le_bytes()).unwrap();
+
+        let slot = Arc::new(Mutex::new(crate::dev::VirtioDev::Net(dev)));
+        let worker =
+            VirtioNet::start_worker(Arc::clone(&slot), Arc::clone(&ram), Arc::new(|_| {})).unwrap();
+
+        // Notify TX: worker pops entry 0 (tx_ranges non-empty -> busy=true),
+        // fails on entry 1 (NEEDS_RESET), then runs a second pop_tx_batch while
+        // entry 2 is still pending in avail.ring.
+        slot.lock().unwrap().write(0x50, 1, &ram);
+
+        // Wait until NEEDS_RESET is observed, then verify the device lock is NOT
+        // deadlocked and the device can be reset and the worker cleanly joined.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let status = slot.lock().unwrap().read(0x70, 4);
+            if status & STATUS_NEEDS_RESET as u64 != 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "net worker did not reach NEEDS_RESET"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // Reset the device and drop/join the worker; must complete without hanging.
+        slot.lock().unwrap().write(0x70, 0, &ram);
+        assert_eq!(slot.lock().unwrap().read(0x70, 4), 0);
+        drop(worker);
     }
 }
