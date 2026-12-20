@@ -9,7 +9,8 @@ use crate::ram::Ram;
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::ptr;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 pub const DEVICE_BLOCK: u32 = 2;
 pub const SECTOR: u64 = 512;
@@ -17,6 +18,7 @@ pub const SECTOR: u64 = 512;
 const FEATURE_SEG_MAX: u64 = 1 << 2;
 const FEATURE_READ_ONLY: u64 = 1 << 5;
 const FEATURE_FLUSH: u64 = 1 << 9;
+const FEATURE_MQ: u64 = 1 << 12;
 
 const REQUEST_IN: u32 = 0;
 const REQUEST_OUT: u32 = 1;
@@ -44,6 +46,13 @@ pub trait BlockBackend: Send {
     fn write_segments(&mut self, ram: &Ram, segs: &[(u64, usize, u64)]) -> Option<bool>;
 
     fn flush(&mut self) -> bool;
+
+    /// Creates an independent handle sharing the same underlying storage for
+    /// another worker thread, with its own `io_uring` ring. Returns `None` for
+    /// single-worker backends (such as unit-test mocks).
+    fn clone_worker(&self) -> Option<std::io::Result<Box<dyn BlockBackend>>> {
+        None
+    }
 }
 
 /// Raw file block backend using Linux `io_uring` batched scatter-gather I/O.
@@ -133,6 +142,15 @@ impl BlockBackend for RawDisk {
     fn flush(&mut self) -> bool {
         self.ring.fdatasync(self.file.as_raw_fd()).is_ok()
     }
+
+    fn clone_worker(&self) -> Option<std::io::Result<Box<dyn BlockBackend>>> {
+        Some(
+            self.file
+                .try_clone()
+                .and_then(RawDisk::new)
+                .map(|disk| Box::new(disk) as Box<dyn BlockBackend>),
+        )
+    }
 }
 
 #[derive(Default)]
@@ -146,78 +164,122 @@ struct ParsedRequest {
     data: Vec<(u64, usize, bool)>,
 }
 
-/// Tracks whether the async worker currently has an `execute_request` DMA in
-/// flight so device reset (`status = 0`) quiesces active DMA before returning,
-/// without notifying the condvar on the steady-state path when no reset waits.
+/// Tracks in-flight async DMA across all workers so device reset (`status = 0`)
+/// quiesces active transfers before returning, with zero mutex contention on
+/// the steady-state I/O path.
 struct InflightTracker {
-    /// `(active, reset_waiting)`.
-    state: Mutex<(bool, bool)>,
+    active: AtomicUsize,
+    waiting: AtomicBool,
+    gate: Mutex<()>,
     cv: Condvar,
 }
 
 impl InflightTracker {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new((false, false)),
+            active: AtomicUsize::new(0),
+            waiting: AtomicBool::new(false),
+            gate: Mutex::new(()),
             cv: Condvar::new(),
         })
     }
 
+    #[inline]
     fn mark_active(&self) {
-        self.state.lock().unwrap().0 = true;
+        self.active.fetch_add(1, Ordering::AcqRel);
     }
 
+    #[inline]
     fn finish_active(&self) {
-        let mut st = self.state.lock().unwrap();
-        st.0 = false;
-        let notify = st.1;
-        drop(st);
-        if notify {
+        // `SeqCst` pairs with `wait_quiesce`'s store to `waiting` and load of
+        // `active`, ensuring neither side can miss the other's transition.
+        if self.active.fetch_sub(1, Ordering::SeqCst) == 1 && self.waiting.load(Ordering::SeqCst) {
+            let _guard = self.gate.lock().unwrap();
             self.cv.notify_all();
         }
     }
 
     fn wait_quiesce(&self) {
-        let mut st = self.state.lock().unwrap();
-        if !st.0 {
+        if self.active.load(Ordering::Acquire) == 0 {
             return;
         }
-        st.1 = true;
-        while st.0 {
-            st = self.cv.wait(st).unwrap();
+        let mut guard = self.gate.lock().unwrap();
+        self.waiting.store(true, Ordering::SeqCst);
+        while self.active.load(Ordering::SeqCst) != 0 {
+            guard = self.cv.wait(guard).unwrap();
         }
-        st.1 = false;
+        self.waiting.store(false, Ordering::Release);
     }
+}
+
+/// Board-supplied context enabling lazy per-worker spawning on first queue use.
+/// Holds only weak references to the device slot and worker registry so no
+/// `Arc` cycle can form between `Board`, `VirtioBlock`, and `DeviceWorker`.
+struct AsyncContext {
+    slot: Weak<Mutex<crate::dev::VirtioDev>>,
+    ram: Arc<Ram>,
+    irq_cb: InterruptSink,
+    workers: Weak<Mutex<Vec<DeviceWorker>>>,
 }
 
 pub struct VirtioBlock {
     pub(super) mmio: VirtioMmio,
     sectors: u64,
     read_only: bool,
-    /// Backend is owned here in synchronous mode, or moved to the async worker thread.
+    /// Prototype/sync backend: owned directly in sync mode, cloned for earlier
+    /// workers in async mode and moved into the final worker once all spawn.
     backend: Option<Box<dyn BlockBackend>>,
-    /// Reusable descriptor-chain buffer.
-    segments: Vec<(u64, usize, bool)>,
-    worker_signal: Option<Arc<WorkerSignal>>,
-    inflight: Option<Arc<InflightTracker>>,
+    /// Configured backend worker count (`1..=queues`), mapped via `queue % num_workers`.
+    num_workers: usize,
+    spawned_workers: usize,
+    worker_signals: Vec<Option<Arc<WorkerSignal>>>,
+    async_ctx: Option<AsyncContext>,
+    inflight: Arc<InflightTracker>,
 }
 
 impl VirtioBlock {
     pub fn new(disk: File, read_only: bool) -> std::io::Result<Self> {
+        Self::with_queues(disk, read_only, 1, 1)
+    }
+
+    pub fn with_queues(
+        disk: File,
+        read_only: bool,
+        queues: usize,
+        workers: usize,
+    ) -> std::io::Result<Self> {
         let backend = RawDisk::new(disk)?;
-        Ok(Self::from_backend(Box::new(backend), read_only))
+        Ok(Self::from_backend_with_queues(
+            Box::new(backend),
+            read_only,
+            queues,
+            workers,
+        ))
     }
 
     pub fn from_backend(backend: Box<dyn BlockBackend>, read_only: bool) -> Self {
+        Self::from_backend_with_queues(backend, read_only, 1, 1)
+    }
+
+    pub fn from_backend_with_queues(
+        backend: Box<dyn BlockBackend>,
+        read_only: bool,
+        queues: usize,
+        workers: usize,
+    ) -> Self {
         let sectors = backend.sectors();
+        let mmio = VirtioMmio::new(DEVICE_BLOCK, QUEUE_MAX, queues);
+        let num_workers = workers.clamp(1, queues);
         Self {
-            mmio: VirtioMmio::new(DEVICE_BLOCK, QUEUE_MAX, 1),
+            mmio,
             sectors,
             read_only,
             backend: Some(backend),
-            segments: Vec::with_capacity(16),
-            worker_signal: None,
-            inflight: None,
+            num_workers,
+            spawned_workers: 0,
+            worker_signals: vec![None; num_workers],
+            async_ctx: None,
+            inflight: InflightTracker::new(),
         }
     }
 
@@ -226,13 +288,20 @@ impl VirtioBlock {
             | FEATURE_SEG_MAX
             | FEATURE_FLUSH
             | if self.read_only { FEATURE_READ_ONLY } else { 0 }
+            | if self.mmio.queue_count() > 1 {
+                FEATURE_MQ
+            } else {
+                0
+            }
     }
 
-    /// Device configuration: capacity, size_max and seg_max.
-    fn config(&self) -> [u8; 16] {
-        let mut config = [0; 16];
+    /// Device configuration (VirtIO 1.2 §5.2.4): capacity, size_max, seg_max,
+    /// and `num_queues` at offset 34 (`0x22`).
+    fn config(&self) -> [u8; 36] {
+        let mut config = [0u8; 36];
         config[..8].copy_from_slice(&self.sectors.to_le_bytes());
-        config[12..].copy_from_slice(&(QUEUE_MAX - 2).to_le_bytes());
+        config[12..16].copy_from_slice(&(QUEUE_MAX - 2).to_le_bytes());
+        config[34..36].copy_from_slice(&(self.mmio.queue_count() as u16).to_le_bytes());
         config
     }
 
@@ -249,60 +318,107 @@ impl VirtioBlock {
     pub fn write(&mut self, offset: u64, value: u64, ram: &Ram) {
         let features = self.features();
         let is_reset = offset == register::STATUS && (value as u32) == 0;
-        if self.mmio.write(offset, value, features) == Some(0) {
-            self.notify(ram);
+        if let Some(queue) = self.mmio.write(offset, value, features) {
+            self.notify(queue, ram);
         }
         // VirtIO 1.2 §4.2.2.1: quiesce any in-flight async DMA before reset completes.
-        if is_reset && let Some(inflight) = &self.inflight {
-            inflight.wait_quiesce();
+        if is_reset {
+            self.inflight.wait_quiesce();
         }
     }
 
-    /// Moves disk I/O onto a dedicated background thread using `io_uring`,
-    /// keeping vCPU threads free during disk transfers and flushes.
-    pub fn start_worker(
-        slot: Arc<Mutex<crate::dev::VirtioDev>>,
+    /// Enables lazy async worker spawning for this block device. No worker
+    /// thread or extra `io_uring` ring is created until the guest actually
+    /// notifies a queue mapped to that worker.
+    pub fn attach_async(
+        &mut self,
+        slot: Weak<Mutex<crate::dev::VirtioDev>>,
         ram: Arc<Ram>,
         irq_cb: InterruptSink,
-    ) -> Option<DeviceWorker> {
-        let (backend, read_only, sectors, signal, inflight) = {
-            let mut guard = slot.lock().unwrap();
-            let crate::dev::VirtioDev::Block(blk) = &mut *guard else {
-                return None;
-            };
-            if blk.worker_signal.is_some() {
-                return None;
+        workers: Weak<Mutex<Vec<DeviceWorker>>>,
+    ) {
+        self.async_ctx = Some(AsyncContext {
+            slot,
+            ram,
+            irq_cb,
+            workers,
+        });
+    }
+
+    fn take_worker_backend(&mut self) -> Option<Box<dyn BlockBackend>> {
+        let remaining = self.num_workers - self.spawned_workers;
+        if remaining <= 1 {
+            return self.backend.take();
+        }
+        match self.backend.as_ref()?.clone_worker() {
+            Some(Ok(cloned)) => Some(cloned),
+            Some(Err(_)) => None,
+            // Non-cloneable backend (e.g. unit-test mock): collapse to a single worker.
+            None => {
+                self.num_workers = 1;
+                self.worker_signals.truncate(1);
+                self.backend.take()
             }
-            let backend = blk.backend.take()?;
-            let signal = WorkerSignal::new();
-            let inflight = InflightTracker::new();
-            blk.worker_signal = Some(Arc::clone(&signal));
-            blk.inflight = Some(Arc::clone(&inflight));
-            (backend, blk.read_only, blk.sectors, signal, inflight)
+        }
+    }
+
+    fn spawn_worker_locked(&mut self, worker_id: usize) -> Option<Arc<WorkerSignal>> {
+        let (slot, ram, irq_cb, workers) = {
+            let ctx = self.async_ctx.as_ref()?;
+            (
+                ctx.slot.upgrade()?,
+                Arc::clone(&ctx.ram),
+                Arc::clone(&ctx.irq_cb),
+                ctx.workers.upgrade()?,
+            )
         };
+        let backend = self.take_worker_backend()?;
+        let worker_id = worker_id % self.num_workers;
+        if let Some(existing) = &self.worker_signals[worker_id] {
+            return Some(Arc::clone(existing));
+        }
+        let signal = WorkerSignal::new();
+        self.worker_signals[worker_id] = Some(Arc::clone(&signal));
+        self.spawned_workers += 1;
         let worker = BlockWorker {
             slot,
+            worker_id,
+            num_workers: self.num_workers,
+            num_queues: self.mmio.queue_count(),
             backend,
-            read_only,
-            sectors,
+            read_only: self.read_only,
+            sectors: self.sectors,
             ram,
             signal: Arc::clone(&signal),
-            inflight,
+            inflight: Arc::clone(&self.inflight),
             irq_cb,
         };
         let handle = std::thread::Builder::new()
-            .name("a64box-blk".into())
+            .name(format!("a64box-blk-{worker_id}"))
             .spawn(move || worker.run())
             .expect("failed to spawn virtio-blk worker thread");
-        Some(DeviceWorker::new(signal, handle))
+        workers
+            .lock()
+            .unwrap()
+            .push(DeviceWorker::new(Arc::clone(&signal), handle));
+        Some(signal)
     }
 
-    fn notify(&mut self, ram: &Ram) {
-        if !self.mmio.queues[0].ready || !self.mmio.driver_ok() {
+    fn notify(&mut self, queue: usize, ram: &Ram) {
+        if !self.mmio.queues[queue].ready || !self.mmio.driver_ok() {
             return;
         }
-        if let Some(signal) = &self.worker_signal {
+        let worker_id = queue % self.num_workers;
+        if let Some(signal) = &self.worker_signals[worker_id] {
             signal.notify_work();
+            return;
+        }
+        if self.async_ctx.is_some() {
+            if let Some(signal) = self.spawn_worker_locked(worker_id) {
+                signal.notify_work();
+            } else {
+                self.mmio.fail();
+            }
             return;
         }
         // Synchronous path (used by unit tests without a Board worker).
@@ -310,21 +426,27 @@ impl VirtioBlock {
             .backend
             .take()
             .expect("VirtioBlock missing backend in sync mode");
-        let ok = self.drain_sync(ram, &mut *backend).is_some();
+        let ok = self.drain_sync(queue, ram, &mut *backend).is_some();
         self.backend = Some(backend);
         if !ok {
             self.mmio.fail();
         }
     }
 
-    fn drain_sync(&mut self, ram: &Ram, backend: &mut dyn BlockBackend) -> Option<()> {
+    fn drain_sync(
+        &mut self,
+        queue: usize,
+        ram: &Ram,
+        backend: &mut dyn BlockBackend,
+    ) -> Option<()> {
         let mut req = ParsedRequest {
             data: Vec::with_capacity(16),
             ..Default::default()
         };
+        let mut segments = Vec::with_capacity(16);
         let mut io_reqs = Vec::with_capacity(16);
-        let old_used = self.mmio.queues[0].used_index;
-        while self.pop_request_into(ram, &mut req)? {
+        let old_used = self.mmio.queues[queue].used_index;
+        while self.pop_request_into(queue, ram, &mut segments, &mut req)? {
             let written = execute_request(
                 &req,
                 ram,
@@ -333,32 +455,38 @@ impl VirtioBlock {
                 self.sectors,
                 &mut io_reqs,
             )?;
-            self.mmio.queues[0].push_used(ram, req.head, written)?;
+            self.mmio.queues[queue].push_used(ram, req.head, written)?;
         }
-        if self.mmio.queues[0].should_notify_guest(ram, old_used)? {
-            self.mmio.interrupts.raise_queue(0);
+        if self.mmio.queues[queue].should_notify_guest(ram, old_used)? {
+            self.mmio.interrupts.raise_queue(queue);
         }
         Some(())
     }
 
-    /// Pops and parses one available request into `out` under the device lock.
-    /// Returns `None` on malformed ring/descriptors, `Some(false)` when caught up,
-    /// or `Some(true)` when `out` holds a parsed request.
-    fn pop_request_into(&mut self, ram: &Ram, out: &mut ParsedRequest) -> Option<bool> {
-        if !self.mmio.queues[0].ready || !self.mmio.driver_ok() {
+    /// Pops and parses one available request from `queue` into `out` under the
+    /// device lock. Returns `None` on malformed ring/descriptors, `Some(false)`
+    /// when caught up, or `Some(true)` when `out` holds a parsed request.
+    fn pop_request_into(
+        &mut self,
+        queue: usize,
+        ram: &Ram,
+        segments: &mut Vec<(u64, usize, bool)>,
+        out: &mut ParsedRequest,
+    ) -> Option<bool> {
+        if !self.mmio.queues[queue].ready || !self.mmio.driver_ok() {
             return Some(false);
         }
-        let head = match self.mmio.queues[0].pop_avail(ram) {
+        let head = match self.mmio.queues[queue].pop_avail(ram) {
             Ok(Some(head)) => head,
             Ok(None) => return Some(false),
             Err(()) => return None,
         };
-        self.mmio.queues[0].collect_chain(ram, head, &mut self.segments)?;
-        if self.segments.len() < 2 {
+        self.mmio.queues[queue].collect_chain(ram, head, segments)?;
+        if segments.len() < 2 {
             return None;
         }
-        let (header_pa, header_len, header_writable) = self.segments[0];
-        let (status_pa, status_len, status_writable) = *self.segments.last().unwrap();
+        let (header_pa, header_len, header_writable) = segments[0];
+        let (status_pa, status_len, status_writable) = *segments.last().unwrap();
         if header_len < 16 || header_writable || status_len < 1 || !status_writable {
             return None;
         }
@@ -370,8 +498,7 @@ impl VirtioBlock {
         out.sector = u64::from_le_bytes(header[8..].try_into().unwrap());
         out.status_pa = status_pa;
         out.data.clear();
-        out.data
-            .extend_from_slice(&self.segments[1..self.segments.len() - 1]);
+        out.data.extend_from_slice(&segments[1..segments.len() - 1]);
         Some(true)
     }
 }
@@ -479,6 +606,9 @@ fn execute_request(
 
 struct BlockWorker {
     slot: Arc<Mutex<crate::dev::VirtioDev>>,
+    worker_id: usize,
+    num_workers: usize,
+    num_queues: usize,
     backend: Box<dyn BlockBackend>,
     read_only: bool,
     sectors: u64,
@@ -489,17 +619,41 @@ struct BlockWorker {
 }
 
 impl BlockWorker {
-    fn pop_locked(&self, blk: &mut VirtioBlock, req: &mut ParsedRequest) -> Result<bool, ()> {
-        match blk.pop_request_into(&self.ram, req) {
-            Some(true) => {
-                self.inflight.mark_active();
-                Ok(true)
-            }
-            Some(false) => Ok(false),
-            None => {
-                blk.mmio.fail();
-                (self.irq_cb)(&mut blk.mmio.interrupts);
-                Err(())
+    fn advance_queue(&self, queue: usize) -> usize {
+        let next = queue + self.num_workers;
+        if next < self.num_queues {
+            next
+        } else {
+            self.worker_id
+        }
+    }
+
+    fn pop_next_locked(
+        &self,
+        blk: &mut VirtioBlock,
+        next_queue: &mut usize,
+        segments: &mut Vec<(u64, usize, bool)>,
+        req: &mut ParsedRequest,
+    ) -> Result<Option<usize>, ()> {
+        let mut queue = *next_queue;
+        loop {
+            match blk.pop_request_into(queue, &self.ram, segments, req) {
+                Some(true) => {
+                    self.inflight.mark_active();
+                    *next_queue = self.advance_queue(queue);
+                    return Ok(Some(queue));
+                }
+                Some(false) => {
+                    queue = self.advance_queue(queue);
+                    if queue == *next_queue {
+                        return Ok(None);
+                    }
+                }
+                None => {
+                    blk.mmio.fail();
+                    (self.irq_cb)(&mut blk.mmio.interrupts);
+                    return Err(());
+                }
             }
         }
     }
@@ -507,25 +661,25 @@ impl BlockWorker {
     fn complete_locked(
         &self,
         blk: &mut VirtioBlock,
+        queue: usize,
         req: &ParsedRequest,
         written: Option<u32>,
     ) -> bool {
         // Discard completion silently if the guest reset/deactivated the device mid-flight.
-        if blk.mmio.generation != req.generation || !blk.mmio.queues[0].ready {
+        let vq = &mut blk.mmio.queues[queue];
+        if blk.mmio.generation != req.generation || !vq.ready {
             return true;
         }
-        let old_used = blk.mmio.queues[0].used_index;
+        let old_used = vq.used_index;
         let failed = match written {
-            Some(n) => blk.mmio.queues[0]
-                .push_used(&self.ram, req.head, n)
-                .is_none(),
+            Some(n) => vq.push_used(&self.ram, req.head, n).is_none(),
             None => true,
         };
         if failed {
             blk.mmio.fail();
         }
         blk.mmio
-            .complete_queue_batch(0, &self.ram, old_used, failed, &self.irq_cb)
+            .complete_queue_batch(queue, &self.ram, old_used, failed, &self.irq_cb)
     }
 
     fn run(mut self) {
@@ -533,21 +687,27 @@ impl BlockWorker {
             data: Vec::with_capacity(16),
             ..Default::default()
         };
+        let mut segments = Vec::with_capacity(16);
         let mut io_reqs = Vec::with_capacity(16);
+        // Round-robin cursor across queues `{ q | q % num_workers == worker_id }`.
+        let mut next_queue = self.worker_id;
         loop {
             if self.signal.wait_work() {
                 return;
             }
-            let mut has_req = {
+            let mut active_queue = {
                 let mut guard = self.slot.lock().unwrap();
                 let crate::dev::VirtioDev::Block(blk) = &mut *guard else {
                     return;
                 };
-                matches!(self.pop_locked(blk, &mut req), Ok(true))
+                self.pop_next_locked(blk, &mut next_queue, &mut segments, &mut req)
+                    .ok()
+                    .flatten()
             };
-            // Drain available requests, merging each completion with the next pop
-            // under a single `slot.lock()` acquisition while executing DMA unlocked.
-            while has_req {
+            // Drain available requests across assigned queues, merging each
+            // completion with the next pop under one `slot.lock()` acquisition
+            // while executing DMA unlocked.
+            while let Some(queue) = active_queue {
                 let written = execute_request(
                     &req,
                     &self.ram,
@@ -564,11 +724,17 @@ impl BlockWorker {
                 let crate::dev::VirtioDev::Block(blk) = &mut *guard else {
                     return;
                 };
-                let ok = self.complete_locked(blk, &req, written);
+                let ok = self.complete_locked(blk, queue, &req, written);
                 if self.signal.is_shutdown() {
                     return;
                 }
-                has_req = ok && matches!(self.pop_locked(blk, &mut req), Ok(true));
+                active_queue = if ok {
+                    self.pop_next_locked(blk, &mut next_queue, &mut segments, &mut req)
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
             }
         }
     }
@@ -703,18 +869,28 @@ mod tests {
         let mut device = VirtioBlock::new(disk("async", 8), false).unwrap();
         start(&mut device, &ram);
         let slot = Arc::new(Mutex::new(crate::dev::VirtioDev::Block(device)));
+        let workers = Arc::new(Mutex::new(Vec::new()));
         let irq_seen = Arc::new(AtomicBool::new(false));
         let irq_flag = Arc::clone(&irq_seen);
-        let _worker = VirtioBlock::start_worker(
-            Arc::clone(&slot),
-            Arc::clone(&ram),
-            Arc::new(move |interrupts: &mut Interrupts| {
-                if interrupts.line() {
-                    irq_flag.store(true, Ordering::Release);
-                }
-            }),
-        )
-        .unwrap();
+        {
+            let mut guard = slot.lock().unwrap();
+            let crate::dev::VirtioDev::Block(blk) = &mut *guard else {
+                unreachable!()
+            };
+            blk.attach_async(
+                Arc::downgrade(&slot),
+                Arc::clone(&ram),
+                Arc::new(move |interrupts: &mut Interrupts| {
+                    if interrupts.line() {
+                        irq_flag.store(true, Ordering::Release);
+                    }
+                }),
+                Arc::downgrade(&workers),
+            );
+        }
+        // Lazy: no worker thread exists before the first notify.
+        assert_eq!(workers.lock().unwrap().len(), 0);
+
         // Submit a read request asynchronously.
         let mut header = [0u8; 16];
         header[..4].copy_from_slice(&REQUEST_IN.to_le_bytes());
@@ -727,6 +903,7 @@ mod tests {
         ram.write_bytes(AVAIL + 4, &[0, 0]).unwrap();
         ram.write_bytes(AVAIL + 2, &1u16.to_le_bytes()).unwrap();
         slot.lock().unwrap().write(0x50, 0, &ram);
+        assert_eq!(workers.lock().unwrap().len(), 1);
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !irq_seen.load(Ordering::Acquire) {
@@ -743,6 +920,9 @@ mod tests {
         ram.read_bytes(DATA, &mut data).unwrap();
         assert!(data.iter().all(|&b| b == 2));
         assert_eq!(u16_at(&ram, USED + 2), Some(1));
+
+        let joined = std::mem::take(&mut *workers.lock().unwrap());
+        drop(joined);
     }
 
     #[test]
@@ -876,9 +1056,19 @@ mod tests {
         let mut dev = VirtioBlock::from_backend(Box::new(backend), false);
         start(&mut dev, &ram);
         let slot = Arc::new(Mutex::new(crate::dev::VirtioDev::Block(dev)));
-        let _worker =
-            VirtioBlock::start_worker(Arc::clone(&slot), Arc::clone(&ram), Arc::new(|_| {}))
-                .unwrap();
+        let workers = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut guard = slot.lock().unwrap();
+            let crate::dev::VirtioDev::Block(blk) = &mut *guard else {
+                unreachable!()
+            };
+            blk.attach_async(
+                Arc::downgrade(&slot),
+                Arc::clone(&ram),
+                Arc::new(|_| {}),
+                Arc::downgrade(&workers),
+            );
+        }
 
         // Submit one read request; wait until the worker is inside `read_segments`.
         let mut header = [0u8; 16];
@@ -902,6 +1092,9 @@ mod tests {
         // Device reset must quiesce any in-flight work and leave mutex unpoisoned.
         slot.lock().unwrap().write(0x70, 0, &ram);
         assert_eq!(slot.lock().unwrap().read(0x70, 4), 0);
+
+        let joined = std::mem::take(&mut *workers.lock().unwrap());
+        drop(joined);
     }
 
     #[test]
@@ -949,5 +1142,391 @@ mod tests {
         device.write(0x50, 0, &ram);
         assert_eq!(u16_at(&ram, USED + 2), Some(2));
         assert!(device.interrupt());
+    }
+
+    /// Layout of one virtqueue's rings and buffers in RAM at `q_base`.
+    fn queue_base(q: usize) -> u64 {
+        BASE + 0x1_0000 * (q as u64 + 1)
+    }
+
+    fn start_queues(device: &mut VirtioBlock, ram: &Ram, queues: usize) {
+        device.write(0x70, 1 | 2, ram);
+        device.write(0x14, 0, ram);
+        let f0 = device.read(0x10, 4);
+        device.write(0x14, 1, ram);
+        let f1 = device.read(0x10, 4);
+        assert_eq!(f1, 1);
+        let want_mq = if queues > 1 { FEATURE_MQ } else { 0 };
+        assert_eq!(f0 & FEATURE_MQ, want_mq);
+        assert_eq!(device.read(0x100 + 0x22, 2), queues as u64);
+
+        device.write(0x24, 0, ram);
+        device.write(0x20, want_mq, ram);
+        device.write(0x24, 1, ram);
+        device.write(0x20, 1, ram);
+        device.write(0x70, 1 | 2 | 8, ram);
+        assert_eq!(device.read(0x70, 4), 11);
+
+        for q in 0..queues {
+            let qb = queue_base(q);
+            device.write(0x30, q as u64, ram);
+            assert_eq!(device.read(0x34, 4), QUEUE_MAX as u64);
+            device.write(0x38, 8, ram);
+            for (offset, address) in [(0x80, qb), (0x90, qb + 0x1000), (0xa0, qb + 0x2000)] {
+                device.write(offset, address, ram);
+                device.write(offset + 4, 0, ram);
+            }
+            device.write(0x44, 1, ram);
+        }
+        device.write(0x70, 15, ram);
+    }
+
+    fn enqueue_on_queue(ram: &Ram, q: usize, kind: u32, sector: u64, data: &[u8]) {
+        let qb = queue_base(q);
+        let desc = qb;
+        let avail = qb + 0x1000;
+        let hdr_pa = qb + 0x3000;
+        let data_pa = qb + 0x4000;
+        let status_pa = qb + 0x6000;
+
+        let mut header = [0u8; 16];
+        header[..4].copy_from_slice(&kind.to_le_bytes());
+        header[8..].copy_from_slice(&sector.to_le_bytes());
+        ram.write_bytes(hdr_pa, &header).unwrap();
+        if kind == REQUEST_OUT {
+            ram.write_bytes(data_pa, data).unwrap();
+        }
+        ram.write_bytes(status_pa, &[0xff]).unwrap();
+
+        let write_desc = |idx: u64, addr: u64, len: u32, flags: u16, next: u16| {
+            let mut entry = [0u8; 16];
+            entry[..8].copy_from_slice(&addr.to_le_bytes());
+            entry[8..12].copy_from_slice(&len.to_le_bytes());
+            entry[12..14].copy_from_slice(&flags.to_le_bytes());
+            entry[14..].copy_from_slice(&next.to_le_bytes());
+            ram.write_bytes(desc + 16 * idx, &entry).unwrap();
+        };
+
+        if kind == REQUEST_FLUSH {
+            write_desc(0, hdr_pa, 16, DESC_NEXT, 1);
+            write_desc(1, status_pa, 1, DESC_WRITE, 0);
+        } else {
+            let data_flags = if kind == REQUEST_OUT {
+                DESC_NEXT
+            } else {
+                DESC_NEXT | DESC_WRITE
+            };
+            write_desc(0, hdr_pa, 16, DESC_NEXT, 1);
+            write_desc(1, data_pa, data.len() as u32, data_flags, 2);
+            write_desc(2, status_pa, 1, DESC_WRITE, 0);
+        }
+
+        let idx = u16_at(ram, avail + 2).unwrap();
+        ram.write_bytes(avail + 4 + 2 * (idx as u64 % 8), &0u16.to_le_bytes())
+            .unwrap();
+        ram.write_bytes(avail + 2, &(idx.wrapping_add(1)).to_le_bytes())
+            .unwrap();
+    }
+
+    fn wait_used(ram: &Ram, q: usize, want: u16) {
+        let used = queue_base(q) + 0x2000;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while u16_at(ram, used + 2) != Some(want) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "queue {q} timed out waiting for used_idx={want}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn lazy_workers_spawn_only_for_used_queues() {
+        let ram = Arc::new(Ram::new(BASE, 1 << 20).unwrap());
+        let mut device = VirtioBlock::with_queues(disk("lazy-mq", 16), false, 4, 4).unwrap();
+        start_queues(&mut device, &ram, 4);
+        let slot = Arc::new(Mutex::new(crate::dev::VirtioDev::Block(device)));
+        let workers = Arc::new(Mutex::new(Vec::new()));
+        let causes_seen = Arc::new(Mutex::new(0u128));
+        let causes_cb = Arc::clone(&causes_seen);
+        {
+            let mut guard = slot.lock().unwrap();
+            let crate::dev::VirtioDev::Block(blk) = &mut *guard else {
+                unreachable!()
+            };
+            blk.attach_async(
+                Arc::downgrade(&slot),
+                Arc::clone(&ram),
+                Arc::new(move |interrupts: &mut Interrupts| {
+                    *causes_cb.lock().unwrap() |= interrupts.take_causes();
+                }),
+                Arc::downgrade(&workers),
+            );
+        }
+        assert_eq!(workers.lock().unwrap().len(), 0);
+
+        // Touch only queue 2: exactly 1 worker spawns.
+        enqueue_on_queue(&ram, 2, REQUEST_IN, 2, &[0u8; 512]);
+        slot.lock().unwrap().write(0x50, 2, &ram);
+        assert_eq!(workers.lock().unwrap().len(), 1);
+        wait_used(&ram, 2, 1);
+
+        // Touch queue 0: second worker spawns; queues 1 and 3 remain unspawned.
+        enqueue_on_queue(&ram, 0, REQUEST_IN, 0, &[0u8; 512]);
+        slot.lock().unwrap().write(0x50, 0, &ram);
+        assert_eq!(workers.lock().unwrap().len(), 2);
+        wait_used(&ram, 0, 1);
+
+        // Repeat on queue 2: reuses existing worker, count stays 2.
+        enqueue_on_queue(&ram, 2, REQUEST_IN, 3, &[0u8; 512]);
+        slot.lock().unwrap().write(0x50, 2, &ram);
+        assert_eq!(workers.lock().unwrap().len(), 2);
+        wait_used(&ram, 2, 2);
+
+        let seen = *causes_seen.lock().unwrap();
+        assert_eq!(seen, (1u128 << 0) | (1u128 << 2));
+
+        let joined = std::mem::take(&mut *workers.lock().unwrap());
+        drop(joined);
+    }
+
+    #[test]
+    fn multiqueue_raw_and_qcow2_cross_queue_flush_and_fan_in() {
+        // 1. Raw disk: 4 queues -> 4 workers, parallel writes, cross-queue flush, cross-queue reads.
+        {
+            let ram = Arc::new(Ram::new(BASE, 1 << 20).unwrap());
+            let mut device = VirtioBlock::with_queues(disk("mq-raw", 32), false, 4, 4).unwrap();
+            start_queues(&mut device, &ram, 4);
+            let slot = Arc::new(Mutex::new(crate::dev::VirtioDev::Block(device)));
+            let workers = Arc::new(Mutex::new(Vec::new()));
+            let causes_seen = Arc::new(Mutex::new(0u128));
+            let causes_cb = Arc::clone(&causes_seen);
+            {
+                let mut guard = slot.lock().unwrap();
+                let crate::dev::VirtioDev::Block(blk) = &mut *guard else {
+                    unreachable!()
+                };
+                blk.attach_async(
+                    Arc::downgrade(&slot),
+                    Arc::clone(&ram),
+                    Arc::new(move |interrupts: &mut Interrupts| {
+                        *causes_cb.lock().unwrap() |= interrupts.take_causes();
+                    }),
+                    Arc::downgrade(&workers),
+                );
+            }
+
+            // Enqueue writes across all 4 queues concurrently.
+            for q in 0..4usize {
+                let pat = vec![0x30 + q as u8; 1024];
+                enqueue_on_queue(&ram, q, REQUEST_OUT, (q * 4) as u64, &pat);
+            }
+            for q in 0..4usize {
+                slot.lock().unwrap().write(0x50, q as u64, &ram);
+            }
+            assert_eq!(workers.lock().unwrap().len(), 4);
+            for q in 0..4usize {
+                wait_used(&ram, q, 1);
+                let mut st = [0u8; 1];
+                ram.read_bytes(queue_base(q) + 0x6000, &mut st).unwrap();
+                assert_eq!(st[0], OK);
+            }
+
+            // Issue FLUSH on queue 0 after all 4 queues' writes completed.
+            enqueue_on_queue(&ram, 0, REQUEST_FLUSH, 0, &[]);
+            slot.lock().unwrap().write(0x50, 0, &ram);
+            wait_used(&ram, 0, 2);
+            let mut st = [0u8; 1];
+            ram.read_bytes(queue_base(0) + 0x6000, &mut st).unwrap();
+            assert_eq!(st[0], OK);
+
+            // Read each queue's sectors back from a *different* queue `(q + 1) % 4`.
+            for q in 0..4usize {
+                let reader_q = (q + 1) % 4;
+                let expect_used = if reader_q == 0 { 3 } else { 2 };
+                enqueue_on_queue(&ram, reader_q, REQUEST_IN, (q * 4) as u64, &[0u8; 1024]);
+                slot.lock().unwrap().write(0x50, reader_q as u64, &ram);
+                wait_used(&ram, reader_q, expect_used);
+                let mut back = vec![0u8; 1024];
+                ram.read_bytes(queue_base(reader_q) + 0x4000, &mut back)
+                    .unwrap();
+                assert!(back.iter().all(|&b| b == 0x30 + q as u8));
+            }
+            assert_eq!(*causes_seen.lock().unwrap(), 0b1111u128);
+
+            let joined = std::mem::take(&mut *workers.lock().unwrap());
+            drop(joined);
+        }
+
+        // 2. QCOW2 disk: 4 queues fanned into 2 workers (q % 2), cross-queue flush, qemu-img check.
+        {
+            let dir =
+                std::env::temp_dir().join(format!("a64box-blk-mq-qcow2-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let img = dir.join("disk.qcow2");
+            assert!(
+                std::process::Command::new("qemu-img")
+                    .args(["create", "-f", "qcow2", img.to_str().unwrap(), "2M"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+
+            let ram = Arc::new(Ram::new(BASE, 1 << 20).unwrap());
+            let qcow = crate::dev::qcow2::Qcow2Disk::open(&img, false).unwrap();
+            let mut device = VirtioBlock::from_backend_with_queues(Box::new(qcow), false, 4, 2);
+            start_queues(&mut device, &ram, 4);
+            let slot = Arc::new(Mutex::new(crate::dev::VirtioDev::Block(device)));
+            let workers = Arc::new(Mutex::new(Vec::new()));
+            {
+                let mut guard = slot.lock().unwrap();
+                let crate::dev::VirtioDev::Block(blk) = &mut *guard else {
+                    unreachable!()
+                };
+                blk.attach_async(
+                    Arc::downgrade(&slot),
+                    Arc::clone(&ram),
+                    Arc::new(|_| {}),
+                    Arc::downgrade(&workers),
+                );
+            }
+
+            // Write 4 KiB per queue across 4 distinct clusters (queues 0..3 -> workers 0, 1).
+            for q in 0..4usize {
+                let pat = vec![0x70 + q as u8; 4096];
+                enqueue_on_queue(&ram, q, REQUEST_OUT, (q as u64) * 128, &pat);
+                slot.lock().unwrap().write(0x50, q as u64, &ram);
+            }
+            assert_eq!(workers.lock().unwrap().len(), 2);
+            for q in 0..4usize {
+                wait_used(&ram, q, 1);
+            }
+            enqueue_on_queue(&ram, 3, REQUEST_FLUSH, 0, &[]);
+            slot.lock().unwrap().write(0x50, 3, &ram);
+            wait_used(&ram, 3, 2);
+
+            // Cross-queue read verification.
+            for q in 0..4usize {
+                let reader_q = (q + 2) % 4;
+                let expect_used = if reader_q == 3 { 3 } else { 2 };
+                enqueue_on_queue(&ram, reader_q, REQUEST_IN, (q as u64) * 128, &[0u8; 4096]);
+                slot.lock().unwrap().write(0x50, reader_q as u64, &ram);
+                wait_used(&ram, reader_q, expect_used);
+                let mut back = vec![0u8; 4096];
+                ram.read_bytes(queue_base(reader_q) + 0x4000, &mut back)
+                    .unwrap();
+                assert!(back.iter().all(|&b| b == 0x70 + q as u8));
+            }
+
+            let joined = std::mem::take(&mut *workers.lock().unwrap());
+            drop(joined);
+            drop(slot);
+
+            let chk = std::process::Command::new("qemu-img")
+                .args(["check", img.to_str().unwrap()])
+                .output()
+                .unwrap();
+            assert!(
+                chk.status.success(),
+                "qemu-img check failed: {}",
+                String::from_utf8_lossy(&chk.stdout)
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn multiqueue_reset_quiesces_multiple_active_workers() {
+        use std::sync::Barrier;
+
+        struct MultiBlockingBackend {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+        }
+        impl BlockBackend for MultiBlockingBackend {
+            fn sectors(&self) -> u64 {
+                32
+            }
+            fn read_segments(&mut self, ram: &Ram, segs: &[(u64, usize, u64)]) -> Option<bool> {
+                self.entered.wait();
+                self.release.wait();
+                for &(pa, len, _) in segs {
+                    ram.fill_bytes(pa, len, 0xaa)?;
+                }
+                Some(true)
+            }
+            fn write_segments(&mut self, _ram: &Ram, _segs: &[(u64, usize, u64)]) -> Option<bool> {
+                Some(true)
+            }
+            fn flush(&mut self) -> bool {
+                true
+            }
+            fn clone_worker(&self) -> Option<std::io::Result<Box<dyn BlockBackend>>> {
+                Some(Ok(Box::new(Self {
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                })))
+            }
+        }
+
+        let ram = Arc::new(Ram::new(BASE, 1 << 20).unwrap());
+        // 2 workers + main test thread = 3 participants per barrier.
+        let entered = Arc::new(Barrier::new(3));
+        let release = Arc::new(Barrier::new(3));
+        let backend = MultiBlockingBackend {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        };
+        let mut dev = VirtioBlock::from_backend_with_queues(Box::new(backend), false, 2, 2);
+        start_queues(&mut dev, &ram, 2);
+        let slot = Arc::new(Mutex::new(crate::dev::VirtioDev::Block(dev)));
+        let workers = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut guard = slot.lock().unwrap();
+            let crate::dev::VirtioDev::Block(blk) = &mut *guard else {
+                unreachable!()
+            };
+            blk.attach_async(
+                Arc::downgrade(&slot),
+                Arc::clone(&ram),
+                Arc::new(|_| {}),
+                Arc::downgrade(&workers),
+            );
+        }
+
+        for q in 0..2usize {
+            enqueue_on_queue(&ram, q, REQUEST_IN, q as u64, &[0u8; 512]);
+            slot.lock().unwrap().write(0x50, q as u64, &ram);
+        }
+        assert_eq!(workers.lock().unwrap().len(), 2);
+        // Both workers are now concurrently inside `read_segments`.
+        entered.wait();
+
+        // Spawn a thread to issue STATUS=0 reset; it must block until BOTH workers finish.
+        let reset_done = Arc::new(AtomicBool::new(false));
+        let reset_slot = Arc::clone(&slot);
+        let reset_ram = Arc::clone(&ram);
+        let reset_flag = Arc::clone(&reset_done);
+        let reset_thread = std::thread::spawn(move || {
+            reset_slot.lock().unwrap().write(0x70, 0, &reset_ram);
+            reset_flag.store(true, Ordering::Release);
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            !reset_done.load(Ordering::Acquire),
+            "reset returned while workers were still in flight"
+        );
+        release.wait();
+        reset_thread.join().unwrap();
+        assert!(reset_done.load(Ordering::Acquire));
+        assert_eq!(slot.lock().unwrap().read(0x70, 4), 0);
+        // Neither queue's used ring may be clobbered after reset.
+        assert_eq!(u16_at(&ram, queue_base(0) + 0x2002), Some(0));
+        assert_eq!(u16_at(&ram, queue_base(1) + 0x2002), Some(0));
+
+        let joined = std::mem::take(&mut *workers.lock().unwrap());
+        drop(joined);
     }
 }

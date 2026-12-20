@@ -12,6 +12,8 @@
 use crate::cpu::Stop;
 use crate::cpu::jit::JitCache;
 use crate::debug::Debugger;
+#[cfg(test)]
+use crate::dev::virtio::VirtioBlock;
 use crate::dev::{
     VirtioDev,
     gic::{self, CpuMask, Gic, v2m},
@@ -19,7 +21,7 @@ use crate::dev::{
     pflash::{self, Pflash},
     pl011::Pl011,
     pl031::Pl031,
-    virtio::{DeviceWorker, InterruptSink, VirtioBlock},
+    virtio::{DeviceWorker, InterruptSink},
     virtio_net::VirtioNet,
 };
 use crate::ram::Ram;
@@ -308,7 +310,7 @@ pub struct Board {
     /// Whether [`ROM_BASE`] and [`FLASH_BASE`] decode.
     has_flash: bool,
     flash: Mutex<Option<Pflash>>,
-    device_workers: Mutex<Vec<DeviceWorker>>,
+    device_workers: Arc<Mutex<Vec<DeviceWorker>>>,
     /// Lock-free hints avoiding device mutexes on every `poll()` tick.
     uart_dirty: AtomicBool,
     console_rx_pending: AtomicBool,
@@ -370,7 +372,7 @@ impl Board {
             pci: PciBus::new(devices.pci),
             has_flash: devices.flash.is_some(),
             flash: Mutex::new(devices.flash),
-            device_workers: Mutex::new(Vec::new()),
+            device_workers: Arc::new(Mutex::new(Vec::new())),
             uart_dirty: AtomicBool::new(false),
             console_rx_pending: AtomicBool::new(false),
             rtc_armed: AtomicBool::new(false),
@@ -412,14 +414,24 @@ impl Board {
     }
 
     fn start_worker(&self, device: &Arc<Mutex<VirtioDev>>, sink: InterruptSink) {
-        let (ram, shared) = (Arc::clone(&self.ram), Arc::clone(device));
-        let start = match &*device.lock().unwrap() {
-            VirtioDev::Block(_) => VirtioBlock::start_worker,
-            VirtioDev::Net(_) => VirtioNet::start_worker,
-            VirtioDev::Rng(_) => return,
-        };
-        let worker = start(shared, ram, sink);
-        self.device_workers.lock().unwrap().extend(worker);
+        let mut guard = device.lock().unwrap();
+        match &mut *guard {
+            VirtioDev::Block(blk) => {
+                blk.attach_async(
+                    Arc::downgrade(device),
+                    Arc::clone(&self.ram),
+                    sink,
+                    Arc::downgrade(&self.device_workers),
+                );
+            }
+            VirtioDev::Net(_) => {
+                drop(guard);
+                let worker =
+                    VirtioNet::start_worker(Arc::clone(device), Arc::clone(&self.ram), sink);
+                self.device_workers.lock().unwrap().extend(worker);
+            }
+            VirtioDev::Rng(_) => (),
+        }
     }
 
     /// Attaches an optional host console input channel (e.g. `None` if piped stdin
@@ -1084,6 +1096,15 @@ impl Board {
         // unparks this thread.
         let limit = Duration::from_millis(100);
         std::thread::park_timeout(timeout.map_or(limit, |t| t.min(limit)));
+    }
+}
+
+impl Drop for Board {
+    fn drop(&mut self) {
+        // Drain worker handles under the lock and drop them outside it so
+        // joining workers can never deadlock against `device_workers`.
+        let workers = std::mem::take(&mut *self.device_workers.lock().unwrap());
+        drop(workers);
     }
 }
 

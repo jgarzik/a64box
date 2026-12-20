@@ -178,17 +178,6 @@ impl Qcow2Disk {
     pub(crate) fn read_exact_bytes(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         self.core.lock().unwrap().read_exact_bytes(offset, buf)
     }
-
-    #[cfg(test)]
-    fn clone_worker_handle(&self) -> io::Result<Self> {
-        Ok(Self {
-            core: Arc::clone(&self.core),
-            file: self.file.try_clone()?,
-            ring: IoRing::new(64),
-            virtual_size: self.virtual_size,
-            read_only: self.read_only,
-        })
-    }
 }
 
 #[inline]
@@ -1305,6 +1294,18 @@ impl BlockBackend for Qcow2Disk {
         let meta_ok = self.core.lock().unwrap().flush_metadata().is_ok();
         meta_ok && self.ring.fdatasync(self.file.as_raw_fd()).is_ok()
     }
+
+    fn clone_worker(&self) -> Option<io::Result<Box<dyn BlockBackend>>> {
+        Some(self.file.try_clone().map(|file| {
+            Box::new(Self {
+                core: Arc::clone(&self.core),
+                file,
+                ring: IoRing::new(64),
+                virtual_size: self.virtual_size,
+                read_only: self.read_only,
+            }) as Box<dyn BlockBackend>
+        }))
+    }
 }
 
 fn set_refcount_in_buf(buf: &mut [u8], idx: u64, refcount_bits: u32, val: u8) {
@@ -1972,7 +1973,7 @@ mod tests {
         let ram = Arc::new(Ram::new(0x4000_0000, 4 << 20).unwrap());
         let primary = Qcow2Disk::open(&overlay, false).unwrap();
         let workers: Vec<Box<dyn BlockBackend>> = (0..4)
-            .map(|_| Box::new(primary.clone_worker_handle().unwrap()) as Box<dyn BlockBackend>)
+            .map(|_| primary.clone_worker().unwrap().unwrap())
             .collect();
 
         // Phase 1: 4 threads concurrently allocate distinct clusters AND race
