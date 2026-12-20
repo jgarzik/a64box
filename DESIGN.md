@@ -590,13 +590,14 @@ serialize cleanly). Boot image loading (`src/loader.rs`), host console stdin
 networking (`RECV`/`SEND`/`RECVMSG`/`SENDMSG`/`ACCEPT`/`POLL_ADD` + `eventfd`
 wakeup, RFC-7323 TCP Window Scale, and `CSUM`/`TSO4` offloads on `user`) all
 run through `io_uring`. VirtIO split rings support `VIRTIO_F_RING_INDIRECT_DESC`
-(bounded by negotiated queue size per VirtIO 1.2 §2.7.5.3) and
-`VIRTIO_F_RING_EVENT_IDX` (both `avail.used_event` interrupt suppression and
-race-free `used.avail_event` arming with `SeqCst` barriers per VirtIO 1.2
-§2.7.7.2 / §2.7.13.1), alongside `VRING_AVAIL_F_NO_INTERRUPT` fallback, and
-batch used-ring notifications per drain pass. Every address the guest puts in a
-virtqueue ring is bounds-checked against RAM before use; a ring the device
-cannot follow marks the device as needing reset and touches nothing else.
+(including direct-then-indirect chains per VirtIO 1.2 §2.7.5.3.2, capped at
+1024 total descriptors per chain) and `VIRTIO_F_RING_EVENT_IDX` (both
+`avail.used_event` interrupt suppression and race-free `used.avail_event`
+arming with `SeqCst` barriers per VirtIO 1.2 §2.7.7.2 / §2.7.13.1), alongside
+`VRING_AVAIL_F_NO_INTERRUPT` fallback, and batch used-ring notifications per
+drain pass. Every address the guest puts in a virtqueue ring is bounds-checked
+against RAM before use; a ring the device cannot follow marks the device as
+needing reset and touches nothing else.
 
 Timers derive from the host monotonic clock rather than an instruction
 count, so guest time tracks wall time. The CPU loop polls for interrupts at

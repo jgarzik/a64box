@@ -16,6 +16,10 @@ use std::thread::JoinHandle;
 pub const MAGIC: u32 = 0x7472_6976;
 pub const VENDOR: u32 = 0x554d_4551;
 pub const QUEUE_MAX: u32 = 256;
+/// Maximum total descriptors walked for a single chain (direct + indirect),
+/// matching QEMU's `VIRTQUEUE_MAX_SIZE`. Bounds cyclic or oversized indirect
+/// tables while allowing tables larger than a smaller negotiated ring.
+const MAX_INDIRECT_CHAIN: usize = 1024;
 pub const FEATURE_RING_INDIRECT_DESC: u64 = 1 << 28;
 pub const FEATURE_RING_EVENT_IDX: u64 = 1 << 29;
 pub const FEATURE_VERSION_1: u64 = 1 << 32;
@@ -167,9 +171,10 @@ impl Virtqueue {
             return None;
         }
         let mut index = head;
+        let mut direct_walked = 0u32;
         let mut entry = [0u8; 16];
         loop {
-            if index as u32 >= self.size || out.len() as u32 >= self.size {
+            if index as u32 >= self.size || direct_walked >= self.size {
                 return None;
             }
             ram.read_bytes(self.descriptors.checked_add(16 * index as u64)?, &mut entry)?;
@@ -177,15 +182,19 @@ impl Virtqueue {
             let length = u32::from_le_bytes(entry[8..12].try_into().unwrap());
             let flags = u16::from_le_bytes(entry[12..14].try_into().unwrap());
             if flags & DESC_INDIRECT != 0 {
-                // VirtIO 1.2 §2.7.5.3.1: indirect descriptors require negotiation,
-                // must not be chained (`DESC_NEXT`), and must not follow another
-                // descriptor in the main table. `DESC_WRITE` is ignored per §2.7.5.3.2.
-                if !indirect_allowed || !out.is_empty() || flags & DESC_NEXT != 0 {
+                // VirtIO 1.2 §2.7.5.3.1 / §2.7.5.3.2: indirect descriptors require
+                // negotiation and must not set `DESC_NEXT`, but may follow zero or
+                // more normal chained descriptors. `DESC_WRITE` is ignored.
+                if !indirect_allowed || flags & DESC_NEXT != 0 {
                     return None;
                 }
                 return self.collect_indirect(ram, address, length, out);
             }
+            if out.len() >= MAX_INDIRECT_CHAIN {
+                return None;
+            }
             out.push((address, length as usize, flags & DESC_WRITE != 0));
+            direct_walked += 1;
             if flags & DESC_NEXT == 0 {
                 break;
             }
@@ -204,15 +213,13 @@ impl Virtqueue {
         if byte_len == 0 || !byte_len.is_multiple_of(16) {
             return None;
         }
+        ram.host_range(table_pa, byte_len as usize)?;
         let count = byte_len / 16;
-        // VirtIO 1.2 §2.7.5.3.1: indirect descriptor chains may not exceed queue size.
-        if count > self.size {
-            return None;
-        }
         let mut index = 0u16;
+        let mut walked = 0u32;
         let mut entry = [0u8; 16];
         loop {
-            if index as u32 >= count || out.len() as u32 >= count {
+            if index as u32 >= count || walked >= count || out.len() >= MAX_INDIRECT_CHAIN {
                 return None;
             }
             ram.read_bytes(table_pa.checked_add(16 * index as u64)?, &mut entry)?;
@@ -224,6 +231,7 @@ impl Virtqueue {
                 return None;
             }
             out.push((address, length as usize, flags & DESC_WRITE != 0));
+            walked += 1;
             if flags & DESC_NEXT == 0 {
                 break;
             }
@@ -900,13 +908,63 @@ mod tests {
         write_desc(DESC, 0, INDIR, 3 * 16, DESC_INDIRECT | DESC_NEXT, 1);
         assert!(vq.collect_chain(&ram, 0, true, &mut segs).is_none());
 
-        // Reject indirect descriptor chained after a regular descriptor.
-        write_desc(DESC, 0, BASE + 0x4000, 16, DESC_NEXT, 1);
-        write_desc(DESC, 1, INDIR, 16, DESC_INDIRECT, 0);
+        // Direct descriptor chained to an indirect descriptor succeeds per VirtIO 1.2 §2.7.5.3.2.
+        write_desc(DESC, 0, BASE + 0x3000, 16, DESC_NEXT, 1);
+        write_desc(DESC, 1, INDIR, 2 * 16, DESC_INDIRECT, 0);
+        write_desc(INDIR, 0, BASE + 0x4000, 512, DESC_NEXT | DESC_WRITE, 1);
+        write_desc(INDIR, 1, BASE + 0x5000, 1, DESC_WRITE, 0);
+        assert!(vq.collect_chain(&ram, 0, true, &mut segs).is_some());
+        assert_eq!(
+            segs,
+            vec![
+                (BASE + 0x3000, 16, false),
+                (BASE + 0x4000, 512, true),
+                (BASE + 0x5000, 1, true),
+            ]
+        );
+        // Direct -> indirect with DESC_NEXT still set on the indirect descriptor is rejected.
+        write_desc(DESC, 1, INDIR, 2 * 16, DESC_INDIRECT | DESC_NEXT, 2);
         assert!(vq.collect_chain(&ram, 0, true, &mut segs).is_none());
 
-        // Reject zero, unaligned, and oversized (> queue.size) indirect tables.
-        for bad_len in [0u32, 8, 24, 5 * 16] {
+        // Indirect tables larger than queue.size (e.g., 5 entries on a size-4 queue, or a
+        // short chain inside a larger pre-allocated table) are accepted up to 1024 entries.
+        for i in 0..5u64 {
+            let flags = if i < 4 { DESC_NEXT } else { DESC_WRITE };
+            write_desc(INDIR, i, BASE + 0x4000 + i * 16, 16, flags, (i + 1) as u16);
+        }
+        write_desc(DESC, 0, INDIR, 5 * 16, DESC_INDIRECT, 0);
+        assert!(vq.collect_chain(&ram, 0, true, &mut segs).is_some());
+        assert_eq!(segs.len(), 5);
+
+        // Short 2-entry chain inside a 16-entry indirect table on a size-4 queue.
+        write_desc(INDIR, 0, BASE + 0x4000, 16, DESC_NEXT, 1);
+        write_desc(INDIR, 1, BASE + 0x5000, 32, DESC_WRITE, 0);
+        write_desc(DESC, 0, INDIR, 16 * 16, DESC_INDIRECT, 0);
+        assert!(vq.collect_chain(&ram, 0, true, &mut segs).is_some());
+        assert_eq!(
+            segs,
+            vec![(BASE + 0x4000, 16, false), (BASE + 0x5000, 32, true)]
+        );
+
+        // Chains exceeding MAX_INDIRECT_CHAIN (1024) total descriptors are rejected.
+        for i in 0..1025u64 {
+            let flags = if i < 1024 { DESC_NEXT } else { DESC_WRITE };
+            write_desc(INDIR, i, BASE + 0x4000, 16, flags, (i + 1) as u16);
+        }
+        write_desc(DESC, 0, INDIR, 1025 * 16, DESC_INDIRECT, 0);
+        assert!(vq.collect_chain(&ram, 0, true, &mut segs).is_none());
+        // Direct prefix + indirect entries totaling 1024 succeeds, 1025 fails.
+        write_desc(INDIR, 1022, BASE + 0x4000, 16, DESC_WRITE, 0);
+        write_desc(DESC, 0, BASE + 0x3000, 16, DESC_NEXT, 1);
+        write_desc(DESC, 1, INDIR, 1025 * 16, DESC_INDIRECT, 0);
+        assert!(vq.collect_chain(&ram, 0, true, &mut segs).is_some());
+        assert_eq!(segs.len(), 1024);
+        write_desc(INDIR, 1022, BASE + 0x4000, 16, DESC_NEXT, 1023);
+        write_desc(INDIR, 1023, BASE + 0x4000, 16, DESC_WRITE, 0);
+        assert!(vq.collect_chain(&ram, 0, true, &mut segs).is_none());
+
+        // Reject zero and unaligned indirect table lengths.
+        for bad_len in [0u32, 8, 24] {
             write_desc(DESC, 0, INDIR, bad_len, DESC_INDIRECT, 0);
             assert!(
                 vq.collect_chain(&ram, 0, true, &mut segs).is_none(),
@@ -927,8 +985,10 @@ mod tests {
         write_desc(INDIR, 1, BASE + 0x5000, 16, DESC_NEXT, 2);
         assert!(vq.collect_chain(&ram, 0, true, &mut segs).is_none());
 
-        // Reject indirect table pointing outside guest RAM.
+        // Reject indirect table pointing outside guest RAM or extending past RAM end.
         write_desc(DESC, 0, 0x1000, 16, DESC_INDIRECT, 0);
+        assert!(vq.collect_chain(&ram, 0, true, &mut segs).is_none());
+        write_desc(DESC, 0, INDIR, 1 << 16, DESC_INDIRECT, 0);
         assert!(vq.collect_chain(&ram, 0, true, &mut segs).is_none());
     }
 
