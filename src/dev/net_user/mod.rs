@@ -213,6 +213,11 @@ impl UserNet {
         self.emitter.set_offloads(guest_csum, guest_tso4);
     }
 
+    /// Updates the guest's primary MAC address (e.g. from `VIRTIO_NET_CTRL_MAC_ADDR_SET`).
+    pub fn set_guest_mac(&mut self, mac: [u8; 6]) {
+        self.emitter.guest_mac = mac;
+    }
+
     /// Drops queued RX frames on guest device reset so stale offloaded frames
     /// cannot leak into a reconfigured queue.
     pub fn clear_rx(&mut self) {
@@ -294,8 +299,9 @@ impl UserNet {
     }
 
     /// Blocks via `io_uring` (`IORING_OP_POLL_ADD` + `IORING_OP_TIMEOUT`) until
-    /// `wake_fd` or any active host socket/listener is ready, or a TCP timer needs service.
-    pub fn wait_ready(&mut self, wake_fd: RawFd, rx_has_space: bool) {
+    /// `wake_fd` or any active host socket/listener is ready, a TCP timer needs
+    /// service, or `max_wait` elapses.
+    pub fn wait_ready(&mut self, wake_fd: RawFd, rx_has_space: bool, max_wait: Option<Duration>) {
         self.poll_fds.clear();
         self.poll_fds.push((wake_fd, libc::POLLIN));
         let mut need_short_timeout = false;
@@ -353,11 +359,12 @@ impl UserNet {
                 self.poll_fds.push((conn.stream.as_raw_fd(), ev));
             }
         }
-        let timeout = if need_short_timeout {
+        let base = if need_short_timeout {
             Duration::from_millis(50)
         } else {
             Duration::from_millis(250)
         };
+        let timeout = max_wait.map_or(base, |w| base.min(w));
         self.poll_revents.resize(self.poll_fds.len(), 0);
         if self
             .ring
