@@ -312,12 +312,11 @@ impl VirtioNet {
         let mut buf = Vec::with_capacity(2048);
         let old_used = self.mmio.queues[TX].used_index;
         let event_idx = self.mmio.event_idx_enabled();
-        let limit = (self.mmio.queues[TX].size as usize).min(MAX_TX_BATCH);
-        let mut count = 0usize;
-        while count < limit {
+        loop {
             buf.clear();
             let Some((head, range)) = self.pop_tx_frame_into(ram, &mut buf)? else {
-                if self.mmio.driver_ok()
+                if self.mmio.queues[TX].ready
+                    && self.mmio.driver_ok()
                     && self.mmio.queues[TX].arm_avail_event(ram, event_idx).ok()?
                 {
                     continue;
@@ -326,7 +325,6 @@ impl VirtioNet {
             };
             backend.send_frame(&buf[range]);
             self.mmio.queues[TX].push_used(ram, head, 0)?;
-            count += 1;
         }
         if self.mmio.queues[TX].should_notify_guest(ram, old_used, event_idx)? {
             self.mmio.interrupts.raise_queue(TX);
@@ -480,7 +478,7 @@ impl NetWorker {
                     }
                 }
                 Some(None) => {
-                    if !net.mmio.driver_ok() {
+                    if !net.mmio.queues[TX].ready || !net.mmio.driver_ok() {
                         break;
                     }
                     match net.mmio.queues[TX].arm_avail_event(&self.ram, event_idx) {

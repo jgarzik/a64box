@@ -616,13 +616,13 @@ impl VirtioBlock {
         let mut io_reqs = Vec::with_capacity(16);
         let old_used = self.mmio.queues[queue].used_index;
         let event_idx = self.mmio.event_idx_enabled();
-        let limit = self.mmio.queues[queue].size as usize;
-        let mut count = 0usize;
-        while count < limit {
+        loop {
             if !self.pop_request_into(queue, ram, &mut segments, &mut req)? {
-                if self.mmio.queues[queue]
-                    .arm_avail_event(ram, event_idx)
-                    .ok()?
+                if self.mmio.queues[queue].ready
+                    && self.mmio.driver_ok()
+                    && self.mmio.queues[queue]
+                        .arm_avail_event(ram, event_idx)
+                        .ok()?
                 {
                     continue;
                 }
@@ -637,11 +637,6 @@ impl VirtioBlock {
                 &mut io_reqs,
             )?;
             self.mmio.queues[queue].push_used(ram, req.head, written)?;
-            count += 1;
-        }
-        if count == limit && event_idx {
-            let next = self.mmio.queues[queue].next;
-            self.mmio.queues[queue].set_avail_event(ram, next)?;
         }
         if self.mmio.queues[queue].should_notify_guest(ram, old_used, event_idx)? {
             self.mmio.interrupts.raise_queue(queue);
@@ -2163,5 +2158,80 @@ mod tests {
 
         let joined = std::mem::take(&mut *workers.lock().unwrap());
         drop(joined);
+    }
+
+    #[test]
+    fn sync_drain_does_not_lose_raced_kick_at_queue_size_limit() {
+        use crate::dev::virtio::FEATURE_RING_EVENT_IDX;
+        use std::sync::atomic::AtomicUsize;
+
+        // Simulates a second vCPU publishing entry 4 (using stale avail_event=0,
+        // thus skipping its kick) while vCPU A is draining entry 3 of a size-4 queue
+        // (hitting the old `count == limit` exit before re-reading `avail.idx`).
+        struct RacingPeerBackend {
+            reads: AtomicUsize,
+        }
+        impl BlockBackend for RacingPeerBackend {
+            fn sectors(&self) -> u64 {
+                8
+            }
+            fn read_segments(&mut self, ram: &Ram, segs: &[(u64, usize, u64)]) -> Option<bool> {
+                for &(pa, len, _) in segs {
+                    ram.fill_bytes(pa, len, 0xab)?;
+                }
+                if self.reads.fetch_add(1, Ordering::AcqRel) == 3 {
+                    // Entry 3 was popped (next == 4), so publishing avail_idx = 5
+                    // keeps pending == 1 <= queue size 4 while racing avail_event.
+                    ram.write_bytes(AVAIL + 2, &5u16.to_le_bytes())?;
+                }
+                Some(true)
+            }
+            fn write_segments(&mut self, _ram: &Ram, _segs: &[(u64, usize, u64)]) -> Option<bool> {
+                Some(true)
+            }
+            fn flush(&mut self) -> bool {
+                true
+            }
+        }
+
+        let ram = Ram::new(BASE, 1 << 16).unwrap();
+        let mut device = VirtioBlock::from_backend(
+            Box::new(RacingPeerBackend {
+                reads: AtomicUsize::new(0),
+            }),
+            false,
+        );
+        device.write(0x70, 1 | 2, &ram);
+        device.write(0x24, 0, &ram);
+        device.write(0x20, FEATURE_RING_EVENT_IDX, &ram);
+        device.write(0x24, 1, &ram);
+        device.write(0x20, 1, &ram);
+        device.write(0x70, 1 | 2 | 8, &ram);
+        device.write(0x38, 4, &ram); // queue size = 4
+        for (offset, address) in [(0x80, DESC), (0x90, AVAIL), (0xa0, USED)] {
+            device.write(offset, address, &ram);
+            device.write(offset + 4, 0, &ram);
+        }
+        device.write(0x44, 1, &ram);
+        device.write(0x70, 15, &ram);
+
+        let mut hdr = [0u8; 16];
+        hdr[..4].copy_from_slice(&REQUEST_IN.to_le_bytes());
+        ram.write_bytes(HEADER, &hdr).unwrap();
+        descriptor(&ram, 0, HEADER, 16, DESC_NEXT, 1);
+        descriptor(&ram, 1, DATA, 512, DESC_NEXT | DESC_WRITE, 2);
+        descriptor(&ram, 2, STATUS, 1, DESC_WRITE, 0);
+        for slot in 0..4u64 {
+            ram.write_bytes(AVAIL + 4 + 2 * slot, &0u16.to_le_bytes())
+                .unwrap();
+        }
+        ram.write_bytes(AVAIL + 2, &4u16.to_le_bytes()).unwrap();
+
+        device.write(0x50, 0, &ram);
+
+        // All 5 entries must have been drained and avail_event armed at 5.
+        assert_eq!(u16_at(&ram, USED + 2), Some(5));
+        assert_eq!(u16_at(&ram, USED + 4 + 8 * 4), Some(5));
+        assert!(device.interrupt());
     }
 }
