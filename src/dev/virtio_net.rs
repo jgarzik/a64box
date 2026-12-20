@@ -8,7 +8,7 @@
 //! moderation.
 
 use crate::dev::net_tap::TapBackend;
-use crate::dev::net_user::{RxFrame, UserNet};
+use crate::dev::net_user::{RxFrame, UserNet, UserNetSpawner};
 use crate::dev::virtio::{
     DeviceWorker, FEATURE_VERSION_1, InterruptSink, MAX_QUEUE_COUNT, QUEUE_MAX, STATUS_FEATURES_OK,
     VirtioMmio, WorkerSignal, register,
@@ -16,7 +16,7 @@ use crate::dev::virtio::{
 use crate::ram::Ram;
 use std::ops::Range;
 use std::os::fd::RawFd;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 const DEVICE_NET: u32 = 1;
@@ -317,25 +317,50 @@ impl NetBackend {
         }
     }
 
-    fn send_frame(&mut self, frame: &[u8]) {
+    fn send_frame(&mut self, frame: &[u8], active_pairs: usize) {
         match self {
-            Self::User(u) => u.send_frame(frame),
+            Self::User(u) => u.send_frame_routed(frame, active_pairs),
             Self::Tap(t) => t.send_frame(frame),
         }
     }
 
+    fn has_inbox_work(&self) -> bool {
+        match self {
+            Self::User(u) => u.has_inbox_work(),
+            Self::Tap(_) => false,
+        }
+    }
+
+    fn active_flows(&self) -> usize {
+        match self {
+            Self::User(u) => u.active_flows(),
+            Self::Tap(_) => 0,
+        }
+    }
+
     /// Polls host sockets/TAP and pops up to `limit` incoming frames into `out`.
-    fn poll_rx_batch(&mut self, limit: usize, out: &mut Vec<RxFrame>, tap_scratch: &mut [u8]) {
+    fn poll_rx_batch(
+        &mut self,
+        limit: usize,
+        active_pairs: usize,
+        out: &mut Vec<RxFrame>,
+        tap_scratch: &mut [u8],
+    ) {
         match self {
             Self::User(u) => u.recycle_rx_frames(out.drain(..)),
             Self::Tap(_) => out.clear(),
+        }
+        if let Self::User(u) = self {
+            // Always drain cross-shard inbox even when RX ring budget is 0 so
+            // forwarded TX frames and ACKs keep making progress.
+            u.drain_inbox();
         }
         if limit == 0 {
             return;
         }
         match self {
             Self::User(u) => {
-                u.poll_rx();
+                u.poll_rx_pairs(active_pairs);
                 while out.len() < limit {
                     let Some(frame) = u.pop_rx_frame() else {
                         break;
@@ -385,6 +410,13 @@ impl NetBackend {
     }
 }
 
+struct NetAsyncContext {
+    slot: Weak<Mutex<crate::dev::VirtioDev>>,
+    ram: Arc<Ram>,
+    irq_cb: InterruptSink,
+    workers: Weak<Mutex<Vec<DeviceWorker>>>,
+}
+
 pub struct VirtioNet {
     pub(super) mmio: VirtioMmio,
     initial_mac: [u8; 6],
@@ -393,13 +425,20 @@ pub struct VirtioNet {
     max_pairs: usize,
     has_ctrl_vq: bool,
     active_pairs: usize,
-    rx_filter: RxFilter,
+    rx_filter: Box<RxFilter>,
     dynamic_guest_offloads: Option<(bool, bool)>,
     coal: Vec<QueueCoal>,
-    /// Owned here in synchronous test mode, or moved to the worker thread.
-    backend: Option<NetBackend>,
+    /// Owned here in synchronous test mode, or moved to worker 0 on startup.
+    backend: Option<Box<NetBackend>>,
+    /// Spawner for lazily creating sibling `UserNet` shards (`1..num_workers`).
+    user_spawner: Option<UserNetSpawner>,
+    num_workers: usize,
+    worker_signals: Vec<Option<Arc<WorkerSignal>>>,
+    worker_pairs: Vec<Vec<usize>>,
+    pair_worker: Vec<Option<usize>>,
+    async_ctx: Option<Box<NetAsyncContext>>,
+    logged_fallback: bool,
     segments: Vec<(u64, usize, bool)>,
-    worker_signal: Option<Arc<WorkerSignal>>,
     reset_gen: u64,
 }
 
@@ -413,19 +452,26 @@ enum RxOutcome {
 
 impl VirtioNet {
     pub fn new(mac: [u8; 6], backend: NetBackend) -> Self {
-        Self::with_queues(mac, backend, 1, false)
+        Self::with_queues(mac, backend, 1, 1, false)
     }
 
     pub fn with_queues(
         mac: [u8; 6],
         backend: NetBackend,
         queue_pairs: usize,
+        workers: usize,
         mq_enabled: bool,
     ) -> Self {
         let max_pairs = queue_pairs.clamp(1, MAX_NET_QUEUE_PAIRS);
         let has_ctrl_vq = max_pairs > 1 || mq_enabled;
         let total_queues = if has_ctrl_vq { 2 * max_pairs + 1 } else { 2 };
         let supports_offload = backend.supports_offload();
+        let user_spawner = match &backend {
+            NetBackend::User(u) => Some(u.spawner()),
+            NetBackend::Tap(_) => None,
+        };
+        let max_backend_workers = user_spawner.as_ref().map_or(1, |s| s.num_workers());
+        let num_workers = workers.clamp(1, max_pairs.min(max_backend_workers));
         Self {
             mmio: VirtioMmio::new(DEVICE_NET, QUEUE_MAX, total_queues),
             initial_mac: mac,
@@ -434,12 +480,18 @@ impl VirtioNet {
             max_pairs,
             has_ctrl_vq,
             active_pairs: 1,
-            rx_filter: RxFilter::default(),
+            rx_filter: Box::new(RxFilter::default()),
             dynamic_guest_offloads: None,
             coal: vec![QueueCoal::default(); 2 * max_pairs],
-            backend: Some(backend),
+            backend: Some(Box::new(backend)),
+            user_spawner,
+            num_workers,
+            worker_signals: vec![None; num_workers],
+            worker_pairs: vec![Vec::new(); num_workers],
+            pair_worker: vec![None; max_pairs],
+            async_ctx: None,
+            logged_fallback: false,
             segments: Vec::with_capacity(24),
-            worker_signal: None,
             reset_gen: 0,
         }
     }
@@ -552,7 +604,7 @@ impl VirtioNet {
     fn reset_state(&mut self) {
         self.mac = self.initial_mac;
         self.active_pairs = 1;
-        self.rx_filter = RxFilter::default();
+        *self.rx_filter = RxFilter::default();
         self.dynamic_guest_offloads = None;
         for coal in &mut self.coal {
             coal.reset();
@@ -585,9 +637,7 @@ impl VirtioNet {
         let notified = self.mmio.write(offset, value, features);
         if is_reset {
             self.reset_state();
-            if let Some(signal) = &self.worker_signal {
-                signal.notify_work();
-            }
+            self.wake_all_workers();
         } else if checking_features && !self.feature_deps_ok() {
             self.mmio.status &= !STATUS_FEATURES_OK;
         }
@@ -596,6 +646,152 @@ impl VirtioNet {
         }
     }
 
+    fn wake_all_workers(&self) {
+        for sig in self.worker_signals.iter().flatten() {
+            sig.notify_work();
+        }
+    }
+
+    fn assign_to_existing_worker(&mut self, pair: usize, worker_id: usize) -> Arc<WorkerSignal> {
+        self.pair_worker[pair] = Some(worker_id);
+        if !self.worker_pairs[worker_id].contains(&pair) {
+            self.worker_pairs[worker_id].push(pair);
+        }
+        Arc::clone(self.worker_signals[worker_id].as_ref().unwrap())
+    }
+
+    fn pick_running_worker(&self, pair: usize) -> Option<usize> {
+        let running: Vec<usize> = self
+            .worker_signals
+            .iter()
+            .enumerate()
+            .filter_map(|(id, sig)| sig.is_some().then_some(id))
+            .collect();
+        if running.is_empty() {
+            None
+        } else {
+            Some(running[pair % running.len()])
+        }
+    }
+
+    /// Attaches async multi-worker execution to `Board`: eagerly spawns worker 0
+    /// (`a64box-net-0`, which owns `hostfwd` listeners and processes CVQ
+    /// asynchronously) and lazily spawns sibling workers (`1..num_workers`) on
+    /// first notify of their queue pairs.
+    pub fn attach_async(
+        &mut self,
+        slot: Weak<Mutex<crate::dev::VirtioDev>>,
+        ram: Arc<Ram>,
+        irq_cb: InterruptSink,
+        workers: Weak<Mutex<Vec<DeviceWorker>>>,
+    ) {
+        if self.worker_signals[0].is_some() {
+            return;
+        }
+        self.async_ctx = Some(Box::new(NetAsyncContext {
+            slot: Weak::clone(&slot),
+            ram: Arc::clone(&ram),
+            irq_cb: Arc::clone(&irq_cb),
+            workers: Weak::clone(&workers),
+        }));
+        let Some(backend) = self.backend.take() else {
+            return;
+        };
+        let Some(slot_arc) = slot.upgrade() else {
+            self.backend = Some(backend);
+            return;
+        };
+        let Some(workers_arc) = workers.upgrade() else {
+            self.backend = Some(backend);
+            return;
+        };
+        let signal = WorkerSignal::new_with_eventfd();
+        if let Some(spawner) = &self.user_spawner {
+            spawner.register_worker(0, Arc::clone(&signal));
+        }
+        let worker = NetWorker {
+            slot: slot_arc,
+            worker_id: 0,
+            backend: *backend,
+            ram,
+            signal: Arc::clone(&signal),
+            irq_cb,
+        };
+        let handle = std::thread::Builder::new()
+            .name("a64box-net-0".into())
+            .spawn(move || worker.run())
+            .expect("failed to spawn virtio-net worker 0");
+        self.worker_signals[0] = Some(Arc::clone(&signal));
+        self.pair_worker[0] = Some(0);
+        if !self.worker_pairs[0].contains(&0) {
+            self.worker_pairs[0].push(0);
+        }
+        workers_arc
+            .lock()
+            .unwrap()
+            .push(DeviceWorker::new(signal, handle));
+    }
+
+    /// Lazily spawns worker `pair % num_workers` on first notify of `pair`,
+    /// falling back to an existing running worker on thread-spawn failure.
+    fn assign_or_spawn_worker_locked(&mut self, pair: usize) -> Option<Arc<WorkerSignal>> {
+        let preferred = pair % self.num_workers;
+        if self.worker_signals[preferred].is_some() {
+            return Some(self.assign_to_existing_worker(pair, preferred));
+        }
+        let (slot, ram, irq_cb, workers) = {
+            let ctx = self.async_ctx.as_ref()?;
+            (
+                ctx.slot.upgrade()?,
+                Arc::clone(&ctx.ram),
+                Arc::clone(&ctx.irq_cb),
+                ctx.workers.upgrade()?,
+            )
+        };
+        let Some(spawner) = &self.user_spawner else {
+            return self
+                .pick_running_worker(pair)
+                .map(|w| self.assign_to_existing_worker(pair, w));
+        };
+        let shard = spawner.spawn_shard(preferred, self.mac);
+        let signal = WorkerSignal::new_with_eventfd();
+        let worker = NetWorker {
+            slot,
+            worker_id: preferred,
+            backend: NetBackend::User(Box::new(shard)),
+            ram,
+            signal: Arc::clone(&signal),
+            irq_cb,
+        };
+        let handle = match std::thread::Builder::new()
+            .name(format!("a64box-net-{preferred}"))
+            .spawn(move || worker.run())
+        {
+            Ok(h) => h,
+            Err(err) => {
+                if !self.logged_fallback {
+                    self.logged_fallback = true;
+                    eprintln!(
+                        "a64box: virtio-net worker {preferred} spawn failed ({err}); falling back"
+                    );
+                }
+                return self
+                    .pick_running_worker(pair)
+                    .map(|w| self.assign_to_existing_worker(pair, w));
+            }
+        };
+        spawner.register_worker(preferred, Arc::clone(&signal));
+        self.worker_signals[preferred] = Some(Arc::clone(&signal));
+        self.pair_worker[pair] = Some(preferred);
+        self.worker_pairs[preferred].push(pair);
+        workers
+            .lock()
+            .unwrap()
+            .push(DeviceWorker::new(Arc::clone(&signal), handle));
+        Some(signal)
+    }
+
+    #[cfg(test)]
     pub fn start_worker(
         slot: Arc<Mutex<crate::dev::VirtioDev>>,
         ram: Arc<Ram>,
@@ -606,17 +802,25 @@ impl VirtioNet {
             let crate::dev::VirtioDev::Net(net) = &mut *guard else {
                 return None;
             };
-            if net.worker_signal.is_some() {
+            if net.worker_signals[0].is_some() {
                 return None;
             }
             let backend = net.backend.take()?;
             let signal = WorkerSignal::new_with_eventfd();
-            net.worker_signal = Some(Arc::clone(&signal));
+            if let Some(spawner) = &net.user_spawner {
+                spawner.register_worker(0, Arc::clone(&signal));
+            }
+            net.worker_signals[0] = Some(Arc::clone(&signal));
+            net.pair_worker[0] = Some(0);
+            if !net.worker_pairs[0].contains(&0) {
+                net.worker_pairs[0].push(0);
+            }
             (backend, signal)
         };
         let worker = NetWorker {
             slot,
-            backend,
+            worker_id: 0,
+            backend: *backend,
             ram,
             signal: Arc::clone(&signal),
             irq_cb,
@@ -632,17 +836,46 @@ impl VirtioNet {
         if !self.mmio.driver_ok() || !self.mmio.queues[qidx].ready {
             return;
         }
-        if let Some(signal) = &self.worker_signal {
-            signal.notify_work();
-            return;
-        }
-        // Synchronous path (unit tests without Board worker).
         if self.ctrl_vq_index() == Some(qidx) {
+            if let Some(sig0) = &self.worker_signals[0] {
+                sig0.notify_work();
+                return;
+            }
             if self.process_ctrl_vq(ram, Instant::now()).is_none() {
                 self.mmio.fail();
             }
             return;
         }
+        if qidx < 2 * self.max_pairs {
+            let pair = qidx / 2;
+            if let Some(worker_id) = self.pair_worker[pair]
+                && let Some(sig) = &self.worker_signals[worker_id]
+            {
+                sig.notify_work();
+                if qidx.is_multiple_of(2) && self.active_pairs() < self.num_workers {
+                    for sig in self
+                        .worker_signals
+                        .iter()
+                        .skip(self.active_pairs())
+                        .flatten()
+                    {
+                        sig.notify_work();
+                    }
+                }
+                return;
+            }
+            if self.async_ctx.is_some() {
+                if let Some(sig) = self.assign_or_spawn_worker_locked(pair) {
+                    sig.notify_work();
+                }
+                return;
+            }
+            if let Some(sig0) = &self.worker_signals[0] {
+                sig0.notify_work();
+                return;
+            }
+        }
+        // Synchronous path (unit tests without Board worker).
         let Some(mut backend) = self.backend.take() else {
             return;
         };
@@ -720,43 +953,70 @@ impl VirtioNet {
         }
     }
 
-    fn flush_expired_coal(&mut self, ram: &Ram, now: Instant, irq_cb: &InterruptSink) {
-        let data_queues = 2 * self.max_pairs;
-        for qidx in 0..data_queues {
-            if !self.mmio.queues[qidx].ready || !self.mmio.driver_ok() {
-                self.coal[qidx].clear_pending();
+    fn worker_owns_pair(&self, worker_id: usize, pair: usize) -> bool {
+        match self.pair_worker.get(pair).copied().flatten() {
+            Some(owner) => owner == worker_id,
+            None => worker_id == 0,
+        }
+    }
+
+    fn flush_expired_coal(
+        &mut self,
+        worker_id: usize,
+        ram: &Ram,
+        now: Instant,
+        irq_cb: &InterruptSink,
+    ) {
+        for pair in 0..self.max_pairs {
+            if !self.worker_owns_pair(worker_id, pair) {
                 continue;
             }
-            let new_used = self.mmio.queues[qidx].used_index;
-            if self.coal[qidx].should_flush(new_used, now)
-                && let Some(start) = self.coal[qidx].take_flush_start()
-            {
-                self.mmio
-                    .complete_queue_batch(qidx, ram, start, false, irq_cb);
+            for qidx in [rx_queue(pair), tx_queue(pair)] {
+                if !self.mmio.queues[qidx].ready || !self.mmio.driver_ok() {
+                    self.coal[qidx].clear_pending();
+                    continue;
+                }
+                let new_used = self.mmio.queues[qidx].used_index;
+                if self.coal[qidx].should_flush(new_used, now)
+                    && let Some(start) = self.coal[qidx].take_flush_start()
+                {
+                    self.mmio
+                        .complete_queue_batch(qidx, ram, start, false, irq_cb);
+                }
             }
         }
     }
 
-    fn next_coal_wait(&self, now: Instant) -> Option<Duration> {
-        self.coal
-            .iter()
-            .filter_map(|c| c.time_until_deadline(now))
-            .min()
+    fn next_coal_wait(&self, worker_id: usize, now: Instant) -> Option<Duration> {
+        let mut best: Option<Duration> = None;
+        for pair in 0..self.max_pairs {
+            if !self.worker_owns_pair(worker_id, pair) {
+                continue;
+            }
+            for qidx in [rx_queue(pair), tx_queue(pair)] {
+                if let Some(w) = self.coal[qidx].time_until_deadline(now) {
+                    best = Some(best.map_or(w, |cur| cur.min(w)));
+                }
+            }
+        }
+        best
     }
 
     /// Processes all pending control-virtqueue commands (`VIRTIO_NET_F_CTRL_VQ`).
-    /// Returns `None` on malformed ring/descriptor errors (caller sets `NEEDS_RESET`).
-    fn process_ctrl_vq(&mut self, ram: &Ram, now: Instant) -> Option<()> {
+    /// Returns `Some(true)` if at least one command was processed, `Some(false)`
+    /// if idle, or `None` on malformed ring/descriptor errors (caller sets `NEEDS_RESET`).
+    fn process_ctrl_vq(&mut self, ram: &Ram, now: Instant) -> Option<bool> {
         let Some(cvq) = self.ctrl_vq_index() else {
-            return Some(());
+            return Some(false);
         };
         if !self.mmio.queues[cvq].ready || !self.mmio.driver_ok() {
-            return Some(());
+            return Some(false);
         }
         let old_used = self.mmio.queues[cvq].used_index;
         let event_idx = self.mmio.event_idx_enabled();
         let mut out_buf = Vec::with_capacity(64);
         let mut in_segs = Vec::with_capacity(4);
+        let mut processed = false;
         loop {
             let head = match self.mmio.queues[cvq].pop_avail(ram) {
                 Ok(Some(h)) => h,
@@ -804,11 +1064,12 @@ impl VirtioNet {
             let reply_len = self.handle_ctrl_cmd(class, cmd, data, in_cap, now, &mut reply);
             write_segments(ram, &in_segs, &reply[..reply_len])?;
             self.mmio.queues[cvq].push_used(ram, head, reply_len as u32)?;
+            processed = true;
         }
         if self.mmio.queues[cvq].should_notify_guest(ram, old_used, event_idx)? {
             self.mmio.interrupts.raise_queue(cvq);
         }
-        Some(())
+        Some(processed)
     }
 
     fn handle_ctrl_cmd(
@@ -1064,7 +1325,8 @@ impl VirtioNet {
                 }
                 break;
             };
-            backend.send_frame(&buf[range]);
+            let active = self.active_pairs();
+            backend.send_frame(&buf[range], active);
             self.mmio.queues[qidx].push_used(ram, head, 0)?;
         }
         self.finish_queue_sync(qidx, ram, old_used, now)
@@ -1147,7 +1409,7 @@ impl VirtioNet {
         }
         let mut batch = Vec::with_capacity(avail);
         let mut tap_scratch = [0u8; 2048];
-        backend.poll_rx_batch(avail, &mut batch, &mut tap_scratch);
+        backend.poll_rx_batch(avail, active, &mut batch, &mut tap_scratch);
         let mut blocked = [false; MAX_NET_QUEUE_PAIRS];
         let mut undelivered = Vec::new();
         for frame in batch {
@@ -1231,6 +1493,7 @@ fn parse_mac_list(data: &[u8]) -> Option<ParsedMacList<'_>> {
 
 struct NetWorker {
     slot: Arc<Mutex<crate::dev::VirtioDev>>,
+    worker_id: usize,
     backend: NetBackend,
     ram: Arc<Ram>,
     signal: Arc<WorkerSignal>,
@@ -1245,6 +1508,7 @@ struct RxDeliverResult {
     coal_wait: Option<Duration>,
 }
 struct TxBatchMeta {
+    active_pairs: usize,
     rx_budget: usize,
     offloads: (bool, bool),
     mac: [u8; 6],
@@ -1281,11 +1545,12 @@ impl NetWorker {
         self.signal.wait_timeout(timeout)
     }
 
-    /// Processes CVQ, flushes expired coalescing timers, pops a bounded TX batch
-    /// across active TX queues, and snapshots RX budget and device state under
-    /// a single `slot.lock()`.
+    /// Processes CVQ (on worker 0), flushes expired coalescing timers for this
+    /// worker's queues, pops a bounded TX batch across this worker's active TX
+    /// queues, and snapshots RX budget and device state under a single `slot.lock()`.
     fn pop_tx_batch(
         &self,
+        has_active_flows: bool,
         tx_slab: &mut Vec<u8>,
         tx_ranges: &mut Vec<Range<usize>>,
     ) -> Option<TxBatchMeta> {
@@ -1296,17 +1561,32 @@ impl NetWorker {
         let crate::dev::VirtioDev::Net(net) = &mut *guard else {
             return None;
         };
-        if net.process_ctrl_vq(&self.ram, now).is_none() {
-            net.mmio.fail();
+        if self.worker_id == 0 {
+            match net.process_ctrl_vq(&self.ram, now) {
+                Some(true) => {
+                    // Wake sibling workers so updated active_pairs, MAC,
+                    // offloads, or coalescing parameters apply immediately.
+                    for sig in net.worker_signals.iter().skip(1).flatten() {
+                        sig.notify_work();
+                    }
+                }
+                Some(false) => (),
+                None => net.mmio.fail(),
+            }
+            if net.mmio.interrupts.line() {
+                (self.irq_cb)(&mut net.mmio.interrupts);
+            }
         }
-        if net.mmio.interrupts.line() {
-            (self.irq_cb)(&mut net.mmio.interrupts);
-        }
-        net.flush_expired_coal(&self.ram, now, &self.irq_cb);
+        net.flush_expired_coal(self.worker_id, &self.ram, now, &self.irq_cb);
 
         let active = net.active_pairs();
         let event_idx = net.mmio.event_idx_enabled();
+        let mut owns_any_active = false;
         for pair in 0..active {
+            if !net.worker_owns_pair(self.worker_id, pair) {
+                continue;
+            }
+            owns_any_active = true;
             if tx_ranges.len() >= MAX_TX_BATCH {
                 break;
             }
@@ -1358,9 +1638,18 @@ impl NetWorker {
 
         let mut rx_budget = 0usize;
         for pair in 0..active {
+            let owned = net.worker_owns_pair(self.worker_id, pair);
+            if !owned && (owns_any_active || !has_active_flows) {
+                continue;
+            }
             let qidx = rx_queue(pair);
             let mut avail = net.rx_avail_count(&self.ram, qidx);
-            if avail == 0 && event_idx && net.mmio.queues[qidx].ready && net.mmio.driver_ok() {
+            if owned
+                && avail == 0
+                && event_idx
+                && net.mmio.queues[qidx].ready
+                && net.mmio.driver_ok()
+            {
                 match net.mmio.queues[qidx].arm_avail_event(&self.ram, true) {
                     Ok(true) => avail = net.rx_avail_count(&self.ram, qidx),
                     Ok(false) => (),
@@ -1374,11 +1663,12 @@ impl NetWorker {
             rx_budget = rx_budget.saturating_add(avail);
         }
         Some(TxBatchMeta {
+            active_pairs: active,
             rx_budget: rx_budget.min(MAX_RX_BATCH),
             offloads: net.negotiated_offloads(),
             mac: net.mac,
             reset_gen: net.reset_gen,
-            coal_wait: net.next_coal_wait(now),
+            coal_wait: net.next_coal_wait(self.worker_id, now),
         })
     }
 
@@ -1395,7 +1685,7 @@ impl NetWorker {
                 undelivered: Vec::new(),
                 rx_had_space: false,
                 stale_reset: true,
-                coal_wait: net.next_coal_wait(now),
+                coal_wait: net.next_coal_wait(self.worker_id, now),
             });
         }
         let active = net.active_pairs();
@@ -1403,6 +1693,7 @@ impl NetWorker {
         for (pair, slot) in old_used.iter_mut().enumerate().take(active) {
             *slot = net.mmio.queues[rx_queue(pair)].used_index;
         }
+        let mut touched = [false; MAX_NET_QUEUE_PAIRS];
         let mut blocked = [false; MAX_NET_QUEUE_PAIRS];
         let mut undersized = [false; MAX_NET_QUEUE_PAIRS];
         let mut rx_failed = [false; MAX_NET_QUEUE_PAIRS];
@@ -1410,6 +1701,7 @@ impl NetWorker {
         let mut undelivered = Vec::new();
         for frame in rx_batch {
             let pair = net.select_rx_pair(&frame.data);
+            touched[pair] = true;
             if blocked[pair] {
                 undelivered.push(frame);
                 continue;
@@ -1438,10 +1730,15 @@ impl NetWorker {
         let event_idx = net.mmio.event_idx_enabled();
         let mut any_rx_space = false;
         for pair in 0..active {
+            let owned = net.worker_owns_pair(self.worker_id, pair);
+            if !owned && !touched[pair] {
+                continue;
+            }
             let qidx = rx_queue(pair);
             let mut failed = rx_failed[pair];
             let mut has_space = !undersized[pair] && net.rx_avail_count(&self.ram, qidx) > 0;
-            if !failed
+            if owned
+                && !failed
                 && !has_space
                 && event_idx
                 && net.mmio.queues[qidx].ready
@@ -1480,7 +1777,7 @@ impl NetWorker {
             undelivered,
             rx_had_space: any_rx_space,
             stale_reset: false,
-            coal_wait: net.next_coal_wait(now),
+            coal_wait: net.next_coal_wait(self.worker_id, now),
         })
     }
 
@@ -1498,7 +1795,8 @@ impl NetWorker {
             if self.wait_for_work(busy, rx_had_space, coal_wait) {
                 return;
             }
-            let Some(meta) = self.pop_tx_batch(&mut tx_slab, &mut tx_ranges) else {
+            let has_flows = self.backend.active_flows() > 0;
+            let Some(meta) = self.pop_tx_batch(has_flows, &mut tx_slab, &mut tx_ranges) else {
                 return;
             };
             coal_wait = meta.coal_wait;
@@ -1510,10 +1808,15 @@ impl NetWorker {
             self.backend.set_guest_mac(meta.mac);
 
             for range in &tx_ranges {
-                self.backend.send_frame(&tx_slab[range.clone()]);
+                self.backend
+                    .send_frame(&tx_slab[range.clone()], meta.active_pairs);
             }
-            self.backend
-                .poll_rx_batch(meta.rx_budget, &mut rx_batch, &mut tap_scratch);
+            self.backend.poll_rx_batch(
+                meta.rx_budget,
+                meta.active_pairs,
+                &mut rx_batch,
+                &mut tap_scratch,
+            );
 
             let mut delivered = 0usize;
             if !rx_batch.is_empty() {
@@ -1532,6 +1835,7 @@ impl NetWorker {
             }
             busy = delivered >= MAX_RX_BATCH
                 || !tx_ranges.is_empty()
+                || self.backend.has_inbox_work()
                 || (rx_had_space && self.backend.has_queued_rx());
         }
     }
@@ -1868,7 +2172,7 @@ mod tests {
     fn mq_cvq_commands_rx_filter_offloads_and_coalescing() {
         let ram = Ram::new(BASE, 1 << 18).unwrap();
         let backend = NetBackend::User(Box::new(UserNet::new(MAC, &[]).unwrap()));
-        let mut dev = VirtioNet::with_queues(MAC, backend, 4, true);
+        let mut dev = VirtioNet::with_queues(MAC, backend, 4, 1, true);
         assert_eq!(dev.mmio.queue_count(), 9);
         assert_eq!(dev.read(0x108, 2), 4);
 
@@ -2128,7 +2432,7 @@ mod tests {
     fn ctrl_vq_index_uses_queue_2_when_mq_is_not_negotiated() {
         let ram = Ram::new(BASE, 1 << 16).unwrap();
         let backend = NetBackend::User(Box::new(UserNet::new(MAC, &[]).unwrap()));
-        let mut dev = VirtioNet::with_queues(MAC, backend, 4, true);
+        let mut dev = VirtioNet::with_queues(MAC, backend, 4, 1, true);
         negotiate_features(
             &mut dev,
             &ram,
@@ -2143,7 +2447,7 @@ mod tests {
     fn rx_filter_enforced_and_multiqueue_steers_flows_across_rx_rings() {
         let ram = Ram::new(BASE, 1 << 19).unwrap();
         let backend = NetBackend::User(Box::new(UserNet::new(MAC, &[]).unwrap()));
-        let mut dev = VirtioNet::with_queues(MAC, backend, 4, true);
+        let mut dev = VirtioNet::with_queues(MAC, backend, 4, 1, true);
         negotiate_features(
             &mut dev,
             &ram,
@@ -2214,5 +2518,262 @@ mod tests {
             }
         }
         assert!(seen.iter().all(|&s| s), "not all RX pairs hit: {seen:?}");
+    }
+
+    #[test]
+    fn lazy_multi_worker_async_cvq_and_cross_queue_tcp_flow() {
+        use crate::dev::net_user::HostFwd;
+        use std::io::{Read, Write};
+        use std::net::{Ipv4Addr, TcpStream};
+
+        let ram = Arc::new(Ram::new(BASE, 1 << 20).unwrap());
+        let fwd = HostFwd::parse("tcp::0-:8080").unwrap();
+        let user = UserNet::new_sharded(MAC, &[fwd], 4).unwrap();
+        let host_port = user.tcp_fwd_port(0).unwrap();
+        let mut dev = VirtioNet::with_queues(MAC, NetBackend::User(Box::new(user)), 4, 4, true);
+
+        let feats = FEATURE_VERSION_1 | FEATURE_MAC | FEATURE_STATUS | FEATURE_CTRL_VQ | FEATURE_MQ;
+        negotiate_features(&mut dev, &ram, feats);
+        for pair in 0..4u32 {
+            let rx_base = BASE + 0x1_0000 + pair as u64 * 0x8000;
+            let tx_base = rx_base + 0x4000;
+            setup_queue(
+                &mut dev,
+                &ram,
+                2 * pair,
+                rx_base,
+                rx_base + 0x1000,
+                rx_base + 0x2000,
+            );
+            setup_queue(
+                &mut dev,
+                &ram,
+                2 * pair + 1,
+                tx_base,
+                tx_base + 0x1000,
+                tx_base + 0x2000,
+            );
+            // Post 4 RX buffers on each pair.
+            for slot in 0..4u64 {
+                let buf = BASE + 0x6_0000 + (pair as u64 * 4 + slot) * 2048;
+                let mut d = [0u8; 16];
+                d[..8].copy_from_slice(&buf.to_le_bytes());
+                d[8..12].copy_from_slice(&2048u32.to_le_bytes());
+                d[12..14].copy_from_slice(&DESC_WRITE.to_le_bytes());
+                ram.write_bytes(rx_base + slot * 16, &d).unwrap();
+                ram.write_bytes(
+                    rx_base + 0x1000 + 4 + slot * 2,
+                    &(slot as u16).to_le_bytes(),
+                )
+                .unwrap();
+            }
+            ram.write_bytes(rx_base + 0x1000 + 2, &4u16.to_le_bytes())
+                .unwrap();
+        }
+        let cvq_desc = BASE + 0x5_0000;
+        let cvq_avail = BASE + 0x5_1000;
+        let cvq_used = BASE + 0x5_2000;
+        setup_queue(&mut dev, &ram, 8, cvq_desc, cvq_avail, cvq_used);
+        dev.write(0x70, 15, &ram);
+
+        let slot = Arc::new(Mutex::new(crate::dev::VirtioDev::Net(dev)));
+        let workers = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut g = slot.lock().unwrap();
+            let crate::dev::VirtioDev::Net(net) = &mut *g else {
+                unreachable!();
+            };
+            net.attach_async(
+                Arc::downgrade(&slot),
+                Arc::clone(&ram),
+                Arc::new(|_| {}),
+                Arc::downgrade(&workers),
+            );
+        }
+        // Only worker 0 spawned eagerly at attach_async.
+        assert_eq!(workers.lock().unwrap().len(), 1);
+
+        // Send MQ_VQ_PAIRS_SET(4) on CVQ (queue 8) asynchronously via worker 0.
+        let out_buf = BASE + 0x5_4000;
+        let in_buf = BASE + 0x5_5000;
+        ram.write_bytes(out_buf, &[CTRL_CLASS_MQ, CTRL_MQ_VQ_PAIRS_SET, 4, 0])
+            .unwrap();
+        ram.write_bytes(in_buf, &[0xa5]).unwrap();
+        let mut d0 = [0u8; 16];
+        d0[..8].copy_from_slice(&out_buf.to_le_bytes());
+        d0[8..12].copy_from_slice(&4u32.to_le_bytes());
+        d0[12..14].copy_from_slice(&1u16.to_le_bytes());
+        d0[14..16].copy_from_slice(&1u16.to_le_bytes());
+        ram.write_bytes(cvq_desc, &d0).unwrap();
+        let mut d1 = [0u8; 16];
+        d1[..8].copy_from_slice(&in_buf.to_le_bytes());
+        d1[8..12].copy_from_slice(&1u32.to_le_bytes());
+        d1[12..14].copy_from_slice(&DESC_WRITE.to_le_bytes());
+        ram.write_bytes(cvq_desc + 16, &d1).unwrap();
+        ram.write_bytes(cvq_avail + 4, &0u16.to_le_bytes()).unwrap();
+        ram.write_bytes(cvq_avail + 2, &1u16.to_le_bytes()).unwrap();
+        slot.lock().unwrap().write(0x50, 8, &ram);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while u16_at(&ram, cvq_used + 2) != Some(1) {
+            assert!(Instant::now() < deadline, "async CVQ timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut ack = [0u8; 1];
+        ram.read_bytes(in_buf, &mut ack).unwrap();
+        assert_eq!(ack[0], CTRL_OK);
+
+        // Notify RX queues 0, 2, 4, 6 -> lazily spawns workers 1, 2, 3 (total 4).
+        for pair in 0..4u64 {
+            slot.lock().unwrap().write(0x50, 2 * pair, &ram);
+        }
+        assert_eq!(workers.lock().unwrap().len(), 4);
+
+        // Connect host client to hostfwd; verify SYN arrives on the flow-hashed RX pair.
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, host_port)).unwrap();
+        client.set_nonblocking(true).unwrap();
+
+        let mut syn_pair = None;
+        let mut syn_pkt = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        'wait_syn: while Instant::now() < deadline {
+            for pair in 0..4usize {
+                let rx_base = BASE + 0x1_0000 + pair as u64 * 0x8000;
+                if u16_at(&ram, rx_base + 0x2000 + 2) >= Some(1) {
+                    let mut hdr_len_bytes = [0u8; 4];
+                    ram.read_bytes(rx_base + 0x2000 + 8, &mut hdr_len_bytes)
+                        .unwrap();
+                    let used_len = u32::from_le_bytes(hdr_len_bytes) as usize;
+                    let buf = BASE + 0x6_0000 + (pair as u64 * 4) * 2048;
+                    let mut raw = vec![0u8; used_len];
+                    ram.read_bytes(buf, &mut raw).unwrap();
+                    syn_pkt = raw[NET_HDR_LEN..].to_vec();
+                    syn_pair = Some(pair);
+                    break 'wait_syn;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let syn_pair = syn_pair.expect("did not receive hostfwd SYN on any RX pair");
+        assert_eq!(
+            (flow_hash(&syn_pkt).unwrap() as usize) % 4,
+            syn_pair,
+            "SYN landed on wrong RX pair"
+        );
+
+        // Deliberately send SYN-ACK + data on a DIFFERENT TX pair (cross-shard forwarding!).
+        let other_pair = (syn_pair + 1) % 4;
+        let tcp = &syn_pkt[14 + 20..];
+        let remote_port = u16::from_be_bytes([tcp[0], tcp[1]]);
+        let host_isn = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+        let guest_isn = 0x2222_0000u32;
+
+        let post_tx = |pair: usize, tx_slot: u16, tcp_payload: &[u8]| {
+            let mut frame = vec![0u8; NET_HDR_LEN + 14 + 20 + tcp_payload.len()];
+            frame[NET_HDR_LEN..NET_HDR_LEN + 6].copy_from_slice(&GATEWAY_MAC);
+            frame[NET_HDR_LEN + 6..NET_HDR_LEN + 12].copy_from_slice(&MAC);
+            frame[NET_HDR_LEN + 12..NET_HDR_LEN + 14].copy_from_slice(&0x0800u16.to_be_bytes());
+            let ip_off = NET_HDR_LEN + 14;
+            frame[ip_off] = 0x45;
+            let ip_tot = (20 + tcp_payload.len()) as u16;
+            frame[ip_off + 2..ip_off + 4].copy_from_slice(&ip_tot.to_be_bytes());
+            frame[ip_off + 8] = 64;
+            frame[ip_off + 9] = 6;
+            frame[ip_off + 12..ip_off + 16].copy_from_slice(&GUEST_IP.octets());
+            frame[ip_off + 16..ip_off + 20].copy_from_slice(&GATEWAY_IP.octets());
+            frame[ip_off + 20..].copy_from_slice(tcp_payload);
+
+            let buf = BASE + 0x9_0000 + tx_slot as u64 * 2048;
+            ram.write_bytes(buf, &frame).unwrap();
+            let tx_base = BASE + 0x1_0000 + pair as u64 * 0x8000 + 0x4000;
+            let mut d = [0u8; 16];
+            d[..8].copy_from_slice(&buf.to_le_bytes());
+            d[8..12].copy_from_slice(&(frame.len() as u32).to_le_bytes());
+            ram.write_bytes(tx_base + (tx_slot as u64 % 8) * 16, &d)
+                .unwrap();
+            ram.write_bytes(
+                tx_base + 0x1000 + 4 + (tx_slot as u64 % 8) * 2,
+                &(tx_slot % 8).to_le_bytes(),
+            )
+            .unwrap();
+            ram.write_bytes(tx_base + 0x1000 + 2, &(tx_slot + 1).to_le_bytes())
+                .unwrap();
+            slot.lock()
+                .unwrap()
+                .write(0x50, (2 * pair + 1) as u64, &ram);
+        };
+
+        let mut synack = vec![0u8; 20];
+        synack[0..2].copy_from_slice(&8080u16.to_be_bytes());
+        synack[2..4].copy_from_slice(&remote_port.to_be_bytes());
+        synack[4..8].copy_from_slice(&guest_isn.to_be_bytes());
+        synack[8..12].copy_from_slice(&host_isn.wrapping_add(1).to_be_bytes());
+        synack[12] = 0x50;
+        synack[13] = 0x12; // SYN | ACK
+        synack[14..16].copy_from_slice(&65535u16.to_be_bytes());
+        post_tx(other_pair, 0, &synack);
+
+        // Wait for ACK on syn_pair (used_idx == 2).
+        let rx_used_pa = BASE + 0x1_0000 + syn_pair as u64 * 0x8000 + 0x2000 + 2;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while u16_at(&ram, rx_used_pa) != Some(2) {
+            assert!(Instant::now() < deadline, "did not receive cross-shard ACK");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Send "hi!" from guest on `other_pair` -> host client reads "hi!".
+        let mut data_seg = vec![0u8; 20];
+        data_seg[0..2].copy_from_slice(&8080u16.to_be_bytes());
+        data_seg[2..4].copy_from_slice(&remote_port.to_be_bytes());
+        data_seg[4..8].copy_from_slice(&guest_isn.wrapping_add(1).to_be_bytes());
+        data_seg[8..12].copy_from_slice(&host_isn.wrapping_add(1).to_be_bytes());
+        data_seg[12] = 0x50;
+        data_seg[13] = 0x18; // PSH | ACK
+        data_seg[14..16].copy_from_slice(&65535u16.to_be_bytes());
+        data_seg.extend_from_slice(b"hi!");
+        post_tx(other_pair, 1, &data_seg);
+
+        let mut got = [0u8; 3];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if client.read_exact(&mut got).is_ok() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "host client did not read data");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(&got, b"hi!");
+
+        // Shrink active_pairs 4 -> 1 via CVQ while connection is open, then send
+        // "ok" from host -> must arrive on RX pair 0 without stalling!
+        ram.write_bytes(out_buf, &[CTRL_CLASS_MQ, CTRL_MQ_VQ_PAIRS_SET, 1, 0])
+            .unwrap();
+        ram.write_bytes(in_buf, &[0xa5]).unwrap();
+        ram.write_bytes(cvq_avail + 4 + 2, &0u16.to_le_bytes())
+            .unwrap();
+        ram.write_bytes(cvq_avail + 2, &2u16.to_le_bytes()).unwrap();
+        slot.lock().unwrap().write(0x50, 8, &ram);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while u16_at(&ram, cvq_used + 2) != Some(2) {
+            assert!(Instant::now() < deadline, "CVQ shrink timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        ram.read_bytes(in_buf, &mut ack).unwrap();
+        assert_eq!(ack[0], CTRL_OK);
+
+        let rx0_used_before = u16_at(&ram, BASE + 0x1_0000 + 0x2000 + 2).unwrap();
+        client.write_all(b"ok").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while u16_at(&ram, BASE + 0x1_0000 + 0x2000 + 2).unwrap() <= rx0_used_before {
+            assert!(
+                Instant::now() < deadline,
+                "post-shrink host->guest data stalled"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Clean shutdown of all 4 workers.
+        let drained = std::mem::take(&mut *workers.lock().unwrap());
+        drop(drained);
     }
 }

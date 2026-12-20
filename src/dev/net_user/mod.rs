@@ -9,6 +9,7 @@
 //! Every frame parser validates lengths and bounds strictly so arbitrary or
 //! malformed guest packets never panic or exceed connection limits.
 
+mod cluster;
 mod packet;
 mod tcp;
 mod udp;
@@ -17,17 +18,20 @@ mod udp;
 pub use packet::{GATEWAY_IP, GATEWAY_MAC, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4};
 pub use packet::{GUEST_IP, RxFrame};
 
+use crate::dev::virtio::WorkerSignal;
 use crate::io_uring::IoRing;
+use cluster::{MAX_TCP_CONNS, MAX_TOTAL_TCP_BUF, ShardMsg, UserNetCluster};
 use packet::{
-    ETH_HLEN, ETH_TYPE_ARP, ETH_TYPE_IPV4, FrameEmitter, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
-    TCP_GSO_MAX,
+    ETH_HLEN, ETH_TYPE_ARP, ETH_TYPE_IPV4, FrameEmitter, GATEWAY_IP as GW_IP, IP_PROTO_ICMP,
+    IP_PROTO_TCP, IP_PROTO_UDP, TCP_ACK, TCP_GSO_MAX, TCP_SYN,
 };
 use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tcp::{MAX_TCP_CONNS, MAX_TOTAL_TCP_BUF, TcpFwdListener, TcpState, TcpTable};
+use tcp::{TcpFwdListener, TcpState, TcpTable};
 use udp::{UdpFwdListener, UdpTable, discover_host_dns};
 
 pub(super) const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -150,6 +154,42 @@ impl PollReadiness {
     }
 }
 
+/// Lightweight handle kept by `VirtioNet` to lazily spawn sibling `UserNet`
+/// shards (`1..num_workers`) sharing the same cluster state and limits.
+#[derive(Clone)]
+pub struct UserNetSpawner {
+    cluster: Arc<UserNetCluster>,
+}
+
+impl UserNetSpawner {
+    pub fn spawn_shard(&self, shard_id: usize, mac: [u8; 6]) -> UserNet {
+        let cluster = Arc::clone(&self.cluster);
+        let host_dns = cluster.host_dns;
+        UserNet {
+            ring: IoRing::new(256),
+            emitter: FrameEmitter::new(mac),
+            tcp: TcpTable::new(Arc::clone(&cluster), shard_id),
+            udp: UdpTable::new(host_dns, Vec::new(), Arc::clone(&cluster), shard_id),
+            tcp_fwds: Vec::new(),
+            poll_fds: Vec::with_capacity(32),
+            poll_revents: Vec::with_capacity(32),
+            readiness: PollReadiness::new(),
+            recv_buf: vec![0u8; TCP_GSO_MAX],
+            inbox_scratch: Vec::with_capacity(32),
+            cluster,
+            shard_id,
+        }
+    }
+
+    pub fn register_worker(&self, shard_id: usize, signal: Arc<WorkerSignal>) {
+        self.cluster.register_worker(shard_id, signal);
+    }
+
+    pub fn num_workers(&self) -> usize {
+        self.cluster.num_workers
+    }
+}
+
 /// Rootless user-mode network stack backed by `io_uring`.
 pub struct UserNet {
     ring: IoRing,
@@ -161,13 +201,25 @@ pub struct UserNet {
     poll_revents: Vec<i16>,
     readiness: PollReadiness,
     recv_buf: Vec<u8>,
+    inbox_scratch: Vec<ShardMsg>,
+    cluster: Arc<UserNetCluster>,
+    shard_id: usize,
 }
 
 impl UserNet {
     pub fn new(guest_mac: [u8; 6], forwards: &[HostFwd]) -> io::Result<Self> {
+        Self::new_sharded(guest_mac, forwards, 1)
+    }
+
+    pub fn new_sharded(
+        guest_mac: [u8; 6],
+        forwards: &[HostFwd],
+        num_workers: usize,
+    ) -> io::Result<Self> {
         let mut ring = IoRing::new(256);
         let mut tcp_fwds = Vec::new();
         let mut udp_fwds = Vec::new();
+        let mut udp_fwd_ports = Vec::new();
         for fwd in forwards {
             let bind_addr = SocketAddrV4::new(fwd.host_addr, fwd.host_port);
             match fwd.proto {
@@ -184,6 +236,7 @@ impl UserNet {
                     let socket = UdpSocket::bind(bind_addr)?;
                     socket.set_nonblocking(true)?;
                     let local_port = socket.local_addr()?.port();
+                    udp_fwd_ports.push((fwd.guest_port, local_port));
                     udp_fwds.push(UdpFwdListener {
                         socket,
                         guest_ip: fwd.guest_addr,
@@ -195,17 +248,62 @@ impl UserNet {
             }
         }
         let host_dns = discover_host_dns(&mut ring);
+        let cluster = UserNetCluster::new(num_workers, host_dns, udp_fwd_ports);
         Ok(Self {
             ring,
             emitter: FrameEmitter::new(guest_mac),
-            tcp: TcpTable::new(),
-            udp: UdpTable::new(host_dns, udp_fwds),
+            tcp: TcpTable::new(Arc::clone(&cluster), 0),
+            udp: UdpTable::new(host_dns, udp_fwds, Arc::clone(&cluster), 0),
             tcp_fwds,
             poll_fds: Vec::with_capacity(32),
             poll_revents: Vec::with_capacity(32),
             readiness: PollReadiness::new(),
             recv_buf: vec![0u8; TCP_GSO_MAX],
+            inbox_scratch: Vec::with_capacity(32),
+            cluster,
+            shard_id: 0,
         })
+    }
+
+    /// Returns a handle for lazily spawning sibling shards (`1..num_workers`).
+    pub fn spawner(&self) -> UserNetSpawner {
+        UserNetSpawner {
+            cluster: Arc::clone(&self.cluster),
+        }
+    }
+
+    /// Number of active TCP/UDP connections currently owned by this shard.
+    pub fn active_flows(&self) -> usize {
+        self.tcp.len() + self.udp.flows.len()
+    }
+
+    pub fn has_inbox_work(&self) -> bool {
+        self.cluster.has_inbox_work(self.shard_id)
+    }
+
+    /// Processes cross-shard TX frames and accepted `hostfwd` streams queued
+    /// for this shard.
+    pub fn drain_inbox(&mut self) {
+        if !self.cluster.is_multi_worker() {
+            return;
+        }
+        self.inbox_scratch.clear();
+        self.cluster
+            .drain_inbox(self.shard_id, &mut self.inbox_scratch);
+        if self.inbox_scratch.is_empty() {
+            return;
+        }
+        self.readiness.clear();
+        let now = Instant::now();
+        let msgs = std::mem::take(&mut self.inbox_scratch);
+        for msg in msgs {
+            match msg {
+                ShardMsg::TxFrame(frame) => self.send_frame_local(&frame),
+                ShardMsg::AcceptedTcp(accepted) => {
+                    self.tcp.install_accepted(&mut self.emitter, accepted, now)
+                }
+            }
+        }
     }
 
     /// Configures negotiated VirtIO-Net RX checksum and TSOv4 offloads.
@@ -232,8 +330,102 @@ impl UserNet {
             .map(|a| a.port())
     }
 
-    /// Consumes one outbound Ethernet frame transmitted by the guest.
+    /// Consumes one outbound Ethernet frame transmitted by the guest, routing
+    /// it to its owning shard when multi-worker sharding is active.
+    #[cfg(test)]
     pub fn send_frame(&mut self, frame: &[u8]) {
+        self.send_frame_routed(frame, 1);
+    }
+
+    pub fn send_frame_routed(&mut self, frame: &[u8], active_pairs: usize) {
+        if !self.cluster.is_multi_worker() {
+            self.send_frame_local(frame);
+            return;
+        }
+        let Some(target) = self.route_tx_target(frame, active_pairs) else {
+            return;
+        };
+        if target == self.shard_id {
+            self.send_frame_local(frame);
+        } else {
+            let _ = self
+                .cluster
+                .push_msg(target, ShardMsg::TxFrame(frame.to_vec()));
+        }
+    }
+
+    fn route_tx_target(&self, frame: &[u8], active_pairs: usize) -> Option<usize> {
+        if frame.len() < ETH_HLEN {
+            return None;
+        }
+        let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+        match ethertype {
+            ETH_TYPE_ARP => Some(0),
+            ETH_TYPE_IPV4 => {
+                let ip = &frame[ETH_HLEN..];
+                if ip.len() < 20 || (ip[0] >> 4) != 4 {
+                    return None;
+                }
+                let ihl = ((ip[0] & 0x0f) as usize) * 4;
+                if ihl < 20 || ihl > ip.len() {
+                    return None;
+                }
+                let raw_total = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+                let total_len = if raw_total == 0 { ip.len() } else { raw_total };
+                if total_len < ihl || total_len > ip.len() {
+                    return None;
+                }
+                if u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff != 0 {
+                    return None;
+                }
+                let proto = ip[9];
+                let src = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
+                let dst = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
+                let body = &ip[ihl..total_len];
+                match proto {
+                    IP_PROTO_ICMP => Some(0),
+                    IP_PROTO_TCP => {
+                        if body.len() < 20 {
+                            return None;
+                        }
+                        let sp = u16::from_be_bytes([body[0], body[1]]);
+                        let dp = u16::from_be_bytes([body[2], body[3]]);
+                        let key = (src, sp, dst, dp);
+                        if self.tcp.contains_key(&key) {
+                            return Some(self.shard_id);
+                        }
+                        let is_syn = body[13] & (TCP_SYN | TCP_ACK) == TCP_SYN;
+                        Some(
+                            self.cluster
+                                .route_tcp(key, is_syn, active_pairs)
+                                .unwrap_or(self.shard_id),
+                        )
+                    }
+                    IP_PROTO_UDP => {
+                        if body.len() < 8 {
+                            return None;
+                        }
+                        let sp = u16::from_be_bytes([body[0], body[1]]);
+                        let dp = u16::from_be_bytes([body[2], body[3]]);
+                        if (sp == 68 && dp == 67)
+                            || (dst == GW_IP && self.cluster.is_udp_fwd_reply(sp, dp))
+                        {
+                            return Some(0);
+                        }
+                        let key = (src, sp, dst, dp);
+                        if self.udp.contains_key(&key) {
+                            return Some(self.shard_id);
+                        }
+                        Some(self.cluster.route_udp(key, active_pairs))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn send_frame_local(&mut self, frame: &[u8]) {
         // Guest TX may open/close sockets (reusing fds) or open TCP windows /
         // enqueue `to_host` bytes, invalidating pre-TX poll readiness snapshots.
         self.readiness.clear();
@@ -254,8 +446,14 @@ impl UserNet {
     }
 
     /// Polls host sockets/listeners and queues ready RX frames internally.
+    #[cfg(test)]
     pub fn poll_rx(&mut self) {
-        self.poll_host();
+        self.poll_rx_pairs(1);
+    }
+
+    pub fn poll_rx_pairs(&mut self, active_pairs: usize) {
+        self.drain_inbox();
+        self.poll_host(active_pairs);
     }
 
     /// Pops one queued RX frame (with its 10-byte `virtio_net_hdr` prefix) without polling.
@@ -280,7 +478,7 @@ impl UserNet {
     /// Polls host sockets/listeners and returns the next Ethernet frame for the guest.
     #[cfg(test)]
     pub fn recv_frame(&mut self, out: &mut [u8]) -> Option<usize> {
-        self.poll_host();
+        self.poll_host(1);
         let frame = self.emitter.rx_queue.pop_front()?;
         if frame.data.len() > out.len() {
             return None;
@@ -307,7 +505,7 @@ impl UserNet {
         let mut need_short_timeout = false;
         let can_rx = rx_has_space && self.emitter.can_enqueue();
         if can_rx {
-            if self.tcp.len() < MAX_TCP_CONNS {
+            if self.cluster.tcp_conns_len() < MAX_TCP_CONNS {
                 for fwd in &self.tcp_fwds {
                     self.poll_fds.push((fwd.listener.as_raw_fd(), libc::POLLIN));
                 }
@@ -421,13 +619,14 @@ impl UserNet {
         }
     }
 
-    fn poll_host(&mut self) {
+    fn poll_host(&mut self, active_pairs: usize) {
         let now = Instant::now();
         self.tcp.accept_forwards(
             &mut self.ring,
             &mut self.emitter,
             &self.tcp_fwds,
             &self.readiness,
+            active_pairs,
             now,
         );
         self.tcp.poll_conns(
@@ -1154,5 +1353,32 @@ mod tests {
         r.clear();
         assert!(r.is_readable(12));
         assert!(r.is_writable(12));
+    }
+
+    #[test]
+    fn sharded_cluster_enforces_global_tcp_conn_and_buf_caps() {
+        let s0 = UserNet::new_sharded(TEST_MAC, &[], 4).unwrap();
+        let spawner = s0.spawner();
+        assert_eq!(spawner.num_workers(), 4);
+        let s1 = spawner.spawn_shard(1, TEST_MAC);
+        let cluster = &s0.cluster;
+
+        // Acquire MAX_TCP_CONNS globally across shards; 129th must fail.
+        for _ in 0..MAX_TCP_CONNS {
+            assert!(cluster.try_acquire_tcp_conn());
+        }
+        assert!(!s1.cluster.try_acquire_tcp_conn());
+        for _ in 0..MAX_TCP_CONNS {
+            cluster.release_tcp_conn();
+        }
+        assert_eq!(cluster.tcp_conns_len(), 0);
+
+        // Buffer reservations cap strictly at MAX_TOTAL_TCP_BUF globally.
+        let half = MAX_TOTAL_TCP_BUF / 2;
+        assert_eq!(cluster.reserve_tcp_buf(half), half);
+        assert_eq!(s1.cluster.reserve_tcp_buf(MAX_TOTAL_TCP_BUF), half);
+        assert_eq!(cluster.reserve_tcp_buf(1), 0);
+        cluster.release_tcp_buf(MAX_TOTAL_TCP_BUF);
+        assert_eq!(cluster.total_tcp_buf(), 0);
     }
 }

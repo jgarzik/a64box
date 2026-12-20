@@ -22,7 +22,6 @@ use crate::dev::{
     pl011::Pl011,
     pl031::Pl031,
     virtio::{DeviceWorker, InterruptSink},
-    virtio_net::VirtioNet,
 };
 use crate::ram::Ram;
 use std::io::Write;
@@ -434,11 +433,13 @@ impl Board {
                     Arc::downgrade(&self.device_workers),
                 );
             }
-            VirtioDev::Net(_) => {
-                drop(guard);
-                let worker =
-                    VirtioNet::start_worker(Arc::clone(device), Arc::clone(&self.ram), sink);
-                self.device_workers.lock().unwrap().extend(worker);
+            VirtioDev::Net(net) => {
+                net.attach_async(
+                    Arc::downgrade(device),
+                    Arc::clone(&self.ram),
+                    sink,
+                    Arc::downgrade(&self.device_workers),
+                );
             }
             VirtioDev::Rng(_) => (),
         }

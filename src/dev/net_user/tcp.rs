@@ -1,6 +1,9 @@
 //! TCP NAT and `hostfwd=tcp` connection table, sliding window / RFC-7323
 //! window scaling, fast/RTO retransmission, and direct `io_uring` streaming.
 
+use super::cluster::{
+    AcceptedTcp, FlowKey, MAX_TCP_CONNS, MAX_TOTAL_TCP_BUF, ShardMsg, UserNetCluster,
+};
 use super::packet::{
     FrameEmitter, GATEWAY_IP, TCP_ACK, TCP_FIN, TCP_GSO_MAX, TCP_MSS, TCP_PSH, TCP_RST, TCP_SYN,
     TCP_WINDOW, TcpSegment, parse_tcp_wscale,
@@ -11,17 +14,14 @@ use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub(super) const MAX_TCP_CONNS: usize = 128;
 const MAX_TO_HOST_BUF: usize = 256 * 1024;
 const MAX_SCALED_WINDOW: usize = 4 * 1024 * 1024;
-/// Global cap across all active TCP connections' `unacked + to_host` queues
-/// so a guest cannot amplify host heap usage across 128 sockets.
-pub(super) const MAX_TOTAL_TCP_BUF: usize = 32 * 1024 * 1024;
 const TCP_RTO: Duration = Duration::from_millis(200);
 
-type TcpKey = (Ipv4Addr, u16, Ipv4Addr, u16);
+type TcpKey = FlowKey;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum TcpState {
@@ -157,24 +157,35 @@ impl TcpConn {
     }
 }
 
-/// Active TCP connection table with O(1) 4-tuple lookup and O(1) global buffer
-/// accounting.
+/// Active TCP connection table with O(1) 4-tuple lookup and cluster-wide
+/// connection/buffer cap accounting.
 pub(super) struct TcpTable {
     conns: Vec<TcpConn>,
     index: HashMap<TcpKey, usize>,
-    total_buffered: usize,
-    ephemeral_port: u16,
-    seq_seed: u32,
+    cluster: Arc<UserNetCluster>,
+    shard_id: usize,
+}
+
+impl Drop for TcpTable {
+    fn drop(&mut self) {
+        let drained = std::mem::take(&mut self.conns);
+        self.index.clear();
+        for conn in drained {
+            self.cluster
+                .release_tcp_buf(conn.unacked.len() + conn.to_host.len());
+            self.cluster.release_tcp_conn();
+            self.cluster.unregister_tcp(&conn.key(), self.shard_id);
+        }
+    }
 }
 
 impl TcpTable {
-    pub fn new() -> Self {
+    pub fn new(cluster: Arc<UserNetCluster>, shard_id: usize) -> Self {
         Self {
             conns: Vec::new(),
             index: HashMap::new(),
-            total_buffered: 0,
-            ephemeral_port: 49152,
-            seq_seed: 0x1020_3040,
+            cluster,
+            shard_id,
         }
     }
 
@@ -186,6 +197,10 @@ impl TcpTable {
         self.conns.len()
     }
 
+    pub fn contains_key(&self, key: &TcpKey) -> bool {
+        self.index.contains_key(key)
+    }
+
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.conns.is_empty()
@@ -193,35 +208,74 @@ impl TcpTable {
 
     #[inline]
     pub fn total_buffered(&self) -> usize {
-        self.total_buffered
+        self.cluster.total_tcp_buf()
     }
 
-    fn next_seq(&mut self) -> u32 {
-        self.seq_seed = self.seq_seed.wrapping_add(64_000);
-        self.seq_seed
-    }
-
-    fn next_ephemeral(&mut self) -> u16 {
-        let p = self.ephemeral_port;
-        self.ephemeral_port = if p >= 65000 { 49152 } else { p + 1 };
-        p
-    }
-
-    fn insert(&mut self, conn: TcpConn) {
+    /// Inserts a connection whose global slot was already acquired via
+    /// `cluster.try_acquire_tcp_conn()`.
+    fn insert_acquired(&mut self, conn: TcpConn) {
         let idx = self.conns.len();
         let key = conn.key();
-        self.total_buffered += conn.unacked.len() + conn.to_host.len();
         self.conns.push(conn);
         self.index.insert(key, idx);
     }
 
     fn remove(&mut self, idx: usize) {
         let removed = self.conns.swap_remove(idx);
-        self.total_buffered -= removed.unacked.len() + removed.to_host.len();
+        self.cluster
+            .release_tcp_buf(removed.unacked.len() + removed.to_host.len());
+        self.cluster.release_tcp_conn();
+        self.cluster.unregister_tcp(&removed.key(), self.shard_id);
         self.index.remove(&removed.key());
         if let Some(moved) = self.conns.get(idx) {
             self.index.insert(moved.key(), idx);
         }
+    }
+
+    /// Installs an accepted `hostfwd=tcp` stream (already counted in
+    /// `cluster.total_tcp_conns` and registered in `cluster.router`) and emits
+    /// the initial SYN to the guest.
+    pub fn install_accepted(
+        &mut self,
+        emitter: &mut FrameEmitter,
+        accepted: AcceptedTcp,
+        now: Instant,
+    ) {
+        let AcceptedTcp {
+            stream,
+            guest_ip,
+            guest_port,
+            remote_port,
+            host_seq,
+        } = accepted;
+        let conn = TcpConn::new(
+            TcpInit {
+                key: (guest_ip, guest_port, GATEWAY_IP, remote_port),
+                host_seq: host_seq.wrapping_add(1),
+                guest_seq: 0,
+                guest_window: TCP_WINDOW as usize,
+                guest_wscale: 0,
+                guest_wscale_offered: false,
+                state: TcpState::SynSent,
+            },
+            stream,
+            now,
+        );
+        self.insert_acquired(conn);
+        emitter.emit_tcp(
+            TcpSegment {
+                src: GATEWAY_IP,
+                src_port: remote_port,
+                dst: guest_ip,
+                dst_port: guest_port,
+                seq: host_seq,
+                ack: 0,
+                flags: TCP_SYN,
+                rx_window: TCP_WINDOW,
+                send_wscale: true,
+            },
+            &[],
+        );
     }
 
     pub fn handle_packet(
@@ -315,7 +369,7 @@ impl TcpTable {
         emitter: &mut FrameEmitter,
         pkt: TcpIn<'_>,
     ) {
-        let total_buf = &mut self.total_buffered;
+        let cluster = &self.cluster;
         let conn = &mut self.conns[idx];
         conn.last_active = pkt.now;
         let raw_win = pkt.window as usize;
@@ -352,7 +406,7 @@ impl TcpTable {
             if advance > 0 && advance <= in_flight {
                 let drop_bytes = (advance as usize).min(conn.unacked.len());
                 conn.unacked.drain(..drop_bytes);
-                *total_buf -= drop_bytes;
+                cluster.release_tcp_buf(drop_bytes);
                 conn.guest_ack = pkt.ack;
                 conn.dup_acks = 0;
                 conn.last_tx = pkt.now;
@@ -367,11 +421,9 @@ impl TcpTable {
 
         let mut need_ack = false;
         if !pkt.payload.is_empty() && pkt.seq == conn.guest_seq && !conn.guest_fin {
-            let global_room = MAX_TOTAL_TCP_BUF.saturating_sub(*total_buf);
-            let room = MAX_TO_HOST_BUF
-                .saturating_sub(conn.to_host.len())
-                .min(global_room);
-            let take = pkt.payload.len().min(room);
+            let room = MAX_TO_HOST_BUF.saturating_sub(conn.to_host.len());
+            let want = pkt.payload.len().min(room);
+            let take = cluster.reserve_tcp_buf(want);
             if take > 0 {
                 conn.guest_seq = conn.guest_seq.wrapping_add(take as u32);
                 // Fast path: send directly from the guest frame when `to_host` is empty,
@@ -379,21 +431,22 @@ impl TcpTable {
                 let slice = &pkt.payload[..take];
                 if conn.to_host.is_empty() {
                     match ring.send_nonblock(conn.stream.as_raw_fd(), slice) {
-                        Ok(n) if n >= take => {}
+                        Ok(n) if n >= take => {
+                            cluster.release_tcp_buf(take);
+                        }
                         Ok(n) => {
-                            let rem = &slice[n..];
-                            conn.to_host.extend(rem);
-                            *total_buf += rem.len();
+                            cluster.release_tcp_buf(n);
+                            conn.to_host.extend(&slice[n..]);
                         }
                         Err(e) if e.kind() == ErrorKind::WouldBlock => {
                             conn.to_host.extend(slice);
-                            *total_buf += slice.len();
                         }
-                        Err(_) => {}
+                        Err(_) => {
+                            cluster.release_tcp_buf(take);
+                        }
                     }
                 } else {
                     conn.to_host.extend(slice);
-                    *total_buf += take;
                 }
                 need_ack = true;
             }
@@ -412,7 +465,7 @@ impl TcpTable {
             conn.guest_fin = true;
             need_ack = true;
         }
-        flush_to_host(ring, conn, total_buf);
+        flush_to_host(ring, conn, cluster);
 
         let rx_win = conn.rx_window();
         if (got_fin || dup_fin) && conn.state == TcpState::FinWait {
@@ -449,7 +502,8 @@ impl TcpTable {
                 &[],
             );
         };
-        if self.conns.len() >= MAX_TCP_CONNS {
+        if !self.cluster.try_acquire_tcp_conn() {
+            self.cluster.unregister_tcp(&key, self.shard_id);
             emit_rst(emitter);
             return;
         }
@@ -464,7 +518,7 @@ impl TcpTable {
         match connect_tcp_v4_nonblock(target_ip, dst_port) {
             Ok((stream, connected_now)) => {
                 let _ = stream.set_nodelay(true);
-                let host_seq = self.next_seq();
+                let host_seq = self.cluster.next_seq();
                 let guest_seq = seq.wrapping_add(1);
                 if connected_now {
                     let conn = TcpConn::new(
@@ -480,7 +534,7 @@ impl TcpTable {
                         stream,
                         now,
                     );
-                    self.insert(conn);
+                    self.insert_acquired(conn);
                     emitter.emit_tcp(
                         TcpSegment {
                             src: dst,
@@ -509,10 +563,14 @@ impl TcpTable {
                         stream,
                         now,
                     );
-                    self.insert(conn);
+                    self.insert_acquired(conn);
                 }
             }
-            Err(_) => emit_rst(emitter),
+            Err(_) => {
+                self.cluster.release_tcp_conn();
+                self.cluster.unregister_tcp(&key, self.shard_id);
+                emit_rst(emitter);
+            }
         }
     }
 
@@ -522,6 +580,7 @@ impl TcpTable {
         emitter: &mut FrameEmitter,
         tcp_fwds: &[TcpFwdListener],
         readiness: &PollReadiness,
+        active_pairs: usize,
         now: Instant,
     ) {
         for fwd in tcp_fwds {
@@ -529,56 +588,42 @@ impl TcpTable {
             if !readiness.is_readable(fd) {
                 continue;
             }
-            while self.conns.len() < MAX_TCP_CONNS {
+            while self.cluster.tcp_conns_len() < MAX_TCP_CONNS {
                 match ring.accept_nonblock(fd) {
                     Ok(client_fd) => {
                         let stream = TcpStream::from(client_fd);
-                        if stream.set_nodelay(true).is_ok() {
-                            let mut chosen = None;
-                            for _ in 0..=MAX_TCP_CONNS {
-                                let p = self.next_ephemeral();
-                                if !self.index.contains_key(&(
-                                    fwd.guest_ip,
-                                    fwd.guest_port,
-                                    GATEWAY_IP,
-                                    p,
-                                )) {
-                                    chosen = Some(p);
-                                    break;
-                                }
-                            }
-                            let Some(remote_port) = chosen else {
-                                continue;
-                            };
-                            let host_seq = self.next_seq();
-                            let conn = TcpConn::new(
-                                TcpInit {
-                                    key: (fwd.guest_ip, fwd.guest_port, GATEWAY_IP, remote_port),
-                                    host_seq: host_seq.wrapping_add(1),
-                                    guest_seq: 0,
-                                    guest_window: TCP_WINDOW as usize,
-                                    guest_wscale: 0,
-                                    guest_wscale_offered: false,
-                                    state: TcpState::SynSent,
-                                },
-                                stream,
-                                now,
-                            );
-                            self.insert(conn);
-                            emitter.emit_tcp(
-                                TcpSegment {
-                                    src: GATEWAY_IP,
-                                    src_port: remote_port,
-                                    dst: fwd.guest_ip,
-                                    dst_port: fwd.guest_port,
-                                    seq: host_seq,
-                                    ack: 0,
-                                    flags: TCP_SYN,
-                                    rx_window: TCP_WINDOW,
-                                    send_wscale: true,
-                                },
-                                &[],
-                            );
+                        if stream.set_nodelay(true).is_err() {
+                            continue;
+                        }
+                        if !self.cluster.try_acquire_tcp_conn() {
+                            break;
+                        }
+                        let Some((remote_port, target)) = self.cluster.register_hostfwd_tcp(
+                            fwd.guest_ip,
+                            fwd.guest_port,
+                            GATEWAY_IP,
+                            active_pairs,
+                        ) else {
+                            self.cluster.release_tcp_conn();
+                            continue;
+                        };
+                        let host_seq = self.cluster.next_seq();
+                        let accepted = AcceptedTcp {
+                            stream,
+                            guest_ip: fwd.guest_ip,
+                            guest_port: fwd.guest_port,
+                            remote_port,
+                            host_seq,
+                        };
+                        if target == self.shard_id {
+                            self.install_accepted(emitter, accepted, now);
+                        } else if !self
+                            .cluster
+                            .push_msg(target, ShardMsg::AcceptedTcp(accepted))
+                        {
+                            let key = (fwd.guest_ip, fwd.guest_port, GATEWAY_IP, remote_port);
+                            self.cluster.unregister_tcp(&key, target);
+                            self.cluster.release_tcp_conn();
                         }
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -611,7 +656,7 @@ impl TcpTable {
             }
             let fd = self.conns[i].stream.as_raw_fd();
             if !self.conns[i].to_host.is_empty() && readiness.is_writable(fd) {
-                flush_to_host(ring, &mut self.conns[i], &mut self.total_buffered);
+                flush_to_host(ring, &mut self.conns[i], &self.cluster);
             }
             match self.conns[i].state {
                 TcpState::Established => {
@@ -703,7 +748,7 @@ impl TcpTable {
         readiness: &PollReadiness,
         now: Instant,
     ) -> bool {
-        let total_buf = &mut self.total_buffered;
+        let cluster = &self.cluster;
         let conn = &mut self.conns[i];
         let rx_window = conn.rx_window();
         // RTO retransmission if guest missed a segment.
@@ -729,7 +774,7 @@ impl TcpTable {
                 let win_avail = conn
                     .guest_window
                     .saturating_sub(in_flight)
-                    .min(MAX_TOTAL_TCP_BUF.saturating_sub(*total_buf));
+                    .min(MAX_TOTAL_TCP_BUF.saturating_sub(cluster.total_tcp_buf()));
                 if win_avail == 0 {
                     break;
                 }
@@ -741,19 +786,24 @@ impl TcpTable {
                         .min(queue_slots.saturating_mul(TCP_MSS))
                         .min(TCP_GSO_MAX)
                 };
-                match ring.recv_nonblock(fd, &mut recv_buf[..max_read]) {
+                let reserved = cluster.reserve_tcp_buf(max_read);
+                if reserved == 0 {
+                    break;
+                }
+                match ring.recv_nonblock(fd, &mut recv_buf[..reserved]) {
                     Ok(0) => {
+                        cluster.release_tcp_buf(reserved);
                         conn.host_eof = true;
                         break;
                     }
                     Ok(n) => {
+                        cluster.release_tcp_buf(reserved - n);
                         let base_seq = conn.host_seq;
                         conn.host_seq = conn.host_seq.wrapping_add(n as u32);
                         if conn.unacked.is_empty() {
                             conn.last_tx = now;
                         }
                         conn.unacked.extend(&recv_buf[..n]);
-                        *total_buf += n;
                         conn.last_active = now;
                         if guest_tso4 {
                             burst += 1;
@@ -779,8 +829,12 @@ impl TcpTable {
                             }
                         }
                     }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        cluster.release_tcp_buf(reserved);
+                        break;
+                    }
                     Err(_) => {
+                        cluster.release_tcp_buf(reserved);
                         emitter.emit_tcp(conn.seg(conn.host_seq, TCP_RST | TCP_ACK, 0, false), &[]);
                         removed = true;
                         break;
@@ -821,7 +875,7 @@ struct TcpIn<'a> {
     now: Instant,
 }
 
-fn flush_to_host(ring: &mut IoRing, conn: &mut TcpConn, total_buf: &mut usize) {
+fn flush_to_host(ring: &mut IoRing, conn: &mut TcpConn, cluster: &UserNetCluster) {
     let fd = conn.stream.as_raw_fd();
     while !conn.to_host.is_empty() {
         let (front, _) = conn.to_host.as_slices();
@@ -833,11 +887,11 @@ fn flush_to_host(ring: &mut IoRing, conn: &mut TcpConn, total_buf: &mut usize) {
             Ok(0) => break,
             Ok(n) => {
                 conn.to_host.drain(..n);
-                *total_buf -= n;
+                cluster.release_tcp_buf(n);
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => break,
             Err(_) => {
-                *total_buf -= conn.to_host.len();
+                cluster.release_tcp_buf(conn.to_host.len());
                 conn.to_host.clear();
                 break;
             }
