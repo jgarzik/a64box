@@ -155,7 +155,8 @@ impl VirtioNet {
     }
 
     pub(super) fn features(&self) -> u64 {
-        let mut f = FEATURE_VERSION_1 | FEATURE_MAC | FEATURE_STATUS;
+        let mut f =
+            FEATURE_VERSION_1 | self.mmio.ring_feature_bits() | FEATURE_MAC | FEATURE_STATUS;
         if self.supports_offload {
             f |= FEATURE_CSUM | FEATURE_GUEST_CSUM | FEATURE_GUEST_TSO4 | FEATURE_HOST_TSO4;
         }
@@ -280,7 +281,7 @@ impl VirtioNet {
             Ok(None) => return Some(None),
             Err(()) => return None,
         };
-        self.mmio.queues[TX].collect_chain(ram, head, &mut self.segments)?;
+        self.mmio.collect_chain(TX, ram, head, &mut self.segments)?;
         let base = slab.len();
         let mut frame_len = 0usize;
         for &(pa, len, writable) in &self.segments {
@@ -341,7 +342,7 @@ impl VirtioNet {
             Ok(None) => return Some(RxOutcome::NoBuffer),
             Err(()) => return None,
         };
-        self.mmio.queues[RX].collect_chain(ram, head, &mut self.segments)?;
+        self.mmio.collect_chain(RX, ram, head, &mut self.segments)?;
         let total = NET_HDR_LEN + frame.len();
         let mut capacity = 0usize;
         for &(_, len, writable) in &self.segments {

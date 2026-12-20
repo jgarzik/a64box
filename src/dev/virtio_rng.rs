@@ -35,7 +35,7 @@ impl VirtioRng {
     }
 
     pub(super) fn features(&self) -> u64 {
-        FEATURE_VERSION_1
+        FEATURE_VERSION_1 | self.mmio.ring_feature_bits()
     }
 
     pub fn read(&self, offset: u64, size: usize) -> u64 {
@@ -66,7 +66,7 @@ impl VirtioRng {
             let Some(head) = self.mmio.queues[0].pop_avail(ram).ok()? else {
                 break;
             };
-            self.mmio.queues[0].collect_chain(ram, head, &mut self.segments)?;
+            self.mmio.collect_chain(0, ram, head, &mut self.segments)?;
             // Pre-validate every descriptor before filling any entropy.
             for &(pa, len, writable) in &self.segments {
                 if !writable || ram.host_range(pa, len).is_none() {

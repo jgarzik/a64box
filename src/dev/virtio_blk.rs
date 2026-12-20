@@ -355,6 +355,7 @@ impl VirtioBlock {
 
     pub(super) fn features(&self) -> u64 {
         FEATURE_VERSION_1
+            | self.mmio.ring_feature_bits()
             | FEATURE_SEG_MAX
             | FEATURE_FLUSH
             | if self.read_only { FEATURE_READ_ONLY } else { 0 }
@@ -649,7 +650,7 @@ impl VirtioBlock {
             Ok(None) => return Some(false),
             Err(()) => return None,
         };
-        self.mmio.queues[queue].collect_chain(ram, head, segments)?;
+        self.mmio.collect_chain(queue, ram, head, segments)?;
         if segments.len() < 2 {
             return None;
         }
@@ -1956,5 +1957,72 @@ mod tests {
 
         let joined = std::mem::take(&mut *workers.lock().unwrap());
         drop(joined);
+    }
+
+    #[test]
+    fn indirect_descriptor_block_write_and_read_round_trip() {
+        use crate::dev::virtio::{DESC_INDIRECT, FEATURE_RING_INDIRECT_DESC};
+
+        let ram = Ram::new(BASE, 1 << 16).unwrap();
+        let mut device = VirtioBlock::new(disk("indirect", 8), false).unwrap();
+        device.write(0x70, 1 | 2, &ram);
+        device.write(0x14, 0, &ram);
+        assert_ne!(device.read(0x10, 4) & FEATURE_RING_INDIRECT_DESC, 0);
+        device.write(0x24, 0, &ram);
+        device.write(0x20, FEATURE_RING_INDIRECT_DESC, &ram);
+        device.write(0x24, 1, &ram);
+        device.write(0x20, 1, &ram);
+        device.write(0x70, 1 | 2 | 8, &ram);
+        assert_eq!(device.read(0x70, 4), 11);
+        device.write(0x38, 8, &ram);
+        for (offset, address) in [(0x80, DESC), (0x90, AVAIL), (0xa0, USED)] {
+            device.write(offset, address, &ram);
+            device.write(offset + 4, 0, &ram);
+        }
+        device.write(0x44, 1, &ram);
+        device.write(0x70, 15, &ram);
+
+        const INDIR: u64 = BASE + 0x7000;
+        let write_ind = |idx: u64, addr: u64, len: u32, flags: u16, next: u16| {
+            let mut e = [0u8; 16];
+            e[..8].copy_from_slice(&addr.to_le_bytes());
+            e[8..12].copy_from_slice(&len.to_le_bytes());
+            e[12..14].copy_from_slice(&flags.to_le_bytes());
+            e[14..].copy_from_slice(&next.to_le_bytes());
+            ram.write_bytes(INDIR + 16 * idx, &e).unwrap();
+        };
+
+        // Write sector 4 via a 3-entry indirect table referenced from main descriptor 0.
+        let mut hdr = [0u8; 16];
+        hdr[..4].copy_from_slice(&REQUEST_OUT.to_le_bytes());
+        hdr[8..].copy_from_slice(&4u64.to_le_bytes());
+        ram.write_bytes(HEADER, &hdr).unwrap();
+        ram.fill_bytes(DATA, 512, 0xcd).unwrap();
+        ram.write_bytes(STATUS, &[0xff]).unwrap();
+        write_ind(0, HEADER, 16, DESC_NEXT, 1);
+        write_ind(1, DATA, 512, DESC_NEXT, 2);
+        write_ind(2, STATUS, 1, DESC_WRITE, 0);
+        descriptor(&ram, 0, INDIR, 3 * 16, DESC_INDIRECT, 0);
+        ram.write_bytes(AVAIL + 4, &0u16.to_le_bytes()).unwrap();
+        ram.write_bytes(AVAIL + 2, &1u16.to_le_bytes()).unwrap();
+        device.write(0x50, 0, &ram);
+        let mut st = [0u8; 1];
+        ram.read_bytes(STATUS, &mut st).unwrap();
+        assert_eq!(st[0], OK);
+
+        // Read sector 4 back via an indirect table.
+        hdr[..4].copy_from_slice(&REQUEST_IN.to_le_bytes());
+        ram.write_bytes(HEADER, &hdr).unwrap();
+        ram.fill_bytes(DATA, 512, 0x00).unwrap();
+        ram.write_bytes(STATUS, &[0xff]).unwrap();
+        write_ind(1, DATA, 512, DESC_NEXT | DESC_WRITE, 2);
+        ram.write_bytes(AVAIL + 6, &0u16.to_le_bytes()).unwrap();
+        ram.write_bytes(AVAIL + 2, &2u16.to_le_bytes()).unwrap();
+        device.write(0x50, 0, &ram);
+        ram.read_bytes(STATUS, &mut st).unwrap();
+        assert_eq!(st[0], OK);
+        let mut got = [0u8; 512];
+        ram.read_bytes(DATA, &mut got).unwrap();
+        assert!(got.iter().all(|&b| b == 0xcd));
     }
 }

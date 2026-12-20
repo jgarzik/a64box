@@ -16,7 +16,33 @@ use std::thread::JoinHandle;
 pub const MAGIC: u32 = 0x7472_6976;
 pub const VENDOR: u32 = 0x554d_4551;
 pub const QUEUE_MAX: u32 = 256;
+pub const FEATURE_RING_INDIRECT_DESC: u64 = 1 << 28;
 pub const FEATURE_VERSION_1: u64 = 1 << 32;
+
+/// Transport-level VirtIO ring features shared by every device model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingFeatures {
+    pub indirect_desc: bool,
+}
+
+impl Default for RingFeatures {
+    fn default() -> Self {
+        Self {
+            indirect_desc: true,
+        }
+    }
+}
+
+impl RingFeatures {
+    #[inline]
+    pub fn feature_bits(self) -> u64 {
+        if self.indirect_desc {
+            FEATURE_RING_INDIRECT_DESC
+        } else {
+            0
+        }
+    }
+}
 
 /// VirtIO-MMIO register offsets. The PCI transport translates to them.
 pub mod register {
@@ -50,6 +76,7 @@ pub const STATUS_NEEDS_RESET: u32 = 0x40;
 
 pub const DESC_NEXT: u16 = 1;
 pub const DESC_WRITE: u16 = 2;
+pub const DESC_INDIRECT: u16 = 4;
 
 fn low_high(value: &mut u64, high: bool, half: u32) {
     *value = if high {
@@ -113,14 +140,20 @@ impl Virtqueue {
     }
 
     /// Walks the descriptor chain starting at `head` into `out` as
-    /// `(guest_pa, len, device_writable)`. Returns `None` on cycle or OOB.
+    /// `(guest_pa, len, device_writable)`. Supports `VIRTIO_F_RING_INDIRECT_DESC`
+    /// when `indirect_allowed` is true. Returns `None` on malformed chains,
+    /// cycles, disallowed or nested indirects, or OOB guest addresses.
     pub fn collect_chain(
         &self,
         ram: &Ram,
         head: u16,
+        indirect_allowed: bool,
         out: &mut Vec<(u64, usize, bool)>,
     ) -> Option<()> {
         out.clear();
+        if self.size == 0 {
+            return None;
+        }
         let mut index = head;
         let mut entry = [0u8; 16];
         loop {
@@ -131,6 +164,53 @@ impl Virtqueue {
             let address = u64::from_le_bytes(entry[..8].try_into().unwrap());
             let length = u32::from_le_bytes(entry[8..12].try_into().unwrap());
             let flags = u16::from_le_bytes(entry[12..14].try_into().unwrap());
+            if flags & DESC_INDIRECT != 0 {
+                // VirtIO 1.2 §2.7.5.3.1: indirect descriptors require negotiation,
+                // must not be chained (`DESC_NEXT`), and must not follow another
+                // descriptor in the main table. `DESC_WRITE` is ignored per §2.7.5.3.2.
+                if !indirect_allowed || !out.is_empty() || flags & DESC_NEXT != 0 {
+                    return None;
+                }
+                return self.collect_indirect(ram, address, length, out);
+            }
+            out.push((address, length as usize, flags & DESC_WRITE != 0));
+            if flags & DESC_NEXT == 0 {
+                break;
+            }
+            index = u16::from_le_bytes(entry[14..].try_into().unwrap());
+        }
+        Some(())
+    }
+
+    fn collect_indirect(
+        &self,
+        ram: &Ram,
+        table_pa: u64,
+        byte_len: u32,
+        out: &mut Vec<(u64, usize, bool)>,
+    ) -> Option<()> {
+        if byte_len == 0 || !byte_len.is_multiple_of(16) {
+            return None;
+        }
+        let count = byte_len / 16;
+        // VirtIO 1.2 §2.7.5.3.1: indirect descriptor chains may not exceed queue size.
+        if count > self.size {
+            return None;
+        }
+        let mut index = 0u16;
+        let mut entry = [0u8; 16];
+        loop {
+            if index as u32 >= count || out.len() as u32 >= count {
+                return None;
+            }
+            ram.read_bytes(table_pa.checked_add(16 * index as u64)?, &mut entry)?;
+            let address = u64::from_le_bytes(entry[..8].try_into().unwrap());
+            let length = u32::from_le_bytes(entry[8..12].try_into().unwrap());
+            let flags = u16::from_le_bytes(entry[12..14].try_into().unwrap());
+            if flags & DESC_INDIRECT != 0 {
+                // VirtIO 1.2 §2.7.5.3.1: nested indirect tables are forbidden.
+                return None;
+            }
             out.push((address, length as usize, flags & DESC_WRITE != 0));
             if flags & DESC_NEXT == 0 {
                 break;
@@ -248,6 +328,7 @@ pub struct VirtioMmio {
     pub interrupts: Interrupts,
     queue_select: u32,
     pub queues: Box<[Virtqueue]>,
+    pub ring_features: RingFeatures,
 }
 
 impl VirtioMmio {
@@ -267,7 +348,29 @@ impl VirtioMmio {
             interrupts: Interrupts::default(),
             queue_select: 0,
             queues: (0..queues).map(|_| Virtqueue::default()).collect(),
+            ring_features: RingFeatures::default(),
         }
+    }
+
+    /// Ring-feature bits advertised by this device.
+    #[inline]
+    pub fn ring_feature_bits(&self) -> u64 {
+        self.ring_features.feature_bits()
+    }
+
+    #[inline]
+    pub fn indirect_desc_enabled(&self) -> bool {
+        self.driver_features & FEATURE_RING_INDIRECT_DESC != 0
+    }
+
+    pub fn collect_chain(
+        &self,
+        queue: usize,
+        ram: &Ram,
+        head: u16,
+        out: &mut Vec<(u64, usize, bool)>,
+    ) -> Option<()> {
+        self.queues[queue].collect_chain(ram, head, self.indirect_desc_enabled(), out)
     }
 
     /// Number of virtqueues this device exposes.
@@ -694,5 +797,87 @@ mod tests {
     #[should_panic]
     fn a_queue_count_past_the_cause_bitmap_is_rejected() {
         VirtioMmio::new(2, QUEUE_MAX, super::MAX_QUEUE_COUNT + 1);
+    }
+
+    #[test]
+    fn indirect_descriptor_table_rules_and_bounds() {
+        use super::{DESC_INDIRECT, DESC_NEXT, DESC_WRITE, Virtqueue};
+        use crate::ram::Ram;
+
+        const BASE: u64 = 0x4000_0000;
+        const DESC: u64 = BASE + 0x1000;
+        const INDIR: u64 = BASE + 0x2000;
+        let ram = Ram::new(BASE, 1 << 16).unwrap();
+
+        let write_desc = |base: u64, idx: u64, addr: u64, len: u32, flags: u16, next: u16| {
+            let mut raw = [0u8; 16];
+            raw[..8].copy_from_slice(&addr.to_le_bytes());
+            raw[8..12].copy_from_slice(&len.to_le_bytes());
+            raw[12..14].copy_from_slice(&flags.to_le_bytes());
+            raw[14..].copy_from_slice(&next.to_le_bytes());
+            ram.write_bytes(base + idx * 16, &raw).unwrap();
+        };
+
+        let vq = Virtqueue {
+            size: 4,
+            ready: true,
+            descriptors: DESC,
+            ..Virtqueue::default()
+        };
+
+        // Valid 3-entry indirect table; DESC_WRITE on the wrapper descriptor is ignored (§2.7.5.3.2).
+        write_desc(DESC, 0, INDIR, 3 * 16, DESC_INDIRECT | DESC_WRITE, 0);
+        write_desc(INDIR, 0, BASE + 0x4000, 16, DESC_NEXT, 1);
+        write_desc(INDIR, 1, BASE + 0x5000, 512, DESC_NEXT | DESC_WRITE, 2);
+        write_desc(INDIR, 2, BASE + 0x6000, 1, DESC_WRITE, 0);
+
+        let mut segs = Vec::new();
+        // Rejected when VIRTIO_F_RING_INDIRECT_DESC was not negotiated.
+        assert!(vq.collect_chain(&ram, 0, false, &mut segs).is_none());
+        // Accepted when negotiated.
+        assert!(vq.collect_chain(&ram, 0, true, &mut segs).is_some());
+        assert_eq!(
+            segs,
+            vec![
+                (BASE + 0x4000, 16, false),
+                (BASE + 0x5000, 512, true),
+                (BASE + 0x6000, 1, true),
+            ]
+        );
+
+        // Reject DESC_NEXT on an indirect wrapper descriptor.
+        write_desc(DESC, 0, INDIR, 3 * 16, DESC_INDIRECT | DESC_NEXT, 1);
+        assert!(vq.collect_chain(&ram, 0, true, &mut segs).is_none());
+
+        // Reject indirect descriptor chained after a regular descriptor.
+        write_desc(DESC, 0, BASE + 0x4000, 16, DESC_NEXT, 1);
+        write_desc(DESC, 1, INDIR, 16, DESC_INDIRECT, 0);
+        assert!(vq.collect_chain(&ram, 0, true, &mut segs).is_none());
+
+        // Reject zero, unaligned, and oversized (> queue.size) indirect tables.
+        for bad_len in [0u32, 8, 24, 5 * 16] {
+            write_desc(DESC, 0, INDIR, bad_len, DESC_INDIRECT, 0);
+            assert!(
+                vq.collect_chain(&ram, 0, true, &mut segs).is_none(),
+                "len {bad_len} must be rejected"
+            );
+        }
+
+        // Reject nested DESC_INDIRECT inside the indirect table.
+        write_desc(DESC, 0, INDIR, 2 * 16, DESC_INDIRECT, 0);
+        write_desc(INDIR, 0, BASE + 0x4000, 16, DESC_NEXT, 1);
+        write_desc(INDIR, 1, INDIR, 16, DESC_INDIRECT, 0);
+        assert!(vq.collect_chain(&ram, 0, true, &mut segs).is_none());
+
+        // Reject cycles and out-of-bounds `next` inside the indirect table.
+        write_desc(INDIR, 0, BASE + 0x4000, 16, DESC_NEXT, 1);
+        write_desc(INDIR, 1, BASE + 0x5000, 16, DESC_NEXT, 0);
+        assert!(vq.collect_chain(&ram, 0, true, &mut segs).is_none());
+        write_desc(INDIR, 1, BASE + 0x5000, 16, DESC_NEXT, 2);
+        assert!(vq.collect_chain(&ram, 0, true, &mut segs).is_none());
+
+        // Reject indirect table pointing outside guest RAM.
+        write_desc(DESC, 0, 0x1000, 16, DESC_INDIRECT, 0);
+        assert!(vq.collect_chain(&ram, 0, true, &mut segs).is_none());
     }
 }

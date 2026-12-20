@@ -237,9 +237,16 @@ fn fuzz_virtio_mmio_rings() {
                 .unwrap();
         }
 
-        // Program queue addresses & driver status, then fire random MMIO writes + notify.
+        // Program queue addresses, negotiate VERSION_1 + optional indirect descriptors,
+        // and fire random MMIO writes + notify.
         for dev in &mut devs {
             dev.write(0x70, 0, &ram); // reset
+            dev.write(0x70, 1 | 2, &ram); // ACK | DRIVER
+            dev.write(0x24, 0, &ram);
+            let low_feat = if rng.range(2) == 0 { 1u64 << 28 } else { 0 };
+            dev.write(0x20, low_feat, &ram);
+            dev.write(0x24, 1, &ram);
+            dev.write(0x20, 1, &ram); // FEATURE_VERSION_1
             dev.write(0x70, 0x0f, &ram); // ACK | DRIVER | FEATURES_OK | DRIVER_OK
             dev.write(0x30, rng.range(3) as u64, &ram); // queue_sel (0, 1, or invalid 2)
             dev.write(0x38, 16, &ram); // queue_num
