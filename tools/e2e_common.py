@@ -83,7 +83,7 @@ echo "FAILED_BEGIN"
 systemctl --failed --no-legend --plain || true
 echo "FAILED_END"
 echo "DMESG_BEGIN"
-sudo dmesg | grep -iE 'kernel panic|BUG:|Oops:|Call Trace:|segfault|unhandled' || true
+sudo dmesg | grep -iE -B 5 -A 20 'kernel panic|BUG:|Oops:|Call Trace:|segfault|unhandled' || true
 echo "DMESG_END"
 """,
         timeout=120,
@@ -185,6 +185,8 @@ def build_ubuntu_vm_cmd(
     extra_hostfwds: list[str] | None = None,
     extra_drives: list[tuple[Path, str, str]] | None = None,
     kvm: bool = False,
+    net_device: str = "virtio-net-device",
+    net_device_opts: str = "",
 ) -> list[str]:
     cmdline = f"console=ttyAMA0 root=UUID={root_uuid} rw"
     fwds = [f"hostfwd=tcp:127.0.0.1:{ssh_port}-:22"] + (extra_hostfwds or [])
@@ -204,10 +206,13 @@ def build_ubuntu_vm_cmd(
         if extra:
             opt += f",{extra}"
         common += ["-drive", opt, "-device", f"virtio-blk-device,drive=d{idx}"]
+    net_arg = f"{net_device},netdev=n0"
+    if net_device_opts:
+        net_arg += f",{net_device_opts}"
     common += [
         "-device", "virtio-rng-device",
         "-netdev", netdev,
-        "-device", "virtio-net-device,netdev=n0",
+        "-device", net_arg,
     ]
     if engine == "a64box":
         head = [str(a64box_bin), "-machine", "virt", "-nographic"]

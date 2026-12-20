@@ -1,14 +1,15 @@
 //! Outbound UDP NAT flows, `hostfwd=udp` listeners, and host DNS discovery.
 
+use super::cluster::{FlowKey, UserNetCluster};
 use super::packet::{DNS_IP, FrameEmitter, GATEWAY_IP};
 use super::{IDLE_TIMEOUT, PollReadiness};
 use crate::io_uring::IoRing;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::os::fd::AsRawFd;
+use std::sync::Arc;
 use std::time::Instant;
 
-const MAX_UDP_FLOWS: usize = 64;
 /// Maximum unfragmented IPv4 UDP payload fitting within a 1500-byte Ethernet MTU.
 const MAX_UDP_PAYLOAD: usize = 1500 - 20 - 8;
 
@@ -34,15 +35,59 @@ pub(super) struct UdpTable {
     pub host_dns: SocketAddrV4,
     pub flows: Vec<UdpFlow>,
     pub fwds: Vec<UdpFwdListener>,
+    cluster: Arc<UserNetCluster>,
+    shard_id: usize,
+}
+
+impl Drop for UdpTable {
+    fn drop(&mut self) {
+        let drained = std::mem::take(&mut self.flows);
+        for f in drained {
+            self.cluster.release_udp_flow();
+            let key = (f.guest_ip, f.guest_port, f.remote_ip, f.remote_port);
+            self.cluster.unregister_udp(&key, self.shard_id);
+        }
+    }
 }
 
 impl UdpTable {
-    pub fn new(host_dns: SocketAddrV4, fwds: Vec<UdpFwdListener>) -> Self {
+    pub fn new(
+        host_dns: SocketAddrV4,
+        fwds: Vec<UdpFwdListener>,
+        cluster: Arc<UserNetCluster>,
+        shard_id: usize,
+    ) -> Self {
         Self {
             host_dns,
             flows: Vec::new(),
             fwds,
+            cluster,
+            shard_id,
         }
+    }
+
+    pub fn contains_key(&self, key: &FlowKey) -> bool {
+        self.flows.iter().any(|f| {
+            f.guest_ip == key.0
+                && f.guest_port == key.1
+                && f.remote_ip == key.2
+                && f.remote_port == key.3
+        })
+    }
+
+    fn remove_flow(&mut self, idx: usize) {
+        let f = self.flows.remove(idx);
+        self.cluster.release_udp_flow();
+        let key = (f.guest_ip, f.guest_port, f.remote_ip, f.remote_port);
+        self.cluster.unregister_udp(&key, self.shard_id);
+    }
+
+    pub fn evict_oldest(&mut self) -> bool {
+        if self.flows.is_empty() {
+            return false;
+        }
+        self.remove_flow(0);
+        true
     }
 
     pub fn handle_packet(
@@ -96,8 +141,19 @@ impl UdpTable {
             let _ = ring.send_to_v4(flow.socket.as_raw_fd(), payload, target);
             return;
         }
-        if self.flows.len() >= MAX_UDP_FLOWS {
-            self.flows.remove(0);
+        if !self.cluster.try_acquire_udp_flow() {
+            if !self.flows.is_empty() {
+                self.remove_flow(0);
+                if !self.cluster.try_acquire_udp_flow() {
+                    self.cluster
+                        .unregister_udp(&(src, src_port, dst, dst_port), self.shard_id);
+                    return;
+                }
+            } else if !self.cluster.try_acquire_udp_flow_with_evict(self.shard_id) {
+                self.cluster
+                    .unregister_udp(&(src, src_port, dst, dst_port), self.shard_id);
+                return;
+            }
         }
         let bind_ip = if target.ip().is_loopback() {
             Ipv4Addr::LOCALHOST
@@ -118,6 +174,10 @@ impl UdpTable {
                 socket,
                 last_active: now,
             });
+        } else {
+            self.cluster.release_udp_flow();
+            self.cluster
+                .unregister_udp(&(src, src_port, dst, dst_port), self.shard_id);
         }
     }
 
@@ -139,7 +199,7 @@ impl UdpTable {
         let mut j = 0;
         while j < self.flows.len() {
             if now.duration_since(self.flows[j].last_active) > IDLE_TIMEOUT {
-                self.flows.swap_remove(j);
+                self.remove_flow(j);
                 continue;
             }
             let flow = &mut self.flows[j];

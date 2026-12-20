@@ -5,8 +5,9 @@ use crate::cpu::Profile;
 use crate::dev::{
     gic,
     net_user::HostFwd,
-    pci,
+    pci::{self, Msix},
     virtio::{MAX_QUEUE_COUNT, RingFeatures},
+    virtio_net::MAX_NET_QUEUE_PAIRS,
 };
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -17,7 +18,7 @@ pub const USAGE: &str = "a64box -kernel Image [-initrd FILE] [-append CMDLINE] |
 [-drive file=FILE,format=raw|qcow2,if=virtio|none[,id=ID][,readonly=on]] \
 [-netdev user,id=ID[,hostfwd=tcp|udp::H-:G] | tap,id=ID,ifname=NAME|fd=N] \
 [-device virtio-blk-pci|virtio-blk-device,drive=ID[,num-queues=N|auto][,workers=M|auto] \
-| virtio-net-pci|virtio-net-device,netdev=ID[,mac=..] \
+| virtio-net-pci|virtio-net-device,netdev=ID[,mac=..][,queues=N|auto][,workers=M|auto][,mq=on|off][,vectors=N] \
 | virtio-rng-pci|virtio-rng-device [,event_idx=on|off][,indirect_desc=on|off][,addr=SLOT]] \
 [-M|-machine virt[,gic-version=2|3|max][,accel=tcg|kvm][,dumpdtb=FILE]] [-accel tcg[,thread=multi]|kvm] [-enable-kvm] \
 [-s | -gdb tcp:[HOST]:PORT] [-S] [-cpu cortex-a57|neoverse-n1] [-smp 1..=64] [-nographic] [-nodefaults] [-display none] \
@@ -54,6 +55,14 @@ pub struct NetDeviceSpec {
     pub netdev: String,
     pub mac: [u8; 6],
     pub transport: Transport,
+    /// Resolved RX/TX queue-pair count (`1..=MAX_NET_QUEUE_PAIRS`), defaulting to `min(smp, 63)`.
+    pub queues: usize,
+    /// Resolved backend worker count (`1..=queues`), defaulting to `queues` for `user` and `1` for `tap`.
+    pub workers: usize,
+    /// Whether `VIRTIO_NET_F_MQ` + `VIRTIO_NET_F_CTRL_VQ` are advertised.
+    pub mq: bool,
+    /// Optional PCI MSI-X vector count override (`vectors=0..=128`, PCI only).
+    pub vectors: Option<usize>,
     pub ring_features: RingFeatures,
 }
 
@@ -451,6 +460,10 @@ enum FrontEnd {
     Net {
         netdev: String,
         mac: Option<[u8; 6]>,
+        queues: Option<usize>,
+        workers: Option<usize>,
+        mq: Option<bool>,
+        vectors: Option<usize>,
     },
     Rng,
 }
@@ -483,8 +496,8 @@ fn parse_device(text: &str) -> Result<Device, String> {
     } else {
         (model.strip_suffix("-pci").unwrap_or(model), Bus::Pci(None))
     };
-    let (mut drive, mut num_queues, mut workers, mut netdev, mut mac) =
-        (None, None, None, None, None);
+    let (mut drive, mut num_queues, mut workers, mut netdev, mut mac, mut mq, mut vectors) =
+        (None, None, None, None, None, None, None);
     let mut ring_features = RingFeatures::default();
     for (key, value) in properties(list) {
         match (kind, key) {
@@ -504,6 +517,26 @@ fn parse_device(text: &str) -> Result<Device, String> {
             }
             ("virtio-net", "netdev") => netdev = Some(value.to_owned()),
             ("virtio-net", "mac") => mac = Some(parse_mac(value)?),
+            ("virtio-net", "queues") => {
+                num_queues = parse_auto_count("queues", value, MAX_NET_QUEUE_PAIRS)?;
+            }
+            ("virtio-net", "workers") => {
+                workers = parse_auto_count("workers", value, MAX_NET_QUEUE_PAIRS)?;
+            }
+            ("virtio-net", "mq") => mq = Some(parse_on_off("mq", value)?),
+            ("virtio-net", "vectors") if bus != Bus::Mmio => {
+                let n = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n <= Msix::MAX_VECTORS)
+                    .ok_or_else(|| {
+                        format!(
+                            "invalid vectors={value:?}, expected 0..={}",
+                            Msix::MAX_VECTORS
+                        )
+                    })?;
+                vectors = Some(n);
+            }
             _ => return Err(format!("unsupported option {key:?} in -device {text:?}")),
         }
     }
@@ -517,6 +550,10 @@ fn parse_device(text: &str) -> Result<Device, String> {
         "virtio-net" => FrontEnd::Net {
             netdev: netdev.ok_or_else(|| missing("netdev"))?,
             mac,
+            queues: num_queues,
+            workers,
+            mq,
+            vectors,
         },
         "virtio-rng" => FrontEnd::Rng,
         _ => return Err(format!("unsupported device {text:?}")),
@@ -841,12 +878,54 @@ impl Options {
                     drive.workers = workers;
                     drive.ring_features = device.ring_features;
                 }
-                FrontEnd::Net { netdev, mac } => net_devices.push(NetDeviceSpec {
+                FrontEnd::Net {
                     netdev,
-                    mac: mac.unwrap_or_else(|| default_mac(net_devices.len())),
-                    transport,
-                    ring_features: device.ring_features,
-                }),
+                    mac,
+                    queues,
+                    workers,
+                    mq,
+                    vectors,
+                } => {
+                    let (queues, mq) = if mq == Some(false) {
+                        if let Some(q) = queues.filter(|&q| q > 1) {
+                            return Err(format!("mq=off conflicts with queues={q}"));
+                        }
+                        (1, false)
+                    } else {
+                        let q = queues.unwrap_or_else(|| smp.min(MAX_NET_QUEUE_PAIRS));
+                        let mq_enabled = mq.unwrap_or(q > 1);
+                        (q, mq_enabled)
+                    };
+                    let is_tap = self
+                        .netdevs
+                        .iter()
+                        .find(|n| n.id() == netdev)
+                        .is_some_and(|n| !matches!(n, NetdevSpec::User { .. }));
+                    let workers = if is_tap {
+                        if let Some(w) = workers.filter(|&w| w > 1) {
+                            return Err(format!(
+                                "workers={w} is not supported with single-fd tap netdev"
+                            ));
+                        }
+                        1
+                    } else {
+                        let w = workers.unwrap_or(queues);
+                        if w > queues {
+                            return Err(format!("workers={w} exceeds queues={queues}"));
+                        }
+                        w
+                    };
+                    net_devices.push(NetDeviceSpec {
+                        netdev,
+                        mac: mac.unwrap_or_else(|| default_mac(net_devices.len())),
+                        transport,
+                        queues,
+                        workers,
+                        mq,
+                        vectors,
+                        ring_features: device.ring_features,
+                    });
+                }
                 FrontEnd::Rng => rngs.push(RngDeviceSpec {
                     transport,
                     ring_features: device.ring_features,
@@ -1438,5 +1517,125 @@ mod tests {
                 "expected error for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn virtio_net_multiqueue_workers_mq_and_vectors() {
+        // Auto-scales queues and user workers to smp (capped at 63), enabling MQ for smp > 1.
+        let auto = run_config(&[
+            "-kernel",
+            "Image",
+            "-smp",
+            "4",
+            "-netdev",
+            "user,id=n0",
+            "-device",
+            "virtio-net-pci,netdev=n0",
+            "-netdev",
+            "tap,id=n1,ifname=tap0",
+            "-device",
+            "virtio-net-device,netdev=n1",
+        ]);
+        assert_eq!(auto.net_devices[0].queues, 4);
+        assert_eq!(auto.net_devices[0].workers, 4);
+        assert!(auto.net_devices[0].mq);
+        assert_eq!(auto.net_devices[0].vectors, None);
+        assert_eq!(auto.net_devices[1].queues, 4);
+        assert_eq!(auto.net_devices[1].workers, 1);
+        assert!(auto.net_devices[1].mq);
+
+        // smp=1 defaults to 1 pair, mq=false unless mq=on is requested.
+        let single = run_config(&[
+            "-kernel",
+            "Image",
+            "-netdev",
+            "user,id=n0",
+            "-device",
+            "virtio-net-pci,netdev=n0",
+            "-netdev",
+            "user,id=n1",
+            "-device",
+            "virtio-net-pci,netdev=n1,mq=on,vectors=6",
+        ]);
+        assert_eq!(
+            (single.net_devices[0].queues, single.net_devices[0].mq),
+            (1, false)
+        );
+        assert_eq!(
+            (
+                single.net_devices[1].queues,
+                single.net_devices[1].mq,
+                single.net_devices[1].vectors,
+            ),
+            (1, true, Some(6))
+        );
+
+        // Explicit queues/workers/mq=off/vectors=0.
+        let custom = run_config(&[
+            "-kernel",
+            "Image",
+            "-smp",
+            "8",
+            "-netdev",
+            "user,id=n0",
+            "-device",
+            "virtio-net-pci,netdev=n0,queues=6,workers=2,vectors=0",
+            "-netdev",
+            "user,id=n1",
+            "-device",
+            "virtio-net-pci,netdev=n1,mq=off",
+        ]);
+        assert_eq!(
+            (
+                custom.net_devices[0].queues,
+                custom.net_devices[0].workers,
+                custom.net_devices[0].mq,
+                custom.net_devices[0].vectors,
+            ),
+            (6, 2, true, Some(0))
+        );
+        assert_eq!(
+            (
+                custom.net_devices[1].queues,
+                custom.net_devices[1].workers,
+                custom.net_devices[1].mq,
+            ),
+            (1, 1, false)
+        );
+
+        // Reject invalid combinations.
+        for bad in [
+            "virtio-net-pci,netdev=n0,queues=0",
+            "virtio-net-pci,netdev=n0,queues=64",
+            "virtio-net-pci,netdev=n0,mq=off,queues=2",
+            "virtio-net-pci,netdev=n0,queues=2,workers=4",
+            "virtio-net-pci,netdev=n0,vectors=129",
+            "virtio-net-device,netdev=n0,vectors=4",
+        ] {
+            let res = args(&[
+                "-kernel",
+                "Image",
+                "-smp",
+                "4",
+                "-netdev",
+                "user,id=n0",
+                "-device",
+                bad,
+            ]);
+            assert!(res.is_err(), "expected error for {bad:?}");
+        }
+        assert!(
+            args(&[
+                "-kernel",
+                "Image",
+                "-smp",
+                "4",
+                "-netdev",
+                "tap,id=t0,ifname=tap0",
+                "-device",
+                "virtio-net-pci,netdev=t0,workers=2",
+            ])
+            .is_err()
+        );
     }
 }

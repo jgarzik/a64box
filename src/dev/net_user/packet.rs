@@ -92,7 +92,11 @@ impl FrameEmitter {
     pub fn set_offloads(&mut self, guest_csum: bool, guest_tso4: bool) {
         let new_tso4 = guest_csum && guest_tso4;
         if (!guest_csum && self.guest_csum) || (!new_tso4 && self.guest_tso4) {
-            self.rx_queue.retain(|f| f.hdr == [0u8; 10]);
+            let mut rebuilt = VecDeque::with_capacity(self.rx_queue.len());
+            while let Some(frame) = self.rx_queue.pop_front() {
+                downgrade_rx_frame(frame, guest_csum, new_tso4, &mut rebuilt);
+            }
+            self.rx_queue = rebuilt;
         }
         self.guest_csum = guest_csum;
         self.guest_tso4 = new_tso4;
@@ -443,4 +447,136 @@ pub(super) fn internet_checksum(data: &[u8]) -> u16 {
 pub(super) fn transport_checksum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, segment: &[u8]) -> u16 {
     let sum = pseudo_header_raw_sum(src, dst, proto, segment.len() as u32);
     !fold_checksum(ones_complement_sum(sum, segment))
+}
+
+/// Converts an offloaded `RxFrame` (`GSO_TCPV4` and/or `NEEDS_CSUM`) into one
+/// or more frames compliant with `(guest_csum, guest_tso4)`, appending them to
+/// `out`. Malformed offloaded frames that cannot be parsed safely are dropped.
+pub(crate) fn downgrade_rx_frame(
+    mut frame: RxFrame,
+    guest_csum: bool,
+    guest_tso4: bool,
+    out: &mut impl Extend<RxFrame>,
+) {
+    let allow_tso4 = guest_csum && guest_tso4;
+    let flags = frame.hdr[0];
+    let gso_type = frame.hdr[1];
+    let needs_gso_split = gso_type == VIRTIO_NET_HDR_GSO_TCPV4 && !allow_tso4;
+    let needs_csum_fill = (flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) != 0 && !guest_csum;
+
+    if gso_type == 0 && !needs_csum_fill {
+        out.extend(std::iter::once(frame));
+        return;
+    }
+    if gso_type == VIRTIO_NET_HDR_GSO_TCPV4 && allow_tso4 {
+        out.extend(std::iter::once(frame));
+        return;
+    }
+
+    if needs_gso_split {
+        let data = &frame.data;
+        if data.len() < ETH_HLEN + 20 {
+            return;
+        }
+        let ethertype = u16::from_be_bytes([data[12], data[13]]);
+        if ethertype != ETH_TYPE_IPV4 || (data[ETH_HLEN] >> 4) != 4 {
+            return;
+        }
+        let ihl = ((data[ETH_HLEN] & 0x0f) as usize) * 4;
+        if ihl < 20 || data.len() < ETH_HLEN + ihl + 20 || data[ETH_HLEN + 9] != IP_PROTO_TCP {
+            return;
+        }
+        let tcp_start = ETH_HLEN + ihl;
+        let tcp_hdr_len = ((data[tcp_start + 12] >> 4) as usize) * 4;
+        let hdr_end = tcp_start + tcp_hdr_len;
+        if tcp_hdr_len < 20 || hdr_end > data.len() {
+            return;
+        }
+        let gso_size = match u16::from_le_bytes([frame.hdr[4], frame.hdr[5]]) as usize {
+            0 => TCP_MSS,
+            n => n,
+        };
+        let src = Ipv4Addr::new(
+            data[ETH_HLEN + 12],
+            data[ETH_HLEN + 13],
+            data[ETH_HLEN + 14],
+            data[ETH_HLEN + 15],
+        );
+        let dst = Ipv4Addr::new(
+            data[ETH_HLEN + 16],
+            data[ETH_HLEN + 17],
+            data[ETH_HLEN + 18],
+            data[ETH_HLEN + 19],
+        );
+        let base_ip_id = u16::from_be_bytes([data[ETH_HLEN + 4], data[ETH_HLEN + 5]]);
+        let base_seq = u32::from_be_bytes([
+            data[tcp_start + 4],
+            data[tcp_start + 5],
+            data[tcp_start + 6],
+            data[tcp_start + 7],
+        ]);
+        let payload = &data[hdr_end..];
+        let mut off = 0usize;
+        let mut idx = 0u16;
+        loop {
+            let end = (off + gso_size).min(payload.len());
+            let chunk = &payload[off..end];
+            let tcp_len = tcp_hdr_len + chunk.len();
+            let total_ip_len = ihl + tcp_len;
+            if total_ip_len > u16::MAX as usize {
+                return;
+            }
+            let mut seg = Vec::with_capacity(hdr_end + chunk.len());
+            seg.extend_from_slice(&data[..hdr_end]);
+            seg.extend_from_slice(chunk);
+            seg[ETH_HLEN + 2..ETH_HLEN + 4].copy_from_slice(&(total_ip_len as u16).to_be_bytes());
+            seg[ETH_HLEN + 4..ETH_HLEN + 6]
+                .copy_from_slice(&base_ip_id.wrapping_add(idx).to_be_bytes());
+            seg[ETH_HLEN + 10..ETH_HLEN + 12].copy_from_slice(&[0, 0]);
+            let ip_csum = internet_checksum(&seg[ETH_HLEN..ETH_HLEN + ihl]);
+            seg[ETH_HLEN + 10..ETH_HLEN + 12].copy_from_slice(&ip_csum.to_be_bytes());
+            seg[tcp_start + 4..tcp_start + 8]
+                .copy_from_slice(&base_seq.wrapping_add(off as u32).to_be_bytes());
+            if end < payload.len() {
+                seg[tcp_start + 13] &= !(TCP_FIN | TCP_PSH);
+            }
+            seg[tcp_start + 16..tcp_start + 18].copy_from_slice(&[0, 0]);
+            let mut seg_hdr = [0u8; 10];
+            if guest_csum {
+                let psum = pseudo_header_sum(src, dst, IP_PROTO_TCP, tcp_len as u16);
+                seg[tcp_start + 16..tcp_start + 18].copy_from_slice(&psum.to_be_bytes());
+                seg_hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+                seg_hdr[6..8].copy_from_slice(&(tcp_start as u16).to_le_bytes());
+                seg_hdr[8..10].copy_from_slice(&16u16.to_le_bytes());
+            } else {
+                let csum = transport_checksum(src, dst, IP_PROTO_TCP, &seg[tcp_start..]);
+                seg[tcp_start + 16..tcp_start + 18].copy_from_slice(&csum.to_be_bytes());
+            }
+            out.extend(std::iter::once(RxFrame {
+                hdr: seg_hdr,
+                data: seg,
+            }));
+            off = end;
+            idx = idx.wrapping_add(1);
+            if off >= payload.len() {
+                break;
+            }
+        }
+        return;
+    }
+
+    if needs_csum_fill {
+        let csum_start = u16::from_le_bytes([frame.hdr[6], frame.hdr[7]]) as usize;
+        let csum_offset = u16::from_le_bytes([frame.hdr[8], frame.hdr[9]]) as usize;
+        let Some(field) = csum_start.checked_add(csum_offset) else {
+            return;
+        };
+        if csum_start >= frame.data.len() || field + 2 > frame.data.len() {
+            return;
+        }
+        let csum = internet_checksum(&frame.data[csum_start..]);
+        frame.data[field..field + 2].copy_from_slice(&csum.to_be_bytes());
+        frame.hdr = [0u8; 10];
+        out.extend(std::iter::once(frame));
+    }
 }

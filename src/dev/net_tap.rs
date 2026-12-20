@@ -137,7 +137,10 @@ impl TapBackend {
         let _ = self.ring.read_stream(efd, &mut buf);
     }
 
-    pub fn wait_ready(&mut self, wake_fd: RawFd, rx_has_space: bool) {
+    pub fn wait_ready(&mut self, wake_fd: RawFd, rx_has_space: bool, max_wait: Option<Duration>) {
+        let timeout = max_wait.map_or(Duration::from_millis(250), |w| {
+            Duration::from_millis(250).min(w)
+        });
         let fds = [
             (wake_fd, libc::POLLIN),
             (self.file.as_raw_fd(), libc::POLLIN),
@@ -146,7 +149,7 @@ impl TapBackend {
         let mut rev = [0i16; 2];
         if self
             .ring
-            .wait_ready_into(slice, &mut rev[..slice.len()], Duration::from_millis(250))
+            .wait_ready_into(slice, &mut rev[..slice.len()], timeout)
             .is_ok()
         {
             let wake_ready = rev[0] & libc::POLLIN != 0;
@@ -156,9 +159,7 @@ impl TapBackend {
                 && tap_rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
                 && tap_rev & libc::POLLIN == 0
             {
-                let _ = self
-                    .ring
-                    .wait_ready_into(&fds[..1], &mut [], Duration::from_millis(250));
+                let _ = self.ring.wait_ready_into(&fds[..1], &mut [], timeout);
             }
         }
     }
