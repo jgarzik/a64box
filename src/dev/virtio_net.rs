@@ -324,6 +324,12 @@ impl NetBackend {
         }
     }
 
+    fn drain_inbox(&mut self) {
+        if let Self::User(u) = self {
+            u.drain_inbox();
+        }
+    }
+
     fn has_inbox_work(&self) -> bool {
         match self {
             Self::User(u) => u.has_inbox_work(),
@@ -1822,6 +1828,8 @@ impl NetWorker {
             self.backend.set_offloads(meta.offloads.0, meta.offloads.1);
             self.backend.set_guest_mac(meta.mac);
 
+            // Drain earlier cross-shard inbox traffic ahead of freshly popped local TX.
+            self.backend.drain_inbox();
             for range in &tx_ranges {
                 self.backend
                     .send_frame(&tx_slab[range.clone()], meta.active_pairs);

@@ -1423,4 +1423,102 @@ mod tests {
         cluster.release_tcp_buf(MAX_TOTAL_TCP_BUF);
         assert_eq!(cluster.total_tcp_buf(), 0);
     }
+
+    #[test]
+    fn reordered_stale_ack_never_overshoots_or_zeroes_guest_window() {
+        // Reproduces cross-queue ACK reordering under multiqueue virtio-net:
+        // 1) A newer ACK advances `guest_ack` while shrinking `win` (same right edge),
+        //    followed by a stale older ACK carrying the larger earlier `win`.
+        //    The stale ACK must NOT overwrite `guest_window` and push the window
+        //    right edge past what the guest actually advertised.
+        // 2) A window-open ACK (`win=8192`) followed by a reordered equal-ACK
+        //    zero-window (`win=0`) must NOT zero `guest_window` and stall the flow.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.write_all(&vec![0x42u8; 64 * 1024]);
+        });
+
+        let mut net = UserNet::new(TEST_MAC, &[]).unwrap();
+        let guest_port = 41234u16;
+        let guest_isn = 0x2000_0000u32;
+
+        // Establish connection with initial window 8192 (no wscale).
+        let mut syn = vec![0u8; 20];
+        syn[0..2].copy_from_slice(&guest_port.to_be_bytes());
+        syn[2..4].copy_from_slice(&port.to_be_bytes());
+        syn[4..8].copy_from_slice(&guest_isn.to_be_bytes());
+        syn[12] = 0x50;
+        syn[13] = TCP_SYN;
+        syn[14..16].copy_from_slice(&8192u16.to_be_bytes());
+        net.send_frame(&make_ipv4_frame(GUEST_IP, GATEWAY_IP, IP_PROTO_TCP, &syn));
+
+        let mut rx = [0u8; 2048];
+        let mut host_isn = 0u32;
+        for _ in 0..100 {
+            if let Some(n) = net.recv_frame(&mut rx) {
+                let tcp = &rx[ETH_HLEN + 20..n];
+                if tcp[13] & (TCP_SYN | TCP_ACK) == TCP_SYN | TCP_ACK {
+                    host_isn = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_ne!(host_isn, 0);
+        let base_seq = host_isn.wrapping_add(1);
+
+        let send_ack = |net: &mut UserNet, ack_num: u32, win: u16| {
+            let mut ack = vec![0u8; 20];
+            ack[0..2].copy_from_slice(&guest_port.to_be_bytes());
+            ack[2..4].copy_from_slice(&port.to_be_bytes());
+            ack[4..8].copy_from_slice(&guest_isn.wrapping_add(1).to_be_bytes());
+            ack[8..12].copy_from_slice(&ack_num.to_be_bytes());
+            ack[12] = 0x50;
+            ack[13] = TCP_ACK;
+            ack[14..16].copy_from_slice(&win.to_be_bytes());
+            net.send_frame(&make_ipv4_frame(GUEST_IP, GATEWAY_IP, IP_PROTO_TCP, &ack));
+        };
+
+        // Complete handshake and let UserNet fill the 8192-byte window.
+        send_ack(&mut net, base_seq, 8192);
+        let mut received_end = base_seq;
+        for _ in 0..100 {
+            if let Some(n) = net.recv_frame(&mut rx) {
+                let tcp = &rx[ETH_HLEN + 20..n];
+                let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+                let dlen = tcp.len() - ((tcp[12] >> 4) as usize) * 4;
+                if dlen > 0 {
+                    received_end = seq.wrapping_add(dlen as u32);
+                }
+                if received_end.wrapping_sub(base_seq) >= 4096 {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(received_end.wrapping_sub(base_seq) >= 4096);
+
+        // Case 1: Newer ACK advances ack to `base_seq + 4096` with reduced window 4096
+        // (right edge = base_seq + 8192), followed by stale ACK for `base_seq` with old window 8192.
+        send_ack(&mut net, base_seq.wrapping_add(4096), 4096);
+        send_ack(&mut net, base_seq, 8192);
+        assert_eq!(
+            net.tcp.conns()[0].guest_window,
+            4096,
+            "stale ACK overwrote guest_window and overshot receiver window right edge"
+        );
+
+        // Case 2: Equal-ACK window-open (`win=8192`) followed by reordered `win=0`.
+        send_ack(&mut net, base_seq.wrapping_add(4096), 8192);
+        send_ack(&mut net, base_seq.wrapping_add(4096), 0);
+        assert_eq!(
+            net.tcp.conns()[0].guest_window,
+            8192,
+            "reordered win=0 ACK zeroed an open guest_window"
+        );
+
+        srv.join().unwrap();
+    }
 }

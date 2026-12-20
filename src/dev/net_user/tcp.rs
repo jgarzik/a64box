@@ -373,11 +373,6 @@ impl TcpTable {
         let conn = &mut self.conns[idx];
         conn.last_active = pkt.now;
         let raw_win = pkt.window as usize;
-        if pkt.flags & TCP_SYN == 0 {
-            conn.guest_window = (raw_win << conn.guest_wscale).min(MAX_SCALED_WINDOW);
-        } else {
-            conn.guest_window = raw_win;
-        }
 
         if conn.state == TcpState::Connecting {
             return;
@@ -386,6 +381,7 @@ impl TcpTable {
             if (pkt.flags & (TCP_SYN | TCP_ACK) == TCP_SYN | TCP_ACK) && pkt.ack == conn.host_seq {
                 conn.guest_seq = pkt.seq.wrapping_add(1);
                 conn.guest_ack = conn.host_seq;
+                conn.guest_window = raw_win;
                 let offered = parse_tcp_wscale(pkt.opts);
                 conn.guest_wscale = offered.unwrap_or(0);
                 conn.guest_wscale_offered = offered.is_some();
@@ -400,7 +396,15 @@ impl TcpTable {
 
         // Advance sliding send window on cumulative guest ACK, or trigger fast
         // retransmit on 3 duplicate ACKs while data is in flight.
+        // Only update `guest_window` when `pkt.ack` is not behind `guest_ack`
+        // (RFC 9293 §3.10.7.4), preventing cross-queue reordered stale ACKs from
+        // overshooting or zeroing the receiver window.
         if pkt.flags & TCP_ACK != 0 {
+            let new_win = if pkt.flags & TCP_SYN == 0 {
+                (raw_win << conn.guest_wscale).min(MAX_SCALED_WINDOW)
+            } else {
+                raw_win
+            };
             let in_flight = conn.host_seq.wrapping_sub(conn.guest_ack);
             let advance = pkt.ack.wrapping_sub(conn.guest_ack);
             if advance > 0 && advance <= in_flight {
@@ -408,13 +412,20 @@ impl TcpTable {
                 conn.unacked.drain(..drop_bytes);
                 cluster.release_tcp_buf(drop_bytes);
                 conn.guest_ack = pkt.ack;
+                conn.guest_window = new_win;
                 conn.dup_acks = 0;
                 conn.last_tx = pkt.now;
-            } else if advance == 0 && !conn.unacked.is_empty() && pkt.payload.is_empty() {
-                conn.dup_acks = conn.dup_acks.saturating_add(1);
-                if conn.dup_acks == 3 {
-                    conn.last_tx = pkt.now;
-                    conn.emit_unacked_head(emitter);
+            } else if advance == 0 {
+                let win_changed = new_win > conn.guest_window;
+                if win_changed {
+                    conn.guest_window = new_win;
+                }
+                if !win_changed && !conn.unacked.is_empty() && pkt.payload.is_empty() {
+                    conn.dup_acks = conn.dup_acks.saturating_add(1);
+                    if conn.dup_acks == 3 {
+                        conn.last_tx = pkt.now;
+                        conn.emit_unacked_head(emitter);
+                    }
                 }
             }
         }
