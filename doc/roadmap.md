@@ -12,20 +12,20 @@ review (2026-12), distilled here rather than copied.
 ## 1. Multiqueue VirtIO and ring optimizations
 
 VirtIO block devices expose `VIRTIO_BLK_F_MQ` over runtime-sized queues,
-128-vector MSI-X tables, and lazily spawned per-worker `io_uring` threads
-([DESIGN.md](../DESIGN.md)); VirtIO networking still uses a single RX/TX pair
-and split rings lack event-index and indirect-descriptor optimizations.
+128-vector MSI-X tables, and lazily spawned per-worker `io_uring` threads, and
+all split virtqueues support `VIRTIO_F_RING_INDIRECT_DESC` and
+`VIRTIO_F_RING_EVENT_IDX` ([DESIGN.md](../DESIGN.md)). VirtIO networking still
+uses a single RX/TX pair and packed/extended ring features remain open.
 
 - **Multiqueue networking.** `VIRTIO_NET_F_MQ`, multiple RX/TX queue pairs,
   control virtqueue, per-queue eventfd signalling, configurable network
   workers, receive-side flow distribution, independent interrupt moderation.
-- **Ring features.** `VIRTIO_F_RING_EVENT_IDX` and
-  `VIRTIO_F_RING_INDIRECT_DESC` early; `VIRTIO_F_RING_PACKED` benchmarked;
-  `IN_ORDER`, `RING_RESET`, `MRG_RXBUF`, `CTRL_VQ`, `RSS` and `HOST_TSO6` as
-  they pay off. The objective is to minimise MMIO accesses, worker wakeups,
-  emulated interrupt injections, contended atomics and cache-line bouncing —
-  each of which costs more here than on a native host because handling a
-  guest interrupt also means executing translated kernel code.
+- **Remaining ring features.** `VIRTIO_F_RING_PACKED` benchmarked; `IN_ORDER`,
+  `RING_RESET`, `MRG_RXBUF`, `CTRL_VQ`, `RSS` and `HOST_TSO6` as they pay off.
+  The objective is to minimise MMIO accesses, worker wakeups, emulated
+  interrupt injections, contended atomics and cache-line bouncing — each of
+  which costs more here than on a native host because handling a guest
+  interrupt also means executing translated kernel code.
 - **Validation.** Extend the Linux guest `fio` / crash-recovery suite
   (`tools/bench-storage`) for multiqueue block scaling and add multiqueue
   network durability tests alongside networking work.

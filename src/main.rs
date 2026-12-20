@@ -109,18 +109,23 @@ fn open_devices(config: &Config) -> Result<Devices, Box<dyn Error>> {
         Transport::Pci(slot) => devices.pci.push((slot, device)),
     };
     for drive in &config.drives {
-        attach(drive.transport, VirtioDev::Block(open_drive(drive)?));
+        let mut dev = VirtioDev::Block(open_drive(drive)?);
+        dev.set_ring_features(drive.ring_features);
+        attach(drive.transport, dev);
     }
     for net_dev in &config.net_devices {
         let mut netdevs = config.netdevs.iter();
         let spec = netdevs
             .find(|netdev| netdev.id() == net_dev.netdev)
             .expect("validated netdev id");
-        let device = open_net(spec, net_dev.mac)?;
-        attach(net_dev.transport, VirtioDev::Net(device));
+        let mut dev = VirtioDev::Net(open_net(spec, net_dev.mac)?);
+        dev.set_ring_features(net_dev.ring_features);
+        attach(net_dev.transport, dev);
     }
-    for &transport in &config.rngs {
-        attach(transport, VirtioDev::Rng(VirtioRng::default()));
+    for rng_dev in &config.rngs {
+        let mut dev = VirtioDev::Rng(VirtioRng::default());
+        dev.set_ring_features(rng_dev.ring_features);
+        attach(rng_dev.transport, dev);
     }
     Ok(devices)
 }
