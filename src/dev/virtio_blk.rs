@@ -238,6 +238,7 @@ pub struct VirtioBlock {
 }
 
 impl VirtioBlock {
+    #[cfg(test)]
     pub fn new(disk: File, read_only: bool) -> std::io::Result<Self> {
         Self::with_queues(disk, read_only, 1, 1)
     }
@@ -257,6 +258,7 @@ impl VirtioBlock {
         ))
     }
 
+    #[cfg(test)]
     pub fn from_backend(backend: Box<dyn BlockBackend>, read_only: bool) -> Self {
         Self::from_backend_with_queues(backend, read_only, 1, 1)
     }

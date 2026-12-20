@@ -11,20 +11,11 @@ review (2026-12), distilled here rather than copied.
 
 ## 1. Multiqueue VirtIO and ring optimizations
 
-The most concrete performance gap in the source: one block queue per disk and
-one RX/TX pair per NIC. The transport carries a runtime queue count and one
-interrupt cause per queue, but no device exposes more than a single block
-queue. Asynchronous workers and io_uring already exist; parallel I/O
-processing does not.
+VirtIO block devices expose `VIRTIO_BLK_F_MQ` over runtime-sized queues,
+128-vector MSI-X tables, and lazily spawned per-worker `io_uring` threads
+([DESIGN.md](../DESIGN.md)); VirtIO networking still uses a single RX/TX pair
+and split rings lack event-index and indirect-descriptor optimizations.
 
-- **Generalized queue infrastructure.** Bounded, configurable queue count
-  behind `VirtioMmio`, with an interrupt representation that scales past 31
-  causes. Guest vCPUs, VirtIO queues, backend worker threads and host CPUs
-  stay independent, separately configurable quantities.
-- **Multiqueue block.** `VIRTIO_BLK_F_MQ`, configurable queue count,
-  independent per-queue state, configurable queue-to-worker mapping,
-  per-worker io_uring instances, per-queue MSI-X vectors where supported, and
-  cross-queue flush/ordering coordination.
 - **Multiqueue networking.** `VIRTIO_NET_F_MQ`, multiple RX/TX queue pairs,
   control virtqueue, per-queue eventfd signalling, configurable network
   workers, receive-side flow distribution, independent interrupt moderation.
@@ -35,8 +26,9 @@ processing does not.
   emulated interrupt injections, contended atomics and cache-line bouncing —
   each of which costs more here than on a native host because handling a
   guest interrupt also means executing translated kernel code.
-- **Validation.** Cross-queue durability and ordering tests alongside the
-  existing crash-recovery suite; basic it-works level before anything else.
+- **Validation.** Extend the Linux guest `fio` / crash-recovery suite
+  (`tools/bench-storage`) for multiqueue block scaling and add multiqueue
+  network durability tests alongside networking work.
 
 ## 2. Storage driver features
 

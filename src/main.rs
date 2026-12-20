@@ -61,12 +61,22 @@ fn open_drive(drive: &Drive) -> Result<VirtioBlock, Box<dyn Error>> {
                 .write(!drive.read_only)
                 .open(&drive.path)
                 .map_err(|e| format!("{}: {e}", drive.path.display()))?;
-            Ok(VirtioBlock::new(file, drive.read_only)?)
+            Ok(VirtioBlock::with_queues(
+                file,
+                drive.read_only,
+                drive.queues,
+                drive.workers,
+            )?)
         }
         DriveFormat::Qcow2 => {
             let disk = dev::qcow2::Qcow2Disk::open(&drive.path, drive.read_only)
                 .map_err(|e| format!("{}: {e}", drive.path.display()))?;
-            Ok(VirtioBlock::from_backend(Box::new(disk), drive.read_only))
+            Ok(VirtioBlock::from_backend_with_queues(
+                Box::new(disk),
+                drive.read_only,
+                drive.queues,
+                drive.workers,
+            ))
         }
     }
 }
