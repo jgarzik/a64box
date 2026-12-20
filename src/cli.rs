@@ -2,7 +2,12 @@
 
 use crate::board::{MAX_VIRTIO, Topology};
 use crate::cpu::Profile;
-use crate::dev::{gic, net_user::HostFwd, pci, virtio::MAX_QUEUE_COUNT};
+use crate::dev::{
+    gic,
+    net_user::HostFwd,
+    pci,
+    virtio::{MAX_QUEUE_COUNT, RingFeatures},
+};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -13,7 +18,7 @@ pub const USAGE: &str = "a64box -kernel Image [-initrd FILE] [-append CMDLINE] |
 [-netdev user,id=ID[,hostfwd=tcp|udp::H-:G] | tap,id=ID,ifname=NAME|fd=N] \
 [-device virtio-blk-pci|virtio-blk-device,drive=ID[,num-queues=N|auto][,workers=M|auto] \
 | virtio-net-pci|virtio-net-device,netdev=ID[,mac=..] \
-| virtio-rng-pci|virtio-rng-device [,addr=SLOT]] \
+| virtio-rng-pci|virtio-rng-device [,event_idx=on|off][,indirect_desc=on|off][,addr=SLOT]] \
 [-M|-machine virt[,gic-version=2|3|max][,accel=tcg|kvm][,dumpdtb=FILE]] [-accel tcg[,thread=multi]|kvm] [-enable-kvm] \
 [-s | -gdb tcp:[HOST]:PORT] [-S] [-cpu cortex-a57|neoverse-n1] [-smp 1..=64] [-nographic] [-nodefaults] [-display none] \
 [-serial stdio|mon:stdio] [-monitor none] [-no-reboot] [-version] [-help]
@@ -49,6 +54,13 @@ pub struct NetDeviceSpec {
     pub netdev: String,
     pub mac: [u8; 6],
     pub transport: Transport,
+    pub ring_features: RingFeatures,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RngDeviceSpec {
+    pub transport: Transport,
+    pub ring_features: RingFeatures,
 }
 
 /// What the boot CPU runs first.
@@ -83,7 +95,7 @@ pub struct Config {
     pub netdevs: Vec<NetdevSpec>,
     pub net_devices: Vec<NetDeviceSpec>,
     /// One entropy device for each element.
-    pub rngs: Vec<Transport>,
+    pub rngs: Vec<RngDeviceSpec>,
 }
 
 /// Parses a QEMU `-m` memory size (`2048`, `2048M`, `2G`, `size=4G`) into MiB.
@@ -268,6 +280,8 @@ pub struct Drive {
     pub queues: usize,
     /// Resolved backend worker count (`1..=queues`), defaulting to `queues` (`auto`).
     pub workers: usize,
+    /// Advertised VirtIO ring features (`event_idx`, `indirect_desc`).
+    pub ring_features: RingFeatures,
 }
 
 /// Which flash bank an `if=pflash` drive fills.
@@ -316,6 +330,7 @@ fn parse_drive(text: &str) -> Result<(Drive, Option<Bank>), String> {
         transport: Transport::Mmio,
         queues: 1,
         workers: 1,
+        ring_features: RingFeatures::default(),
     };
     Ok((drive, pflash.then_some(unit)))
 }
@@ -416,6 +431,7 @@ fn properties(list: &str) -> impl Iterator<Item = (&str, &str)> {
 struct Device {
     front_end: FrontEnd,
     bus: Bus,
+    ring_features: RingFeatures,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -451,6 +467,14 @@ fn parse_auto_count(option: &str, value: &str, max: usize) -> Result<Option<usiz
         .ok_or_else(|| format!("invalid {option}={value:?}, expected auto or 1..={max}"))
 }
 
+fn parse_on_off(option: &str, value: &str) -> Result<bool, String> {
+    match value {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("invalid {option}={value:?}, expected on or off")),
+    }
+}
+
 fn parse_device(text: &str) -> Result<Device, String> {
     let (model, list) = text.split_once(',').unwrap_or((text, ""));
     // Without a suffix QEMU picks the PCI model.
@@ -461,11 +485,16 @@ fn parse_device(text: &str) -> Result<Device, String> {
     };
     let (mut drive, mut num_queues, mut workers, mut netdev, mut mac) =
         (None, None, None, None, None);
+    let mut ring_features = RingFeatures::default();
     for (key, value) in properties(list) {
         match (kind, key) {
             (_, "id") if !value.is_empty() => (),
             (_, "addr") if bus != Bus::Mmio => bus = Bus::Pci(Some(parse_slot(value)?)),
             (_, "bus") if bus != Bus::Mmio && value == "pcie.0" => (),
+            (_, "event_idx") => ring_features.event_idx = parse_on_off("event_idx", value)?,
+            (_, "indirect_desc") => {
+                ring_features.indirect_desc = parse_on_off("indirect_desc", value)?;
+            }
             ("virtio-blk", "drive") => drive = Some(value.to_owned()),
             ("virtio-blk", "num-queues") => {
                 num_queues = parse_auto_count("num-queues", value, MAX_QUEUE_COUNT)?;
@@ -492,7 +521,11 @@ fn parse_device(text: &str) -> Result<Device, String> {
         "virtio-rng" => FrontEnd::Rng,
         _ => return Err(format!("unsupported device {text:?}")),
     };
-    Ok(Device { front_end, bus })
+    Ok(Device {
+        front_end,
+        bus,
+        ring_features,
+    })
 }
 
 /// Parses a PCI address, which QEMU writes as hexadecimal `SLOT[.FUNCTION]`.
@@ -806,13 +839,18 @@ impl Options {
                     drive.transport = transport;
                     drive.queues = queues;
                     drive.workers = workers;
+                    drive.ring_features = device.ring_features;
                 }
                 FrontEnd::Net { netdev, mac } => net_devices.push(NetDeviceSpec {
                     netdev,
                     mac: mac.unwrap_or_else(|| default_mac(net_devices.len())),
                     transport,
+                    ring_features: device.ring_features,
                 }),
-                FrontEnd::Rng => rngs.push(transport),
+                FrontEnd::Rng => rngs.push(RngDeviceSpec {
+                    transport,
+                    ring_features: device.ring_features,
+                }),
             }
         }
         Ok(Action::Run(Box::new(Config {
@@ -1085,6 +1123,7 @@ mod tests {
                 transport: Transport::Mmio,
                 queues: 1,
                 workers: 1,
+                ring_features: RingFeatures::default(),
             })
         );
         assert_eq!(
@@ -1097,6 +1136,7 @@ mod tests {
                 transport: Transport::Mmio,
                 queues: 1,
                 workers: 1,
+                ring_features: RingFeatures::default(),
             })
         );
         assert!(drive("file=a.iso,media=cdrom").unwrap().read_only);
@@ -1138,7 +1178,13 @@ mod tests {
             "virtio-rng-device,id=rng0",
         ]);
         assert_eq!(multi.drives.len(), 2);
-        assert_eq!(multi.rngs, [Transport::Mmio]);
+        assert_eq!(
+            multi.rngs,
+            [RngDeviceSpec {
+                transport: Transport::Mmio,
+                ring_features: RingFeatures::default(),
+            }]
+        );
 
         // User-mode networking with hostfwd and TAP networking CLI parsing.
         let net = run_config(&[
@@ -1225,7 +1271,19 @@ mod tests {
         let blk = "virtio-blk-pci,drive=d0";
         let mixed = config(&["virtio-rng", blk, "virtio-rng-pci,bus=pcie.0,addr=0x1.0"]).unwrap();
         assert_eq!(mixed.drives[0].transport, Transport::Pci(3));
-        assert_eq!(mixed.rngs, [Transport::Pci(2), Transport::Pci(1)]);
+        assert_eq!(
+            mixed.rngs,
+            [
+                RngDeviceSpec {
+                    transport: Transport::Pci(2),
+                    ring_features: RingFeatures::default(),
+                },
+                RngDeviceSpec {
+                    transport: Transport::Pci(1),
+                    ring_features: RingFeatures::default(),
+                },
+            ]
+        );
 
         for bad in [
             &[blk, "virtio-rng-pci,addr=0"][..],
@@ -1329,6 +1387,56 @@ mod tests {
                 bad,
             ]);
             assert!(res.is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn virtio_ring_feature_toggles() {
+        let cfg = run_config(&[
+            "-kernel",
+            "Image",
+            "-drive",
+            "file=a.raw,if=none,id=d0",
+            "-device",
+            "virtio-blk-pci,drive=d0,event_idx=off,indirect_desc=on",
+            "-netdev",
+            "user,id=n0",
+            "-device",
+            "virtio-net-device,netdev=n0,indirect_desc=off",
+            "-device",
+            "virtio-rng-pci,event_idx=off,indirect_desc=off",
+        ]);
+        assert_eq!(
+            cfg.drives[0].ring_features,
+            RingFeatures {
+                indirect_desc: true,
+                event_idx: false,
+            }
+        );
+        assert_eq!(
+            cfg.net_devices[0].ring_features,
+            RingFeatures {
+                indirect_desc: false,
+                event_idx: true,
+            }
+        );
+        assert_eq!(
+            cfg.rngs[0].ring_features,
+            RingFeatures {
+                indirect_desc: false,
+                event_idx: false,
+            }
+        );
+
+        for bad in [
+            "virtio-rng-pci,event_idx=yes",
+            "virtio-rng-device,indirect_desc=0",
+            "virtio-rng-pci,event_idx=",
+        ] {
+            assert!(
+                args(&["-kernel", "Image", "-device", bad]).is_err(),
+                "expected error for {bad:?}"
+            );
         }
     }
 }

@@ -462,3 +462,181 @@ fn multiqueue_virtio_pci_qcow2_msix_per_queue_and_qemu_img_check() {
         assert_eq!(got, 0xcafe_babe_0000_0000u64 | (q as u64 + 1));
     }
 }
+
+#[test]
+fn virtio_blk_ring_event_idx_and_indirect_desc_end_to_end() {
+    let dir = TempDir::new("storage-ring-features");
+    let raw = dir.write("disk.raw", &vec![0u8; 8 * 512]);
+    const MMIO: u64 = 0x0a00_0000;
+    const DESC: u64 = 0x4100_0000;
+    const AVAIL: u64 = 0x4100_1000;
+    const USED: u64 = 0x4100_2000;
+    const HDR: u64 = 0x4100_3000;
+    const DATA: u64 = 0x4100_4000;
+    const STAT: u64 = 0x4100_6000;
+    const INDIR: u64 = 0x4100_7000;
+    const USED_EVENT: u64 = AVAIL + 4 + 2 * 8;
+    const AVAIL_EVENT: u64 = USED + 4 + 8 * 8;
+    const RING_BITS: u64 = (1 << 28) | (1 << 29);
+
+    // Boot 1: default event_idx=on, indirect_desc=on.
+    // Negotiate both features, submit indirect write + read, verify used_event IRQ
+    // suppression on completion 1, IRQ delivery on completion 2, and avail_event arming.
+    let mut a = Asm::new();
+    a.mov_imm64(10, MMIO);
+    a.mov_imm64(1, 0);
+    a.str_w(1, 10, 0x014);
+    a.ldr_w(0, 10, 0x010);
+    a.print_hex64(0);
+
+    a.mov_imm64(1, 1 | 2);
+    a.str_w(1, 10, 0x070);
+    a.mov_imm64(1, 0);
+    a.str_w(1, 10, 0x024);
+    a.mov_imm64(1, RING_BITS);
+    a.str_w(1, 10, 0x020);
+    a.mov_imm64(1, 1);
+    a.str_w(1, 10, 0x024);
+    a.str_w(1, 10, 0x020);
+    a.mov_imm64(1, 1 | 2 | 8);
+    a.str_w(1, 10, 0x070);
+
+    a.mov_imm64(1, 0);
+    a.str_w(1, 10, 0x030);
+    a.mov_imm64(1, 8);
+    a.str_w(1, 10, 0x038);
+    for (off, addr) in [(0x080, DESC), (0x090, AVAIL), (0x0a0, USED)] {
+        a.mov_imm64(1, addr & 0xffff_ffff);
+        a.str_w(1, 10, off);
+        a.mov_imm64(1, addr >> 32);
+        a.str_w(1, 10, off + 4);
+    }
+    a.mov_imm64(1, 1);
+    a.str_w(1, 10, 0x044);
+    a.mov_imm64(1, 15);
+    a.str_w(1, 10, 0x070);
+
+    // Suppress first IRQ by setting avail.used_event = 1.
+    a.mov_imm64(11, USED_EVENT);
+    a.mov_imm64(12, 1);
+    a.strh_w(12, 11, 0);
+
+    // Request 1: indirect table write of sector 0 = 0xdead_beef_cafe_0001.
+    a.mov_imm64(11, HDR);
+    a.mov_imm64(12, 1); // REQUEST_OUT
+    a.str_w(12, 11, 0);
+    a.mov_imm64(12, 0);
+    a.str_w(12, 11, 4);
+    a.str_x(12, 11, 8);
+    a.mov_imm64(11, DATA);
+    a.mov_imm64(12, 0xdead_beef_cafe_0001);
+    a.str_x(12, 11, 0);
+    a.mov_imm64(11, STAT);
+    a.mov_imm64(12, 0xff);
+    a.strb_w(12, 11, 0);
+
+    emit_desc(&mut a, INDIR, 0, HDR, 16, 1, 1);
+    emit_desc(&mut a, INDIR, 1, DATA, 512, 1, 2);
+    emit_desc(&mut a, INDIR, 2, STAT, 1, 2, 0);
+    emit_desc(&mut a, DESC, 0, INDIR, 3 * 16, 4, 0); // DESC_INDIRECT
+
+    a.mov_imm64(11, AVAIL);
+    a.mov_imm64(12, 0);
+    a.strh_w(12, 11, 4);
+    a.dmb_sy();
+    a.mov_imm64(12, 1);
+    a.strh_w(12, 11, 2);
+    a.dmb_sy();
+    a.mov_imm64(1, 0);
+    a.str_w(1, 10, 0x050);
+
+    // Wait for worker to arm used.avail_event = 1 (implies used.idx == 1 too).
+    a.mov_imm64(11, AVAIL_EVENT);
+    let poll_ae1 = a.pos();
+    a.dmb_sy();
+    a.ldrh_w(12, 11, 0);
+    a.cmp_imm(12, 1);
+    let rel = (poll_ae1 as i32) - (a.pos() as i32);
+    a.b_cond_rel(1, rel);
+    // Print INTERRUPT_STATUS after request 1 (must be 0: suppressed by used_event=1).
+    a.ldr_w(2, 10, 0x060);
+    a.print_hex64(2);
+
+    // Request 2: indirect table read of sector 0 back into DATA.
+    a.mov_imm64(11, HDR);
+    a.mov_imm64(12, 0); // REQUEST_IN
+    a.str_w(12, 11, 0);
+    a.mov_imm64(11, DATA);
+    a.str_x(12, 11, 0);
+    emit_desc(&mut a, INDIR, 1, DATA, 512, 1 | 2, 2);
+    a.mov_imm64(11, AVAIL);
+    a.mov_imm64(12, 0);
+    a.strh_w(12, 11, 6);
+    a.dmb_sy();
+    a.mov_imm64(12, 2);
+    a.strh_w(12, 11, 2);
+    a.dmb_sy();
+    a.mov_imm64(1, 0);
+    a.str_w(1, 10, 0x050);
+
+    a.mov_imm64(11, AVAIL_EVENT);
+    let poll_ae2 = a.pos();
+    a.dmb_sy();
+    a.ldrh_w(12, 11, 0);
+    a.cmp_imm(12, 2);
+    let rel = (poll_ae2 as i32) - (a.pos() as i32);
+    a.b_cond_rel(1, rel);
+    // Print INTERRUPT_STATUS after request 2 (must be 1: crossed used_event=1) and data.
+    a.ldr_w(3, 10, 0x060);
+    a.print_hex64(3);
+    a.mov_imm64(11, DATA);
+    a.ldr_x(4, 11, 0);
+    a.print_hex64(4);
+    a.psci_power_off();
+
+    let kernel = dir.write("ring_on.img", &a.build());
+    let drive_arg = format!("file={},format=raw,if=none,id=d0", raw.display());
+    let out = a64box(&[
+        "-m",
+        "128",
+        "-kernel",
+        kernel.to_str().unwrap(),
+        "-drive",
+        &drive_arg,
+        "-device",
+        "virtio-blk-device,drive=d0",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "unexpected output: {text}");
+    let feat_on = u64::from_str_radix(lines[0], 16).unwrap();
+    assert_eq!(feat_on & RING_BITS, RING_BITS);
+    assert_eq!(u64::from_str_radix(lines[1], 16).unwrap(), 0);
+    assert_eq!(u64::from_str_radix(lines[2], 16).unwrap(), 1);
+    assert_eq!(lines[3], "deadbeefcafe0001");
+
+    // Boot 2: disabling both ring features via CLI hides bits 28 and 29.
+    let mut b = Asm::new();
+    b.mov_imm64(10, MMIO);
+    b.mov_imm64(1, 0);
+    b.str_w(1, 10, 0x014);
+    b.ldr_w(0, 10, 0x010);
+    b.print_hex64(0);
+    b.psci_power_off();
+    let probe = dir.write("ring_off.img", &b.build());
+    let out_off = a64box(&[
+        "-m",
+        "128",
+        "-kernel",
+        probe.to_str().unwrap(),
+        "-drive",
+        &drive_arg,
+        "-device",
+        "virtio-blk-device,drive=d0,event_idx=off,indirect_desc=off",
+    ]);
+    assert!(out_off.status.success(), "{out_off:?}");
+    let feat_off =
+        u64::from_str_radix(String::from_utf8(out_off.stdout).unwrap().trim(), 16).unwrap();
+    assert_eq!(feat_off & RING_BITS, 0);
+}

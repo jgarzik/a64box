@@ -19,7 +19,7 @@ pub mod virtio_pci;
 pub mod virtio_rng;
 
 use crate::ram::Ram;
-use virtio::{Interrupts, VirtioBlock};
+use virtio::{Interrupts, RingFeatures, VirtioBlock};
 use virtio_net::VirtioNet;
 use virtio_rng::VirtioRng;
 
@@ -62,6 +62,14 @@ impl VirtioDev {
             Self::Block(dev) => dev.mmio.queue_count(),
             Self::Net(dev) => dev.mmio.queue_count(),
             Self::Rng(dev) => dev.mmio.queue_count(),
+        }
+    }
+
+    pub fn set_ring_features(&mut self, features: RingFeatures) {
+        match self {
+            Self::Block(dev) => dev.mmio.ring_features = features,
+            Self::Net(dev) => dev.mmio.ring_features = features,
+            Self::Rng(dev) => dev.mmio.ring_features = features,
         }
     }
 

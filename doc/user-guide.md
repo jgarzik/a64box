@@ -14,7 +14,7 @@ a64box -kernel Image [-initrd initrd] [-append CMDLINE] | -bios FILE
         | tap,id=ID,ifname=IF|fd=N]
        [-device virtio-blk-pci|virtio-blk-device,drive=ID[,num-queues=N|auto][,workers=M|auto]
         | virtio-net-pci|virtio-net-device,netdev=ID[,mac=...]
-        | virtio-rng-pci|virtio-rng-device]
+        | virtio-rng-pci|virtio-rng-device[,event_idx=on|off][,indirect_desc=on|off]]
        [-M|-machine virt[,gic-version=2|3|max][,accel=tcg|kvm][,dumpdtb=FILE]]
        [-cpu cortex-a57|neoverse-n1]
        [-smp 1..=64] [-nographic] [-nodefaults] [-display none]
@@ -100,10 +100,11 @@ Each VirtIO device comes in two models that differ only in how they attach:
 | `virtio-rng-pci` | `virtio-rng-device` | |
 
 As in QEMU, a name without a suffix such as `virtio-blk` means the PCI model.
-The PCI models also take `addr=SLOT`, a hexadecimal device number from 1 to
-1f, and `bus=pcie.0`. Without `addr=`, devices fill the free slots in order.
-Guests usually number disks and interfaces by slot. Up to 31 PCI and 32 MMIO
-devices fit.
+Every VirtIO device accepts `event_idx=on|off` and `indirect_desc=on|off` (both
+`on` by default). The PCI models also take `addr=SLOT`, a hexadecimal device
+number from 1 to 1f, and `bus=pcie.0`. Without `addr=`, devices fill the free
+slots in order. Guests usually number disks and interfaces by slot. Up to 31
+PCI and 32 MMIO devices fit.
 
 ## Disks
 
